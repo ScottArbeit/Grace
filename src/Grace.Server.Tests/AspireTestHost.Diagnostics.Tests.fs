@@ -713,7 +713,9 @@ type UnfinishedStartReportTests() =
         }
 
 /// Covers a dependency, such as SQL Server, that exits while a resource waits to start. The events and states are Aspire's
-/// own, published by the test. Nothing is launched, and Aspire's orchestrator never runs.
+/// own, published by the test. Nothing is launched, and Aspire's orchestrator never runs. So these tests show only that the
+/// guard finishes or fails before a handler that the test registers after it. They don't show that a real start registers
+/// Aspire's own wait after the guard, or that a real SQL Server crash fails the start.
 ///
 /// Ways this can fail:
 /// - a dependency exits after it was running but before it was healthy, and the start waits forever (Issue #1620);
@@ -759,7 +761,8 @@ type DependencyExitDuringStartTests() =
     /// Announces that a resource is about to start while SQL Server and its database are in the given states. When `waits` is
     /// true, the resource calls WaitFor on the database only, as the AppHost does. Aspire then has to add the wait for SQL
     /// Server, the database's parent, or an exit of SQL Server alone goes unnoticed. `act` gets the start, a way to publish
-    /// a new state by resource name, and whether the handler after the guard ran. Aspire's own wait is such a later handler.
+    /// a new state by resource name, and whether the handler after the guard ran. That handler is the test's own and
+    /// stands in for Aspire's wait, which isn't registered here.
     let duringStartAsync waits sqlState databaseState (act: Task -> (string -> CustomResourceSnapshot -> Task) -> (unit -> bool) -> Task<unit>) =
         task {
             let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
@@ -797,10 +800,12 @@ type DependencyExitDuringStartTests() =
             do! act start publish (fun () -> not later.IsEmpty)
         }
 
-    /// Checks that a start failed because a dependency exited, and went no further. A start that still waits times out.
-    let assertFailedAsync (start: Task) (wentOn: unit -> bool) =
+    /// Checks that a start failed because the named dependency exited, and went no further. A start that still waits times out.
+    let assertFailedAsync (exiting: string) (start: Task) (wentOn: unit -> bool) =
         task {
-            let! _ = Assert.ThrowsAsync<DistributedApplicationException>(fun () -> start.WaitAsync(TimeSpan.FromSeconds 30.0))
+            let! error = Assert.ThrowsAsync<DistributedApplicationException>(fun () -> start.WaitAsync(TimeSpan.FromSeconds 30.0))
+            // The quotes matter: "operations" alone is also the beginning of "operations-sql".
+            Assert.That(error.Message, Does.Contain($"'{exiting}'"), "The failure must name the dependency that exited.")
             Assert.That(wentOn (), Is.False, "The start must not go on after a dependency exited.")
         }
 
@@ -814,12 +819,12 @@ type DependencyExitDuringStartTests() =
             task {
                 Assert.That(start.IsCompleted, Is.False, "The start must wait for a dependency that isn't healthy yet.")
                 do! publish exiting exited
-                do! assertFailedAsync start wentOn
+                do! assertFailedAsync exiting start wentOn
             })
 
-    /// A dependency that had already exited fails the start too.
+    /// A dependency that had already exited fails the start too. Both have exited here, and SQL Server is checked first.
     [<Test>]
-    member _.AnEarlierExitFailsTheStart() = duringStartAsync true exited exited (fun start _ wentOn -> assertFailedAsync start wentOn)
+    member _.AnEarlierExitFailsTheStart() = duringStartAsync true exited exited (fun start _ wentOn -> assertFailedAsync "operations-sql" start wentOn)
 
     /// The start goes on once every dependency is healthy, and not before.
     [<Test>]
