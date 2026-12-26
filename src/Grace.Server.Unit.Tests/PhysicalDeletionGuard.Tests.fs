@@ -17,6 +17,7 @@ open Orleans.Runtime
 open System
 open System.Collections.Generic
 open System.Reflection
+open System.Text.Json
 open System.Threading.Tasks
 
 /// Covers the physical-deletion guard (#1162): a reminder erases an owner, organization, or repository only while the
@@ -482,17 +483,34 @@ module PhysicalDeletionActorChild =
     [<Literal>]
     let RetiredIdByCommand = "retired-id-by-command"
 
+    /// The scenario where the name uniqueness query meets a small record and a logically deleted repository (#1319).
+    [<Literal>]
+    let RetiredIdNameCheck = "retired-id-name-check"
+
     let private metadata correlationId = EventMetadata.New correlationId "test"
 
-    /// Reports whether storage holds only the small record a permanently deleted repository keeps (#1319).
+    /// Reports whether storage holds only the small record a permanently deleted repository keeps (#1319). Every field
+    /// except the IDs and the cutoff must hold a neutral value.
     let private onlySmallRecordKept (state: PhysicalDeletionTestState<Repository.RepositoryEvent>) =
+        let neutral (repositoryEvent: Repository.RepositoryEvent) =
+            repositoryEvent.Metadata.CorrelationId = String.Empty
+            && repositoryEvent.Metadata.Principal = String.Empty
+            && repositoryEvent.Metadata.ClientType.IsNone
+            && repositoryEvent.Metadata.Properties.Count = 0
+
+        let noTime (repositoryEvent: Repository.RepositoryEvent) = repositoryEvent.Metadata.Timestamp = Grace.Shared.Constants.DefaultTimestamp
+
         state.ClearCount = 0
-        && (match List.ofSeq state.DurableEvents
-                  |> List.map (fun repositoryEvent -> repositoryEvent.Event)
-                with
-            | [ Repository.RepositoryEventType.Created (name, _, _, _, _)
-                Repository.RepositoryEventType.LogicalDeleted (_, reason)
-                Repository.RepositoryEventType.PhysicalDeletionStarted ] -> name = String.Empty && reason = String.Empty
+        && Seq.forall neutral state.DurableEvents
+        && (match List.ofSeq state.DurableEvents with
+            | [ { Event = Repository.RepositoryEventType.Created (name, _, _, _, provider) } as created
+                { Event = Repository.RepositoryEventType.LogicalDeleted (_, reason) } as deleted
+                { Event = Repository.RepositoryEventType.PhysicalDeletionStarted } ] ->
+                name = String.Empty
+                && provider = ObjectStorageProvider.Unknown
+                && reason = String.Empty
+                && noTime created
+                && noTime deleted
             | _ -> false)
 
     /// Reports whether an owner's or organization's record was cleared once and storage holds nothing.
@@ -1252,6 +1270,79 @@ module PhysicalDeletionActorChild =
             return $"accepted={accepted} erased={onlySmallRecordKept state} oneWrite={oneWrite} refused={refused}"
         }
 
+    /// Checks names through the real uniqueness query while an organization holds a small record and a logically deleted
+    /// repository. The container serves each stored record unless the query's SQL excludes a blank created name and the
+    /// serialized record has one, as Cosmos would evaluate it. Returns what the query read and what it answered.
+    let private retiredIdNameCheckAsync () =
+        task {
+            let! state, actor, _, _, reminder, _ = deletedAndDueAsync ()
+            let! _ = deliverStoredAsync actor reminder
+            let retired = List.ofSeq state.DurableEvents
+            let deletedId = Guid.NewGuid()
+
+            let logicallyDeleted: Repository.RepositoryEvent list =
+                [
+                    repositoryCreated deletedId
+                    { Event = Repository.RepositoryEventType.NameSet "still-held"; Metadata = metadata "rename" }
+                    { Event = Repository.RepositoryEventType.LogicalDeleted(true, "test"); Metadata = metadata "delete" }
+                ]
+
+            /// The created name in the record as Grace's grain storage serializes it, at the path the query reads.
+            let storedCreatedName (events: Repository.RepositoryEvent list) =
+                use document = JsonDocument.Parse(Grace.Server.Tests.ActorTestHarness.toCosmosGrainDocument (List<Repository.RepositoryEvent>(events)))
+
+                let storedEvents = document.RootElement.GetProperty("State")
+                let firstEvent = storedEvents[0]
+
+                firstEvent
+                    .GetProperty("Event")
+                    .GetProperty("created")
+                    .GetProperty("repositoryName")
+                    .GetString()
+
+            let served = List<Repository.RepositoryEvent list>()
+
+            let container =
+                RecordingCosmosContainer (fun queryDefinition ->
+                    let excludesBlankNames = queryDefinition.QueryText.Contains("AND c.State[0].Event.created.repositoryName != ''", StringComparison.Ordinal)
+
+                    let rows =
+                        [ retired; logicallyDeleted ]
+                        |> List.filter (fun events ->
+                            not excludesBlankNames
+                            || storedCreatedName events <> String.Empty)
+
+                    served.AddRange rows
+
+                    [
+                        rows
+                        |> List.map (fun events -> box (Services.RepositoryEventValue(State = Array.ofList events)))
+                        |> Array.ofList
+                        |> Ok
+                    ])
+
+            Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+            Grace.Actors.Context.setCosmosContainer container
+
+            let isFree name =
+                task {
+                    match! Services.repositoryNameIsUnique $"{Guid.NewGuid()}" $"{Guid.NewGuid()}" name "check" with
+                    | Ok free -> return free
+                    | Error error -> return failwith error
+                }
+
+            let! retiredNameFree = isFree "deletion-renamed"
+            let! deletedNameFree = isFree "still-held"
+
+            let! deletedOwnNameFree = Services.repositoryNameIsUniqueForRename deletedId $"{Guid.NewGuid()}" $"{Guid.NewGuid()}" "still-held" "check"
+
+            return
+                $"erased={onlySmallRecordKept state} retiredNotRead={not (served.Contains retired)} deletedRead={served.Contains logicallyDeleted} "
+                + $"retiredNameFree={retiredNameFree} deletedNameHeld={not deletedNameFree} renameIgnoresItself={(deletedOwnNameFree = Ok true)} "
+                + $"oneReadPerCheck={container.Received.Count = 3
+                                     && container.PagesRead = 3}"
+        }
+
     /// A delete whose Cosmos container answers every query with the given pages, through the real Repository actor.
     /// Returns whether the delete was Ok, how many queries were opened, how many pages were read, and the stored reminders
     /// and LogicalDeleted events, plus the change in the Repository event count.
@@ -1694,6 +1785,7 @@ module PhysicalDeletionActorChild =
                 | "repository", RetiredIdLostWrite -> retiredIdWriteFaultAsync true
                 | "repository", RetiredIdFailedWrite -> retiredIdWriteFaultAsync false
                 | "repository", RetiredIdByCommand -> retiredIdByCommandAsync ()
+                | "repository", RetiredIdNameCheck -> retiredIdNameCheckAsync ()
                 | "repository", ForceDeleteSkipsLiveBranchRead -> deleteWithScriptedLiveBranchQueryAsync true [ Ok [] ]
                 | "repository", LiveBranchOnSecondPage -> deleteWithScriptedLiveBranchQueryAsync false [ Ok []; Ok [ 1 ] ]
                 | "repository", EmptyPagesThenComplete -> deleteWithScriptedLiveBranchQueryAsync false [ Ok []; Ok [] ]
@@ -1958,6 +2050,7 @@ type PhysicalDeletionFailedWriteTests() =
     [<TestCase(PhysicalDeletionActorChild.RetiredIdLostWrite)>]
     [<TestCase(PhysicalDeletionActorChild.RetiredIdFailedWrite)>]
     [<TestCase(PhysicalDeletionActorChild.RetiredIdByCommand)>]
+    [<TestCase(PhysicalDeletionActorChild.RetiredIdNameCheck)>]
     member _.``a permanently deleted repository keeps only the record that retires its ID``(scenario: string) =
         let outcome = runChild "repository" scenario
 

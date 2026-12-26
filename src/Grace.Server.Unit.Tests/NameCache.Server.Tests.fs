@@ -867,9 +867,9 @@ type NameLifecycleWiringTests() =
                     "memoryCache.RemoveRepositoryNameEntry ownerId organizationId repositoryName"
                     "let repositoryNameActor = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId"
                     "do! repositoryNameActor.ClearRepositoryId correlationId"
-                    "(fun () -> this.KeepPermanentlyDeletedRecord correlationId)"
+                    "(fun () -> this.KeepPermanentlyDeletedRecord(getCurrentInstant ()))"
                 ]
-            Erase = "this.KeepPermanentlyDeletedRecord correlationId"
+            Erase = "this.KeepPermanentlyDeletedRecord(getCurrentInstant ())"
             Bindings =
                 [
                     "ownerId"
@@ -1020,8 +1020,8 @@ type NameLifecycleWiringTests() =
             [
                 "the erase lambda spaced differently",
                 replaceOnce
-                    "(fun () -> this.KeepPermanentlyDeletedRecord correlationId)"
-                    "(fun () ->\n                    this.KeepPermanentlyDeletedRecord correlationId)"
+                    "(fun () -> this.KeepPermanentlyDeletedRecord(getCurrentInstant ()))"
+                    "(fun () ->\n                    this.KeepPermanentlyDeletedRecord(getCurrentInstant ()))"
             ]
 
     [<Test>]

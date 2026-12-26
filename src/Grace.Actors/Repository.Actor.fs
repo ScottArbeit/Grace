@@ -182,17 +182,17 @@ module Repository =
         | None -> heldUntil
 
     /// Builds the small record that permanent deletion keeps, so the RepositoryId is never used again (#1219, decision 8).
-    /// It holds the repository's IDs, Owner and Organization, and PhysicalDeletionStarted at `cutoff`, when customer usage
-    /// ended. The name is blank because name lookups and the uniqueness check read stored events, and LogicalDeleted keeps
-    /// the record out of the queries that skip deleted repositories.
-    let internal permanentlyDeletedRecord (repositoryId: RepositoryId) (repository: RepositoryDto) (correlationId: CorrelationId) (cutoff: Instant) =
-        let keep event timestamp = { Event = event; Metadata = { EventMetadata.New correlationId String.Empty with Timestamp = timestamp } }
+    /// It holds only the repository's ID, OwnerId and OrganizationId, and PhysicalDeletionStarted at `cutoff`, when customer
+    /// usage ended, not when cleanup finished. Every other field the events require has a neutral value, so nothing a caller
+    /// supplied, such as a CorrelationId, outlives the repository. The name is blank so name lookups can't match the record
+    /// and the uniqueness query leaves it out, and LogicalDeleted keeps the record out of the queries that skip deleted
+    /// repositories.
+    let internal permanentlyDeletedRecord (repositoryId: RepositoryId) (ownerId: OwnerId) (organizationId: OrganizationId) (cutoff: Instant) =
+        let keep event timestamp = { Event = event; Metadata = { EventMetadata.New String.Empty String.Empty with Timestamp = timestamp } }
 
         [
-            keep
-                (Created(RepositoryName String.Empty, repositoryId, repository.OwnerId, repository.OrganizationId, repository.ObjectStorageProvider))
-                repository.CreatedAt
-            keep (LogicalDeleted(true, String.Empty)) (Option.defaultValue cutoff repository.DeletedAt)
+            keep (Created(RepositoryName String.Empty, repositoryId, ownerId, organizationId, ObjectStorageProvider.Unknown)) Constants.DefaultTimestamp
+            keep (LogicalDeleted(false, String.Empty)) Constants.DefaultTimestamp
             keep PhysicalDeletionStarted cutoff
         ]
 
@@ -276,10 +276,15 @@ module Repository =
         member private this.ForgetCachedDeletedState() = deletedRepositoryGeneration.Forget(memoryCache, this.GetPrimaryKey())
 
         /// Replaces the stored events with the small record that keeps this RepositoryId from being used again. One write.
-        member private this.KeepPermanentlyDeletedRecord(correlationId: CorrelationId) =
+        /// Permanent deletion starts and finishes in this write today, so callers pass the current time as the cutoff. Once an
+        /// earlier turn saves PhysicalDeletionStarted and cleanup continues after it (#1319), they must pass that saved
+        /// event's Timestamp instead, or the record would hold the time cleanup finished.
+        member private this.KeepPermanentlyDeletedRecord(cutoff: Instant) =
             task {
                 eventsBeforeErase <- Some state.State
-                state.State <- List<RepositoryEvent>(permanentlyDeletedRecord (this.GetPrimaryKey()) repositoryDto correlationId (getCurrentInstant ()))
+
+                state.State <- List<RepositoryEvent>(permanentlyDeletedRecord (this.GetPrimaryKey()) repositoryDto.OwnerId repositoryDto.OrganizationId cutoff)
+
                 do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
                 eventsBeforeErase <- None
             }
@@ -303,7 +308,7 @@ module Repository =
                         let repositoryNameActor = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId
                         do! repositoryNameActor.ClearRepositoryId correlationId
                     })
-                (fun () -> this.KeepPermanentlyDeletedRecord correlationId)
+                (fun () -> this.KeepPermanentlyDeletedRecord(getCurrentInstant ()))
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
