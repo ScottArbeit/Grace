@@ -25,7 +25,6 @@ open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server review behavior and supporting helpers.
@@ -34,8 +33,6 @@ module Review =
     type Validations<'T when 'T :> ReviewParameters> = 'T -> ValueTask<Result<unit, ReviewError>> array
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Review.Server")
-
-    let activitySource = new ActivitySource("Review")
 
     /// Resolves resolve candidate promotion set with data from request or repository state.
     let private resolveCandidatePromotionSetWith
@@ -957,7 +954,6 @@ module Review =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -1062,7 +1058,6 @@ module Review =
         (query: QueryResult<IReviewActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters

@@ -12,24 +12,14 @@ open OpenTelemetry
 open OpenTelemetry.Resources
 open OpenTelemetry.Trace
 open System
-open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
 open System.Text
 open System.Threading.Tasks
 
-/// Keeps finished activities in memory. The tests register no exporter, so nothing leaves the process.
-type CapturedActivities() =
-    inherit BaseProcessor<Activity>()
-
-    /// Every activity that has finished.
-    member val Finished = ConcurrentQueue<Activity>()
-
-    /// Keeps one finished activity.
-    override this.OnEnd activity = this.Finished.Enqueue activity
-
-/// Covers the names an operator uses to find Grace Server's traces and the handler steps inside them.
+/// Covers the service name and request tags an operator uses to find Grace Server's traces. The tests register no
+/// exporter, so nothing leaves the process.
 [<Parallelizable(ParallelScope.All)>]
 type TraceIdentityTests() =
 
@@ -88,31 +78,24 @@ type TraceIdentityTests() =
         Assert.That(resource["service.name"], Is.EqualTo "grace-server")
         Assert.That(resource["host.name"], Is.EqualTo "synthetic-host")
 
-    /// A step recorded by a DirectoryVersion handler is labelled `DirectoryVersion`, not `Branch`.
+    /// A handler puts the correlation id and status code on the request's own trace. The provider also listens to the
+    /// handler's name, so a step started inside the handler would take the tags and fail this test.
     [<TestCase("processCommand")>]
     [<TestCase("processQuery")>]
-    member _.DirectoryVersionStepsAreLabelledDirectoryVersion(handlerName: string) =
+    member _.HandlersTagTheRequestTrace(handlerName: string) =
         task {
             let requestSourceName = $"synthetic-request-{Guid.NewGuid():N}"
             use requestSource = new ActivitySource(requestSourceName)
-            use captured = new CapturedActivities()
 
             use _provider =
                 Sdk
                     .CreateTracerProviderBuilder()
-                    .AddSource(requestSourceName, "Branch", "DirectoryVersion")
-                    .AddProcessor(captured)
+                    .AddSource(requestSourceName, "DirectoryVersion")
                     .Build()
 
             use request = requestSource.StartActivity("request", ActivityKind.Server)
             do! runHandler handlerName
 
-            // Other tests can record Branch steps at the same time, so this keeps only the steps inside this request.
-            let steps =
-                captured.Finished
-                |> Seq.filter (fun activity -> activity.ParentSpanId = request.SpanId)
-                |> Seq.map (fun activity -> $"{activity.Source.Name}: {activity.OperationName}")
-                |> Seq.toArray
-
-            Assert.That(steps, Is.EqualTo [| $"DirectoryVersion: {handlerName}" |])
+            Assert.That(request.GetTagItem "correlation_id", Is.EqualTo "trace-identity")
+            Assert.That(request.GetTagItem "http.status_code", Is.EqualTo StatusCodes.Status400BadRequest)
         }
