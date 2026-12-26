@@ -7,9 +7,9 @@ open NodaTime
 open System
 open System.Collections.Generic
 
-/// Contains tests covering how a recorded quick-scan validation result updates its projection.
+/// Contains tests covering how a recorded validation result updates its projection.
 [<Parallelizable(ParallelScope.All)>]
-type ValidationQuickScanDeterminism() =
+type ValidationResultProjectionTests() =
     /// Exercises metadata coverage for the types validation contract.
     let metadata timestamp =
         {
@@ -29,9 +29,9 @@ type ValidationQuickScanDeterminism() =
         let validationResult =
             { ValidationResultDto.Default with
                 ValidationResultId = validationResultId
-                ValidationName = "quick-scan"
+                ValidationName = "unit-tests"
                 ValidationVersion = "1.0"
-                Output = { Status = ValidationStatus.Pass; Summary = "quick-scan complete"; ArtifactIds = [] }
+                Output = { Status = ValidationStatus.Pass; Summary = "unit tests complete"; ArtifactIds = [] }
                 CreatedAt = timestamp
             }
 
