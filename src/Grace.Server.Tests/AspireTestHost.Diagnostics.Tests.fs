@@ -776,7 +776,7 @@ type DependencyExitDuringStartTests() =
 
             let later = Collections.Concurrent.ConcurrentQueue<string>()
 
-            builder.Eventing.Subscribe<BeforeResourceStartedEvent>(fun (event: BeforeResourceStartedEvent) (_: Threading.CancellationToken) ->
+            builder.Eventing.Subscribe<BeforeResourceStartedEvent> (fun (event: BeforeResourceStartedEvent) (_: Threading.CancellationToken) ->
                 later.Enqueue event.Resource.Name
                 Task.CompletedTask)
             |> ignore

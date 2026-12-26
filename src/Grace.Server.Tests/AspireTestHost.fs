@@ -1805,7 +1805,7 @@ module AspireTestHost =
     /// it starts. The failure marks only the waiting resource FailedToStart. Nothing is canceled: Aspire's StartAsync, when
     /// canceled, can return while it is still creating containers, and cleanup could then miss one.
     let internal failStartWhenDependencyExits (builder: IDistributedApplicationBuilder) =
-        builder.Eventing.Subscribe<BeforeResourceStartedEvent>(fun (starting: BeforeResourceStartedEvent) (ct: CancellationToken) ->
+        builder.Eventing.Subscribe<BeforeResourceStartedEvent> (fun (starting: BeforeResourceStartedEvent) (ct: CancellationToken) ->
             task {
                 let notifications = starting.Services.GetRequiredService<ResourceNotificationService>()
 
