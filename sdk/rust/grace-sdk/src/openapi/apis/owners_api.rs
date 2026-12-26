@@ -20,6 +20,7 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum CreateOwnerError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -29,6 +30,7 @@ pub enum CreateOwnerError {
 #[serde(untagged)]
 pub enum DeleteOwnerError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -38,6 +40,7 @@ pub enum DeleteOwnerError {
 #[serde(untagged)]
 pub enum GetOwnerError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -65,6 +68,7 @@ pub enum SetOwnerDescriptionError {
 #[serde(untagged)]
 pub enum SetOwnerNameError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
@@ -92,6 +96,7 @@ pub enum SetOwnerTypeError {
 #[serde(untagged)]
 pub enum UndeleteOwnerError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
