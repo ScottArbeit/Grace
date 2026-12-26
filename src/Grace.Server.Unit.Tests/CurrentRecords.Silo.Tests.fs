@@ -205,6 +205,54 @@ type BranchChildSearchSiloTests() =
                 Assert.That(snd parent, Is.True, "A is deleted.")
             })
 
+    /// C is deleted after a reassigning delete of A has found it, and before A sends its command. C keeps its parent.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReassigningDeleteLeavesABranchThatIsDeletedMeanwhile() =
+        let a, c = Guid.NewGuid(), Guid.NewGuid()
+
+        run [ a, mainId; c, a ] (fun silo _ ->
+            task {
+                InProcessSilo.Outgoing <-
+                    Func<_, _> (fun context ->
+                        task {
+                            if context.MethodName = "HandleAsChildOf" then
+                                let! childDeleted = handle silo c (delete false)
+                                Assert.That(Result.isOk childDeleted, Is.True, $"%A{childDeleted}")
+
+                            do! context.Invoke()
+                        }
+                        :> Task)
+
+                let! deleted = handle silo a (BranchCommand.DeleteLogical(false, "test", true, None))
+                let! child = now silo c
+                Assert.That(Result.isOk deleted, Is.True, $"%A{deleted}")
+                Assert.That(child, Is.EqualTo((a, true)))
+            })
+
+    /// A, C and E were stored as a loop before Grace refused that, so a forced delete is refused at once and changes nothing. After
+    /// A moves out of the loop, a forced delete of A deletes all three.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AForcedDeleteInAStoredLoopIsRefused() =
+        let a, c, e = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+        let states silo = [ a; c; e ] |> List.map (now silo) |> Task.WhenAll
+
+        run [ a, e; c, a; e, c ] (fun silo _ ->
+            task {
+                match! handle silo a (delete true) with
+                | Ok deleted -> Assert.Fail $"%A{deleted}"
+                | Error error -> Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.ParentBranchesFormALoop))
+
+                let! refused = states silo
+                Assert.That(refused, Is.EqualTo([| e, false; a, false; c, false |]))
+
+                do! move silo a mainId
+                let! deleted = handle silo a (delete true)
+                let! after = states silo
+                Assert.That(Result.isOk deleted, Is.True, $"%A{deleted}")
+                Assert.That(after, Is.EqualTo([| mainId, true; a, true; c, true |]))
+            })
+
     /// B's child was moved in, so a plain delete of B is refused, a forced one deletes the child, and a reassigning one
     /// moves it.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

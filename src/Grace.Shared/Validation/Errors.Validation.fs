@@ -68,6 +68,7 @@ module Errors =
         | OwnerDoesNotExist
         | ParentBranchDoesNotExist
         | ParentBranchDoesNotAllowPromotions
+        | ParentBranchesFormALoop
         | ReferenceIdDoesNotExist
         | ReferenceTypeMustBeProvided
         | RepositoryDoesNotExist
@@ -138,6 +139,7 @@ module Errors =
                 getLocalizedString StringResourceName.PromotionNotAvailableBecauseThereAreNoPromotableReferences
             | MessageIsRequired -> getLocalizedString StringResourceName.MessageIsRequired
             | NewParentIsBranchOrDescendant -> "A Branch can't become a child of itself or of a Branch under it."
+            | ParentBranchesFormALoop -> "This Branch's parents form a loop that leads back to it. Move it to another parent, then delete it."
             | ObjectCacheFileNotFound -> getLocalizedString StringResourceName.ObjectCacheFileNotFound
             | OrganizationDoesNotExist -> getLocalizedString StringResourceName.OrganizationDoesNotExist
             | OwnerDoesNotExist -> getLocalizedString StringResourceName.OwnerDoesNotExist

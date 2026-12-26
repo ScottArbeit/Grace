@@ -2080,15 +2080,26 @@ module Branch =
                                         // Where a reassigning delete moves the children.
                                         let targetParentBranchId = defaultArg newParentBranchId branchDto.ParentBranchId
 
-                                        // Checked before any child moves, so a refusal changes nothing.
-                                        let! targetIsBranchOrDescendant =
-                                            if reassignChildBranches && childBranches.Length > 0 then
-                                                CurrentRecords.isBranchOrDescendant branchDto.RepositoryId branchDto.BranchId targetParentBranchId
+                                        // Checked before any child changes, so a refusal changes nothing. A forced delete would
+                                        // follow a loop of parents back to this busy grain, and wait there until it times out.
+                                        let! wouldLoop =
+                                            if childBranches.Length > 0
+                                               && (force || reassignChildBranches) then
+                                                CurrentRecords.isBranchOrDescendant
+                                                    branchDto.RepositoryId
+                                                    branchDto.BranchId
+                                                    (if reassignChildBranches then targetParentBranchId else branchDto.ParentBranchId)
                                             else
                                                 Task.FromResult false
 
-                                        if targetIsBranchOrDescendant then
-                                            return Error(GraceError.Create (getErrorMessage BranchError.NewParentIsBranchOrDescendant) metadata.CorrelationId)
+                                        if wouldLoop then
+                                            let error =
+                                                if reassignChildBranches then
+                                                    BranchError.NewParentIsBranchOrDescendant
+                                                else
+                                                    BranchError.ParentBranchesFormALoop
+
+                                            return Error(GraceError.Create (getErrorMessage error) metadata.CorrelationId)
                                         elif childBranches.Length > 0
                                              && not reassignChildBranches
                                              && not force then
