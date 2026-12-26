@@ -31,6 +31,7 @@ type ArtifactDeletionRetrySiloTests() =
     /// A refused save must leave the attachment as it was: storage, Get and GetEvents agree, and no Reminder can delete its
     /// Blob or link. Repeating the same request must then save its event once. The last delete lets cleanup run, which shows
     /// that the earlier Reminders deleted nothing because of the Artifact's state and not because cleanup cannot work here.
+    /// That cleanup's first unlink is refused, so the WorkItem must end up with the first delivery's delete result and times.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RefusedDeleteAndUndeleteChangeNothingUntilRetried() =
         task {
@@ -123,6 +124,7 @@ type ArtifactDeletionRetrySiloTests() =
                 // One read per activation, because these grains load their state only when they activate.
                 let mutable activations = 0
                 let mutable refuseNext = false
+                let mutable refuseUnlink = false
                 let deletes = List<ArtifactCommand>()
 
                 silo.Storage.BeforeRead <- fun grainId -> if grainId = artifactGrainId then activations <- activations + 1
@@ -132,6 +134,9 @@ type ArtifactDeletionRetrySiloTests() =
                         if grainId = artifactGrainId && refuseNext then
                             refuseNext <- false
                             failwith "Artifact save refused"
+                        elif grainId = workItemGrainId && refuseUnlink then
+                            refuseUnlink <- false
+                            failwith "WorkItem save refused"
 
                 // Keeps each delete command, because a refused one leaves its generation nowhere else.
                 InProcessSilo.Incoming <-
@@ -341,6 +346,16 @@ type ArtifactDeletionRetrySiloTests() =
                                     (savedReminder (Seq.last deletes).DeletionGeneration)
                                         .Value
 
+                                refuseUnlink <- true
+                                let beforeDelete = getCurrentInstant ()
+                                let! interrupted = artifact.ReceiveReminderAsync lastReminder
+                                let afterDelete = getCurrentInstant ()
+                                Assert.That(Result.isError interrupted, Is.True, $"{interrupted}")
+                                Assert.That(refuseUnlink, Is.False, "The unlink save was attempted.")
+                                Assert.That(blobs.Deletes, Is.EqualTo([ path ]))
+                                let! stillLinked = workItemLinks ()
+                                Assert.That(stillLinked, Is.EqualTo([ artifactId ]))
+
                                 let! cleaned = artifact.ReceiveReminderAsync lastReminder
                                 Assert.That(Result.isOk cleaned, Is.True, $"{cleaned}")
                                 Assert.That(blobs.Deletes, Is.EqualTo([ path ]))
@@ -348,6 +363,24 @@ type ArtifactDeletionRetrySiloTests() =
                                 let! links = workItemLinks ()
                                 Assert.That(links, Is.Empty)
                                 Assert.That((saved ()).IsNone, Is.True, "Cleanup must clear the Artifact.")
+
+                                // The Artifact's events are gone, so only the WorkItem can still say what the delete did and when.
+                                let unlink =
+                                    (silo.Storage.Stored<List<WorkItemEvent>>(workItemGrainId))
+                                        .Value
+                                    |> Seq.last
+
+                                Assert.That(unlink.Event, Is.EqualTo(WorkItemEventType.ArtifactUnlinked artifactId))
+                                Assert.That(unlink.Metadata.Properties["ArtifactBlobDeleteRemoved"], Is.EqualTo "True")
+
+                                let time name =
+                                    (NodaTime.Text.InstantPattern.ExtendedIso.Parse(unlink.Metadata.Properties[name]))
+                                        .Value
+
+                                let started, finished = time "ArtifactBlobDeleteStartedAt", time "ArtifactBlobDeleteFinishedAt"
+                                Assert.That(started, Is.GreaterThanOrEqualTo beforeDelete)
+                                Assert.That(finished, Is.GreaterThanOrEqualTo started)
+                                Assert.That(finished, Is.LessThanOrEqualTo afterDelete, "The retry must keep the original delete's times.")
                             finally
                                 memoryCache.Remove cacheKey
                                 ApplicationContext.loggerFactory <- previousLoggerFactory
