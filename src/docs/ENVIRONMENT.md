@@ -452,7 +452,8 @@ export grace__text_content__max_characters="65536"
 
 ### Reminders
 
-- `grace__reminder__batch__size`: batch size for reminder processing.
+- `grace__reminder__batch__size`: the most due reminders one check loads, default `1000`. An absent or whitespace value
+  uses the default; anything but a positive integer prevents the server from starting.
 - `grace__reminder__interval__seconds`: seconds between checks for due reminders; a whole number from `1` to
   `4294967`, default `60`. Any other value uses `60`. Hosted test runs use `5`.
 - `grace__reclaim__batch_size` (configuration key `grace:reclaim:batch_size`): how many steps one delivery of a
