@@ -145,6 +145,7 @@
         { "method": "POST", "path": "/validation-set/create" },
         { "method": "POST", "path": "/validation-set/delete" },
         { "method": "POST", "path": "/validation-set/get" },
+        { "method": "POST", "path": "/validation-set/list" },
         { "method": "POST", "path": "/validation-set/update" }
       ]
     },

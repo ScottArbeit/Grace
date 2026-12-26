@@ -206,6 +206,49 @@ module ValidationSet =
                         |> result400BadRequest (GraceError.Create (ValidationSetError.getErrorMessage validationError) correlationId)
             }
 
+    /// Select live ValidationSets by their current Branch, regardless of notification rules or required status.
+    let internal listForBranch
+        (read: RepositoryId -> (ValidationSetDto -> bool) -> CorrelationId -> Task<ValidationSetDto list>)
+        repositoryId
+        (targetBranchId: string)
+        correlationId
+        =
+        task {
+            match Guid.TryParse targetBranchId with
+            | true, branchId when branchId <> Guid.Empty ->
+                let! sets = read repositoryId (fun dto -> dto.TargetBranchId = branchId) correlationId
+                return Ok sets
+            | _ -> return Error ValidationSetError.InvalidTargetBranchId
+        }
+
+    /// Lists the selected Branch's ValidationSets with all their validation definitions.
+    let List: HttpHandler =
+        fun _ context ->
+            task {
+                let graceIds = getGraceIds context
+                let correlationId = getCorrelationId context
+                let! parameters = context |> parse<ListValidationSetsParameters>
+                parameters.OwnerId <- graceIds.OwnerIdString
+                parameters.OrganizationId <- graceIds.OrganizationIdString
+                parameters.RepositoryId <- graceIds.RepositoryIdString
+
+                match! listForBranch Grace.Actors.Services.getValidationSets graceIds.RepositoryId parameters.TargetBranchId correlationId with
+                | Ok sets ->
+                    let result =
+                        (GraceReturnValue.Create sets correlationId)
+                            .enhance(getParametersAsDictionary parameters)
+                            .enhance(nameof OwnerId, graceIds.OwnerId)
+                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                            .enhance ("Path", context.Request.Path.Value)
+
+                    return! context |> result200Ok result
+                | Error error ->
+                    return!
+                        context
+                        |> result400BadRequest (GraceError.Create (ValidationSetError.getErrorMessage error) correlationId)
+            }
+
     /// Updates a validation set.
     let Update: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->

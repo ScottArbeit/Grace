@@ -1801,6 +1801,9 @@ module Application =
                                route "/get" ValidationSet.Get
                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.GetValidationSetParameters>
 
+                               route "/list" (composeHandlers requireRepositoryRead ValidationSet.List)
+                               |> addMetadata typeof<Grace.Shared.Parameters.Validation.ListValidationSetsParameters>
+
                                route "/update" ValidationSet.Update
                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.UpdateValidationSetParameters>
 
