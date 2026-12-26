@@ -1627,8 +1627,14 @@ module GraceCommand =
                             || parseResult |> isVersionRequest then
                         let invokedReturnValue = parseResult.Invoke()
                         returnValue <- invokedReturnValue
-                    else if configurationFileExists ()
-                            && not (parseResult |> isConfigOverwriteOfUnreadableConfiguration) then
+                    else if
+                        configurationFileExists ()
+                        && not
+                            (
+                                parseResult
+                                |> isConfigOverwriteOfUnreadableConfiguration
+                            )
+                    then
                         match tryGetJsonConfigurationError parseResult with
                         | Some error ->
                             Common.writeJsonErrorStdout error

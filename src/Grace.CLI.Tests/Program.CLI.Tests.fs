@@ -2715,7 +2715,9 @@ module HelpDoesNotReadConfigTests =
             let after = readAllFiles workingCopy
             let exceptConfiguration = Array.filter (fun (name, _) -> name <> configurationName)
 
-            after |> Array.map fst |> should equal (before |> Array.map fst)
+            after
+            |> Array.map fst
+            |> should equal (before |> Array.map fst)
 
             exceptConfiguration after
             |> should equal (exceptConfiguration before)
