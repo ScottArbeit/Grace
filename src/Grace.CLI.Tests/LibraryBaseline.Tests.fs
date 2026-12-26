@@ -951,6 +951,126 @@ module LibraryBaselineTests =
             )
         }
 
+    /// Removes only the temporary working copy made for this test, including its SQLite database.
+    let private removeAfterRenameTest fixture =
+        { new IDisposable with
+            /// Release the connection pooled during local state initialization before Windows removes the database.
+            member _.Dispose() =
+                SqliteConnection.ClearAllPools()
+                Directory.Delete(fixture.Configuration.RootDirectory, true)
+        }
+
+    /// Changes only the spelling in the accepted namespace, keeping the item and content identities.
+    let private receivedRename fixture (item: LibraryItemDto) name =
+        {
+            OperationId = Guid.NewGuid()
+            ChangeKind = ChangeKind.Rename
+            AcceptedAt = getCurrentInstant ()
+            AcceptedBy = "another copy"
+            LibraryCatalogVersion = fixture.Catalog.Value.Version
+            Item = { item with LastChangeCursor = name; Namespace = Some { item.Namespace.Value with Name = name; NamespaceVersion = Guid.NewGuid() } }
+            Conflict = None
+        }
+
+    /// Stop after the first rename reaches disk. Replay it from the saved cursor, then apply the next rename on the
+    /// same page. Enumerate names because opening either spelling on Windows can return the same file.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``received case-only renames survive interruption and allow later changes`` fileFirst =
+        task {
+            let! fixture = fixture ()
+            use _cleanup = removeAfterRenameTest fixture
+            let configuration = fixture.Configuration
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+
+            let file = receivedRename fixture fixture.Pages[0].Items[0] "Selected.BIN"
+            let folder = receivedRename fixture fixture.Pages[1].Items[0] "TwO"
+            let first, second = if fileFirst then file, folder else folder, file
+            let page = { Changes = [| first; second |]; LastCursor = second.Item.LastChangeCursor; HasMore = false }
+            let before = state fixture
+            let parent = Path.Combine(configuration.RootDirectory, "Library", "one")
+
+            /// Checks the actual names and bytes, including the child of the renamed directory.
+            let checkDisk (directoryName: string) (fileName: string) =
+                let directory =
+                    DirectoryInfo(parent).GetFileSystemInfos()
+                    |> Array.exactlyOne
+
+                Assert.That(directory.Name, Is.EqualTo(directoryName))
+
+                let child =
+                    DirectoryInfo(directory.FullName)
+                        .GetFileSystemInfos()
+                    |> Array.exactlyOne
+
+                Assert.That(child.Name, Is.EqualTo(fileName))
+                Assert.That(File.ReadAllBytes(child.FullName), Is.EqualTo(box fixture.Bytes))
+
+            do!
+                withLibraryServer
+                    (fun line ->
+                        if line.StartsWith("POST /libraries/catalog/get ", StringComparison.Ordinal) then
+                            Some(serialize (GraceReturnValue.Create fixture.Catalog.Value "case-rename"))
+                        elif line.StartsWith("POST /libraries/changes/get ", StringComparison.Ordinal) then
+                            Some(serialize (GraceReturnValue.Create page "case-rename"))
+                        else
+                            None)
+                    (fun () ->
+                        task {
+                            try
+                                do! LibrarySynchronization.applyChangeWith (fun () -> invalidOp "interrupted") configuration "case-rename" before first
+                                Assert.Fail("The first rename should stop before completion.")
+                            with
+                            | :? InvalidOperationException as ex -> Assert.That(ex.Message, Is.EqualTo("interrupted"))
+
+                            Assert.That((state fixture).AppliedCursor, Is.EqualTo(before.AppliedCursor))
+
+                            if fileFirst then
+                                checkDisk "two" "Selected.BIN"
+                            else
+                                checkDisk "TwO" "selected.bin"
+
+                            let! result = LibrarySynchronization.run configuration "case-rename" CancellationToken.None
+                            Assert.That(result.State, Is.EqualTo("current"))
+                            Assert.That((state fixture).AppliedCursor, Is.EqualTo(page.LastCursor))
+                            checkDisk "TwO" "Selected.BIN"
+                        })
+        }
+
+    /// Windows stores both Garay spellings separately. The second directory is an obstruction, even though
+    /// the two paths compare equal in Library sync. Completing would strand the child under the old name.
+    [<Test>]
+    let ``received case-only rename stops when both directories exist`` () =
+        task {
+            let! fixture = fixture ()
+            use _cleanup = removeAfterRenameTest fixture
+            let configuration = fixture.Configuration
+            let capital = Char.ConvertFromUtf32(0x10D50)
+            let small = Char.ConvertFromUtf32(0x10D70)
+            let folder = fixture.Pages[1].Items[0]
+            let original = { folder with Namespace = Some { folder.Namespace.Value with Name = capital } }
+            fixture.Pages[1].Items[ 0 ] <- original
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+
+            let parent = Path.Combine(configuration.RootDirectory, "Library", "one")
+            let other = Directory.CreateDirectory(Path.Combine(parent, small))
+            let before = state fixture
+            let change = receivedRename fixture original small
+
+            do!
+                withCatalogServer
+                    (fun () -> fixture.Catalog.Value)
+                    (fun () -> fails (LibrarySynchronization.applyChangeWith ignore configuration "case-collision" before change))
+
+            Assert.That((state fixture).AppliedCursor, Is.EqualTo(before.AppliedCursor))
+            Assert.That(other.GetFileSystemInfos(), Is.Empty)
+            Assert.That(File.ReadAllBytes(Path.Combine(parent, capital, "selected.bin")), Is.EqualTo(box fixture.Bytes))
+        }
+
     /// #1144 review: this copy saves `one/two/selected.bin`, then pulls a rename of `one` to `moved` and the deletes of the
     /// file, `two`, and `moved`, deepest first, before the save reaches the server. Every delete keeps the folders that
     /// hold the save where they sit now, completes, and leaves no removal for Watch to echo. On 0c333d90, the delete of

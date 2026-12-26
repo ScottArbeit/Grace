@@ -976,8 +976,7 @@ module internal LibrarySynchronization =
 
                 if moved then afterRename target
 
-    /// The entry beside `path` that holds another spelling of its name, if any (#1133): one Windows keeps apart from
-    /// `path` but Grace treats as the same name. A spelling that differs only in case is `path` itself to Windows.
+    /// Finds a different Unicode composition of the same name (#1133). Apply checks case-only renames separately.
     let private anotherSpelling (path: string) =
         let name = Path.GetFileName(path)
         let key = composedSpelling name |> Option.defaultValue name
@@ -2148,6 +2147,44 @@ module internal LibrarySynchronization =
                     operation <- refreshed
                     revalidate ()
 
+                // On Windows, removing the old spelling after a case-only rename can delete the renamed file.
+                // Keep both original spellings for the move and for replay.
+                let differentPath = not (pathsEqual priorPath targetRelative)
+
+                let caseOnly =
+                    change.Item.Tombstone.IsNone
+                    && priorPath <> targetRelative
+                    && not differentPath
+
+                /// Exists and the fingerprint can match either spelling. Windows can also store some Unicode case
+                /// pairs separately, so two entries mean an obstruction, never a completed rename.
+                let hasAcceptedSpelling () =
+                    let name = Path.GetFileName(target)
+
+                    match Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(target))
+                          |> Seq.map Path.GetFileName
+                          |> Seq.filter (pathsEqual name)
+                          |> Seq.truncate 2
+                          |> Seq.toList
+                        with
+                    | [] -> false
+                    | [ entry ] -> entry = name
+                    | _ -> invalidOp "Both spellings of the incoming Library rename exist on disk."
+
+                // A restart after the move but before completion already has the accepted spelling. A missing entry
+                // still goes through the usual directory creation or verified content download below.
+                if caseOnly && not (hasAcceptedSpelling ()) then
+                    if
+                        change.Item.ItemKind = ItemKind.Directory
+                        && Directory.Exists(priorTarget)
+                    then
+                        Directory.Move(priorTarget, target)
+                    elif
+                        change.Item.ItemKind = ItemKind.File
+                        && File.Exists(priorTarget)
+                    then
+                        File.Move(priorTarget, target, false)
+
                 // #1143: a file an incoming delete would remove, but whose bytes are a captured save that hasn't
                 // applied yet, stays where it is. The delete completes, and the save's own submit brings the item back.
                 let mutable keptSave = None
@@ -2190,17 +2227,13 @@ module internal LibrarySynchronization =
                             Directory.Delete(priorTarget, false)
                 elif change.Item.ItemKind = ItemKind.Directory then
                     if
-                        priorPath <> targetRelative
-                        && Directory.Exists(priorTarget)
+                        differentPath && Directory.Exists(priorTarget)
                         && Directory.Exists(target)
                     then
                         invalidOp "Library directory move target is occupied."
 
                     if not (Directory.Exists(target)) then
-                        if
-                            priorPath <> targetRelative
-                            && Directory.Exists(priorTarget)
-                        then
+                        if differentPath && Directory.Exists(priorTarget) then
                             Directory.Move(priorTarget, target)
                         else
                             Directory.CreateDirectory(target) |> ignore
@@ -2244,10 +2277,7 @@ module internal LibrarySynchronization =
                             bytes
                             configuration.RootDirectory
 
-                    if
-                        priorPath <> targetRelative
-                        && File.Exists(priorTarget)
-                    then
+                    if differentPath && File.Exists(priorTarget) then
                         let accepted = requireMovedSource ()
 
                         // A save to the old path after that check is put back, not deleted.
@@ -2268,7 +2298,8 @@ module internal LibrarySynchronization =
                     else expectedContent
 
                 if LibraryFilesystem.fingerprint target
-                   <> finalExpected then
+                   <> finalExpected
+                   || (caseOnly && not (hasAcceptedSpelling ())) then
                     invalidOp "Library final filesystem state changed before atomic local completion."
 
                 LibraryLocalState.complete configuration.GraceStatusFile expected operation
