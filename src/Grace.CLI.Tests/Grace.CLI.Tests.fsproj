@@ -14,6 +14,7 @@
     <Compile Include="UserDirectoryIsolation.Tests.fs" />
     <Compile Include="SyntheticWatchLock.Tests.fs" />
     <Compile Include="WatchSession.CLI.Tests.fs" />
+    <Compile Include="WatchRefusal.CLI.Tests.fs" />
     <Compile Include="Agent.CLI.Parsing.Tests.fs" />
     <Compile Include="Agent.CLI.Tests.fs" />
     <Compile Include="Auth.Tests.fs" />

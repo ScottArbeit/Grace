@@ -1425,6 +1425,18 @@ module Doctor =
             WorkingDirectoryUpdateContracts.Failure.reason failure
             |> invalidOp
 
+    /// Reports whether a running Watch for this repository and Branch must stop a local-state repair.
+    let internal watchBlocksRepair (operationalConfiguration: Grace.CLI.Services.OperationalConfigurationSnapshot) =
+        task {
+            let! inspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+
+            return
+                Grace.CLI.Services.watchBlocksLocalStateChange
+                    operationalConfiguration.RootDirectory
+                    (inspection.IsFresh
+                     && inspection.HasCurrentRepositoryIdentity)
+        }
+
     /// Applies Doctor's existing repair admission checks before attempting lease-held Reference completion.
     let private tryRepairPendingReferenceFinalization (cancellationToken: CancellationToken) =
         task {
@@ -1439,10 +1451,9 @@ module Doctor =
                 invalidOp "This filtered working directory is read-only. Doctor cannot repair local state."
 
             let operationalConfiguration = Grace.CLI.Services.captureOperationalConfigurationSnapshot "Doctor" current
-            let! watchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+            let! watchIsActive = watchBlocksRepair operationalConfiguration
 
-            if watchInspection.IsFresh
-               && watchInspection.HasCurrentRepositoryIdentity then
+            if watchIsActive then
                 invalidOp "Grace Doctor refused local-state repair because Grace Watch is active for this repository and branch."
 
             Grace.CLI.Services.requireOperationalConfigurationSnapshotCurrent "Doctor" current operationalConfiguration
@@ -1505,10 +1516,9 @@ module Doctor =
             let current = Current()
             afterRepairCachedConfiguration ()
             let operationalConfiguration = Grace.CLI.Services.captureOperationalConfigurationSnapshot "Doctor" current
-            let! watchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+            let! watchIsActive = watchBlocksRepair operationalConfiguration
 
-            if watchInspection.IsFresh
-               && watchInspection.HasCurrentRepositoryIdentity then
+            if watchIsActive then
                 invalidOp "Grace Doctor refused local-state repair because Grace Watch is active for this repository and branch."
 
             let requireCurrentConfiguration () = Grace.CLI.Services.requireOperationalConfigurationSnapshotCurrent "Doctor" current operationalConfiguration
@@ -1646,10 +1656,9 @@ module Doctor =
             then
                 invalidOp "Working-tree bytes changed before local-state repair could commit."
 
-            let! finalWatchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+            let! watchIsActive = watchBlocksRepair operationalConfiguration
 
-            if finalWatchInspection.IsFresh
-               && finalWatchInspection.HasCurrentRepositoryIdentity then
+            if watchIsActive then
                 invalidOp "Grace Watch started before local-state repair could commit."
 
             match repairBaseline with
