@@ -5779,7 +5779,8 @@ module Services =
             | MongoDB -> return None
         }
 
-    /// Gets a list of reminders for a repository, with optional filtering.
+    /// Gets a list of reminders for a repository, with optional filtering. dueAfter and dueBefore include a reminder due
+    /// exactly then. A failed read raises its exception, so a caller never mistakes it for an empty or complete list.
     let getReminders
         (graceIds: GraceIds)
         (maxCount: int)
@@ -5792,6 +5793,15 @@ module Services =
         task {
             let reminders = List<ReminderDto>()
 
+            /// Writes a time as ReminderTime is stored, without the Z.
+            let comparableTime (instant: Instant) =
+                NodaTime
+                    .Text
+                    .InstantPattern
+                    .ExtendedIso
+                    .Format(instant)
+                    .TrimEnd('Z')
+
             match actorStateStorageProvider with
             | Unknown -> ()
             | AzureCosmosDb ->
@@ -5799,113 +5809,106 @@ module Services =
                 let requestCharge = stringBuilderPool.Get()
 
                 try
-                    try
-                        // Build the query dynamically based on provided filters
-                        let queryBuilder = StringBuilder()
+                    // Build the query dynamically based on provided filters
+                    let queryBuilder = StringBuilder()
 
-                        queryBuilder.Append(
-                            """
-                            SELECT TOP @maxCount c.State.Reminder
-                            FROM c
-                            WHERE STRINGEQUALS(c.State.Reminder.OwnerId, @ownerId, true)
-                                AND STRINGEQUALS(c.State.Reminder.OrganizationId, @organizationId, true)
-                                AND STRINGEQUALS(c.State.Reminder.RepositoryId, @repositoryId, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
-                        )
+                    queryBuilder.Append(
+                        """
+                        SELECT TOP @maxCount c.State.Reminder
+                        FROM c
+                        WHERE STRINGEQUALS(c.State.Reminder.OwnerId, @ownerId, true)
+                            AND STRINGEQUALS(c.State.Reminder.OrganizationId, @organizationId, true)
+                            AND STRINGEQUALS(c.State.Reminder.RepositoryId, @repositoryId, true)
+                            AND c.PartitionKey2 = @grainType
+                            AND c.PartitionKey = @partitionKey
+                        """
+                    )
+                    |> ignore
+
+                    // Add optional filters
+                    if
+                        reminderTypeFilter.IsSome
+                        && not (String.IsNullOrEmpty(reminderTypeFilter.Value))
+                    then
+                        queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ReminderType, @reminderType, true)")
                         |> ignore
 
-                        // Add optional filters
-                        if
-                            reminderTypeFilter.IsSome
-                            && not (String.IsNullOrEmpty(reminderTypeFilter.Value))
-                        then
-                            queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ReminderType, @reminderType, true)")
-                            |> ignore
-
-                        if
-                            actorNameFilter.IsSome
-                            && not (String.IsNullOrEmpty(actorNameFilter.Value))
-                        then
-                            queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ActorName, @actorName, true)")
-                            |> ignore
-
-                        if dueAfter.IsSome then
-                            queryBuilder.Append(" AND c.State.Reminder.ReminderTime >= @dueAfter")
-                            |> ignore
-
-                        if dueBefore.IsSome then
-                            queryBuilder.Append(" AND c.State.Reminder.ReminderTime <= @dueBefore")
-                            |> ignore
-
-                        queryBuilder.Append(" ORDER BY c.State.Reminder.ReminderTime ASC")
+                    if
+                        actorNameFilter.IsSome
+                        && not (String.IsNullOrEmpty(actorNameFilter.Value))
+                    then
+                        queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ActorName, @actorName, true)")
                         |> ignore
 
-                        let queryDefinition =
-                            QueryDefinition(queryBuilder.ToString())
-                                .WithParameter("@maxCount", maxCount)
-                                .WithParameter("@ownerId", graceIds.OwnerIdString)
-                                .WithParameter("@organizationId", graceIds.OrganizationIdString)
-                                .WithParameter("@repositoryId", graceIds.RepositoryIdString)
-                                .WithParameter("@grainType", StateName.Reminder)
-                                .WithParameter("@partitionKey", StateName.Reminder)
+                    // ReminderTime is stored as ISO 8601 text without trailing zeros. As text, "05Z" sorts after "05.5Z", so the due
+                    // filters compare without the Z, which puts the text in time order.
+                    if dueAfter.IsSome then
+                        queryBuilder.Append(" AND REPLACE(c.State.Reminder.ReminderTime, \"Z\", \"\") >= @dueAfter")
+                        |> ignore
 
-                        // Add optional parameters
-                        if
-                            reminderTypeFilter.IsSome
-                            && not (String.IsNullOrEmpty(reminderTypeFilter.Value))
-                        then
-                            queryDefinition.WithParameter("@reminderType", reminderTypeFilter.Value)
-                            |> ignore
+                    if dueBefore.IsSome then
+                        queryBuilder.Append(" AND REPLACE(c.State.Reminder.ReminderTime, \"Z\", \"\") <= @dueBefore")
+                        |> ignore
 
-                        if
-                            actorNameFilter.IsSome
-                            && not (String.IsNullOrEmpty(actorNameFilter.Value))
-                        then
-                            queryDefinition.WithParameter("@actorName", actorNameFilter.Value)
-                            |> ignore
+                    queryBuilder.Append(" ORDER BY c.State.Reminder.ReminderTime ASC")
+                    |> ignore
 
-                        if dueAfter.IsSome then
-                            queryDefinition.WithParameter("@dueAfter", dueAfter.Value.ToUnixTimeTicks())
-                            |> ignore
+                    let queryDefinition =
+                        QueryDefinition(queryBuilder.ToString())
+                            .WithParameter("@maxCount", maxCount)
+                            .WithParameter("@ownerId", graceIds.OwnerIdString)
+                            .WithParameter("@organizationId", graceIds.OrganizationIdString)
+                            .WithParameter("@repositoryId", graceIds.RepositoryIdString)
+                            .WithParameter("@grainType", StateName.Reminder)
+                            .WithParameter("@partitionKey", StateName.Reminder)
 
-                        if dueBefore.IsSome then
-                            queryDefinition.WithParameter("@dueBefore", dueBefore.Value.ToUnixTimeTicks())
-                            |> ignore
+                    // Add optional parameters
+                    if
+                        reminderTypeFilter.IsSome
+                        && not (String.IsNullOrEmpty(reminderTypeFilter.Value))
+                    then
+                        queryDefinition.WithParameter("@reminderType", reminderTypeFilter.Value)
+                        |> ignore
 
-                        let iterator = cosmosContainer.GetItemQueryIterator<ReminderValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    if
+                        actorNameFilter.IsSome
+                        && not (String.IsNullOrEmpty(actorNameFilter.Value))
+                    then
+                        queryDefinition.WithParameter("@actorName", actorNameFilter.Value)
+                        |> ignore
 
-                        while iterator.HasMoreResults do
-                            let! results = iterator.ReadNextAsync()
+                    if dueAfter.IsSome then
+                        queryDefinition.WithParameter("@dueAfter", comparableTime dueAfter.Value)
+                        |> ignore
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                    if dueBefore.IsSome then
+                        queryDefinition.WithParameter("@dueBefore", comparableTime dueBefore.Value)
+                        |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                    let iterator = cosmosContainer.GetItemQueryIterator<ReminderValue>(queryDefinition, requestOptions = queryRequestOptions)
 
-                            let reminderValues = results.Resource
+                    while iterator.HasMoreResults do
+                        let! results = iterator.ReadNextAsync()
 
-                            reminderValues
-                            |> Seq.iter (fun reminderValue -> reminders.Add(reminderValue.Reminder))
+                        indexMetrics.Append($"{results.IndexMetrics}, ")
+                        |> ignore
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
-                                .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                                .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                            |> ignore
-                    with
-                    | ex ->
-                        log.LogError(
-                            ex,
-                            "{CurrentInstant}: Error in getReminders. CorrelationId: {correlationId}.",
-                            getCurrentInstantExtended (),
-                            correlationId
-                        )
+                        requestCharge.Append($"{results.RequestCharge:F3}, ")
+                        |> ignore
+
+                        let reminderValues = results.Resource
+
+                        reminderValues
+                        |> Seq.iter (fun reminderValue -> reminders.Add(reminderValue.Reminder))
+
+                    if (indexMetrics.Length >= 2)
+                       && (requestCharge.Length >= 2)
+                       && Activity.Current <> null then
+                        Activity
+                            .Current
+                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
+                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
+                        |> ignore
                 finally
                     stringBuilderPool.Return(indexMetrics)
                     stringBuilderPool.Return(requestCharge)

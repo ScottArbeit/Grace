@@ -96,6 +96,7 @@
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="CosmosTestContainer.fs" />
     <Compile Include="RefusedField.Server.Tests.fs" />
+    <Compile Include="ReminderList.Server.Tests.fs" />
     <Compile Include="EventPublication.Continuation.Server.Tests.fs" />
     <Compile Include="EventPublication.NoSendRecovery.Tests.fs" />
     <Compile Include="AccessControlBranchRead.Tests.fs" />
