@@ -16,6 +16,9 @@ open System.Threading.Tasks
 /// Decides when a Repository starts and stops counting one stored whole file (Issue #1364, decision 1364C). No holder is
 /// recorded: a release queries the other stored DirectoryVersions of the same RelativePath instead.
 ///
+/// RelativePaths match ignoring case, as in PromotionSetActor (decision 1364R2B). Object keys keep their original spelling
+/// and match exactly, because storage keeps `Src/a.fs` and `src/a.fs` as two objects.
+///
 /// Nothing calls this module yet. How `State` is saved, and which grain serializes the calls, still need approval.
 ///
 /// Whoever connects it must keep these rules:
@@ -50,7 +53,8 @@ module WholeFileRetention =
         {
             /// Reads one DirectoryVersion from storage, not from its grain: that grain can be waiting for this turn.
             ReadDirectoryVersion: RepositoryId -> DirectoryVersionId -> CancellationToken -> Task<DirectoryVersionDto option>
-            /// Passes each page of stored DirectoryVersions with this RelativePath to the visitor until it answers false.
+            /// Passes each page of stored DirectoryVersions with this RelativePath, ignoring case, to the visitor until it
+            /// answers false.
             VisitStoredDirectoryVersions: RepositoryId -> RelativePath -> (DirectoryVersionDto array -> bool) -> CancellationToken -> Task
             ReadState: RepositoryId -> string -> CancellationToken -> Task<State>
             WriteState: RepositoryId -> string -> State -> CancellationToken -> Task
@@ -66,8 +70,11 @@ module WholeFileRetention =
         else
             relativePath
 
-    /// Names the turn that every retain and release for one DirectoryVersion path shares.
-    let turnKey (repositoryId: RepositoryId) (relativePath: RelativePath) = $"{repositoryId:N}|{holderPath relativePath}"
+    /// Names the turn that every retain and release for one DirectoryVersion path shares, however the path is cased. It is
+    /// not a storage key.
+    let turnKey (repositoryId: RepositoryId) (relativePath: RelativePath) =
+        let path = (holderPath relativePath).ToUpperInvariant()
+        $"{repositoryId:N}|{path}"
 
     /// The DirectoryVersion's distinct whole files by object key. A manifest-backed file is counted by its manifest.
     ///
@@ -81,7 +88,7 @@ module WholeFileRetention =
         for file in directoryVersion.Files do
             if
                 DirectoryVersion.isWholeFileContentReference file
-                && String.Equals(holderPath file.RelativeDirectory, directoryPath, StringComparison.Ordinal)
+                && String.Equals(holderPath file.RelativeDirectory, directoryPath, StringComparison.OrdinalIgnoreCase)
             then
                 files[StorageKeys.wholeFileContentObjectKey file] <- file
 
@@ -194,8 +201,8 @@ module WholeFileRetention =
                 do! updateStates dependencies directoryVersion.RepositoryId release (Seq.toArray unheld) cancellationToken
         }
 
-    /// Reads the stored DirectoryVersions with one RelativePath, a page at a time, until `visit` answers false. A page or
-    /// document that can't be read throws, because "could not read" must not pass for "nothing holds this file".
+    /// Reads the stored DirectoryVersions with one RelativePath, ignoring case, a page at a time, until `visit` answers
+    /// false. A page or document that can't be read throws, because "could not read" must not pass for "nothing holds this file".
     let visitStoredDirectoryVersions
         (container: Container)
         (repositoryId: RepositoryId)
@@ -218,7 +225,7 @@ module WholeFileRetention =
 
             let query =
                 QueryDefinition(
-                    "SELECT c.State FROM c WHERE c.PartitionKey = @partitionKey AND c.PartitionKey2 = @grainType AND c.State[0].Event.created.RelativePath IN (@path, @otherPath)"
+                    "SELECT c.State FROM c WHERE c.PartitionKey = @partitionKey AND c.PartitionKey2 = @grainType AND (STRINGEQUALS(c.State[0].Event.created.RelativePath, @path, true) OR STRINGEQUALS(c.State[0].Event.created.RelativePath, @otherPath, true))"
                 )
                     .WithParameter("@partitionKey", repositoryId)
                     .WithParameter("@grainType", StateName.DirectoryVersion)

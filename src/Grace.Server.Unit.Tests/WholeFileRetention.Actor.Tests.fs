@@ -28,6 +28,9 @@ open System.Threading.Tasks
 // 11. A root saved as "." doesn't see one saved as "/".
 // 12. A missing length counts as zero bytes, or a release subtracts bytes that were never added.
 // 13. An unreadable or failed page reads as "no other DirectoryVersion holds this file".
+// 14. A holder is missed because its RelativePath is spelled with other casing, or doesn't share the released one's turn.
+// 15. A file is never counted because its own directory and its DirectoryVersion are spelled with different casing.
+// 16. Two spellings of one file, which are two stored objects, share a count, so one of them is never released.
 
 /// Stops a modeled process at one storage call.
 exception private Stopped
@@ -414,7 +417,6 @@ type WholeFileRetentionTests() =
             Assert.That(store.Bytes repositoryId, Is.EqualTo 200L)
             let! _ = retainAt "." (wholeFile "src/shared.bin" "shared")
             let! _ = retainAt "." (wholeFile "src/outside-only.bin" "outside")
-            let! _ = retainAt "Src" (wholeFile "src/shared.bin" "shared")
             do! release store atSource
             Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
 
@@ -427,6 +429,75 @@ type WholeFileRetentionTests() =
             let! leadingSlash = retainAt "/" (wholeFile "/shared.bin" "shared")
             Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
             do! release store leadingSlash
+            Assert.That(store.Bytes repositoryId, Is.Zero)
+        }
+
+    /// Failures 14 and 15, decision 1364R2B: RelativePaths match as they do in PromotionSetActor, which can put a file
+    /// spelled one way under a DirectoryVersion spelled another.
+    [<Test>]
+    member _.HolderIsFoundWhenItsRelativePathDiffersOnlyByCase() =
+        task {
+            for firstPath, secondPath in
+                [
+                    "Fiction/Drafts", "fiction/DRAFTS"
+                    "fiction/drafts", "Fiction/Drafts"
+                    "Fiction/École", "fiction/éCOLE"
+                ] do
+                let store = RetentionStore()
+                let file () = wholeFile $"{firstPath}/Story.txt" "story"
+                let first = store.Save repositoryId firstPath [ file () ]
+                let second = store.Save repositoryId secondPath [ file () ]
+
+                Assert.That(
+                    WholeFileRetention.turnKey repositoryId secondPath,
+                    Is.EqualTo(WholeFileRetention.turnKey repositoryId firstPath),
+                    "Both spellings must wait for the same turn."
+                )
+
+                // The second DirectoryVersion alone starts the count, though its spelling differs from the file's.
+                store.Reference second
+                do! store.Retain(repositoryId, second)
+                Assert.That(store.Bytes repositoryId, Is.EqualTo 100L, secondPath)
+
+                store.Reference first
+                do! store.Retain(repositoryId, first)
+                Assert.That(store.Bytes repositoryId, Is.EqualTo 100L, "The same stored object is counted once.")
+
+                do! release store first
+                Assert.That(store.Bytes repositoryId, Is.EqualTo 100L, $"{secondPath} still holds the file.")
+                do! release store second
+                Assert.That(store.Bytes repositoryId, Is.Zero)
+                Assert.That(store.Changes repositoryId, Has.Length.EqualTo 2)
+        }
+
+    /// Failure 16: a storage key keeps the file's own spelling, so each spelling is a stored object with its own count.
+    [<Test>]
+    member _.EachSpellingOfAStorageKeyIsCountedAndReleasedSeparately() =
+        task {
+            let store = RetentionStore()
+            let upper, lower = wholeFile "Fiction/Story.txt" "story", wholeFile "fiction/story.txt" "story"
+            let first = store.Save repositoryId "Fiction" [ upper ]
+            let second = store.Save repositoryId "fiction" [ lower ]
+
+            for id in [ first; second ] do
+                store.Reference id
+                do! store.Retain(repositoryId, id)
+
+            let storedKeys =
+                store.States.Keys
+                |> Seq.map (fun struct (_, key) -> key)
+                |> Set.ofSeq
+
+            let expectedKeys =
+                [ upper; lower ]
+                |> List.map StorageKeys.wholeFileContentObjectKey
+                |> Set.ofList
+
+            Assert.That((storedKeys = expectedKeys), Is.True, "Each key keeps its original spelling.")
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 200L)
+            do! release store first
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+            do! release store second
             Assert.That(store.Bytes repositoryId, Is.Zero)
         }
 
