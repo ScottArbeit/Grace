@@ -130,7 +130,7 @@ The first-time steps use local emulators for storage and test authentication for
     grace connect demo/sandbox/hello
 
     # Initialize the repo with the contents of the current directory
-    grace repository init --directory .
+    grace repository init
     ```
 
     To see your current state:

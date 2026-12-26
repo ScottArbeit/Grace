@@ -217,14 +217,6 @@ module Repository =
                 Arity = ArgumentArity.ZeroOrOne
             )
 
-        let directory =
-            new Option<String>(
-                OptionName.Directory,
-                Required = false,
-                Description = "The directory to use when initializing the repository. [default: current directory]",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let includeDeleted =
             new Option<bool>(
                 OptionName.IncludeDeleted,
@@ -378,16 +370,76 @@ module Repository =
             }
 
     // Init subcommand
-    /// Validates that the directory exists. Placed here so it can use InitParameters.
-    let ``Directory must be a valid path`` (parseResult: ParseResult) =
-        if
-            parseResult.CommandResult.Command.Options.Contains(Options.directory)
-            && not
-               <| Directory.Exists(parseResult.GetValue(Options.directory))
-        then
-            Error(GraceError.Create (RepositoryError.getErrorMessage InvalidDirectory) (getCorrelationId parseResult))
-        else
-            Ok parseResult
+    /// What repository init reads from outside the command. Tests replace it, so they need no disk or server.
+    type internal InitEnvironment =
+        {
+            /// Returns the configuration found from the current directory.
+            LoadConfiguration: unit -> Result<GraceConfiguration, GraceConfigurationInspectionError>
+            /// Explains why a filtered working directory must not be changed, or returns None when it isn't filtered.
+            DescribeFilteredRefusal: GraceConfiguration -> Task<string option>
+            /// Asks the server whether the Repository can still be initialized.
+            IsRepositoryEmpty: IsEmptyParameters -> Task<GraceResult<bool>>
+        }
+
+    /// Finds the first typed ID or name that differs from the configuration, and explains it.
+    let private describeRepositoryMismatch (parseResult: ParseResult) (configuration: GraceConfiguration) =
+        /// Compares one option with its configured value. Options that weren't typed always match, and case is ignored because
+        /// the server ignores it when it looks up names.
+        let mismatch optionName (typedValue: 'T) (configuredValue: 'T) =
+            if
+                isOptionResultImplicit parseResult optionName
+                || String.Equals($"{typedValue}", $"{configuredValue}", StringComparison.OrdinalIgnoreCase)
+            then
+                None
+            else
+                Some
+                    $"{optionName} is '{typedValue}', but the working directory '{configuration.RootDirectory}' is connected to '{configuredValue}'. Nothing was uploaded."
+
+        [
+            mismatch OptionName.OwnerId (parseResult.GetValue Options.ownerId) configuration.OwnerId
+            mismatch OptionName.OwnerName (parseResult.GetValue Options.ownerName) configuration.OwnerName
+            mismatch OptionName.OrganizationId (parseResult.GetValue Options.organizationId) configuration.OrganizationId
+            mismatch OptionName.OrganizationName (parseResult.GetValue Options.organizationName) configuration.OrganizationName
+            mismatch OptionName.RepositoryId (parseResult.GetValue Options.repositoryId) configuration.RepositoryId
+            mismatch OptionName.RepositoryName (parseResult.GetValue Options.repositoryName) configuration.RepositoryName
+        ]
+        |> List.tryPick id
+
+    /// Checks the current directory's configuration, and builds the request from that configuration alone. The upload takes
+    /// the files and the Branch from the same configuration, so two Repositories can't be mixed.
+    let private buildInitParameters (environment: InitEnvironment) (parseResult: ParseResult) =
+        task {
+            let correlationId = getCorrelationId parseResult
+            let notConnected = "The current directory isn't connected to a Repository. Run `grace connect` first. Nothing was uploaded."
+
+            match environment.LoadConfiguration() with
+            | Error (ConfigurationFileNotFound _) -> return Error(GraceError.Create notConnected correlationId)
+            | Error (ConfigurationFileMalformed (path, _)) ->
+                return Error(GraceError.Create $"Grace can't read the configuration file '{path}'. Nothing was uploaded." correlationId)
+            | Ok configuration when
+                configuration.OwnerId = OwnerId.Empty
+                || configuration.OrganizationId = OrganizationId.Empty
+                || configuration.RepositoryId = RepositoryId.Empty
+                || configuration.BranchId = BranchId.Empty
+                ->
+                return Error(GraceError.Create notConnected correlationId)
+            | Ok configuration ->
+                match! environment.DescribeFilteredRefusal configuration with
+                | Some reason -> return Error(GraceError.Create reason correlationId)
+                | None ->
+                    match describeRepositoryMismatch parseResult configuration with
+                    | Some reason -> return Error(GraceError.Create reason correlationId)
+                    | None ->
+                        return
+                            Ok(
+                                InitParameters(
+                                    OwnerId = $"{configuration.OwnerId}",
+                                    OrganizationId = $"{configuration.OrganizationId}",
+                                    RepositoryId = $"{configuration.RepositoryId}",
+                                    CorrelationId = correlationId
+                                )
+                            )
+        }
 
     /// Builds the repository init output from the local status written by initialization, carrying both full root hashes.
     let internal toInitOutput (graceStatus: GraceStatus) : LocalOutputDto.RepositoryInitDto =
@@ -432,22 +484,19 @@ module Repository =
     /// Restores the production repository-initialization publication path after deterministic failure tests.
     let internal resetBeforeRepositoryInitializationSaveForTests () = beforeRepositoryInitializationSave <- fun () -> ()
 
-    /// Routes the init command from parsed options through validation, the SDK call, and result rendering.
-    let private initHandler (parseResult: ParseResult) (parameters: InitParameters) =
+    /// Checks the configuration, refuses a Repository that is already initialized, and then uploads the working directory.
+    let internal initHandler (environment: InitEnvironment) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                match! buildInitParameters environment parseResult with
+                | Ok parameters ->
+                    // Print after the checks. The resolved values come from the configuration, so a malformed one would throw here.
+                    if parseResult |> verbose then printParseResult parseResult
 
-                let directoryIsValid = parseResult |> ``Directory must be a valid path``
-
-                match directoryIsValid with
-                | Ok _ ->
                     let validateIncomingParameters = parseResult |> CommonValidations
 
                     match validateIncomingParameters with
                     | Ok _ ->
-                        let graceIds = parseResult |> getNormalizedIdsAndNames
-
                         let isEmptyParameters =
                             Repository.IsEmptyParameters(
                                 OwnerId = parameters.OwnerId,
@@ -459,7 +508,7 @@ module Repository =
                                 CorrelationId = parameters.CorrelationId
                             )
 
-                        let! repositoryIsEmpty = Repository.IsEmpty isEmptyParameters
+                        let! repositoryIsEmpty = environment.IsRepositoryEmpty isEmptyParameters
 
                         match repositoryIsEmpty with
                         | Ok isEmpty ->
@@ -853,49 +902,23 @@ module Repository =
             | ex -> return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 
-    /// Executes the init command by binding ParseResult values to the SDK request and CLI output contract.
+    /// Runs init against the current directory's configuration and Grace Server.
     type Init() =
         inherit AsynchronousCommandLineAction()
 
         /// Runs the asynchronous init action when System.CommandLine dispatches the parsed command.
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
-                try
-                    if parseResult |> verbose then printParseResult parseResult
+                let environment =
+                    {
+                        LoadConfiguration = tryCurrent
+                        DescribeFilteredRefusal = WorkingDirectoryUpdate.Connect.describeFilteredRefusal
+                        IsRepositoryEmpty = Repository.IsEmpty
+                    }
 
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    let validateIncomingParameters =
-                        parseResult
-                        |> Grace.CLI.Common.Validations.CommonValidations
-
-                    match validateIncomingParameters with
-                    | Ok _ ->
-                        let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                        // Build the InitParameters object from the parsed values so we can reuse existing handler logic.
-                        let initParameters = InitParameters()
-                        initParameters.OwnerId <- graceIds.OwnerIdString
-                        initParameters.OwnerName <- graceIds.OwnerName
-                        initParameters.OrganizationId <- graceIds.OrganizationIdString
-                        initParameters.OrganizationName <- graceIds.OrganizationName
-                        initParameters.RepositoryId <- graceIds.RepositoryIdString
-                        initParameters.RepositoryName <- graceIds.RepositoryName
-                        initParameters.GraceConfig <- parseResult.GetValue(Options.graceConfig)
-                        initParameters.CorrelationId <- getCorrelationId parseResult
-
-                        let! result = initHandler parseResult initParameters
-                        return result |> renderOutput parseResult
-                    | Error error -> return Error error |> renderOutput parseResult
-
-                with
-                | ex ->
-                    return
-                        renderOutput
-                            parseResult
-                            (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
+                let! result = initHandler environment parseResult
+                return result |> renderOutput parseResult
             }
-
 
     /// Names a content class the way people read it, for the usage table.
     let internal contentClassLabel contentClass =
@@ -2175,8 +2198,7 @@ module Repository =
         repositoryCommand.Subcommands.Add(repositoryUsageCommand)
 
         let repositoryInitCommand =
-            new Command("init", Description = "Initializes a new repository with the contents of a directory.")
-            |> addOption Options.directory
+            new Command("init", Description = "Initializes a new repository by uploading the current working directory.")
             |> addOption Options.graceConfig
             |> addOption HashOptions.fullHashes
             |> addOption HashOptions.showSha256

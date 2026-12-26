@@ -4618,8 +4618,6 @@ type BranchServer() =
                             let initExitCode, initOutput =
                                 BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "repository"
                                                                                              "init"
-                                                                                             "--directory"
-                                                                                             repositoryConfiguration.RootDirectory
                                                                                              "--output"
                                                                                              outputMode |]
 
