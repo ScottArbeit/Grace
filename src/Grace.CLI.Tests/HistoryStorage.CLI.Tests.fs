@@ -175,6 +175,274 @@ module HistoryStorageTests =
                 let result = HistoryStorage.readHistoryEntries ()
                 result.Entries.Length |> should equal 2))
 
+    /// Records one finished command with the given source, arguments, and start time.
+    let private recordCommandFrom (source: string option) (argv: string array) (timestamp: Instant) =
+        HistoryStorage.tryRecordInvocation
+            {
+                argvOriginal = argv
+                argvNormalized = argv
+                cwd = Path.GetTempPath()
+                exitCode = 0
+                durationMs = 5L
+                parseSucceeded = true
+                timestampUtc = timestamp
+                source = source
+            }
+
+    /// Records one finished command with the given arguments and start time.
+    let private recordCommand = recordCommandFrom None
+
+    /// Reads the command lines now in the history file, in file order.
+    let private recordedCommandLines () =
+        (HistoryStorage.readHistoryEntries ()).Entries
+        |> List.map (fun entry -> entry.commandLine)
+
+    /// Changes the saved history settings, as a user editing their configuration would.
+    let private changeHistorySettings (change: UserConfiguration.HistoryConfiguration -> unit) =
+        let configuration =
+            UserConfiguration
+                .loadUserConfiguration()
+                .Configuration
+
+        change configuration.History
+
+        match UserConfiguration.saveUserConfiguration configuration with
+        | Ok _ -> ()
+        | Error error -> Assert.Fail(error)
+
+    /// Runs the action with an empty history file and history turned on with the given limits.
+    let private withHistoryLimits (maxEntries: int) (maxFileBytes: int64) (retentionDays: int) (action: string -> unit) =
+        let historyPath = HistoryStorage.getHistoryFilePath ()
+
+        Directory.CreateDirectory(Path.GetDirectoryName(historyPath))
+        |> ignore
+
+        withFileBackup (UserConfiguration.getUserConfigurationPath ()) (fun () ->
+            withFileBackup historyPath (fun () ->
+                let configuration = UserConfiguration.UserConfiguration()
+                configuration.History.Enabled <- true
+                configuration.History.MaxEntries <- maxEntries
+                configuration.History.MaxFileBytes <- maxFileBytes
+                configuration.History.RetentionDays <- retentionDays
+
+                match UserConfiguration.saveUserConfiguration configuration with
+                | Ok _ -> ()
+                | Error error -> Assert.Fail(error)
+
+                File.WriteAllText(historyPath, String.Empty)
+                action historyPath))
+
+    /// Verifies that a command killed while writing its entry loses only that entry, not the next command's.
+    [<Test>]
+    let ``an entry recorded after a torn last line is kept`` () =
+        withHistoryLimits 100 (1024L * 1024L) 365 (fun historyPath ->
+            let start = getCurrentInstant ()
+            recordCommand [| "branch"; "first" |] start
+            File.AppendAllText(historyPath, "{\"id\":\"0b0f")
+            recordCommand [| "branch"; "second" |] (start.Plus(Duration.FromMinutes(1.0)))
+            recordCommand [| "branch"; "third" |] (start.Plus(Duration.FromMinutes(2.0)))
+
+            let result = HistoryStorage.readHistoryEntries ()
+
+            result.Entries
+            |> List.map (fun entry -> entry.commandLine)
+            |> should
+                equal
+                [
+                    "branch first"
+                    "branch second"
+                    "branch third"
+                ]
+
+            result.CorruptCount |> should equal 1)
+
+    /// Verifies that the history file never stays larger than MaxFileBytes, and that the newest entries are the ones kept.
+    [<Test>]
+    let ``history file stays within its size limit and keeps the newest entries`` () =
+        let maxFileBytes = 8L * 1024L
+
+        withHistoryLimits 1000 maxFileBytes 365 (fun historyPath ->
+            let start = getCurrentInstant ()
+
+            for index in 0..49 do
+                recordCommand [| "branch"; $"command{index}" |] (start.Plus(Duration.FromSeconds(float index)))
+
+                FileInfo(historyPath).Length
+                |> should be (lessThanOrEqualTo maxFileBytes)
+
+            let kept =
+                (HistoryStorage.readHistoryEntries ()).Entries
+                |> List.map (fun entry -> entry.commandLine)
+
+            kept.Length |> should be (greaterThan 5)
+
+            kept
+            |> should
+                equal
+                [
+                    for index in 50 - kept.Length .. 49 -> $"branch command{index}"
+                ])
+
+    /// Verifies that one entry too large for the size limit is dropped without taking the rest of the history with it.
+    [<Test>]
+    let ``an entry larger than the size limit does not remove the others`` () =
+        let maxFileBytes = 8L * 1024L
+
+        withHistoryLimits 1000 maxFileBytes 365 (fun historyPath ->
+            let start = getCurrentInstant ()
+            recordCommand [| "branch"; "before" |] start
+            recordCommand [| "branch"; String('x', 10000) |] (start.Plus(Duration.FromMinutes(1.0)))
+            recordCommand [| "branch"; "after" |] (start.Plus(Duration.FromMinutes(2.0)))
+
+            (HistoryStorage.readHistoryEntries ()).Entries
+            |> List.map (fun entry -> entry.commandLine)
+            |> should equal [ "branch before"; "branch after" ]
+
+            FileInfo(historyPath).Length
+            |> should be (lessThanOrEqualTo maxFileBytes))
+
+    /// Verifies that entries older than the retention period are removed, even when the file starts with a damaged line.
+    [<Test>]
+    let ``entries past the retention period are removed`` () =
+        withHistoryLimits 1000 (1024L * 1024L) 365 (fun historyPath ->
+            let now = getCurrentInstant ()
+            File.WriteAllText(historyPath, $"not json{Environment.NewLine}")
+            recordCommand [| "branch"; "old" |] (now.Minus(Duration.FromDays(30.0)))
+            recordCommand [| "branch"; "recent" |] (now.Minus(Duration.FromDays(3.0)))
+
+            changeHistorySettings (fun history -> history.RetentionDays <- 7)
+
+            recordCommand [| "branch"; "new" |] now
+
+            (HistoryStorage.readHistoryEntries ()).Entries
+            |> List.map (fun entry -> entry.commandLine)
+            |> should equal [ "branch recent"; "branch new" ])
+
+    /// Verifies that a command which started long ago but finished recently, so its entry follows newer ones, still expires,
+    /// even when retention was off while it was recorded. Zero also turns retention off, but saving the configuration leaves
+    /// zeros out, so it would be read back as the default.
+    [<TestCase(365)>]
+    [<TestCase(-1)>]
+    let ``an expired entry behind a newer first entry is removed`` (earlierRetentionDays: int) =
+        withHistoryLimits 1000 (1024L * 1024L) earlierRetentionDays (fun _ ->
+            let now = getCurrentInstant ()
+            recordCommand [| "branch"; "recent" |] (now.Minus(Duration.FromDays(3.0)))
+            recordCommand [| "watch" |] (now.Minus(Duration.FromDays(30.0)))
+            changeHistorySettings (fun history -> history.RetentionDays <- 7)
+            recordCommand [| "branch"; "new" |] now
+
+            recordedCommandLines ()
+            |> should equal [ "branch recent"; "branch new" ])
+
+    /// Verifies that the newest entry is kept whenever it fits the size limit by itself, up to filling the file exactly.
+    [<TestCase(7372)>]
+    [<TestCase(7500)>]
+    [<TestCase(8189)>]
+    let ``the newest entry is kept when it fits the size limit`` (lineBytes: int) =
+        let maxFileBytes = 8192L
+
+        withHistoryLimits 1000 maxFileBytes 365 (fun historyPath ->
+            // Whole seconds, so that every entry's start time takes the same number of bytes.
+            let start = Instant.FromUnixTimeSeconds(getCurrentInstant().ToUnixTimeSeconds())
+            let byteOrderMark = 3
+
+            recordCommandFrom (Some "s") [| "branch"; "newest" |] start
+
+            let sourceLength =
+                lineBytes
+                - (int (FileInfo(historyPath).Length) - byteOrderMark)
+                + 1
+
+            File.WriteAllText(historyPath, String.Empty)
+
+            for index in 1..4 do
+                recordCommand [| "branch"; "older" |] (start.Minus(Duration.FromMinutes(float (10 - index))))
+
+            recordCommandFrom (Some(String('s', sourceLength))) [| "branch"; "newest" |] start
+
+            recordedCommandLines ()
+            |> List.last
+            |> should equal "branch newest"
+
+            FileInfo(historyPath).Length
+            |> should be (lessThanOrEqualTo maxFileBytes)
+
+            FileInfo(historyPath).Length
+            |> should be (greaterThanOrEqualTo (int64 (lineBytes + byteOrderMark))))
+
+    /// Verifies that an entry too large for the size limit pushes nothing out of a history that is at its entry limit.
+    [<Test>]
+    let ``an oversized entry removes nothing from a history at its entry limit`` () =
+        withHistoryLimits 10 8192L 365 (fun _ ->
+            let start = getCurrentInstant ()
+
+            for index in 1..10 do
+                recordCommand [| "branch"; $"command{index}" |] (start.Plus(Duration.FromSeconds(float index)))
+
+            recordCommand [| "branch"; String('x', 10000) |] (start.Plus(Duration.FromMinutes(1.0)))
+
+            recordedCommandLines ()
+            |> should
+                equal
+                [
+                    for index in 1..10 -> $"branch command{index}"
+                ])
+
+    /// Verifies that an entry too large for the size limit pushes nothing out of a history that nearly fills its size limit.
+    [<Test>]
+    let ``an oversized entry removes nothing from a history near its size limit`` () =
+        let maxFileBytes = 8192L
+
+        withHistoryLimits 1000 maxFileBytes 365 (fun historyPath ->
+            // Whole seconds, so that both entries' start times take the same number of bytes.
+            let start = Instant.FromUnixTimeSeconds(getCurrentInstant().ToUnixTimeSeconds())
+            let byteOrderMark = 3L
+
+            recordCommandFrom (Some "s") [| "branch"; "command" |] start
+
+            // Pad a second entry's source so that it fills the file to exactly 95% of the limit.
+            let nearLimit = maxFileBytes * 95L / 100L
+            let firstLength = FileInfo(historyPath).Length
+
+            let sourceLength =
+                int (
+                    nearLimit
+                    - firstLength
+                    - (firstLength - byteOrderMark)
+                    + 1L
+                )
+
+            recordCommandFrom (Some(String('s', sourceLength))) [| "branch"; "command" |] start
+
+            FileInfo(historyPath).Length
+            |> should equal nearLimit
+
+            let before = recordedCommandLines ()
+            before.Length |> should equal 2
+            recordCommand [| "branch"; String('x', 10000) |] (start.Plus(Duration.FromMinutes(1.0)))
+
+            recordedCommandLines () |> should equal before)
+
+    /// Verifies that when a lower size limit leaves an entry too large to keep, that entry doesn't count against the others.
+    [<Test>]
+    let ``an entry made oversized by a lower limit removes nothing else`` () =
+        withHistoryLimits 10 (1024L * 1024L) 365 (fun _ ->
+            let start = getCurrentInstant ()
+            recordCommand [| "branch"; String('x', 10000) |] start
+
+            for index in 1..9 do
+                recordCommand [| "branch"; $"command{index}" |] (start.Plus(Duration.FromSeconds(float index)))
+
+            changeHistorySettings (fun history -> history.MaxFileBytes <- 8192L)
+            recordCommand [| "branch"; "command10" |] (start.Plus(Duration.FromSeconds(10.0)))
+
+            recordedCommandLines ()
+            |> should
+                equal
+                [
+                    for index in 1..10 -> $"branch command{index}"
+                ])
+
     /// Verifies that record invocation trims source metadata.
     [<Test>]
     let ``recordInvocation trims source metadata`` () =

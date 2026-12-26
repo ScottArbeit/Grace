@@ -1439,8 +1439,12 @@ module GraceCommand =
 
                     let argvToParse = if args.Length = 0 then [| helpOptions[0] |] else argvNormalized
 
-                    // Build only the requested top-level command's subtree; unrecognized input gets the full tree.
-                    let rootCommand = buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
+                    // Build only the requested top-level command's subtree; unrecognized input gets the full tree. Reporting the
+                    // version needs no commands at all.
+                    let rootCommand =
+                        match argvToParse with
+                        | [| "--version" |] -> createRootCommand []
+                        | _ -> buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
 
                     let parsed, expandedArgv = parseWithExpandedArguments rootCommand argvToParse
                     parseResult <- parsed
