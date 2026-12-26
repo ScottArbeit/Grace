@@ -3,6 +3,8 @@ namespace Grace.Server.Tests
 open Grace.Types.Common
 open Grace.Types.RepositoryContentCounter
 open Grace.Types.Usage
+open Microsoft.Extensions.Configuration
+open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Logging.Abstractions
 open NodaTime
 open NUnit.Framework
@@ -12,6 +14,17 @@ open System.Threading.Tasks
 
 module MeterCounter = Grace.Actors.RepositoryContentCounter
 module Meter = Grace.Actors.RepositoryStorageMeter
+
+/// Records the messages one component logs.
+type internal MeterTestLogger() =
+    let messages = List<string>()
+
+    member _.Messages = messages
+
+    interface ILogger with
+        member _.BeginScope _ = null
+        member _.IsEnabled _ = true
+        member _.Log(level, _, state, error, formatter) = messages.Add($"{level}: {formatter.Invoke(state, error)}")
 
 /// Durable counter snapshots for one repository, changed only through the counter's own decision and release functions.
 type internal MeterTestCounters(repositoryId: RepositoryId) =
@@ -179,6 +192,29 @@ type RepositoryStorageMeterTests() =
             ReportUnreached = fun _ _ -> ()
         }
 
+    /// Selects the server's writer from synthetic settings, never the developer's own.
+    let selectWriter (localOnly: string) (connectionString: string) isDevelopment isTesting (logger: ILogger) =
+        let settings =
+            [
+                Grace.Shared.Constants.EnvironmentVariables.OperationsSqlLocalOnly, localOnly
+                Grace.Shared.Constants.EnvironmentVariables.OperationsSqlConnectionString, connectionString
+            ]
+            |> List.map (fun (name, value) -> KeyValuePair(Grace.Shared.Utilities.getConfigKey name, value))
+
+        let configuration =
+            ConfigurationBuilder()
+                .AddInMemoryCollection(settings)
+                .Build()
+
+        let loggerFactory =
+            { new ILoggerFactory with
+                member _.AddProvider _ = ()
+                member _.CreateLogger _ = logger
+                member _.Dispose() = ()
+            }
+
+        Grace.Server.Application.selectRecordChanges configuration isDevelopment isTesting loggerFactory
+
     /// A removal just before midnight keeps its sign and full counter time in the SQL parameter.
     [<Test>]
     member _.``the SQL batch preserves a removal at the UTC day boundary``() =
@@ -238,6 +274,82 @@ type RepositoryStorageMeterTests() =
             do! quiesce counters persisted
             Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 100L)
             Assert.That(counters.PendingCount, Is.Zero)
+        }
+
+    // The ways local-only mode without Operations SQL could fail (Issue #1939), listed before it was written:
+    //   1. The sweep still needs SQL, so counters keep their pending changes and permanent deletion can never clear them.
+    //   2. Skipping history also skips the current total.
+    //   3. The server logs the skip for every batch, or never.
+    //   4. Leaving out the connection string turns the mode on by itself.
+    //   5. A deployed server accepts the setting.
+    //   6. A server with a connection string silently drops history because the setting is also on.
+
+    /// Failures 1, 2 and 3. Two sweeps drain their counters and keep the total, and only the first logs.
+    [<Test>]
+    member _.``local-only mode drains counters without SQL and logs the missing history once``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId }
+            let logger = MeterTestLogger()
+            let record = selectWriter "true" null true true logger
+
+            let deps = { dependencies counters persisted (HashSet()) with Record = record Threading.CancellationToken.None }
+
+            for operationId, size in [ "first", 100L; "second", 40L ] do
+                let target = if operationId = "first" then manifestA else manifestB
+                counters.Add target operationId size |> ignore
+                let! _ = Meter.sweepWith deps persisted.Value [ target ]
+                Assert.That(counters.PendingCount, Is.Zero)
+
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 140L)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+            Assert.That(logger.Messages, Has.Count.EqualTo 1)
+            Assert.That(logger.Messages[0], Does.StartWith "Warning:")
+            Assert.That(logger.Messages[0], Does.Contain "Unknown")
+        }
+
+    /// Failures 5 and 6. Only a local development server without a connection string may skip history.
+    [<TestCase(true, true, null, true)>]
+    [<TestCase(true, true, " ", true)>]
+    [<TestCase(true, false, null, false)>]
+    [<TestCase(false, true, null, false)>]
+    [<TestCase(false, false, null, false)>]
+    [<TestCase(true, true, "Server=dev.invalid;Database=dev", false)>]
+    member _.``only a local development server without a connection string accepts local-only mode``
+        (
+            isDevelopment: bool,
+            isTesting: bool,
+            connectionString: string,
+            accepted: bool
+        ) =
+        let select () =
+            selectWriter "true" connectionString isDevelopment isTesting NullLogger.Instance
+            |> ignore
+
+        if accepted then
+            Assert.DoesNotThrow(fun () -> select ())
+        else
+            let error = Assert.Throws<InvalidOperationException>(fun () -> select ())
+            Assert.That(error.Message, Does.Contain Grace.Shared.Constants.EnvironmentVariables.OperationsSqlLocalOnly)
+            Assert.That(error.Message, Does.Not.Contain "dev.invalid")
+
+    /// Failure 4. Without the explicit setting, the server selects the SQL writer, which refuses a missing connection string.
+    [<TestCase(null)>]
+    [<TestCase("false")>]
+    member _.``a missing connection string selects the SQL writer unless local-only mode is explicit``(localOnly: string) =
+        task {
+            let logger = MeterTestLogger()
+            let record = selectWriter localOnly null true true logger
+            let change = { Revision = 1L; LogicalBytesDelta = 100L; RecordedAt = Instant.FromUtc(2026, 12, 12, 0, 0) }
+
+            let batch =
+                [
+                    Meter.changeId manifestA change, change
+                ]
+
+            let! error = Assert.ThrowsAsync<InvalidOperationException>(fun () -> record Threading.CancellationToken.None repositoryId batch)
+            Assert.That(error.Message, Does.Contain "Operations SQL")
+            Assert.That(logger.Messages, Is.Empty)
         }
 
     /// SQL failure, lost acknowledgement and a failed meter write all leave the counter batch replayable.

@@ -527,6 +527,10 @@ module Constants =
         [<Literal>]
         let OperationsSqlConnectionString = "grace__operations__sql__connectionstring"
 
+        /// Set to "true" to run a local development server without Operations SQL. It then keeps no storage history.
+        [<Literal>]
+        let OperationsSqlLocalOnly = "grace__operations__sql__local_only"
+
     /// The default CacheControl header for object storage.
     [<Literal>]
     let BlobCacheControl = "public,max-age=86400,no-transform"

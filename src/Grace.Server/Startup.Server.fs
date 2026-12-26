@@ -87,6 +87,54 @@ module Application =
             |})
         |> System.Text.Json.JsonSerializer.Serialize
 
+    /// Refuses local-only mode on a deployed server, which must keep storage history, and beside a connection string,
+    /// where one of the two settings must be a mistake. DebugAzure is Development too, but only local runs set GRACE_TESTING.
+    let internal validateOperationsSqlLocalOnly (isDevelopment: bool) (isTesting: bool) (connectionString: string) =
+        let localOnly = Constants.EnvironmentVariables.OperationsSqlLocalOnly
+
+        if not (isDevelopment && isTesting) then
+            invalidOp $"{localOnly} works only on a local development server. Every other server requires Operations SQL."
+
+        if not (String.IsNullOrWhiteSpace connectionString) then
+            invalidOp $"Set {localOnly} or {Constants.EnvironmentVariables.OperationsSqlConnectionString}, not both."
+
+    /// Stands in for the Operations SQL writer in local-only mode. The meter still applies each change to its current total
+    /// and its counters release it, but no history is kept, so storage history is Unknown and never zero. Logs once.
+    let internal skipStorageHistory (log: ILogger) : RepositoryStorageMeter.RecordChanges =
+        let logged = ref 0
+
+        fun _ _ _ ->
+            if Interlocked.Exchange(logged, 1) = 0 then
+                log.LogWarning(
+                    "{CurrentInstant}: Node: {HostName}; Local-only mode is on, so this server keeps no storage history. Storage history is Unknown, not zero.",
+                    getCurrentInstantExtended (),
+                    getMachineName
+                )
+
+            Task.CompletedTask
+
+    /// Selects how the storage meter records changes. Only the explicit local-only setting skips Operations SQL, and it is
+    /// checked here, before the server starts. A missing connection string never turns it on. Recording a change then fails
+    /// and is retried.
+    let internal selectRecordChanges
+        (configuration: IConfiguration)
+        (isDevelopment: bool)
+        (isTesting: bool)
+        : ILoggerFactory -> RepositoryStorageMeter.RecordChanges
+        =
+        let connectionString = configuration[getConfigKey Constants.EnvironmentVariables.OperationsSqlConnectionString]
+
+        if configuration.GetValue<bool>(getConfigKey Constants.EnvironmentVariables.OperationsSqlLocalOnly) then
+            validateOperationsSqlLocalOnly isDevelopment isTesting connectionString
+            fun loggerFactory -> skipStorageHistory (loggerFactory.CreateLogger("RepositoryStorageMeter.Server"))
+        else
+            let storageChanges = Grace.Operations.Data.OperationsStorageChanges(connectionString)
+
+            let recordChanges: RepositoryStorageMeter.RecordChanges =
+                fun ct repositoryId batch -> storageChanges.RecordAsync(repositoryId, storageChangeJson batch, ct) :> Task
+
+            fun _ -> recordChanges
+
     /// Waits until a local Cosmos sentinel write and its cleanup have both completed successfully.
     let internal waitForLocalCosmosWriteReadiness
         maxAttempts
@@ -2419,13 +2467,14 @@ module Application =
             services.AddSingleton<byte array>(libraryTokenKey)
             |> ignore
 
-            let storageChanges =
-                Grace.Operations.Data.OperationsStorageChanges(configuration[getConfigKey Constants.EnvironmentVariables.OperationsSqlConnectionString])
+            let isDevelopment = String.Equals(Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"), "Development", StringComparison.OrdinalIgnoreCase)
 
-            let recordChanges: RepositoryStorageMeter.RecordChanges =
-                fun ct repositoryId batch -> storageChanges.RecordAsync(repositoryId, storageChangeJson batch, ct) :> Task
+            let recordChanges = selectRecordChanges configuration isDevelopment isTesting
 
-            services.AddSingleton<RepositoryStorageMeter.RecordChanges>(recordChanges)
+            services.AddSingleton<RepositoryStorageMeter.RecordChanges>(
+                Func<IServiceProvider, RepositoryStorageMeter.RecordChanges> (fun serviceProvider ->
+                    recordChanges (serviceProvider.GetRequiredService<ILoggerFactory>()))
+            )
             |> ignore
 
             services.AddSingleton<IRepositoryCounterRecentResult> (fun serviceProvider ->

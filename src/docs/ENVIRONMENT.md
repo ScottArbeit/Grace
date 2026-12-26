@@ -309,6 +309,11 @@ still accepts the older, complete messages.
 
 - `grace__operations__sql__connectionstring` selects the persistent SQL Server 2025 development database on Workstation
   for DebugLocal, including isolated launches. DebugAzure and the infrastructure lab point it at Azure SQL.
+- `grace__operations__sql__local_only=true` runs DebugLocal, including isolated launches, without Operations SQL. Set it
+  or the connection string, not both. The server still counts current storage, but it keeps no storage history, so that
+  history is Unknown and never zero. The server logs this once. Changes made in this mode stay missing from the history
+  if you add a database later. DebugAzure ignores this setting, and a deployed server refuses to start with it. Both
+  still require SQL.
 - `GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING` selects the separate SQL Server 2025 test database on Workstation.
   Local hosted tests require this setting in the test process and never fall back to the development database.
   Both local databases have the `ops` schema and `ops.RepositoryStorageChange` table provisioned in advance.

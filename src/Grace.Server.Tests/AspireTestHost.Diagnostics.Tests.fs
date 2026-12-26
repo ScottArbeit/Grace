@@ -1797,6 +1797,71 @@ type DockerCleanupOptOutTests() =
             Assert.That(string reported, Does.Contain(message))
         }
 
+/// Covers how DebugLocal chooses between Operations SQL and local-only mode. The settings and the application are
+/// synthetic. Nothing runs the AppHost, starts a resource, or reads the developer's own settings.
+[<TestFixture>]
+type DebugLocalOperationsSqlTests() =
+
+    /// DebugLocal needs either a connection string or the explicit local-only setting, and refuses both together.
+    [<Test>]
+    member _.DebugLocalRunsWithoutOperationsSqlOnlyWhenAskedTo() =
+        let connection = "Server=dev.invalid;Database=dev"
+        let localOnlySetting = Constants.EnvironmentVariables.OperationsSqlLocalOnly
+        Assert.That(Program.DebugLocalOperationsConnection(connection, false), Is.EqualTo connection)
+        Assert.That(Program.DebugLocalOperationsConnection(null, true), Is.Null)
+
+        for connection, localOnly in
+            [
+                null, false
+                " ", false
+                connection, true
+            ] do
+            let error =
+                Assert.Throws<InvalidOperationException> (fun () ->
+                    Program.DebugLocalOperationsConnection(connection, localOnly)
+                    |> ignore)
+
+            Assert.That(error.Message, Does.Contain localOnlySetting)
+            Assert.That(error.Message, Does.Contain Constants.EnvironmentVariables.OperationsSqlConnectionString)
+            Assert.That(error.Message, Does.Not.Contain "dev.invalid")
+
+    /// The explicit setting reaches Grace.Server without a connection string or a SQL Server resource. Without it, the
+    /// configured database does.
+    [<TestCase("true", null, "true")>]
+    [<TestCase(null, "Server=dev.invalid;Database=dev", "false")>]
+    [<TestCase("false", "Server=dev.invalid;Database=dev", "false")>]
+    member _.GraceServerGetsExactlyTheChosenOperationsSqlSettings(localOnly: string, connection: string, expectedLocalOnly: string) =
+        task {
+            let localOnlySetting = Constants.EnvironmentVariables.OperationsSqlLocalOnly
+            let connectionSetting = Constants.EnvironmentVariables.OperationsSqlConnectionString
+
+            let settings =
+                dict [ localOnlySetting, localOnly
+                       connectionSetting, connection ]
+
+            let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
+            let server = builder.AddContainer("grace-server", "synthetic")
+            Program.ConfigureLocalOperationsSql(builder, server, false, null, (fun name -> settings[name]))
+
+            let variables = Dictionary<string, obj>()
+            let context = EnvironmentCallbackContext(builder.ExecutionContext, server.Resource, variables, System.Threading.CancellationToken.None)
+
+            for annotation in server.Resource.Annotations.OfType<EnvironmentCallbackAnnotation>() do
+                do! annotation.Callback.Invoke(context)
+
+            Assert.That(string variables[localOnlySetting], Is.EqualTo expectedLocalOnly)
+            Assert.That(variables.ContainsKey connectionSetting, Is.EqualTo(not (isNull connection)))
+
+            if not (isNull connection) then
+                Assert.That(string variables[connectionSetting], Is.EqualTo connection)
+
+            Assert.That(
+                builder.Resources
+                |> Seq.map (fun resource -> resource.Name),
+                Is.EqualTo [ "grace-server" ]
+            )
+        }
+
 /// What `start-debuglocal.ps1 -Isolated` would launch from one worktree, as its launcher reports it.
 type IsolatedLaunchPlan =
     {
@@ -1886,10 +1951,11 @@ type TestRunIsolationTests() =
     /// with `read`.
     let readAppHostModelWithArgsAsync (args: string array) (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
         task {
-            // Model-only tests never need a developer's database or credentials.
+            // Model-only tests never need a developer's database or credentials, or inherit their local-only setting.
             let environment =
                 [
                     Constants.EnvironmentVariables.OperationsSqlConnectionString, "Server=dev.invalid;Database=dev"
+                    Constants.EnvironmentVariables.OperationsSqlLocalOnly, "false"
                     "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING", "Server=test.invalid;Database=tests"
                     "GRACE_TEST_OPERATIONS_SQL_CONTAINER", null
                 ]
@@ -2479,6 +2545,26 @@ type TestRunIsolationTests() =
                 |> List.exists (fun name -> name.StartsWith("operations-sql")),
                 Is.False
             )
+        }
+
+    /// A developer's own local-only setting must not turn off storage history in a hosted run.
+    [<Test>]
+    member _.HostedRunsIgnoreTheLocalOnlySetting() =
+        task {
+            let connection = Constants.EnvironmentVariables.OperationsSqlConnectionString
+            let localOnly = Constants.EnvironmentVariables.OperationsSqlLocalOnly
+
+            let environment =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", liveRunId
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    localOnly, "true"
+                ]
+
+            let! settings = graceServerLaunchEnvironmentAsync environment [ connection; localOnly ]
+            Assert.That((settings[connection] = Some "Server=test.invalid;Database=tests"), Is.True, "Wrong Operations SQL database")
+            Assert.That((settings[localOnly] = Some "false"), Is.True, "The hosted server got the developer's local-only setting")
         }
 
     /// Missing test configuration must never send hosted writes to the developer's database.
