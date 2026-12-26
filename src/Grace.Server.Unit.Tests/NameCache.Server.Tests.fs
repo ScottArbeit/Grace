@@ -662,6 +662,8 @@ module NameLifecycleWiring =
             NextCommandArm: string
             /// Code the ReleaseNamesThenErase member must contain once each.
             ReleaseMember: string list
+            /// The one call in the member that erases the record.
+            Erase: string
             /// Names the member must bind once each.
             Bindings: string list
         }
@@ -697,9 +699,12 @@ module NameLifecycleWiring =
                         $"ReleaseNamesThenErase must bind {binding} once."
 
                 let erases =
-                    (codePattern "state.ClearStateAsync()")
-                        .Matches(code)
-                    |> Seq.toList
+                    [
+                        wiring.Erase
+                        "state.ClearStateAsync()"
+                    ]
+                    |> List.distinct
+                    |> List.collect (fun erase -> (codePattern erase).Matches(code) |> Seq.toList)
 
                 match erases with
                 | [ erase ] when
@@ -839,6 +844,7 @@ type NameLifecycleWiringTests() =
                     "do! organizationNameActor.ClearOrganizationId correlationId"
                     "(fun () -> state.ClearStateAsync())"
                 ]
+            Erase = "state.ClearStateAsync()"
             Bindings =
                 [
                     "ownerId"
@@ -861,8 +867,9 @@ type NameLifecycleWiringTests() =
                     "memoryCache.RemoveRepositoryNameEntry ownerId organizationId repositoryName"
                     "let repositoryNameActor = RepositoryName.CreateActorProxy ownerId organizationId repositoryName correlationId"
                     "do! repositoryNameActor.ClearRepositoryId correlationId"
-                    "(fun () -> state.ClearStateAsync())"
+                    "(fun () -> this.KeepPermanentlyDeletedRecord(getCurrentInstant ()))"
                 ]
+            Erase = "this.KeepPermanentlyDeletedRecord(getCurrentInstant ())"
             Bindings =
                 [
                     "ownerId"
@@ -1012,7 +1019,9 @@ type NameLifecycleWiringTests() =
             ]
             [
                 "the erase lambda spaced differently",
-                replaceOnce "(fun () -> state.ClearStateAsync())" "(fun () ->\n                    state.ClearStateAsync ())"
+                replaceOnce
+                    "(fun () -> this.KeepPermanentlyDeletedRecord(getCurrentInstant ()))"
+                    "(fun () ->\n                    this.KeepPermanentlyDeletedRecord(getCurrentInstant ()))"
             ]
 
     [<Test>]

@@ -66,7 +66,7 @@ module Types =
     type DeletionEvent =
         /// A logical deletion, with the correlation ID its physical-deletion reminder carries.
         | LogicalDeletion of CorrelationId
-        /// An undelete or a physical deletion: no logical deletion is current after it.
+        /// An undelete, or a physical deletion that started or finished: no logical deletion is current after it.
         | DeletionEnded
 
     /// Decides whether a physical-deletion reminder may erase an owner, organization, or repository (#1162). A reminder
@@ -118,6 +118,7 @@ module Types =
             match repositoryEvent.Event with
             | global.Grace.Types.Repository.RepositoryEventType.LogicalDeleted _ -> Some(LogicalDeletion repositoryEvent.Metadata.CorrelationId)
             | global.Grace.Types.Repository.RepositoryEventType.Undeleted
+            | global.Grace.Types.Repository.RepositoryEventType.PhysicalDeletionStarted
             | global.Grace.Types.Repository.RepositoryEventType.PhysicalDeleted -> Some DeletionEnded
             | _ -> None
 

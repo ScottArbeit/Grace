@@ -1986,8 +1986,10 @@ module Services =
                 try
                     let repositoryEventHistories = List<RepositoryEvent array>()
 
-                    // Reads every repository the organization has, deleted ones included, because a stored record's first
-                    // event holds only its created name; the current name is known only after folding all its events.
+                    // Reads every repository the organization has, logically deleted ones included, because a stored record's
+                    // first event holds only its created name; the current name is known only after folding all its events.
+                    // A permanently deleted repository's small record has a blank created name and holds no name, so the
+                    // query leaves it out (#1319).
                     let queryDefinition =
                         QueryDefinition(
                             """
@@ -1995,6 +1997,7 @@ module Services =
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                                AND c.State[0].Event.created.repositoryName != ''
                                 AND c.PartitionKey2 = @grainType
                             """
                         )
