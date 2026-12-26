@@ -54,7 +54,7 @@ type WorkItemAttachmentUnitTests() =
                 pending[id].Task
 
             /// Record both the requested ID and the ID returned by the read.
-            let collect id (result: ArtifactMetadata option) = received.Add(id, result |> Option.map (fun item -> item.ArtifactId))
+            let collect id (result: ArtifactMetadata option) = received.Add((id, result |> Option.map (fun item -> item.ArtifactId)))
 
             let operation = WorkItemAttachments.iterLinkedArtifactMetadata read ids collect
             let outstanding = started.Count
