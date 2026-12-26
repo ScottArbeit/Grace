@@ -126,6 +126,18 @@ module BranchAudience =
                 | ex -> return AuthorizationMiddleware.failVisibilityCheck context Operation.BranchRead resource ex
             })
 
+    /// Runs, for this request, every permission check that could decide a Reference on the Branch. A read that loads only the
+    /// References matching what the caller asked for calls this first. Otherwise, while permission checks can't run, a hidden
+    /// match would fail the request and a missing one would not, which tells the caller that the hidden one exists.
+    let resolveBranchAudience (context: HttpContext) (branchDto: BranchDto) =
+        task {
+            let! caller = getCallerAudience context branchDto
+
+            if not caller.HasRepositoryAdministration then
+                let! _ = holdsBranchScopeRole context branchDto
+                ()
+        }
+
     /// Decides with the least authority first: the caller's identity alone, then RepositoryAdmin, then the Branch-scope
     /// role. Each step only widens what the caller observes, so a step runs only when the previous one left something
     /// hidden. Public and Repository-owned content, and the creator's own, need no read.
