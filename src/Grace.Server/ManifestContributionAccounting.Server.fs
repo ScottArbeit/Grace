@@ -176,6 +176,8 @@ module ManifestContributionAccounting =
         {
             GetReference: RepositoryId -> ReferenceId -> CorrelationId -> Task<ReferenceDto>
             GetDirectoryVersion: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<DirectoryVersionDto>
+            /// Reads whether a DirectoryVersion still exists in the Repository without DeletedAt, without copying its contents.
+            AcceptsOutgoingEdges: RepositoryId -> DirectoryVersionId -> CorrelationId -> Task<bool>
             ExactRelationships: IExactRelationshipStore
             EnsureAutomaticPhysicalDeletionReminder: RepositoryId -> ReferenceId -> CorrelationId -> CancellationToken -> Task
             EnsureDirectoryVersionManifest: DirectoryVersionManifestRelationship -> FileManifest -> EventMetadata -> CancellationToken -> Task
@@ -209,10 +211,14 @@ module ManifestContributionAccounting =
             |> Seq.toArray
         | Error graceError -> invalidOp graceError.Error
 
+    /// Limits how many children of one folder a delivery links at once. Up to four deliveries run at a time, and these are
+    /// small network calls, so the limit doesn't follow the processor count.
+    [<Literal>]
+    let private MaximumConcurrentChildLinks = 8
+
     /// Represents one bounded iterative step while converging a retained DirectoryVersion DAG.
     type private DirectoryTraversalStep =
         | VisitDirectory of directoryVersionId: DirectoryVersionId
-        | VisitChild of parentDirectoryVersionId: DirectoryVersionId * childDirectoryVersionId: DirectoryVersionId
         | ConvergeParentChild of parentDirectoryVersionId: DirectoryVersionId * childDirectoryVersionId: DirectoryVersionId
 
     /// Confirms a Reference actor read is the same Reference with the same root named by this delivery.
@@ -345,6 +351,61 @@ module ManifestContributionAccounting =
                                 currentReference.OrganizationId
                                 correlationId
                     else
+                        /// Links a parent to a child whose contents an incoming edge shows are already recorded. Returns true for a
+                        /// child with no incoming edge, which must be visited before it is linked.
+                        let linkConvergedChild parentDirectoryVersionId childDirectoryVersionId =
+                            task {
+                                let! referenceStillRetained = isRetained ()
+                                let! currentParent = dependencies.GetDirectoryVersion currentReference.RepositoryId parentDirectoryVersionId correlationId
+
+                                if
+                                    not referenceStillRetained
+                                    || not (isCurrentDirectChild currentReference.RepositoryId parentDirectoryVersionId childDirectoryVersionId currentParent)
+                                then
+                                    return false
+                                else
+                                    let relationship =
+                                        ExactRelationship.ParentChild
+                                            {
+                                                RepositoryId = currentReference.RepositoryId
+                                                ParentDirectoryVersionId = parentDirectoryVersionId
+                                                ChildDirectoryVersionId = childDirectoryVersionId
+                                            }
+
+                                    match! dependencies.ExactRelationships.VerifyAsync(relationship, cancellationToken) with
+                                    | ExactRelationshipPresence.Present -> return false
+                                    | ExactRelationshipPresence.Absent ->
+                                        let! incoming =
+                                            Grace.Actors.DirectoryVersion.readIncomingRelationship
+                                                dependencies.ExactRelationships
+                                                currentReference.RepositoryId
+                                                childDirectoryVersionId
+                                                cancellationToken
+
+                                        if incoming.Length = 0 then
+                                            return true
+                                        else
+                                            let! latestReferenceStillRetained = isRetained ()
+
+                                            let! latestParent =
+                                                dependencies.GetDirectoryVersion currentReference.RepositoryId parentDirectoryVersionId correlationId
+
+                                            let! latestChild =
+                                                dependencies.GetDirectoryVersion currentReference.RepositoryId childDirectoryVersionId correlationId
+
+                                            if latestReferenceStillRetained
+                                               && isCurrentDirectChild
+                                                   currentReference.RepositoryId
+                                                   parentDirectoryVersionId
+                                                   childDirectoryVersionId
+                                                   latestParent
+                                               && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId latestChild then
+                                                let! _ = dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken)
+                                                ()
+
+                                            return false
+                            }
+
                         let pending = Stack<DirectoryTraversalStep>()
                         pending.Push(VisitDirectory currentReference.DirectoryId)
 
@@ -356,12 +417,14 @@ module ManifestContributionAccounting =
                                 let! candidateState = dependencies.GetDirectoryVersion currentReference.RepositoryId directoryVersionId correlationId
 
                                 if isCurrentDirectoryVersion currentReference.RepositoryId directoryVersionId candidateState then
+                                    // A DirectoryVersion's contents never change under its id, so one read lists its
+                                    // manifests. Only its DeletedAt can change, and that is read again before each write.
                                     let manifestCandidates = directManifests correlationId candidateState
                                     let mutable manifestIndex = 0
 
                                     while manifestIndex < manifestCandidates.Length do
                                         cancellationToken.ThrowIfCancellationRequested()
-                                        let candidate = manifestCandidates[manifestIndex]
+                                        let manifest = manifestCandidates[manifestIndex]
 
                                         let! referenceStillRetained =
                                             isCurrentRetainedReference
@@ -371,22 +434,9 @@ module ManifestContributionAccounting =
                                                 currentReference.DirectoryId
                                                 correlationId
 
-                                        let! currentDirectoryVersion =
-                                            dependencies.GetDirectoryVersion currentReference.RepositoryId directoryVersionId correlationId
+                                        let! acceptsEdges = dependencies.AcceptsOutgoingEdges currentReference.RepositoryId directoryVersionId correlationId
 
-                                        let currentManifest =
-                                            if referenceStillRetained
-                                               && acceptsOutgoingEdges currentReference.RepositoryId directoryVersionId currentDirectoryVersion then
-                                                directManifests correlationId currentDirectoryVersion
-                                                |> Array.tryFind (fun manifest ->
-                                                    manifest.StoragePoolId = candidate.StoragePoolId
-                                                    && manifest.ManifestAddress = candidate.ManifestAddress)
-                                            else
-                                                None
-
-                                        match currentManifest with
-                                        | None -> ()
-                                        | Some manifest ->
+                                        if referenceStillRetained && acceptsEdges then
                                             let relationship =
                                                 {
                                                     RepositoryId = currentReference.RepositoryId
@@ -404,69 +454,28 @@ module ManifestContributionAccounting =
                                         |> Seq.distinct
                                         |> Seq.toArray
 
-                                    let mutable childIndex = childCandidates.Length - 1
+                                    // Unchanged children are linked a few at a time. New ones are then visited one at a time,
+                                    // in order, because a link may only follow everything below the child it points to.
+                                    let isNewChild = Array.zeroCreate<bool> childCandidates.Length
+                                    let options = ParallelOptions(MaxDegreeOfParallelism = MaximumConcurrentChildLinks, CancellationToken = cancellationToken)
 
-                                    while childIndex >= 0 do
-                                        pending.Push(VisitChild(directoryVersionId, childCandidates[childIndex]))
-                                        childIndex <- childIndex - 1
-                            | VisitChild (parentDirectoryVersionId, childDirectoryVersionId) ->
-                                let! referenceStillRetained =
-                                    isCurrentRetainedReference
-                                        dependencies
-                                        currentReference.RepositoryId
-                                        currentReference.ReferenceId
-                                        currentReference.DirectoryId
-                                        correlationId
+                                    do!
+                                        Parallel.ForEachAsync(
+                                            Seq.indexed childCandidates,
+                                            options,
+                                            (fun (childIndex, childDirectoryVersionId) _ ->
+                                                ValueTask(
+                                                    task {
+                                                        let! isNew = linkConvergedChild directoryVersionId childDirectoryVersionId
+                                                        isNewChild[childIndex] <- isNew
+                                                    }
+                                                ))
+                                        )
 
-                                let! currentParent = dependencies.GetDirectoryVersion currentReference.RepositoryId parentDirectoryVersionId correlationId
-
-                                if referenceStillRetained
-                                   && isCurrentDirectChild currentReference.RepositoryId parentDirectoryVersionId childDirectoryVersionId currentParent then
-                                    let relationship =
-                                        ExactRelationship.ParentChild
-                                            {
-                                                RepositoryId = currentReference.RepositoryId
-                                                ParentDirectoryVersionId = parentDirectoryVersionId
-                                                ChildDirectoryVersionId = childDirectoryVersionId
-                                            }
-
-                                    match! dependencies.ExactRelationships.VerifyAsync(relationship, cancellationToken) with
-                                    | ExactRelationshipPresence.Present -> ()
-                                    | ExactRelationshipPresence.Absent ->
-                                        let! incoming =
-                                            Grace.Actors.DirectoryVersion.readIncomingRelationship
-                                                dependencies.ExactRelationships
-                                                currentReference.RepositoryId
-                                                childDirectoryVersionId
-                                                cancellationToken
-
-                                        if incoming.Length > 0 then
-                                            let! latestReferenceStillRetained =
-                                                isCurrentRetainedReference
-                                                    dependencies
-                                                    currentReference.RepositoryId
-                                                    currentReference.ReferenceId
-                                                    currentReference.DirectoryId
-                                                    correlationId
-
-                                            let! latestParent =
-                                                dependencies.GetDirectoryVersion currentReference.RepositoryId parentDirectoryVersionId correlationId
-
-                                            let! latestChild =
-                                                dependencies.GetDirectoryVersion currentReference.RepositoryId childDirectoryVersionId correlationId
-
-                                            if latestReferenceStillRetained
-                                               && isCurrentDirectChild
-                                                   currentReference.RepositoryId
-                                                   parentDirectoryVersionId
-                                                   childDirectoryVersionId
-                                                   latestParent
-                                               && isCurrentDirectoryVersion currentReference.RepositoryId childDirectoryVersionId latestChild then
-                                                let! _ = dependencies.ExactRelationships.EnsurePresentAsync(relationship, cancellationToken)
-                                                ()
-                                        else
-                                            pending.Push(ConvergeParentChild(parentDirectoryVersionId, childDirectoryVersionId))
-                                            pending.Push(VisitDirectory childDirectoryVersionId)
+                                    for childIndex in childCandidates.Length - 1 .. -1 .. 0 do
+                                        if isNewChild[childIndex] then
+                                            pending.Push(ConvergeParentChild(directoryVersionId, childCandidates[childIndex]))
+                                            pending.Push(VisitDirectory childCandidates[childIndex])
                             | ConvergeParentChild (parentDirectoryVersionId, childDirectoryVersionId) ->
                                 let! referenceStillRetained =
                                     isCurrentRetainedReference
@@ -637,6 +646,10 @@ module ManifestContributionAccounting =
                     fun repositoryId directoryVersionId correlationId ->
                         let actor = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
                         actor.Get correlationId
+                AcceptsOutgoingEdges =
+                    fun repositoryId directoryVersionId correlationId ->
+                        let actor = DirectoryVersion.CreateActorProxy directoryVersionId repositoryId correlationId
+                        actor.AcceptsOutgoingEdges repositoryId correlationId
                 ExactRelationships = store
                 EnsureAutomaticPhysicalDeletionReminder =
                     fun repositoryId referenceId correlationId cancellationToken ->

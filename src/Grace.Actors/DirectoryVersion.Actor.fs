@@ -1558,6 +1558,21 @@ module DirectoryVersion =
                     return directoryVersionDto
                 }
 
+            /// Reports whether accounting may still write edges out of this DirectoryVersion. One grain turn answers for
+            /// existence, Repository and DeletedAt together, because a DirectoryVersion cleared by reclaim has no DeletedAt.
+            member this.AcceptsOutgoingEdges repositoryId correlationId =
+                this.correlationId <- correlationId
+
+                task {
+                    do! this.EnsureStateResolvedAsync()
+
+                    return
+                        directoryVersionDto.DirectoryVersion.DirectoryVersionId
+                        <> DirectoryVersion.Default.DirectoryVersionId
+                        && directoryVersionDto.DirectoryVersion.RepositoryId = repositoryId
+                        && directoryVersionDto.DeletedAt.IsNone
+                }
+
             /// Returns the creation timestamp recorded for this directory version.
             member this.GetCreatedAt correlationId =
                 this.correlationId <- correlationId
