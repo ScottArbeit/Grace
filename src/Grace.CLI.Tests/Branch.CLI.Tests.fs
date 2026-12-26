@@ -321,14 +321,30 @@ module BranchCommandTests =
 
         exitCode, output, calls
 
+    /// Give the temporary Repository distinct Owner and Organization selectors for Rebase.
+    let private rebaseConfiguration () =
+        let current = Current()
+        current.OwnerId <- ownerId
+        current.OwnerName <- "owner"
+        current.OrganizationId <- organizationId
+        current.OrganizationName <- "organization"
+        current
+
     /// A refused Rebase must leave even an existing Watch marker alone.
     [<TestCase("id")>]
     [<TestCase("name")>]
     [<TestCase("conflicting name")>]
     [<TestCase("conflicting id")>]
+    [<TestCase("--owner-id")>]
+    [<TestCase("--owner-name")>]
+    [<TestCase("--organization-id")>]
+    [<TestCase("--organization-name")>]
+    [<TestCase("--repository-id")>]
+    [<TestCase("--repository-name")>]
+    [<TestCase("conflicting repository name")>]
     let ``rebase refuses another Branch before changing files or creating References`` selection =
         withTempBranchSwitchRepo (fun () ->
-            let current = Current()
+            let current = rebaseConfiguration ()
             let otherId = string (Guid.NewGuid())
 
             let selectors =
@@ -342,11 +358,29 @@ module BranchCommandTests =
                         "-b"
                         "other"
                     |]
-                | _ ->
+                | "conflicting id" ->
                     [|
                         "-i"
                         otherId
                         "-b"
+                        current.BranchName
+                    |]
+                | "conflicting repository name" ->
+                    [|
+                        "-r"
+                        string current.RepositoryId
+                        "-n"
+                        "other"
+                        "-b"
+                        current.BranchName
+                    |]
+                | option ->
+                    let value = if option.EndsWith("-id", StringComparison.Ordinal) then otherId else "other"
+
+                    [|
+                        option
+                        value
+                        "--branch-name"
                         current.BranchName
                     |]
 
@@ -373,7 +407,7 @@ module BranchCommandTests =
     [<Test>]
     let ``rebase passes the configured Branch ID to the handler for matching selectors`` () =
         withTempBranchSwitchRepo (fun () ->
-            let current = Current()
+            let current = rebaseConfiguration ()
 
             for selectors in
                 [
@@ -383,6 +417,26 @@ module BranchCommandTests =
                         string current.BranchId
                     |]
                     [|
+                        "--branch-name"
+                        current.BranchName
+                    |]
+                    [|
+                        "--owner-id"
+                        string current.OwnerId
+                        "--organization-id"
+                        string current.OrganizationId
+                        "--repository-id"
+                        string current.RepositoryId
+                        "--branch-name"
+                        current.BranchName
+                    |]
+                    [|
+                        "--owner-name"
+                        current.OwnerName.ToUpperInvariant()
+                        "--organization-name"
+                        current.OrganizationName.ToUpperInvariant()
+                        "--repository-name"
+                        current.RepositoryName.ToUpperInvariant()
                         "--branch-name"
                         current.BranchName
                     |]

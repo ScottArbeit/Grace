@@ -5991,24 +5991,32 @@ module Branch =
                     return! rebaseHandler graceIds graceStatus (getOrCreateReferenceId parseResult)
                 })
 
-        /// Check both selectors before creating the Watch marker or reading local status.
+        /// Check the Branch and its parents before creating the Watch marker or reading local status.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 let current = Current()
                 let ids = getNormalizedIdsAndNames parseResult
 
-                let idMatches =
-                    isOptionResultImplicit parseResult OptionName.BranchId
-                    || ids.BranchId = current.BranchId
+                /// An explicit name clears the implicit ID. When both are supplied, both must match.
+                let matches idOption (id, name) (configuredId, configuredName) =
+                    (isOptionResultImplicit parseResult idOption
+                     || id = configuredId)
+                    && (isNull name
+                        || String.Equals(name, configuredName, StringComparison.OrdinalIgnoreCase))
 
-                let nameMatches =
-                    isNull ids.BranchName
-                    || String.Equals(ids.BranchName, current.BranchName, StringComparison.OrdinalIgnoreCase)
+                let matchesConfiguration =
+                    matches OptionName.OwnerId (ids.OwnerId, ids.OwnerName) (current.OwnerId, current.OwnerName)
+                    && matches OptionName.OrganizationId (ids.OrganizationId, ids.OrganizationName) (current.OrganizationId, current.OrganizationName)
+                    && matches OptionName.RepositoryId (ids.RepositoryId, ids.RepositoryName) (current.RepositoryId, current.RepositoryName)
+                    && matches OptionName.BranchId (ids.BranchId, ids.BranchName) (current.BranchId, current.BranchName)
 
                 if current.BranchId = BranchId.Empty
-                   || not idMatches
-                   || not nameMatches then
-                    let error = GraceError.Create "Rebase requires the configured Branch. Switch to the Branch you want to rebase first." ids.CorrelationId
+                   || not matchesConfiguration then
+                    let error =
+                        GraceError.Create
+                            "Rebase requires the configured Branch, Repository, Organization and Owner. Switch to the Branch you want to rebase first."
+                            ids.CorrelationId
+
                     return renderOutput parseResult (GraceResult.Error error)
                 else
                     // A name alone leaves the normalized ID empty. Save and Rebase both need the configured ID.
