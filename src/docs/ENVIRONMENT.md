@@ -42,7 +42,8 @@ pattern.
   Owner when the run ends. `1`, `true`, or `yes` turns this on, and any other value turns it off. If it is unset or
   blank, `scripts/dotnet-test.ps1` deletes them and `scripts/validate.ps1 -Full` doesn't.
 - `GRACE_TEST_TEMPORARY_DIRECTORY`: the temporary directory that `scripts/dotnet-test.ps1` chose for a test run. Only
-  that script sets it. `Grace.CLI.Tests` and `Grace.Server.Tests` don't start from `dotnet test` without it.
+  that script sets it. `Grace.CLI.Tests` and `Grace.Server.Tests` don't start from `dotnet test` without it, or when
+  `TMP`, `TEMP`, or `TMPDIR` differs from it.
 - `GRACE_LISTEN_ADDRESS_FILE`: a file where `Grace.Server` or `Grace.Cache` writes the HTTP addresses it bound, one
   per line, once it starts. Hosted test runs start `Grace.Server`, and their own `Grace.Cache` processes, on port `0`
   and read the port back from this file, so no other process can take the port between choosing it and binding it.

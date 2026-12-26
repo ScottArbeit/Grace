@@ -13,7 +13,7 @@ TestResults directory. Elsewhere it uses /tmp itself, because a longer path woul
 UserDirectoryIsolation.targets then names a throwaway user directory in it for each project, and refuses to start the tests
 without this script. The real HOME and USERPROFILE stay, so dotnet, NuGet and user secrets work as usual.
 
-On Windows the directory is removed when dotnet returns, unless a test run kept its user directory there.
+On Windows the directory is removed when dotnet returns, unless a test run kept its user directory there or this script can't tell.
 
 .EXAMPLE
 pwsh ./scripts/dotnet-test.ps1 src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj -c Release --no-build --filter "Name~Watch"
@@ -45,11 +45,15 @@ function Get-WrittenArguments([object[]]$Received, [bool]$StartedByProcess) {
     }
 }
 
+# This comes first because reading the arguments can look up short names in this script's path on disk.
+if ($IsWindows) {
+    $results = & (Join-Path $PSScriptRoot 'test-directory.ps1') -Path ([IO.Path]::Combine((Split-Path $PSScriptRoot), 'TestResults'))
+}
+
 # A script that calls this one has a name. A prompt or pwsh itself doesn't.
 $arguments = @(Get-WrittenArguments $args (-not $MyInvocation.ScriptName))
 
 if ($IsWindows) {
-    $results = & (Join-Path $PSScriptRoot 'test-directory.ps1') -Path ([IO.Path]::Combine((Split-Path $PSScriptRoot), 'TestResults'))
     # The name is short because some tests create long paths. New-Item fails if the directory already exists.
     $directory = [IO.Path]::Combine($results, [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $directory | Out-Null
@@ -86,7 +90,16 @@ try {
 }
 
 if ($IsWindows) {
-    if (Test-Path -Path (Join-Path $directory 'grace-tests-user-*')) {
+    # .NET reads the directory's path literally, even with a [ in it. It also fails when it can't list the directory, which
+    # Get-ChildItem -Filter doesn't.
+    $keep = $true
+    try {
+        $keep = [IO.Directory]::GetFileSystemEntries($directory, 'grace-tests-user-*').Count -gt 0
+    } catch {
+        Write-Warning "Could not look for a kept user directory: $($_.Exception.Message)"
+    }
+
+    if ($keep) {
         Write-Host "Kept this test run's temporary directory: $directory"
     } else {
         try {

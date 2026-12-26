@@ -10,8 +10,8 @@ Desktop in Linux-container mode.
 The script resolves the commit (a pull request's head, or a SHA), builds it in a fresh worktree so no earlier build's
 binaries are reused, runs the LibrarySynchronizationWindowsServerTests fixture, prints the SHA, every test name, and
 the counts, and posts a windows-hosted status on that SHA. Any failed or skipped test, or no tests at all, posts
-failure. The worktree, which also holds the tests' temp files, is removed afterward; the TRX file is kept and its
-path printed.
+failure. The worktree, which also holds the tests' temp files, is removed afterward, unless the tests kept their user
+directory in it or the script can't tell; the TRX file is kept and its path printed.
 
 .EXAMPLE
 pwsh ./scripts/validate-windows-hosted.ps1 -PullRequest 1170
@@ -61,6 +61,21 @@ function Set-CommitStatus([string]$Repository, [string]$CommitSha, [string]$Stat
     } | Out-Null
 
     Write-Host ("Posted {0} = {1} on {2}: {3}" -f $statusContext, $State, $CommitSha, $Description)
+}
+
+# Says whether the launcher left a test run's user directory in the worktree. It also says so when it can't look, because
+# removing the worktree would delete that directory.
+function Test-KeptUserDirectory([string]$Worktree) {
+    try {
+        # .NET fails when it can't list a directory. Get-ChildItem -Filter doesn't.
+        $kept = [IO.Directory]::GetDirectories($Worktree, 'TestResults') |
+            ForEach-Object { [IO.Directory]::GetDirectories($_) } |
+            ForEach-Object { [IO.Directory]::GetFileSystemEntries($_, 'grace-tests-user-*') }
+        @($kept).Count -gt 0
+    } catch {
+        Write-Warning "Could not look for a kept user directory: $($_.Exception.Message)"
+        $true
+    }
 }
 
 if (-not $IsWindows) {
@@ -178,7 +193,7 @@ try {
         $resultLease.Dispose()
         [IO.Directory]::SetLastWriteTimeUtc($resultsDirectory,[DateTime]::UtcNow)
     }
-    if ($createdWorktree -and $KeepWorktree) {
+    if ($createdWorktree -and ($KeepWorktree -or (Test-KeptUserDirectory $worktree))) {
         Write-Host "Kept worktree: $worktree"
     } elseif ($createdWorktree) {
         # Only Git should remove the checkout we successfully registered. Never prune other registrations.
