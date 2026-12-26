@@ -2215,7 +2215,7 @@ module Notification =
                         /// Emits the same-branch notification after Reference replay and branch recomputation complete.
                         let emitCurrentBranchReference (branchDto: Branch.BranchDto) =
                             task {
-                                // Re-read just before delivery: branch recomputation and diffs run after the first read.
+                                // Re-read just before delivery in case the Reference changed since the first read.
                                 let! liveReferenceDto =
                                     if shouldNotifyCurrentBranchReference referenceType then
                                         getReferenceDto referenceId repositoryId correlationId
@@ -2282,6 +2282,8 @@ module Notification =
                             let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
                             let! exists = directoryVersionActorProxy.Exists correlationId
 
+                            do! emitCurrentBranchReference branchDto
+
                             if exists then
                                 // Create the zip file for this directory version.
                                 do! warmCommitZip directoryId (directoryVersionActorProxy.GetZipFileUri correlationId)
@@ -2296,8 +2298,6 @@ module Notification =
                                             latestTwoCommits[1].DirectoryId
                                             branchDto.RepositoryId
                                             correlationId
-
-                            do! emitCurrentBranchReference branchDto
 
                             if branchDto.ParentBranchId
                                <> Constants.DefaultParentBranchId then
