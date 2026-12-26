@@ -75,7 +75,11 @@ type NotificationServerTests() =
         { Grace.Types.Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
 
     /// Creates a fake SignalR hub context that records current-branch group sends without a hosted server.
-    let recordingHubContext (observedTargets: ResizeArray<string * string * string array>) (observedPayloads: ResizeArray<CurrentBranchReferenceNotification>) =
+    let recordingHubContext
+        (observedTargets: ResizeArray<string * string * string array>)
+        (observedPayloads: ResizeArray<CurrentBranchReferenceNotification>)
+        (parentUpdates: ResizeArray<RepositoryId * BranchId>)
+        =
         let client =
             { new IGraceClientConnection with
                 member _.RegisterRepository _ = Task.CompletedTask
@@ -84,6 +88,10 @@ type NotificationServerTests() =
                 member _.RegisterLibraryContent _ = Task.CompletedTask
                 member _.NotifyRepository(_, _) = Task.CompletedTask
                 member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
+
+                member _.NotifyParentBranchUpdated(repositoryId, branchId) =
+                    parentUpdates.Add(repositoryId, branchId)
+                    Task.CompletedTask
 
                 member _.NotifyCurrentBranchReference payload =
                     observedPayloads.Add payload
@@ -205,7 +213,13 @@ type NotificationServerTests() =
                 }
 
             let! result =
-                deliverCurrentBranchReference (recordingHubContext observedTargets (ResizeArray())) services "delivery-test" branchDto referenceDto payload
+                deliverCurrentBranchReference
+                    (recordingHubContext observedTargets (ResizeArray()) (ResizeArray()))
+                    services
+                    "delivery-test"
+                    branchDto
+                    referenceDto
+                    payload
 
             let reached =
                 observedTargets
@@ -239,6 +253,7 @@ type NotificationServerTests() =
                         Task.CompletedTask
 
                 member _.NotifyCurrentBranchReference _ = Task.CompletedTask
+                member _.NotifyParentBranchUpdated(_, _) = Task.CompletedTask
                 member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask
                 member _.NotifyOnCheckpoint(_, _, _, _) = Task.CompletedTask
                 member _.NotifyOnSave(_, _, _, _) = Task.CompletedTask
@@ -364,6 +379,7 @@ type NotificationServerTests() =
                 member _.NotifyRepository(_, _) = Task.CompletedTask
                 member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
                 member _.NotifyCurrentBranchReference _ = Task.CompletedTask
+                member _.NotifyParentBranchUpdated(_, _) = Task.CompletedTask
                 member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask
                 member _.NotifyOnCheckpoint(_, _, _, _) = Task.CompletedTask
                 member _.NotifyOnSave(_, _, _, _) = Task.CompletedTask
@@ -1192,6 +1208,55 @@ type NotificationServerTests() =
             |> Set.ofArray
 
         Assert.That(hubMethodNames, Does.Not.Contain("NotifyCurrentBranchReference"))
+
+    /// Only current subscribers who can still read C receive its identity. No parent identity is sent.
+    [<Test>]
+    member _.ParentBranchUpdatedNotifiesOnlyCurrentReadersOfTheChild() =
+        task {
+            let repositoryId, branchC, parentB = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let reader, revoked, moved = string (Guid.NewGuid()), string (Guid.NewGuid()), string (Guid.NewGuid())
+            let evaluator = countingEvaluator (repositoryReaders [ "reader" ]) (ConcurrentQueue())
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
+            let branch, _ = deliverySource repositoryId branchC (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "reader"
+
+            let change: Grace.Types.Branch.BranchEvent =
+                { Event = Grace.Types.Branch.BranchEventType.ParentBranchUpdated parentB; Metadata = metadata "parent-change" repositoryId }
+
+            change.Metadata.Properties[ nameof BranchId ] <- string branchC
+            let sends = ResizeArray<string * string * string array>()
+            let payloads = ResizeArray<RepositoryId * BranchId>()
+            let hub = recordingHubContext sends (ResizeArray()) payloads
+            let reads = ResizeArray<BranchId * RepositoryId>()
+
+            /// One connection changes Branches while the subscriber awaits the Branch read.
+            let load branchId repoId _ =
+                reads.Add(branchId, repoId)
+                registerCurrentBranchRecipient moved (watchPrincipal "reader") repositoryId parentB
+                Task.FromResult { branch with ParentBranchId = parentB }
+
+            try
+                do! Subscriber.notifyParentBranchUpdated hub services load change
+                Assert.That(reads, Is.Empty)
+                registerCurrentBranchRecipient reader (watchPrincipal "reader") repositoryId branchC
+                registerCurrentBranchRecipient revoked (watchPrincipal "revoked") repositoryId branchC
+                registerCurrentBranchRecipient moved (watchPrincipal "reader") repositoryId branchC
+                do! Subscriber.notifyParentBranchUpdated hub services load change
+                Assert.That(payloads.ToArray(), Is.EqualTo([| repositoryId, branchC |]))
+
+                Assert.That(
+                    sends.ToArray(),
+                    Is.EqualTo(
+                        [|
+                            "Clients", String.Empty, [| reader |]
+                        |]
+                    )
+                )
+
+                Assert.That(reads.ToArray(), Is.EqualTo([| branchC, repositoryId |]))
+            finally
+                for connection in [ reader; revoked; moved ] do
+                    unregisterCurrentBranchRecipient connection
+        }
 
     /// Verifies that each registered Watch connection is decided at delivery from its own identity against one read of
     /// each of the Branch's five scopes: the two readers are reached, the identity without a grant is withheld, and the
@@ -2287,6 +2352,42 @@ type NotificationServerTests() =
 
                     Assert.That(loadedFrom, Is.EqualTo([ subscriberRepositoryId ]))
                     Assert.That(requestedScopes, Does.Contain subscriberScope))
+            )
+        }
+
+    /// Changing C's parent replaces its old SignalR group on the same authorized connection.
+    [<Test>]
+    member _.ParentBranchSubscriptionReplacesThePreviousGroup() =
+        task {
+            let operations = ResizeArray<string * string>()
+            let evaluator = subscriptionEvaluator [ subscriberScope ] false (ResizeArray())
+            let! items = connectionWithCurrentBranch subscriberRepositoryId subscriberBranchId
+            let parentA, parentB = Guid.NewGuid(), Guid.NewGuid()
+
+            /// Run the hub's normal parent registration with a stored parent in the same Repository.
+            let register parentId =
+                registerParentBranchSubscription
+                    evaluator
+                    signedInSubscriber
+                    (recordingGroupManager operations)
+                    "connection-1"
+                    items
+                    subscriberBranchId
+                    parentId
+                    (fun repo -> Task.FromResult(subscriptionBranch subscriberOwnerId subscriberOrganizationId repo parentId))
+
+            do! register parentA
+            do! register parentB
+
+            Assert.That(
+                operations.ToArray(),
+                Is.EqualTo(
+                    [|
+                        "add", parentBranchGroupKey parentA
+                        "remove", parentBranchGroupKey parentA
+                        "add", parentBranchGroupKey parentB
+                    |]
+                )
             )
         }
 

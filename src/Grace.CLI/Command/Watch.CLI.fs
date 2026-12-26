@@ -8096,6 +8096,15 @@ module Watch =
     /// How many times one registration runs again because the hub connection changed under it.
     let private maxSignalRRegistrationRestarts = 3
 
+    /// Look up the parent by the identity of the watched Branch, even when the notification was delayed.
+    let private parentLookupParameters (current: Grace.Shared.Client.Configuration.GraceConfiguration) =
+        GetBranchParameters(
+            OwnerId = $"{current.OwnerId}",
+            OrganizationId = $"{current.OrganizationId}",
+            RepositoryId = $"{current.RepositoryId}",
+            BranchId = $"{current.BranchId}"
+        )
+
     /// Registers the SignalR repository and branch groups only while the local refresh still has authority for the
     /// active branch.
     let private registerCurrentSignalRParentBranchWithClients
@@ -8121,13 +8130,7 @@ module Watch =
 
                 let current = Current()
 
-                let branchGetParameters =
-                    GetBranchParameters(
-                        OwnerId = $"{current.OwnerId}",
-                        OrganizationId = $"{current.OrganizationId}",
-                        RepositoryId = $"{current.RepositoryId}",
-                        BranchId = $"{current.BranchId}"
-                    )
+                let branchGetParameters = parentLookupParameters current
 
                 /// Logs that a branch change replaced this registration's generation, and reports it.
                 let invalidated (message: string) =
@@ -8286,6 +8289,10 @@ module Watch =
             registerParentBranch
             cancellationToken
 
+    /// Ask the hub to authorize the parent returned by GetParentBranch.
+    let private registerParentOnConnection (connection: HubConnection) (branchId: BranchId) (parentId: BranchId) (cancellationToken: CancellationToken) =
+        connection.InvokeAsync("RegisterParentBranch", branchId, parentId, cancellationToken)
+
     /// Registers the current repository branch with its parent-branch SignalR group and refreshes local event trust.
     let private registerCurrentSignalRParentBranch (signalRConnection: HubConnection) cancellationToken =
         registerCurrentSignalRParentBranchWithClients
@@ -8295,9 +8302,59 @@ module Watch =
             (fun repositoryId cancellationToken -> signalRConnection.InvokeAsync("RegisterRepository", repositoryId, cancellationToken))
             (fun repositoryId branchId cancellationToken ->
                 signalRConnection.InvokeAsync("RegisterCurrentBranchSource", repositoryId, branchId, watchProcessId.ToString("N"), cancellationToken))
-            (fun branchId parentBranchId cancellationToken ->
-                signalRConnection.InvokeAsync("RegisterParentBranch", branchId, parentBranchId, cancellationToken))
+            (registerParentOnConnection signalRConnection)
             cancellationToken
+
+    /// Refresh only the parent on the existing connection. Keep same-Branch replay active even if the new parent is refused.
+    let internal handleParentBranchUpdated
+        (connectionId: unit -> string)
+        (getParentBranch: GetBranchParameters -> Task<Result<GraceReturnValue<Grace.Types.Branch.BranchDto>, GraceError>>)
+        (registerParentBranch: BranchId -> BranchId -> CancellationToken -> Task)
+        (cancellationToken: CancellationToken)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        =
+        task {
+            let originalConnection = connectionId ()
+            do! signalRBranchSubscriptionRefreshSemaphore.WaitAsync(cancellationToken)
+
+            try
+                let current = Current()
+
+                match completedSignalRRegistrationWake () with
+                | Some registration when
+                    registration.BranchId = branchId
+                    && current.RepositoryId = repositoryId
+                    && not (String.IsNullOrEmpty originalConnection)
+                    && connectionId () = originalConnection
+                    && trySetSignalRBranchSubscription registration BranchId.Empty
+                    ->
+                    try
+                        // Neither parent is trusted during the lookup or while the hub decides the grant.
+                        match! getParentBranch (parentLookupParameters current) with
+                        | Ok response when
+                            connectionId () = originalConnection
+                            && signalRReplayWakeStillCurrent registration
+                            ->
+                            let parentId = response.ReturnValue.BranchId
+                            do! registerParentBranch branchId parentId cancellationToken
+
+                            if connectionId () = originalConnection then
+                                trySetSignalRBranchSubscription registration parentId
+                                |> ignore
+                        | Error error when
+                            error.Error
+                            <> BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist
+                            ->
+                            logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(error.ToString())}"
+                        | _ -> ()
+                    with
+                    | ex -> logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(ex.Message)}"
+                | _ -> ()
+            finally
+                signalRBranchSubscriptionRefreshSemaphore.Release()
+                |> ignore
+        }
 
     /// Admits one raw callback only after the shared classifier selects its complete side-effect boundary.
     let private admitRawLocalObservation fallbackKind fullPath seenAt =
@@ -10506,6 +10563,20 @@ module Watch =
                         signalRConnection.On<string>(
                             "ServerToClientMessage",
                             (fun message -> logToAnsiConsole Colors.Important $"From Grace Server: {message}")
+                        )
+
+                    use notifyParentBranchUpdated =
+                        signalRConnection.On<RepositoryId, BranchId>(
+                            "NotifyParentBranchUpdated",
+                            fun repositoryId branchId ->
+                                handleParentBranchUpdated
+                                    (fun () -> signalRConnection.ConnectionId)
+                                    Branch.GetParentBranch
+                                    (registerParentOnConnection signalRConnection)
+                                    cancellationToken
+                                    repositoryId
+                                    branchId
+                                :> Task
                         )
 
                     use notifyAutomationEvent =

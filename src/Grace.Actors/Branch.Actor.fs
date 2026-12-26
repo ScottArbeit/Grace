@@ -1178,7 +1178,7 @@ module Branch =
                     branchDto <- branchDto |> BranchDto.UpdateDto branchEvent
                     branchEvent.Metadata.Properties[ nameof RepositoryId ] <- $"{branchDto.RepositoryId}"
 
-                    // Reference actors own the durable event and its publication; this activation only records the ReferenceId.
+                    // Record the identity the subscriber needs for this event. Reference actors publish their own events.
                     match branchEvent.Event with
                     | Assigned (referenceDto, _, _, _, _)
                     | Promoted (referenceDto, _, _, _, _)
@@ -1188,6 +1188,8 @@ module Branch =
                     | Tagged (referenceDto, _, _, _, _)
                     | ExternalCreated (referenceDto, _, _, _, _) -> branchEvent.Metadata.Properties[ nameof ReferenceId ] <- $"{referenceDto.ReferenceId}"
                     | Rebased referenceId -> applyReferenceIdMetadata branchEvent.Metadata.Properties referenceId
+                    // Watch subscribes to the child. The event case itself names only the new parent.
+                    | ParentBranchUpdated _ -> branchEvent.Metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
                     | _ -> ()
 
                     // Physical deletion already cleared storage. Publish the event without recreating the record.
