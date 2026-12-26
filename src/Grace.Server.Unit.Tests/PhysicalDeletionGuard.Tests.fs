@@ -213,14 +213,24 @@ type PhysicalDeletionTestGrainProxy() =
         | _ when methodInfo.ReturnType.IsValueType -> Activator.CreateInstance(methodInfo.ReturnType)
         | _ -> null
 
-/// An actor's event list over scripted durable storage: writes can be made to fail, and clears are counted.
+/// An actor's event list over scripted durable storage: writes can be made to fail, and writes and clears are counted.
 type PhysicalDeletionTestState<'TEvent>(durable: seq<'TEvent>, failWrites: bool) =
     let durableEvents = List<'TEvent>(durable)
     let mutable activationEvents = List<'TEvent>(durableEvents)
     let mutable clearCount = 0
+    let mutable writeCount = 0
 
     /// Simulates storage committing a clear and losing its reply.
     member val LoseClearReply = false with get, set
+
+    /// Fails every write from now on, before it reaches storage.
+    member val FailWrites = failWrites with get, set
+
+    /// Simulates storage committing a write and losing its reply.
+    member val LoseWriteReply = false with get, set
+
+    /// The number of times the actor asked storage to write its state.
+    member _.WriteCount = writeCount
 
     /// The number of times the actor cleared its state.
     member _.ClearCount = clearCount
@@ -243,13 +253,19 @@ type PhysicalDeletionTestState<'TEvent>(durable: seq<'TEvent>, failWrites: bool)
             activationEvents <- List<'TEvent>(durableEvents)
             Task.CompletedTask
 
-        member _.WriteStateAsync() =
-            if failWrites then
+        member this.WriteStateAsync() =
+            writeCount <- writeCount + 1
+
+            if this.FailWrites then
                 Task.FromException(InvalidOperationException("simulated event write failure"))
             else
                 durableEvents.Clear()
                 durableEvents.AddRange activationEvents
-                Task.CompletedTask
+
+                if this.LoseWriteReply then
+                    Task.FromException(TimeoutException("lost write reply"))
+                else
+                    Task.CompletedTask
 
         member this.ClearStateAsync() =
             clearCount <- clearCount + 1
@@ -270,6 +286,8 @@ type PhysicalDeletionTestKind<'TEvent> =
         LogicalDeleted: CorrelationId -> 'TEvent
         Undeleted: CorrelationId -> 'TEvent
         ReminderState: CorrelationId -> ReminderState
+        /// Reports whether storage holds what this actor's physical deletion leaves.
+        Erased: PhysicalDeletionTestState<'TEvent> -> bool
         /// Puts a deleted-state entry for the actor's ID in this process's cache, as a delete or undelete check would.
         CacheDeletedState: Guid -> string -> unit
         /// Reads the deleted-state entry for the actor's ID from this process's cache.
@@ -326,6 +344,9 @@ type PhysicalDeletionTestRepositoryNameProxy() =
 
     member val Key = String.Empty with get, set
 
+    /// The grain keys of the names an erase cleared, in order.
+    member val Cleared = List<string>() with get, set
+
     override this.Invoke(methodInfo, _arguments) =
         match methodInfo.Name with
         | "get_GrainContext" ->
@@ -334,7 +355,9 @@ type PhysicalDeletionTestRepositoryNameProxy() =
             (context :?> PhysicalDeletionTestGrainProxy).GrainId <- GrainId.Create(GrainType.Create("grace-test-repository-name"), IdSpan.Create(this.Key))
 
             box context
-        | "ClearRepositoryId" -> box Task.CompletedTask
+        | "ClearRepositoryId" ->
+            this.Cleared.Add this.Key
+            box Task.CompletedTask
         | name -> failwith $"The test repository name doesn't implement {name}."
 
 /// Stands in for Orleans' grain factory: it hands out the directly constructed actors it holds by key, test Reminder
@@ -343,6 +366,9 @@ type PhysicalDeletionTestGrainFactoryProxy() =
     inherit DispatchProxy()
 
     member val Reminders = PhysicalDeletionTestReminders() with get, set
+
+    /// The grain keys of the repository names erases cleared, in order.
+    member val ClearedRepositoryNames = List<string>() with get, set
 
     /// Supplies one BranchName actor per Orleans key for Branch deletion cases.
     member val BranchName: string -> IBranchNameActor = fun key -> failwith key with get, set
@@ -378,6 +404,7 @@ type PhysicalDeletionTestGrainFactoryProxy() =
             ->
             let repositoryName = DispatchProxy.Create<IPhysicalDeletionTestRepositoryName, PhysicalDeletionTestRepositoryNameProxy>()
             (repositoryName :?> PhysicalDeletionTestRepositoryNameProxy).Key <- key
+            (repositoryName :?> PhysicalDeletionTestRepositoryNameProxy).Cleared <- this.ClearedRepositoryNames
             box repositoryName
         | name, _ -> failwith $"The test grain factory doesn't implement {name} for these arguments."
 
@@ -439,7 +466,39 @@ module PhysicalDeletionActorChild =
     [<Literal>]
     let UndeleteRestoresBranches = "undelete-restores-branches"
 
+    /// The scenario where a permanently deleted repository's ID is refused, its names are free, and Get finds nothing (#1319).
+    [<Literal>]
+    let RetiredId = "retired-id"
+
+    /// The scenario where the write that keeps the small record commits and its reply is lost (#1319).
+    [<Literal>]
+    let RetiredIdLostWrite = "retired-id-lost-write"
+
+    /// The scenario where the write that keeps the small record fails, and the reminder is delivered again (#1319).
+    [<Literal>]
+    let RetiredIdFailedWrite = "retired-id-failed-write"
+
+    /// The scenario where the DeletePhysical command, not a reminder, erases the repository (#1319).
+    [<Literal>]
+    let RetiredIdByCommand = "retired-id-by-command"
+
     let private metadata correlationId = EventMetadata.New correlationId "test"
+
+    /// Reports whether storage holds only the small record a permanently deleted repository keeps (#1319).
+    let private onlySmallRecordKept (state: PhysicalDeletionTestState<Repository.RepositoryEvent>) =
+        state.ClearCount = 0
+        && (match List.ofSeq state.DurableEvents
+                  |> List.map (fun repositoryEvent -> repositoryEvent.Event)
+                with
+            | [ Repository.RepositoryEventType.Created (name, _, _, _, _)
+                Repository.RepositoryEventType.LogicalDeleted (_, reason)
+                Repository.RepositoryEventType.PhysicalDeletionStarted ] -> name = String.Empty && reason = String.Empty
+            | _ -> false)
+
+    /// Reports whether an owner's or organization's record was cleared once and storage holds nothing.
+    let private recordCleared (state: PhysicalDeletionTestState<'TEvent>) =
+        state.ClearCount = 1
+        && state.DurableEvents.Count = 0
 
     let private owner: PhysicalDeletionTestKind<Owner.OwnerEvent> =
         {
@@ -451,6 +510,7 @@ module PhysicalDeletionActorChild =
             CacheDeletedState = fun id value -> memoryCache.CreateDeletedOwnerIdEntry id value
             CachedDeletedState = fun id -> memoryCache.GetDeletedOwnerIdEntry id
             ReminderState = fun correlationId -> ReminderState.OwnerPhysicalDeletion { DeleteReason = "test"; CorrelationId = correlationId }
+            Erased = recordCleared
         }
 
     let private organization: PhysicalDeletionTestKind<Organization.OrganizationEvent> =
@@ -463,6 +523,7 @@ module PhysicalDeletionActorChild =
             CacheDeletedState = fun id value -> memoryCache.CreateDeletedOrganizationIdEntry id value
             CachedDeletedState = fun id -> memoryCache.GetDeletedOrganizationIdEntry id
             ReminderState = fun correlationId -> ReminderState.OrganizationPhysicalDeletion { DeleteReason = "test"; CorrelationId = correlationId }
+            Erased = recordCleared
         }
 
     let private repository: PhysicalDeletionTestKind<Repository.RepositoryEvent> =
@@ -475,6 +536,7 @@ module PhysicalDeletionActorChild =
             CacheDeletedState = fun id value -> memoryCache.CreateDeletedRepositoryIdEntry id value
             CachedDeletedState = fun id -> memoryCache.GetDeletedRepositoryIdEntry id
             ReminderState = fun correlationId -> ReminderState.RepositoryPhysicalDeletion { DeleteReason = "test"; CorrelationId = correlationId }
+            Erased = onlySmallRecordKept
         }
 
     /// Gives a directly constructed actor a real grain identity with `key`, and returns what records its deactivation
@@ -586,7 +648,7 @@ module PhysicalDeletionActorChild =
 
             do! deliverAsync kind actor "delete"
 
-            return deactivations.Requests > 0, state.ClearCount, state.DurableEvents.Count > 0
+            return deactivations.Requests > 0, kind.Erased state
         }
 
     /// Delete, undelete, delete again and erase through the real actor, each with a stale deleted-state entry cached
@@ -612,7 +674,7 @@ module PhysicalDeletionActorChild =
             do! deliverAsync kind actor "delete-again"
 
             let goneAfterErase =
-                state.ClearCount = 1
+                kind.Erased state
                 && (kind.CachedDeletedState key).IsNone
 
             return goneAfterDelete, goneAfterUndelete, goneAfterErase
@@ -725,7 +787,7 @@ module PhysicalDeletionActorChild =
                 | None -> Task.FromResult true
 
             return
-                $"deleted={deleted} armed={armedReminder.IsSome} answeredOk={answeredOk} erased={state.ClearCount > 0} "
+                $"deleted={deleted} armed={armedReminder.IsSome} answeredOk={answeredOk} erased={onlySmallRecordKept state} "
                 + $"eventsUnchanged={state.DurableEvents.Count = eventsBefore} remindersUnchanged={reminders.Stored.Count = remindersBefore}"
         }
 
@@ -770,7 +832,7 @@ module PhysicalDeletionActorChild =
 
             return
                 $"deleted={deleted} armed={armedReminder.IsSome} deadlineAtDelete={deadlineAtDelete} due={due} answeredOk={answeredOk} "
-                + $"erased={state.ClearCount = 1} storageEmpty={state.DurableEvents.Count = 0} remindersUnchanged={reminders.Stored.Count = remindersBefore}"
+                + $"erased={onlySmallRecordKept state} remindersUnchanged={reminders.Stored.Count = remindersBefore}"
         }
 
     /// Sends a command through the actor's own Handle with new metadata for `correlationId`, and reports whether it was Ok.
@@ -843,7 +905,7 @@ module PhysicalDeletionActorChild =
 
             let eventsBefore = state.DurableEvents.Count
             let! firstAnsweredOk = deliver firstReminder
-            let firstErasedNothing = state.ClearCount = 0
+            let firstErasedNothing = not (onlySmallRecordKept state)
             let firstEventsUnchanged = state.DurableEvents.Count = eventsBefore
             let! secondAnsweredOk = deliver secondReminder
 
@@ -853,7 +915,7 @@ module PhysicalDeletionActorChild =
                 + $"otherIdAnsweredOk={otherIdAnsweredOk} otherIdErasedNothing={otherIdErasedNothing} "
                 + $"armed={firstReminder.IsSome && secondReminder.IsSome} distinct={distinct} bothDue={bothDue} "
                 + $"firstAnsweredOk={firstAnsweredOk} firstErasedNothing={firstErasedNothing} firstEventsUnchanged={firstEventsUnchanged} "
-                + $"secondAnsweredOk={secondAnsweredOk} erasedOnce={state.ClearCount = 1} storageEmpty={state.DurableEvents.Count = 0}"
+                + $"secondAnsweredOk={secondAnsweredOk} erased={onlySmallRecordKept state}"
         }
 
     /// A repository with no recovery period, deleted with Force through Handle while its event write fails: the attempt
@@ -935,7 +997,7 @@ module PhysicalDeletionActorChild =
                 $"firstOk={firstOk} firstStored={firstReminder.IsSome} reloadedDeletes={reloadedDeletes} notDeletedBeforeRetry={beforeRetry.DeletedAt.IsNone} "
                 + $"retryOk={retryOk} committedArmed={committedReminder.IsSome} firstIsOther={firstIsOther} firstDue={firstDue} committedDue={committedDue} "
                 + $"firstAnsweredOk={firstAnsweredOk} firstErasedNothing={firstErasedNothing} committedUntouched={committedUntouched} "
-                + $"committedAnsweredOk={committedAnsweredOk} erasedOnce={reloadState.ClearCount = 1} storageEmpty={reloadState.DurableEvents.Count = 0}"
+                + $"committedAnsweredOk={committedAnsweredOk} erased={onlySmallRecordKept reloadState}"
         }
 
     /// A LogicalDeleted stored before reminders were recorded on it, then a reminder with its correlation ID. Returns
@@ -968,7 +1030,226 @@ module PhysicalDeletionActorChild =
                 }
 
             let! answeredOk = deliverStoredAsync actor reminder
-            return $"answeredOk={answeredOk} erased={state.ClearCount = 1}"
+            return $"answeredOk={answeredOk} erased={onlySmallRecordKept state}"
+        }
+
+    /// A renamed, described repository with no recovery period, activated and deleted with Force, with its committed
+    /// reminder. Returns the state, the actor, its ID, its original Created event, that reminder, and the names cleared.
+    let private deletedAndDueAsync () =
+        task {
+            installTestReminders () |> ignore
+            let factory = Grace.Actors.Context.orleansClient :?> PhysicalDeletionTestGrainFactoryProxy
+            let repositoryId = Guid.NewGuid()
+            let created = repositoryCreated repositoryId
+
+            let state =
+                PhysicalDeletionTestState<Repository.RepositoryEvent>(
+                    [
+                        created
+                        { Event = Repository.RepositoryEventType.NameSet "deletion-renamed"; Metadata = metadata "rename" }
+                        { Event = Repository.RepositoryEventType.DescriptionSet "deletion-description"; Metadata = metadata "describe" }
+                        { Event = Repository.RepositoryEventType.LogicalDeleteDaysSet 0.0f; Metadata = metadata "no-recovery-period" }
+                    ],
+                    false
+                )
+
+            let actor = repository.Create state
+            let deactivations = attach actor repositoryId
+            do! actor.OnActivateAsync(Threading.CancellationToken.None)
+            let! deleted = handleDeleteAsync actor true "delete"
+
+            let reminder =
+                match recordedReminder state.DurableEvents with
+                | Some (_, reminderId, _) when deleted -> factory.Reminders.Stored[reminderId]
+                | _ -> failwith "The delete didn't commit with a stored reminder."
+
+            return state, actor, deactivations, created, reminder, factory
+        }
+
+    /// Loads a new activation of the repository from what storage holds.
+    let private reloadRepositoryAsync (state: PhysicalDeletionTestState<Repository.RepositoryEvent>) (repositoryId: Guid) =
+        task {
+            let reloadedState = state.Reactivated()
+            let actor = repository.Create reloadedState
+            attach actor repositoryId |> ignore
+            do! actor.OnActivateAsync(Threading.CancellationToken.None)
+            return reloadedState, actor
+        }
+
+    /// Sends commands a permanently deleted repository must refuse, and reports whether each was refused as expected and
+    /// none reached storage.
+    let private refusesEverythingAsync
+        (state: PhysicalDeletionTestState<Repository.RepositoryEvent>)
+        (actor: Grain)
+        (created: Repository.RepositoryEvent)
+        (factory: PhysicalDeletionTestGrainFactoryProxy)
+        =
+        task {
+            let repositoryId, ownerId, organizationId =
+                match created.Event with
+                | Repository.RepositoryEventType.Created (_, repositoryId, ownerId, organizationId, _) -> repositoryId, ownerId, organizationId
+                | _ -> failwith "Not a Created event."
+
+            let create name ownerId organizationId =
+                Repository.RepositoryCommand.Create(name, repositoryId, ownerId, organizationId, ObjectStorageProvider.AzureBlobStorage)
+
+            let alreadyExists =
+                Grace.Shared.Validation.Errors.RepositoryError.getErrorMessage Grace.Shared.Validation.Errors.RepositoryError.RepositoryIdAlreadyExists
+
+            let doesNotExist =
+                Grace.Shared.Validation.Errors.RepositoryError.getErrorMessage Grace.Shared.Validation.Errors.RepositoryError.RepositoryIdDoesNotExist
+
+            let writesBefore = state.WriteCount
+            let remindersBefore = factory.Reminders.Stored.Count
+            let mutable refused = true
+
+            for command, correlationId, expected in
+                [
+                    // The original create, sent again with its own correlation ID.
+                    create "deletion-test" ownerId organizationId, "create", alreadyExists
+                    create "deletion-test" ownerId organizationId, "create-again", alreadyExists
+                    create "another-name" (Guid.NewGuid()) (Guid.NewGuid()), "create-elsewhere", alreadyExists
+                    // The stored name is blank, so this one matches the small record's Created event exactly.
+                    create String.Empty ownerId organizationId, "create-blank", alreadyExists
+                    Repository.RepositoryCommand.Undelete, "undelete", doesNotExist
+                    Repository.RepositoryCommand.SetDescription "back", "describe-again", doesNotExist
+                    Repository.RepositoryCommand.DeleteLogical(true, "again"), "delete-again", doesNotExist
+                    Repository.RepositoryCommand.DeletePhysical, "erase-again", doesNotExist
+                ] do
+                match! (box actor :?> IRepositoryActor).Handle command (metadata correlationId) with
+                | Error error when error.Error = expected -> ()
+                | Error error ->
+                    Console.WriteLine($"{correlationId}: {error.Error}")
+                    refused <- false
+                | Ok _ ->
+                    Console.WriteLine($"{correlationId}: accepted")
+                    refused <- false
+
+            return
+                refused
+                && state.WriteCount = writesBefore
+                && factory.Reminders.Stored.Count = remindersBefore
+        }
+
+    /// Erases a repository through its reminder, then uses its ID and names again on the same activation and on a new one.
+    let private retiredIdAsync () =
+        task {
+            let! state, actor, deactivations, created, reminder, factory = deletedAndDueAsync ()
+            let repositoryId = reminder.RepositoryId
+            let writesBefore = state.WriteCount
+            let before = Grace.Shared.Utilities.getCurrentInstant ()
+            let! answeredOk = deliverStoredAsync actor reminder
+            let after = Grace.Shared.Utilities.getCurrentInstant ()
+            let oneWrite = state.WriteCount = writesBefore + 1
+            let stored = List.ofSeq state.DurableEvents
+            let cutoff = (List.last stored).Metadata.Timestamp
+
+            let idsKept =
+                match (List.head stored).Event, created.Event with
+                | Repository.RepositoryEventType.Created (_, keptId, keptOwner, keptOrganization, _),
+                  Repository.RepositoryEventType.Created (_, id, owner, organization, _) -> (keptId, keptOwner, keptOrganization) = (id, owner, organization)
+                | _ -> false
+
+            // What storage would hold, through the serializer Grace's grain storage uses.
+            let document = Grace.Server.Tests.ActorTestHarness.toCosmosGrainDocument (List<Repository.RepositoryEvent>(stored))
+            let text = $"{document}"
+            let loaded = Grace.Server.Tests.ActorTestHarness.fromCosmosGrainDocument<List<Repository.RepositoryEvent>> document
+
+            let nothingElseKept =
+                List.ofSeq loaded
+                |> List.map (fun repositoryEvent -> repositoryEvent.Event) = (stored
+                                                                              |> List.map (fun repositoryEvent -> repositoryEvent.Event))
+                && [
+                    "deletion-test"
+                    "deletion-renamed"
+                    "deletion-description"
+                    "PhysicalDeletionReminderId"
+                   ]
+                   |> List.forall (fun value -> not (text.Contains(value, StringComparison.OrdinalIgnoreCase)))
+                && stored
+                   |> List.forall (fun repositoryEvent -> repositoryEvent.Metadata.Principal = String.Empty)
+
+            let namesFree =
+                factory.ClearedRepositoryNames.Count = 2
+                && [ "deletion-test"; "deletion-renamed" ]
+                   |> List.forall (fun name ->
+                       not (Services.repositoryNameIsHeld None name [ Array.ofList stored ])
+                       && not (
+                           Grace.Actors.Repository.createdWithName
+                               (stored
+                                |> Seq.map (fun repositoryEvent -> repositoryEvent.Event))
+                               name
+                       ))
+
+            let! refusedNow = refusesEverythingAsync state actor created factory
+            let! reloadedState, reloaded = reloadRepositoryAsync state repositoryId
+            let! refusedAfterReload = refusesEverythingAsync reloadedState reloaded created factory
+            let! dto = (box reloaded :?> IRepositoryActor).Get "read"
+            let! held = (box reloaded :?> IRepositoryActor).GetExpiryHold false before "read"
+            let! redeliveredOk = deliverStoredAsync reloaded reminder
+
+            return
+                $"answeredOk={answeredOk} erased={onlySmallRecordKept state} oneWrite={oneWrite} deactivated={deactivations.Requests > 0} idsKept={idsKept} "
+                + $"cutoffIsDelivery={before <= cutoff && cutoff <= after} nothingElseKept={nothingElseKept} namesFree={namesFree} "
+                + $"refusedNow={refusedNow} refusedAfterReload={refusedAfterReload} getFindsNothing={(dto = Repository.RepositoryDto.Default)} "
+                + $"expiryNotHeld={held.IsNone} redeliveredOk={redeliveredOk} redeliveryWroteNothing={reloadedState.WriteCount = 0
+                                                                                                      && reloadedState.ClearCount = 0}"
+        }
+
+    /// Delivers the reminder while the write of the small record fails, or commits and loses its reply, then delivers it
+    /// again to a new activation, as Orleans and the reminder service would.
+    let private retiredIdWriteFaultAsync (commits: bool) =
+        task {
+            let! state, actor, deactivations, _, reminder, _ = deletedAndDueAsync ()
+            let repositoryId = reminder.RepositoryId
+            let eventsBefore = List.ofSeq state.DurableEvents
+            let due = Grace.Shared.Utilities.getCurrentInstant ()
+            let! heldBefore = (box actor :?> IRepositoryActor).GetExpiryHold false due "read"
+
+            if commits then state.LoseWriteReply <- true else state.FailWrites <- true
+
+            let! failed =
+                task {
+                    try
+                        let! answeredOk = deliverStoredAsync actor reminder
+                        return not answeredOk
+                    with
+                    | :? TimeoutException
+                    | :? InvalidOperationException -> return true
+                }
+
+            // A read that interleaves before the activation is gone still sees what was committed before the write.
+            let! heldAfter = (box actor :?> IRepositoryActor).GetExpiryHold false due "read"
+            let eventsAfter = List.ofSeq state.DurableEvents
+
+            let storageAsExpected = if commits then onlySmallRecordKept state else eventsAfter = eventsBefore
+
+            let! reloadedState, reloaded = reloadRepositoryAsync state repositoryId
+            let! redeliveredOk = deliverStoredAsync reloaded reminder
+
+            let secondWriteAsExpected =
+                if commits then
+                    reloadedState.WriteCount = 0
+                    && List.ofSeq reloadedState.DurableEvents = eventsAfter
+                else
+                    reloadedState.WriteCount = 1
+
+            return
+                $"failed={failed} deactivated={deactivations.Requests > 0} expiryStillHeld={heldBefore.IsSome && heldAfter = heldBefore} "
+                + $"storageAsExpected={storageAsExpected} redeliveredOk={redeliveredOk} secondWriteAsExpected={secondWriteAsExpected} "
+                + $"erased={onlySmallRecordKept reloadedState}"
+        }
+
+    /// Erases a repository through the DeletePhysical command, then uses its ID again on a new activation.
+    let private retiredIdByCommandAsync () =
+        task {
+            let! state, actor, _, created, reminder, factory = deletedAndDueAsync ()
+            let writesBefore = state.WriteCount
+            let! accepted = handleCommandAsync actor Repository.RepositoryCommand.DeletePhysical "erase"
+            let oneWrite = state.WriteCount = writesBefore + 1
+            let! reloadedState, reloaded = reloadRepositoryAsync state reminder.RepositoryId
+            let! refused = refusesEverythingAsync reloadedState reloaded created factory
+            return $"accepted={accepted} erased={onlySmallRecordKept state} oneWrite={oneWrite} refused={refused}"
         }
 
     /// A delete whose Cosmos container answers every query with the given pages, through the real Repository actor.
@@ -1393,8 +1674,8 @@ module PhysicalDeletionActorChild =
                         let! retired, clears, durableKept = failedDeleteWriteAsync kind
                         return $"retired={retired} clears={clears} durableKept={durableKept}"
                     | StoredDelete ->
-                        let! retired, clears, durableKept = storedDeleteAsync kind
-                        return $"retired={retired} clears={clears} durableKept={durableKept}"
+                        let! retired, erased = storedDeleteAsync kind
+                        return $"retired={retired} erased={erased}"
                     | CacheFollowsDeletedState ->
                         let! afterDelete, afterUndelete, afterErase = cacheFollowsDeletedStateAsync kind
                         return $"goneAfterDelete={afterDelete} goneAfterUndelete={afterUndelete} goneAfterErase={afterErase}"
@@ -1409,6 +1690,10 @@ module PhysicalDeletionActorChild =
                 | "repository", ReplacedDeletionAfterDeadline -> replacedDeletionAfterDeadlineAsync ()
                 | "repository", FailedWriteThenRetry -> failedWriteThenRetryAsync ()
                 | "repository", LegacyDeletionErases -> legacyDeletionAsync ()
+                | "repository", RetiredId -> retiredIdAsync ()
+                | "repository", RetiredIdLostWrite -> retiredIdWriteFaultAsync true
+                | "repository", RetiredIdFailedWrite -> retiredIdWriteFaultAsync false
+                | "repository", RetiredIdByCommand -> retiredIdByCommandAsync ()
                 | "repository", ForceDeleteSkipsLiveBranchRead -> deleteWithScriptedLiveBranchQueryAsync true [ Ok [] ]
                 | "repository", LiveBranchOnSecondPage -> deleteWithScriptedLiveBranchQueryAsync false [ Ok []; Ok [ 1 ] ]
                 | "repository", EmptyPagesThenComplete -> deleteWithScriptedLiveBranchQueryAsync false [ Ok []; Ok [] ]
@@ -1501,7 +1786,7 @@ type PhysicalDeletionFailedWriteTests() =
     /// A stored deletion's reminder still erases, so the failed-write cases can't pass because nothing ever erases.
     let assertStoredDeleteErases kind =
         let outcome = runChild kind PhysicalDeletionActorChild.StoredDelete
-        Assert.That(Int32.Parse outcome["clears"], Is.EqualTo 1, $"{kind}: a stored, current deletion's reminder erases.")
+        Assert.That(Boolean.Parse outcome["erased"], Is.True, $"{kind}: a stored, current deletion's reminder erases.")
 
     /// Delete, undelete and erase each drop the cached deleted state, so the next delete or undelete check asks the
     /// actor instead of a cached answer from before the change. The stale answer made an undelete right after a delete
@@ -1592,8 +1877,7 @@ type PhysicalDeletionFailedWriteTests() =
 
             Assert.That(Boolean.Parse outcome["due"], Is.True, "The recorded deadline has passed before the delivery.")
             Assert.That(Boolean.Parse outcome["answeredOk"], Is.True, "After the deadline, the delivery answers Ok, so the service deletes the reminder.")
-            Assert.That(Boolean.Parse outcome["erased"], Is.True, "After the deadline, the repository's record is erased.")
-            Assert.That(Boolean.Parse outcome["storageEmpty"], Is.True, "Storage holds nothing for the repository.")
+            Assert.That(Boolean.Parse outcome["erased"], Is.True, "After the deadline, storage holds only the small record.")
             Assert.That(Boolean.Parse outcome["remindersUnchanged"], Is.True, "The delivery adds no reminder entry."))
 
     /// #1220: with no recovery period, a deletion replaced by a later one has a reminder past its recorded deadline, and
@@ -1630,8 +1914,7 @@ type PhysicalDeletionFailedWriteTests() =
             Assert.That(Boolean.Parse outcome["firstErasedNothing"], Is.True, "The replaced deletion's reminder erases nothing.")
             Assert.That(Boolean.Parse outcome["firstEventsUnchanged"], Is.True, "The replaced deletion's reminder writes no event.")
             Assert.That(Boolean.Parse outcome["secondAnsweredOk"], Is.True, "The current deletion's reminder answers Ok.")
-            Assert.That(Boolean.Parse outcome["erasedOnce"], Is.True, "The current deletion's reminder erases the repository's record once.")
-            Assert.That(Boolean.Parse outcome["storageEmpty"], Is.True, "Storage holds nothing for the repository."))
+            Assert.That(Boolean.Parse outcome["erased"], Is.True, "After the current deletion's reminder, storage holds only the small record."))
 
     /// #1220: a delete whose event write fails after its reminder is stored leaves no LogicalDeleted. When the same request
     /// is retried and commits, the failed attempt's reminder, past its deadline, erases nothing and leaves the committed
@@ -1660,8 +1943,7 @@ type PhysicalDeletionFailedWriteTests() =
             )
 
             Assert.That(Boolean.Parse outcome["committedAnsweredOk"], Is.True, "The committed reminder answers Ok.")
-            Assert.That(Boolean.Parse outcome["erasedOnce"], Is.True, "The committed reminder erases the repository's record once.")
-            Assert.That(Boolean.Parse outcome["storageEmpty"], Is.True, "Storage holds nothing for the repository."))
+            Assert.That(Boolean.Parse outcome["erased"], Is.True, "After the committed reminder, storage holds only the small record."))
 
     /// #1220: a LogicalDeleted stored before deletions recorded their reminder is still erased by a reminder with its
     /// correlation ID, as the #1162 check alone decided then, so a pending deletion from an earlier version isn't lost.
@@ -1670,6 +1952,18 @@ type PhysicalDeletionFailedWriteTests() =
         let outcome = runChild "repository" PhysicalDeletionActorChild.LegacyDeletionErases
         Assert.That(Boolean.Parse outcome["answeredOk"], Is.True, "The delivery answers Ok.")
         Assert.That(Boolean.Parse outcome["erased"], Is.True, "The earlier version's pending deletion is erased.")
+
+    /// #1319: runs one permanent-deletion case and requires every outcome it reports to be true.
+    [<TestCase(PhysicalDeletionActorChild.RetiredId)>]
+    [<TestCase(PhysicalDeletionActorChild.RetiredIdLostWrite)>]
+    [<TestCase(PhysicalDeletionActorChild.RetiredIdFailedWrite)>]
+    [<TestCase(PhysicalDeletionActorChild.RetiredIdByCommand)>]
+    member _.``a permanently deleted repository keeps only the record that retires its ID``(scenario: string) =
+        let outcome = runChild "repository" scenario
+
+        Assert.Multiple (fun () ->
+            for pair in outcome do
+                Assert.That(Boolean.Parse pair.Value, Is.True, $"{scenario}: {pair.Key}"))
 
     /// #1220: a delete with Force opens no live-branch query, even when one is available.
     [<Test>]
