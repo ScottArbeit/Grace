@@ -876,11 +876,11 @@ module WorkItem =
                 return! ensureExactDescriptionStorage repositoryDto repositoryId workItemId correlationId text expectedDescription
             }
 
-    /// Classifies actor validation failures that prove a create request did not append its event before rejection.
+    /// Classifies actor validation failures that prove no saved event references a create request's text. A duplicate
+    /// correlation ID proves no such thing: a retry shares the text identity, so its saved event can reference that text.
     let internal classifyDescriptionAppendFailure (graceError: GraceError) =
         if
-            isDuplicateCorrelationIdError graceError
-            || String.Equals(graceError.Error, WorkItemError.getErrorMessage WorkItemError.WorkItemAlreadyExists, StringComparison.OrdinalIgnoreCase)
+            String.Equals(graceError.Error, WorkItemError.getErrorMessage WorkItemError.WorkItemAlreadyExists, StringComparison.OrdinalIgnoreCase)
             || String.Equals(graceError.Error, WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist, StringComparison.OrdinalIgnoreCase)
         then
             ProvenPreAppendRejection
@@ -1347,11 +1347,7 @@ module WorkItem =
                                                         | ExactDescriptionReplay ->
                                                             return Ok(GraceReturnValue.Create "Work item command succeeded." correlationId)
                                                         | ConflictingDescriptionCorrelation ->
-                                                            match storedDescription with
-                                                            | Some description ->
-                                                                do! cleanupProvenDescriptionRejection repositoryDto wasCreated description correlationId
-                                                            | None -> ()
-
+                                                            // The saved event can be this request's own retry, superseded since. Keep the text it references.
                                                             return Error(conflictingDescriptionCorrelationError correlationId)
                                                         | FreshDescriptionOperation when
                                                             stateBeforeAppend.WorkItem.WorkItemId
@@ -2490,7 +2486,8 @@ module WorkItem =
                             ValueTask<Result<unit, WorkItemError>>(
                                 task {
                                     match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                                    | Error _ -> return Error WorkItemError.InvalidArtifactId
+                                    // validateLinkArtifactParameters reports a malformed identifier first, so callers see this only for an unused number.
+                                    | Error _ -> return Error WorkItemError.WorkItemDoesNotExist
                                     | Ok workItemId ->
                                         let artifactId = Guid.Parse parameters.ArtifactId
                                         let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId

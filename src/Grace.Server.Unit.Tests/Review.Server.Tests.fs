@@ -36,6 +36,46 @@ type ReviewProjectionTests() =
         parameters.CorrelationId <- Guid.NewGuid().ToString()
         parameters
 
+    /// Builds the report for a computed PromotionSet from in-memory queue, notes, and checkpoint state.
+    let buildReport queueState reviewNotes checkpoints =
+        let promotionSetId = Guid.Parse("33333333-3333-3333-3333-333333333333")
+
+        let promotionSet =
+            { PromotionSetDto.Default with
+                PromotionSetId = promotionSetId
+                TargetBranchId = Guid.Parse("44444444-4444-4444-4444-444444444444")
+                Status = PromotionSetStatus.Ready
+                StepsComputationStatus = StepsComputationStatus.Computed
+            }
+
+        let identity = CandidateIdentityProjection()
+        identity.CandidateId <- promotionSetId.ToString()
+        identity.PromotionSetId <- promotionSetId.ToString()
+        identity.IdentityMode <- CandidateIdentityModes.DirectPromotionSetProjection
+
+        let queue = { PromotionQueue.Default with State = queueState }
+        let snapshot = Review.buildCandidateProjectionSnapshot identity promotionSet (Some queue) reviewNotes
+        Review.buildReviewReport identity promotionSet snapshot reviewNotes checkpoints
+
+    /// Finds one section of a report.
+    let findSection sectionName (report: ReviewModels.ReviewReportResult) =
+        report.Sections
+        |> List.find (fun section -> section.Section = sectionName)
+
+    /// Reads the values of one entry in the blocking section.
+    let blockingValues key report =
+        (findSection ReviewModels.ReviewReportSections.BlockingReasonsAndNextActions report)
+            .Entries
+        |> List.find (fun entry -> entry.Key = key)
+        |> fun entry -> entry.Values
+
+    /// The lookup limits every report explains in its work-item section.
+    let workItemDiagnostics =
+        [
+            "Work item reverse lookup is not available for candidate projections."
+            "Artifact summary is unavailable without authoritative work-item links."
+        ]
+
     /// Verifies that resolve Candidate Identity Projection With Uses Direct Promotion Set Projection.
     [<Test>]
     member _.ResolveCandidateIdentityProjectionWithUsesDirectPromotionSetProjection() =
@@ -273,3 +313,79 @@ type ReviewProjectionTests() =
         sourceStates
         |> List.map (fun source -> source.Section)
         |> should equal [ "identity"; "policy"; "checkpoint" ]
+
+    /// Verifies that a fully reviewed candidate has no blockers while the work-item section still explains the missing lookup.
+    [<Test>]
+    member _.BuildReviewReportHasNoBlockersForReviewedCandidate() =
+        let finding =
+            {
+                FindingId = Guid.NewGuid()
+                Severity = FindingSeverity.High
+                Category = FindingCategory.Security
+                Description = "Approved finding"
+                Rationale = String.Empty
+                RequiredActionType = String.Empty
+                EvidenceReferences = []
+                ResolutionState = FindingResolutionState.Approved
+                ResolvedBy = Option.None
+                ResolvedAt = Option.None
+                ResolutionNote = Option.None
+            }
+
+        let reviewNotes =
+            { ReviewNotes.Default with Findings = [ finding ]; ValidationSummary = Some { ValidationResultIds = []; Summary = "Validations passed." } }
+
+        let checkpoint =
+            {
+                ReviewCheckpointId = Guid.NewGuid()
+                PromotionSetId = Option.None
+                ReviewedUpToReferenceId = Guid.NewGuid()
+                PolicySnapshotId = "policy"
+                Reviewer = UserId "reviewer"
+                Timestamp = Instant.FromUtc(2026, 7, 9, 0, 0)
+            }
+
+        let report = buildReport QueueState.Running (Some reviewNotes) [ checkpoint ]
+
+        blockingValues "Blockers" report
+        |> should
+            equal
+            [
+                "Info|blocking-reasons-and-next-actions|No blockers detected."
+            ]
+
+        blockingValues "NextActions" report
+        |> should equal [ "No action required." ]
+
+        (findSection ReviewModels.ReviewReportSections.WorkItemLinksAndArtifacts report)
+            .Diagnostics
+        |> should equal workItemDiagnostics
+
+    /// Verifies that a paused queue ranks above missing review context, and that each missing source is still a blocker.
+    [<Test>]
+    member _.BuildReviewReportKeepsMissingReviewContextAsBlockers() =
+        let report = buildReport QueueState.Paused Option.None []
+
+        blockingValues "Blockers" report
+        |> should
+            equal
+            [
+                "Medium|queue-and-required-actions|Target branch queue is paused."
+                "Low|validation-and-gate-outcomes|Validation summary is unavailable for this candidate."
+                "Low|blocking-reasons-and-next-actions|Review checkpoint context is unavailable for this candidate."
+                "Low|blocking-reasons-and-next-actions|Review notes are not available for this candidate."
+                "Low|blocking-reasons-and-next-actions|Validation summary is not available for this candidate."
+            ]
+
+        blockingValues "NextActions" report
+        |> should
+            equal
+            [
+                "grace queue resume --branch 44444444-4444-4444-4444-444444444444"
+                "grace review open --promotion-set 33333333-3333-3333-3333-333333333333"
+                "grace review report show --candidate 33333333-3333-3333-3333-333333333333"
+            ]
+
+        (findSection ReviewModels.ReviewReportSections.WorkItemLinksAndArtifacts report)
+            .Diagnostics
+        |> should equal workItemDiagnostics

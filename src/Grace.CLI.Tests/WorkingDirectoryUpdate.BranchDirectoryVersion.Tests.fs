@@ -35,13 +35,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             member _.OpenReadAsync(path, _) = Task.FromResult(new MemoryStream(bytesByPath[string path], writable = false) :> Stream)
             member _.Dispose() = ()
 
-    /// Supplies prepared content for a target graph containing directories but no files.
-    type private EmptyReader() =
-        interface WorkingDirectoryUpdateContracts.IPreparedContentReader with
-            member _.FilePaths = Seq.empty
-            member _.OpenReadAsync(_, _) = Task.FromException<Stream>(InvalidOperationException("Directory-only content has no file stream."))
-            member _.Dispose() = ()
-
     /// Computes both supported content hashes for deterministic fixture bytes.
     let private hashes (bytes: byte array) =
         let sha256 =
@@ -886,7 +879,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
             let updateRequest, manifest, metadata = request configuration targetStatus targetRoot "selected.txt" selectedBytes
-            let target = WorkingDirectoryUpdateContracts.Request.target updateRequest
 
             let contradictoryTarget =
                 WorkingDirectoryUpdateContracts.Target.create

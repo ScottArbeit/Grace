@@ -332,7 +332,9 @@ module RepositoryContentCounter =
             | Some _ -> okDecision { counter with PendingTrackedAdd = None } operationId [] [] false "Repository content counter tracked add completed."
             | None -> okDecision counter operationId [] [] true "Repository content counter tracked add was already completed."
 
-    /// Validates and decides one atomic positive logical count replacement without normal accounting events or intents.
+    /// Validates and decides one atomic logical count increase without normal accounting events or intents. A repair never
+    /// lowers the count (#1159). The counter keeps no record of a Save that has counted its manifest and not yet written the
+    /// DirectoryVersionManifest relationship, so a lower rebuilt count could release content that Save still needs.
     let decideRepairForKey
         (expectedPrimaryKey: string option)
         (counter: RepositoryContentCounterDto)
@@ -388,13 +390,13 @@ module RepositoryContentCounter =
                 )
             | None when counter.Count = command.RebuiltCount ->
                 Error(graceError metadata.CorrelationId "RepositoryContentCounter logical count already matches the rebuilt count.")
+            | None when command.RebuiltCount < counter.Count ->
+                Error(
+                    graceError
+                        metadata.CorrelationId
+                        $"RepositoryContentCounter repair must not lower the logical count from {counter.Count} to {command.RebuiltCount}, because a Save may have counted this manifest and not yet written its relationship."
+                )
             | None ->
-                let operation =
-                    if command.RebuiltCount > counter.Count then
-                        RepositoryContentCounterChangeOperation.Added
-                    else
-                        RepositoryContentCounterChangeOperation.Removed
-
                 // A repair from zero keeps the manifest again, so the meter adds the size the counter recorded.
                 let repaired =
                     { counter with
@@ -404,7 +406,7 @@ module RepositoryContentCounter =
                             Some
                                 {
                                     OperationId = command.OperationId
-                                    Operation = operation
+                                    Operation = RepositoryContentCounterChangeOperation.Added
                                     PreviousCount = counter.Count
                                     CurrentCount = command.RebuiltCount
                                     Revision = counter.Revision + 1L
@@ -422,7 +424,7 @@ module RepositoryContentCounter =
                         Message = "Repository content logical count repaired."
                     }
 
-    /// Persists at most one snapshot for an accepted repair-only logical count replacement.
+    /// Persists at most one snapshot for an accepted repair-only logical count increase.
     let handlePositiveCountRepair (persistSnapshot: RepositoryContentCounterDto -> Task) expectedPrimaryKey counter command metadata =
         task {
             match decideRepairForKey expectedPrimaryKey counter command metadata with
@@ -993,7 +995,7 @@ module RepositoryContentCounter =
                     | Error error -> return Error error
                 }
 
-            /// Applies one repair-only positive logical count replacement without normal contribution intents.
+            /// Applies one repair-only logical count increase without normal contribution intents.
             member this.ReconcilePositiveCount command metadata =
                 task {
                     this.correlationId <- metadata.CorrelationId

@@ -164,6 +164,26 @@ module Services =
         lock lockObject (fun () ->
             AnsiConsole.MarkupLine $"[{color}]{getCurrentInstantExtended ()} {Environment.CurrentManagedThreadId:X2} {Markup.Escape(message)}[/]")
 
+    /// Where the current command gathers errors about single files, or null when they print to the console as they happen.
+    let private fileErrorsForOperation = AsyncLocal<ConcurrentQueue<string>>()
+
+    /// Gathers errors about single files into `errors` instead of printing them, for the lifetime of a single command operation.
+    let collectFileErrors (errors: ConcurrentQueue<string>) =
+        let previous = fileErrorsForOperation.Value
+        fileErrorsForOperation.Value <- errors
+
+        { new IDisposable with
+            member _.Dispose() = fileErrorsForOperation.Value <- previous
+        }
+
+    /// Adds `summary` to the errors the current command gathers, or prints `consoleLines` when it gathers none.
+    let private reportFileError (summary: string) (consoleLines: string list) =
+        match fileErrorsForOperation.Value with
+        | null ->
+            for line in consoleLines do
+                logToAnsiConsole Colors.Error line
+        | errors -> errors.Enqueue(summary)
+
     /// A cache of paths that we've already decided to ignore or not.
     let private shouldIgnoreCache = ConcurrentDictionary<FilePath, bool>()
 
@@ -1263,8 +1283,13 @@ module Services =
                     return Some returnValue
                 with
                 | ex ->
-                    logToAnsiConsole Colors.Error $"Exception in createLocalFileVersion for file {fileInfo.FullName}:"
-                    logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
+                    reportFileError
+                        $"Error reading {fileInfo.FullName}: {ex.Message}"
+                        [
+                            $"Exception in createLocalFileVersion for file {fileInfo.FullName}:"
+                            $"{ExceptionResponse.Create ex}"
+                        ]
+
                     return None
             else
                 return None
@@ -1676,7 +1701,7 @@ module Services =
             with
             | ex ->
                 lastScanForDifferencesSucceeded <- false
-                logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
+                reportFileError $"Error scanning the working directory: {ex.Message}" [ $"{ExceptionResponse.Create ex}" ]
                 return List<FileSystemDifference>()
         }
 
@@ -1722,8 +1747,6 @@ module Services =
                         )
 
                     // Create or reuse existing LocalDirectoryVersion instances for each subdirectory in this directory.
-                    let defaultDirectoryVersion = KeyValuePair(String.Empty, LocalDirectoryVersion.Default)
-
                     do!
                         Parallel.ForEachAsync(
                             directoryInfo
@@ -1746,13 +1769,9 @@ module Services =
 
                                             // Check if we already have a LocalDirectoryVersion for this subdirectory.
                                             let existingSubdirectoryVersion =
-                                                previousDirectoryVersions
-                                                    .FirstOrDefault(
-                                                        (fun existingDirectoryVersion ->
-                                                            existingDirectoryVersion.Key = normalizeFilePath subdirectoryRelativePath),
-                                                        defaultValue = defaultDirectoryVersion
-                                                    )
-                                                    .Value
+                                                match previousDirectoryVersions.TryGetValue(normalizeFilePath subdirectoryRelativePath) with
+                                                | true, existingDirectoryVersion -> existingDirectoryVersion
+                                                | _ -> LocalDirectoryVersion.Default
 
                                             // Check if we already have this exact SHA-256 hash for this relative path; if so, keep the existing SubdirectoryVersion and its Guid.
                                             // If the DirectoryId is Guid.Empty (from LocalDirectoryVersion.Default), or the Sha256Hash doesn't match, create a new LocalDirectoryVersion reflecting the changes.
@@ -2180,9 +2199,11 @@ module Services =
                                                 with
                                             | Ok _ -> ()
                                             | Error error ->
-                                                logToAnsiConsole
-                                                    Colors.Error
-                                                    $"Error uploading {fileVersion.GetObjectFileName} to object storage: {error.Error}"
+                                                reportFileError
+                                                    $"Error uploading {fileVersion.RelativePath} to object storage: {error.Error}"
+                                                    [
+                                                        $"Error uploading {fileVersion.GetObjectFileName} to object storage: {error.Error}"
+                                                    ]
 
                                                 errors.Enqueue(error)
                                     }
@@ -2295,7 +2316,13 @@ module Services =
                         errors
                         |> Seq.fold (fun acc error -> $"{acc}\n{error.Error}") ""
 
-                    let graceError = GraceError.Create (getErrorMessage StorageError.FailedUploadingFilesToObjectStorage) parameters.CorrelationId
+                    // Callers show only this error's text, so it includes the first cause. One is enough, because a lost
+                    // connection fails every file the same way. The Errors property has them all.
+                    let graceError =
+                        GraceError.Create
+                            $"{getErrorMessage StorageError.FailedUploadingFilesToObjectStorage} Errors: {errors.Count}. The first one: {(Seq.head errors).Error}"
+                            parameters.CorrelationId
+
                     return Error graceError |> enhance "Errors" errorMessage
                 else
                     let fallback = fallbackFileVersions.ToArray()
@@ -2541,20 +2568,13 @@ module Services =
                 previousDirectoryVersion
                     .Directories
                     .Select(fun directoryId ->
-                        let localDirectoryVersion =
-                            newGraceStatus
-                                .Index
-                                .FirstOrDefault(
-                                    (fun kvp -> kvp.Key = directoryId),
-                                    KeyValuePair(Guid.Empty, LocalDirectoryVersion.Default)
-                                )
-                                .Value
-
-                        if localDirectoryVersion.DirectoryVersionId
-                           <> Guid.Empty then
+                        match newGraceStatus.Index.TryGetValue directoryId with
+                        | true, localDirectoryVersion when
+                            localDirectoryVersion.DirectoryVersionId
+                            <> Guid.Empty
+                            ->
                             Some localDirectoryVersion
-                        else
-                            None)
+                        | _ -> None)
                     .Where(fun opt -> Option.isSome opt)
                     .Select(fun opt -> Option.get opt)
                     .ToList()
@@ -2936,10 +2956,6 @@ module Services =
                     match processDirectoryChange newGraceStatus previousGraceStatus difference with
                     | Some newDirectoryVersion ->
                         let previousDirectoryVersions = newGraceStatus.Index.Values.Where(fun dv -> dv.RelativePath = difference.RelativePath)
-
-                        logToAnsiConsole
-                            Colors.Verbose
-                            $"Processing directory {difference.DifferenceType} for path: {difference.RelativePath}. Previous versions: {serialize previousDirectoryVersions}."
 
                         let mutable previous = LocalDirectoryVersion.Default
                         // Remove the previous directory version from the index.
@@ -4323,6 +4339,13 @@ module Services =
         let newGraceIndex = GraceIndex(graceStatus.Index)
         let mutable dvForDeletions = LocalDirectoryVersion.Default
 
+        // Finds the entry for a RelativePath without searching the index. Each path has one entry, because the index comes from
+        //   the local database, where relative_path is the primary key, or from a scan that replaces the entry for a changed path.
+        let directoryVersionIdsByPath = Dictionary<RelativePath, DirectoryVersionId>()
+
+        for kvp in newGraceIndex do
+            directoryVersionIdsByPath[kvp.Value.RelativePath] <- kvp.Key
+
         if parseResult |> isOutputFormat "Verbose" then
             logToAnsiConsole
                 Colors.Verbose
@@ -4332,43 +4355,33 @@ module Services =
         for newDirectoryVersionDto in newDirectoryVersionDtos do
             let newDirectoryVersion = newDirectoryVersionDto.DirectoryVersion
 
-            logToAnsiConsole Colors.Verbose $"Processing new DirectoryVersion: {newDirectoryVersion.RelativePath}."
+            if parseResult |> isOutputFormat "Verbose" then
+                logToAnsiConsole Colors.Verbose $"Processing new DirectoryVersion: {newDirectoryVersion.RelativePath}."
 
-            let existingDirectoryVersion =
-                newGraceIndex.Values.FirstOrDefault((fun dv -> dv.RelativePath = newDirectoryVersion.RelativePath), LocalDirectoryVersion.Default)
-
-            if existingDirectoryVersion.DirectoryVersionId
-               <> LocalDirectoryVersion.Default.DirectoryVersionId then
-                // We already have an entry with the same RelativePath, so remove the old one and add the new one.
+            match directoryVersionIdsByPath.TryGetValue newDirectoryVersion.RelativePath with
+            | true, existingDirectoryVersionId ->
+                // We already have an entry with the same RelativePath, so remove the old one before adding the new one.
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Replacing existing DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
-                newGraceIndex.TryRemove(existingDirectoryVersion.DirectoryVersionId, &dvForDeletions)
+                newGraceIndex.TryRemove(existingDirectoryVersionId, &dvForDeletions)
                 |> ignore
 
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Removed old DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
+            | _ -> ()
 
-                newGraceIndex.AddOrUpdate(
-                    newDirectoryVersion.DirectoryVersionId,
-                    (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
-                    (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
-                )
-                |> ignore
+            newGraceIndex.AddOrUpdate(
+                newDirectoryVersion.DirectoryVersionId,
+                (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
+                (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
+            )
+            |> ignore
 
-                if parseResult |> isOutputFormat "Verbose" then
-                    logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
-            else
-                // We didn't find the RelativePath, so it's a new DirectoryVersion.
-                newGraceIndex.AddOrUpdate(
-                    newDirectoryVersion.DirectoryVersionId,
-                    (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
-                    (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
-                )
-                |> ignore
+            directoryVersionIdsByPath[newDirectoryVersion.RelativePath] <- newDirectoryVersion.DirectoryVersionId
 
-                if parseResult |> isOutputFormat "Verbose" then
-                    logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
+            if parseResult |> isOutputFormat "Verbose" then
+                logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
         // Finally, delete any that don't exist anymore.
         // Get the list of the all of the subdirectories referenced in the DirectoryVersions left after replacing existing ones and adding new ones.
@@ -4378,14 +4391,13 @@ module Services =
                 |> Seq.collect (fun dvs -> dvs)
             )
 
-        let allSubdirectoriesDistinct = allSubdirectories |> Seq.distinct
         // Now check every DirectoryVersion in newGraceIndex to see if it's in the list of subdirectories.
         //   If it's no longer referenced by anyone, that means we can delete it.
         for directoryVersion in newGraceIndex.Values do
             if not
                <| (directoryVersion.RelativePath = Constants.RootDirectoryPath)
                && not
-                  <| allSubdirectoriesDistinct.Contains(directoryVersion.DirectoryVersionId) then
+                  <| allSubdirectories.Contains(directoryVersion.DirectoryVersionId) then
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole
                         Colors.Verbose
@@ -5122,11 +5134,17 @@ module Services =
                             return Some(createFileVersion objectFilePathInfo)
                 //return result
                 else
-                    logToAnsiConsole Colors.Error $"File {filePath} does not exist."
+                    let message = $"File {filePath} does not exist."
+                    reportFileError message [ message ]
                     return None
             with
             | ex ->
-                logToAnsiConsole Colors.Error $"Exception in copyToObjectDirectory: {ExceptionResponse.Create ex}"
+                reportFileError
+                    $"Error copying {filePath}: {ex.Message}"
+                    [
+                        $"Exception in copyToObjectDirectory: {ExceptionResponse.Create ex}"
+                    ]
+
                 return None
         }
 
@@ -5171,8 +5189,9 @@ module Services =
                                 | Some fileVersion -> newFileVersions.Enqueue(fileVersion.ToLocalFileVersion(DateTime.UtcNow))
                                 //logToAnsiConsole Colors.Verbose $"Copied {fileVersion.RelativePath} to {fileVersion.GetObjectFileName} in object storage."
                                 | None ->
-                                    logToAnsiConsole Colors.Error $"Failed to copy {relativePath} to object storage."
-                                    ()
+                                    // When errors are gathered, copyToObjectDirectory has already added this file's.
+                                    if isNull fileErrorsForOperation.Value then
+                                        logToAnsiConsole Colors.Error $"Failed to copy {relativePath} to object storage."
 
                                 match progressTask with
                                 | Some t -> t.Increment(increment)

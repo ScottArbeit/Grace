@@ -1185,7 +1185,8 @@ module Connect =
                                 OpenDirectZip =
                                     fun sourceUri cancellationToken ->
                                         let blobClient = BlobClient(sourceUri)
-                                        blobClient.OpenReadAsync(bufferSize = 64 * 1024, cancellationToken = cancellationToken)
+                                        // Each buffer costs one round trip and has its own retries. The default buffer is 4 MB.
+                                        blobClient.OpenReadAsync(cancellationToken = cancellationToken)
                                 UseCacheZip = ConnectCache.useVerifiedZip
                                 StageZip = fun zipFile cancellationToken -> ConnectZipStaging.prepare manifest zipFile cancellationToken
                                 ApplyPreparedContent =

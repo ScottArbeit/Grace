@@ -15,7 +15,7 @@ open System.Threading.Tasks
 
 /// Proves a Library failure never stops Grace Watch: each tick records the failure for status, retries on a backoff
 /// and keeps using the last catalog it read. Status is read back through the real local database.
-[<NonParallelizable>]
+[<NonParallelizable; OwnTempDirectory>]
 module LibraryWatchTests =
 
     /// Builds one catalog version for a repository.
@@ -29,7 +29,7 @@ module LibraryWatchTests =
             PreviousVersion = None
         }
 
-    /// Creates a disposable working copy whose Library sync is enabled, paused or disabled.
+    /// Creates a working copy whose Library sync is enabled, paused or disabled. OwnTempDirectory deletes it.
     let private workingCopy participation =
         task {
             let root = Path.Combine(Path.GetTempPath(), $"grace-library-watch-{Guid.NewGuid():N}")

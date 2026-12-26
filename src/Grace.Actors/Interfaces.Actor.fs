@@ -985,7 +985,7 @@ module Interfaces =
         abstract member CompleteRelationshipChange:
             operationId: RepositoryContentCounterOperationId -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
 
-        /// Atomically replaces a proven positive logical count without emitting physical contribution intents.
+        /// Atomically raises a logical count to its rebuilt value without emitting physical contribution intents. Refuses to lower it.
         abstract member ReconcilePositiveCount:
             command: RepositoryContentCounterRepairCommand -> eventMetadata: EventMetadata -> Task<GraceResult<RepositoryContentCounterDecision>>
 
