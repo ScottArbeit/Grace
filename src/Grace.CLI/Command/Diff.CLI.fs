@@ -355,8 +355,8 @@ module Diff =
             let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
             raise (InvalidOperationException($"The working directory could not be compared. {details}"))
 
-    /// Builds the new DirectoryVersions, which reads each changed file again, and stops before anything is uploaded or saved if
-    /// one of those reads failed. Takes the build step so a test can make a read fail there.
+    /// Builds the new DirectoryVersions, which reads each changed file again. A JSON run stops here, before anything is uploaded
+    /// or saved, if one of those reads reported an error. Takes the build step so a test can make a read fail there.
     let internal buildDirectoryVersions (fileErrors: ConcurrentQueue<string>) (build: unit -> Task<'T>) =
         task {
             let! built = build ()
