@@ -181,15 +181,27 @@ module internal LibraryFilesystem =
     /// Captures one immutable saved file without injecting an interleaving.
     let stableRead path = stableReadWith ignore path
 
-    /// Computes both existing content hashes without buffering the whole source file.
+    /// Computes both existing content hashes without buffering the whole source file. Capture reads every Library file
+    /// here, so it uses blocking reads: these files are opened for synchronous reads, and waiting for the shared
+    /// function's ReadAsync on one hands each read to another thread, which costs several times the CPU.
     let private streamIdentity (stream: Stream) =
         stream.Position <- 0L
+        let buffer = Buffers.ArrayPool<byte>.Shared.Rent (65536)
+        use sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
+        let mutable blake3 = Blake3.Hasher.New()
 
-        let sha, blake =
-            Grace.Shared.Services.computeHashesForFile stream ""
-            |> fun value -> value.GetAwaiter().GetResult()
+        try
+            let mutable count = stream.Read(buffer, 0, 65536)
 
-        { Size = stream.Length; Sha256Hash = string sha; Blake3Hash = string blake }
+            while count > 0 do
+                sha256.AppendData(buffer, 0, count)
+                blake3.Update(ReadOnlySpan<byte>(buffer, 0, count))
+                count <- stream.Read(buffer, 0, 65536)
+
+            { Size = stream.Length; Sha256Hash = Convert.ToHexStringLower(sha256.GetHashAndReset()); Blake3Hash = blake3.Finalize().ToString() }
+        finally
+            Buffers.ArrayPool<byte>.Shared.Return (buffer, clearArray = true)
+            blake3.Dispose()
 
     /// Opens an ordinary source with sharing that excludes changes throughout its stable snapshot.
     let private openStableSource (path: string) =

@@ -731,6 +731,51 @@ module LibraryLocalStateTests =
             Assert.That(File.ReadAllBytes(LibraryFilesystem.objectPath configuration operation.SourceObject.Value), Is.EqualTo<byte array>(bytes))
         }
 
+    /// Capture compares these hashes with saved and server values, so they must be right for an empty file and on every
+    /// side of the 64 KB read size.
+    [<Test>]
+    let ``a file's identity is the hash of all its bytes`` ([<Values(0, 1, 65535, 65536, 65537, 196609)>] size: int) =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let root, _ = location ()
+        let path = Path.Combine(root, "identity.bin")
+        let bytes = Array.init size (fun index -> byte (index % 251))
+        File.WriteAllBytes(path, bytes)
+        let expected = LibraryFilesystem.content bytes
+        let identity = LibraryFilesystem.stableIdentity path
+        Assert.That(identity.Size, Is.EqualTo(int64 size))
+        Assert.That(identity.Sha256Hash, Is.EqualTo(expected.Sha256Hash))
+        Assert.That(identity.Blake3Hash, Is.EqualTo(expected.Blake3Hash))
+
+    /// The open succeeds and the first reads return bytes, so only the read that reaches the lock can report it.
+    [<Test>]
+    let ``a byte-range lock partway through a file defers its capture`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows filesystem contract.")
+
+        let root, _ = location ()
+        let path = Path.Combine(root, "locked.bin")
+        File.WriteAllBytes(path, Array.init 196609 (fun index -> byte (index % 251)))
+
+        do
+            use held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+            held.Lock(131072L, 1L)
+
+            let failure = Assert.Throws<IOException>(Action(fun () -> LibraryFilesystem.stableIdentity path |> ignore))
+
+            Assert.That(failure.HResult, Is.EqualTo(0x80070021))
+
+            try
+                LibraryFilesystem.captureIdentity path |> ignore
+                Assert.Fail("The locked file was identified.")
+            with
+            | LibraryFilesystem.CaptureSourceLocked -> ()
+
+        // The failed reads released the file.
+        use writable = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+        Assert.That(writable.Length, Is.EqualTo(196609L))
+
     /// The same byte-range violation on the destination is a storage error, never a deferred working file.
     [<Test>]
     let ``a locked staging write still fails the copy`` () =
