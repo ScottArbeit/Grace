@@ -9,7 +9,10 @@ open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Validation
 open NUnit.Framework
+open Spectre.Console
 open System
+open System.IO
+open System.Text.Json
 open System.Threading.Tasks
 
 /// Covers validation-set create and validation-result record with fake services. Nothing here contacts a server.
@@ -21,7 +24,7 @@ module ValidationCommandTests =
     let private mainBranchId = Guid.NewGuid()
 
     /// Parses a command line that names the Repository by ID, so no local configuration is read.
-    let private parse (args: string list) =
+    let private parseWithOutput (output: string) (args: string list) =
         let parseResult =
             GraceCommand.fullRootCommand.Value.Parse(
                 [|
@@ -33,7 +36,7 @@ module ValidationCommandTests =
                     "--repository-id"
                     string repositoryId
                     "--output"
-                    "Silent"
+                    output
                     "--correlation-id"
                     "corr"
                 |]
@@ -41,6 +44,24 @@ module ValidationCommandTests =
 
         parseResult.Errors.Count |> should equal 0
         parseResult
+
+    /// Parses a command line in the Silent output mode.
+    let private parse args = parseWithOutput "Silent" args
+
+    /// Runs an action and returns everything it wrote to standard output, directly or through Spectre.Console.
+    let private captureOutput (action: unit -> unit) =
+        use writer = new StringWriter()
+        let originalOut = Console.Out
+        let originalAnsiConsole = AnsiConsole.Console
+
+        try
+            Console.SetOut writer
+            AnsiConsole.Console <- AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput writer))
+            action ()
+            writer.ToString()
+        finally
+            Console.SetOut originalOut
+            AnsiConsole.Console <- originalAnsiConsole
 
     /// Runs validation-set create against a Repository whose only Branch name is main.
     /// Returns the result, the names looked up, and the requests sent.
@@ -286,3 +307,73 @@ module ValidationCommandTests =
             error.Error
             |> should contain "validation set ID is invalid"
         | result -> Assert.Fail($"Expected an error and no request, but got {result}.")
+
+    /// Runs validation-set create in the Verbose output mode with a fake service, renders the result as the command does,
+    /// and returns what was written.
+    let private createVerboseOutput extraArgs =
+        let parseResult =
+            [ "validation-set"; "create" ]
+            @ testsOnSteps
+              @ [ "--branch"; string mainBranchId ] @ extraArgs
+            |> parseWithOutput "Verbose"
+
+        captureOutput (fun () ->
+            let result =
+                (ValidationCommand.createValidationSetWith
+                    (fun _ -> failwith "A BranchId needs no lookup.")
+                    (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create "Validation set command succeeded." "corr")))
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Common.renderOutput parseResult result |> ignore)
+
+    /// Runs validation-result record in the Verbose output mode with a fake service, renders the result as the command
+    /// does, and returns what was written.
+    let private recordVerboseOutput extraArgs =
+        let parseResult =
+            [ "validation-result"; "record" ]
+            @ recordArgs "" "" @ extraArgs
+            |> parseWithOutput "Verbose"
+
+        captureOutput (fun () ->
+            let result =
+                (ValidationCommand.recordValidationResultWith
+                    (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create { ValidationResultDto.Default with ValidationName = "tests" } "corr")))
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Common.renderOutput parseResult result |> ignore)
+
+    /// A script that reads --select output must get one JSON document, even in the Verbose output mode. This command returns
+    /// text, which has no properties to select, so that document is the selection error.
+    [<Test>]
+    let ``validation-set create writes only JSON for Verbose with select`` () =
+        let output =
+            createVerboseOutput [ "--select"
+                                  "ValidationSetId" ]
+
+        output
+        |> should not' (contain "Parameter values:")
+
+        use document = JsonDocument.Parse output
+
+        document
+            .RootElement
+            .GetProperty("Error")
+            .GetString()
+        |> should contain "ValidationSetId"
+
+        createVerboseOutput []
+        |> should contain "Parameter values:"
+
+    /// A script that reads --select output must get only the selected value, even in the Verbose output mode.
+    [<Test>]
+    let ``validation-result record writes only the selected JSON for Verbose with select`` () =
+        recordVerboseOutput [ "--select"
+                              "ValidationName" ]
+        |> should equal ("\"tests\"" + Environment.NewLine)
+
+        recordVerboseOutput []
+        |> should contain "Parameter values:"

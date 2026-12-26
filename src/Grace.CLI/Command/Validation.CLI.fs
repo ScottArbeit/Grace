@@ -203,7 +203,12 @@ module ValidationCommand =
         =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if
+                    parseResult |> verbose
+                    && not (parseResult |> json)
+                then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let correlationId = getCorrelationId parseResult
 
@@ -268,7 +273,12 @@ module ValidationCommand =
         =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if
+                    parseResult |> verbose
+                    && not (parseResult |> json)
+                then
+                    printParseResult parseResult
+
                 let graceIds = parseResult |> getNormalizedIdsAndNames
                 let correlationId = getCorrelationId parseResult
                 let attempt = parseResult.GetValue Options.stepsComputationAttempt
