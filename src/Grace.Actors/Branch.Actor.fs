@@ -2080,37 +2080,29 @@ module Branch =
                                         // Where a reassigning delete moves the children.
                                         let targetParentBranchId = defaultArg newParentBranchId branchDto.ParentBranchId
 
-                                        // Checked before any child changes, so a refusal changes nothing. A forced delete would
-                                        // follow a loop of parents back to this busy grain, and wait there until it times out.
-                                        let! wouldLoop =
-                                            if childBranches.Length > 0
-                                               && (force || reassignChildBranches) then
-                                                CurrentRecords.isBranchOrDescendant
-                                                    branchDto.RepositoryId
-                                                    branchDto.BranchId
-                                                    (if reassignChildBranches then targetParentBranchId else branchDto.ParentBranchId)
-                                            else
-                                                Task.FromResult false
+                                        // Checked before any child changes, so a refusal changes nothing. Force comes first, as it does below.
+                                        let! refusal =
+                                            task {
+                                                if childBranches.Length = 0 then
+                                                    return None
+                                                elif force then
+                                                    // The delete would follow a loop back to this busy grain, and wait there until it times out.
+                                                    let! isInLoop =
+                                                        CurrentRecords.isInLiveParentLoop branchDto.RepositoryId branchDto.BranchId branchDto.ParentBranchId
 
-                                        if wouldLoop then
-                                            let error =
-                                                if reassignChildBranches then
-                                                    BranchError.NewParentIsBranchOrDescendant
+                                                    return if isInLoop then Some BranchError.ParentBranchesFormALoop else None
+                                                elif reassignChildBranches then
+                                                    let! wouldLoop =
+                                                        CurrentRecords.isBranchOrDescendant branchDto.RepositoryId branchDto.BranchId targetParentBranchId
+
+                                                    return if wouldLoop then Some BranchError.NewParentIsBranchOrDescendant else None
                                                 else
-                                                    BranchError.ParentBranchesFormALoop
+                                                    return Some BranchError.CannotDeleteBranchesWithChildrenWithoutReassigningChildren
+                                            }
 
-                                            return Error(GraceError.Create (getErrorMessage error) metadata.CorrelationId)
-                                        elif childBranches.Length > 0
-                                             && not reassignChildBranches
-                                             && not force then
-                                            // Cannot delete branch with children without reassigning or forcing deletion
-                                            return
-                                                Error(
-                                                    GraceError.Create
-                                                        (BranchError.getErrorMessage BranchError.CannotDeleteBranchesWithChildrenWithoutReassigningChildren)
-                                                        metadata.CorrelationId
-                                                )
-                                        else
+                                        match refusal with
+                                        | Some error -> return Error(GraceError.Create (getErrorMessage error) metadata.CorrelationId)
+                                        | None ->
                                             // Track results for child branch operations
                                             let childBranchResults = System.Collections.Concurrent.ConcurrentBag<string>()
                                             let failedChildBranchIds = System.Collections.Concurrent.ConcurrentBag<BranchId>()

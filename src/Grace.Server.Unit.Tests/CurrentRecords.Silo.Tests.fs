@@ -230,16 +230,19 @@ type BranchChildSearchSiloTests() =
             })
 
     /// A, C and E were stored as a loop before Grace refused that, so a forced delete is refused at once and changes nothing. After
-    /// A moves out of the loop, a forced delete of A deletes all three.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.AForcedDeleteInAStoredLoopIsRefused() =
+    /// A moves out of the loop, a forced delete of A deletes all three. Asking to reassign the children too makes no difference,
+    /// because force comes first.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AForcedDeleteInAStoredLoopIsRefused(reassign: bool) =
         let a, c, e = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
 
+        let forced = BranchCommand.DeleteLogical(true, "test", reassign, (if reassign then Some mainId else None))
         let states silo = [ a; c; e ] |> List.map (now silo) |> Task.WhenAll
 
         run [ a, e; c, a; e, c ] (fun silo _ ->
             task {
-                match! handle silo a (delete true) with
+                match! handle silo a forced with
                 | Ok deleted -> Assert.Fail $"%A{deleted}"
                 | Error error -> Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.ParentBranchesFormALoop))
 
@@ -247,7 +250,7 @@ type BranchChildSearchSiloTests() =
                 Assert.That(refused, Is.EqualTo([| e, false; a, false; c, false |]))
 
                 do! move silo a mainId
-                let! deleted = handle silo a (delete true)
+                let! deleted = handle silo a forced
                 let! after = states silo
                 Assert.That(Result.isOk deleted, Is.True, $"%A{deleted}")
                 Assert.That(after, Is.EqualTo([| mainId, true; a, true; c, true |]))
@@ -312,8 +315,9 @@ type BranchChildSearchSiloTests() =
             })
 
     /// The search still returns C's record from before the move, but C's grain already names B. The delete believes the grain.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ADeleteBelievesTheChildsGrainOverAnOldRecord() =
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ADeleteBelievesTheChildsGrainOverAnOldRecord(force: bool) =
         let a, b, c = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
 
         run [ a, mainId; b, mainId; c, a ] (fun silo _ ->
@@ -331,7 +335,7 @@ type BranchChildSearchSiloTests() =
                         ])
                 )
 
-                let! deleted = handle silo a (delete true)
+                let! deleted = handle silo a (delete force)
                 let! child = now silo c
                 Assert.That(child, Is.EqualTo((b, false)), "C stays live under B.")
                 Assert.That(Result.isOk deleted, Is.True, $"%A{deleted}")
@@ -427,14 +431,48 @@ type BranchChildSearchSiloTests() =
                     )
                 })
 
-    /// A Branch stored as its own parent, before Grace refused that, can be deleted. The delete doesn't wait on its own busy
-    /// grain.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ABranchThatIsItsOwnParentCanBeDeleted() =
-        let a = Guid.NewGuid()
+    /// A Branch stored as its own parent, before Grace refused that, can be deleted, and a forced delete deletes its child too. The
+    /// delete doesn't wait on its own busy grain.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ABranchThatIsItsOwnParentCanBeDeleted(hasChild: bool) =
+        let a, c = Guid.NewGuid(), Guid.NewGuid()
 
-        run [ a, a ] (fun silo _ ->
+        run
+            [
+                a, a
+                c, (if hasChild then a else mainId)
+            ]
+            (fun silo _ ->
+                task {
+                    let! deleted = handle silo a (delete hasChild)
+                    let! _, childIsDeleted = now silo c
+                    Assert.That(Result.isOk deleted, Is.True, $"%A{deleted}")
+                    Assert.That(childIsDeleted, Is.EqualTo hasChild)
+                })
+
+    /// A and B were stored as each other's parent, and then B was deleted. Nothing leads a forced delete of A back to A, so it
+    /// deletes A and C.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AForcedDeleteIgnoresADeletedParentInALoop() =
+        let a, b, c = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+        run [ a, b; b, a; c, a ] (fun silo _ ->
             task {
-                let! deleted = handle silo a (delete false)
+                let bGrainId =
+                    silo
+                        .GrainFactory
+                        .GetGrain<IBranchActor>(b)
+                        .GetGrainId()
+
+                let bDeleted: BranchEvent =
+                    { Event = BranchEventType.LogicalDeleted(true, "test", false, None); Metadata = EventMetadata.New "deleted-b" GraceSystemUser }
+
+                silo.Storage.Seed(bGrainId, List<BranchEvent>([ created b a; bDeleted ]))
+
+                let! deleted = handle silo a (delete true)
+                let! parent = now silo a
+                let! child = now silo c
                 Assert.That(Result.isOk deleted, Is.True, $"%A{deleted}")
+                Assert.That([ parent; child ], Is.EqualTo([ b, true; a, true ]))
             })

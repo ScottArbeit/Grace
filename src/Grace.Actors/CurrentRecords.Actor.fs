@@ -100,6 +100,24 @@ module CurrentRecords =
             | true, parentId -> leadsTo parents branchId parentId (Set.add current visited)
             | _ -> false
 
+    /// Decides whether this Branch's parents lead back to it through live Branches, as moves could store before Grace refused
+    /// them. A forced delete would follow such a loop back to this Branch's busy grain. A Branch that is its own parent isn't one,
+    /// because `findChildBranchIds` leaves the Branch itself out.
+    let isInLiveParentLoop (repositoryId: RepositoryId) (branchId: BranchId) (parentBranchId: BranchId) =
+        task {
+            if parentBranchId = branchId then
+                return false
+            else
+                let! branches = readBranches repositoryId
+                let parents = Dictionary<BranchId, BranchId>()
+
+                for branch in branches do
+                    if branch.DeletedAt.IsNone then
+                        parents[branch.BranchId] <- branch.ParentBranchId
+
+                return leadsTo parents branchId parentBranchId Set.empty
+        }
+
     /// Decides whether `candidateId` is this Branch or is anywhere under it. Such a Branch can't become its parent. It reads
     /// storage instead of asking grains, because a grain on the way up can be waiting for this same command.
     let isBranchOrDescendant (repositoryId: RepositoryId) (branchId: BranchId) (candidateId: BranchId) =
