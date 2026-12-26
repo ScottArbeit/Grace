@@ -11,8 +11,8 @@ open System.Collections.Generic
 open System.Diagnostics
 open System.Threading.Tasks
 
-/// Finds stored records by the values they hold now, after every event. A search reads each record in a scope that no event
-/// changes and decides in F#, so callers never name a stored event field. A read that fails raises.
+/// Finds stored Branches by the values they hold now, after every event. A search reads every Branch in the Repository and decides
+/// in F#, so callers never name a stored event field.
 [<RequireQualifiedAccess>]
 module CurrentRecords =
 
@@ -22,53 +22,56 @@ module CurrentRecords =
         /// Stores the grain's events, oldest first.
         member val public State: 'Event array = Array.empty with get, set
 
-    /// Reads every record a query selects, or raises. There is no partial answer.
-    let private readAll<'Event, 'Dto> (query: QueryDefinition) (update: 'Event -> 'Dto -> 'Dto) (initial: 'Dto) : Task<'Dto array> =
+    /// Raised when the Branches of a Repository couldn't all be read. There is no partial answer.
+    exception BranchSearchFailed of cause: exn
+
+    /// Reads a Repository's Branches, logically deleted ones included, or raises BranchSearchFailed. A Branch's latest References
+    /// can be out of date here, so use only its own fields, such as its parent.
+    let private readBranches (repositoryId: RepositoryId) =
         task {
             match actorStateStorageProvider with
             | AzureCosmosDb ->
-                let records = List<'Dto>()
+                let query =
+                    QueryDefinition(
+                        """
+                        SELECT c.State
+                        FROM c
+                        WHERE c.PartitionKey = @partitionKey
+                            AND c.PartitionKey2 = @grainType
+                        """
+                    )
+                        .WithParameter("@partitionKey", repositoryId)
+                        .WithParameter("@grainType", StateName.Branch)
+
+                let branches = List<BranchDto>()
                 let mutable requestCharge = 0.0
-                use iterator = cosmosContainer.GetItemQueryIterator<StoredEvents<'Event>>(query)
 
-                while iterator.HasMoreResults do
-                    let! page = iterator.ReadNextAsync()
-                    requestCharge <- requestCharge + page.RequestCharge
+                try
+                    use iterator = cosmosContainer.GetItemQueryIterator<StoredEvents<BranchEvent>>(query)
 
-                    for record in page.Resource do
-                        if
-                            not (isNull record.State)
-                            && record.State.Length > 0
-                        then
-                            records.Add(
-                                record.State
-                                |> Array.fold (fun dto event -> update event dto) initial
-                            )
+                    while iterator.HasMoreResults do
+                        let! page = iterator.ReadNextAsync()
+                        requestCharge <- requestCharge + page.RequestCharge
+
+                        for record in page.Resource do
+                            if
+                                not (isNull record.State)
+                                && record.State.Length > 0
+                            then
+                                branches.Add(
+                                    record.State
+                                    |> Array.fold (fun branch event -> BranchDto.UpdateDto event branch) BranchDto.Default
+                                )
+                with
+                | ex -> raise (BranchSearchFailed ex)
 
                 if not (isNull Activity.Current) then
                     Activity.Current.SetTag("totalRequestCharge", $"{requestCharge}")
                     |> ignore
 
-                return records.ToArray()
+                return branches
             | storageProvider -> return invalidOp $"Can't search stored records with actor state storage provider {storageProvider}."
         }
-
-    /// Reads a Repository's Branches, logically deleted ones included. A Branch's latest References can be out of date here, so
-    /// use only its own fields, such as its parent.
-    let private readBranches (repositoryId: RepositoryId) =
-        let query =
-            QueryDefinition(
-                """
-                SELECT c.State
-                FROM c
-                WHERE c.PartitionKey = @partitionKey
-                    AND c.PartitionKey2 = @grainType
-                """
-            )
-                .WithParameter("@partitionKey", repositoryId)
-                .WithParameter("@grainType", StateName.Branch)
-
-        readAll query BranchDto.UpdateDto BranchDto.Default
 
     /// Finds the live Branches whose recorded parent is this one now, wherever they were created. The Branch itself is left
     /// out, because asking its own busy grain would wait forever.
@@ -77,7 +80,7 @@ module CurrentRecords =
             let! branches = readBranches repositoryId
 
             return
-                branches
+                branches.ToArray()
                 |> Array.filter (fun branch ->
                     branch.ParentBranchId = parentBranchId
                     && branch.BranchId <> parentBranchId
@@ -101,11 +104,14 @@ module CurrentRecords =
     /// storage instead of asking grains, because a grain on the way up can be waiting for this same command.
     let isBranchOrDescendant (repositoryId: RepositoryId) (branchId: BranchId) (candidateId: BranchId) =
         task {
-            let! branches = readBranches repositoryId
-            let parents = Dictionary<BranchId, BranchId>()
+            if candidateId = branchId then
+                return true
+            else
+                let! branches = readBranches repositoryId
+                let parents = Dictionary<BranchId, BranchId>()
 
-            for branch in branches do
-                parents[branch.BranchId] <- branch.ParentBranchId
+                for branch in branches do
+                    parents[branch.BranchId] <- branch.ParentBranchId
 
-            return leadsTo parents branchId candidateId Set.empty
+                return leadsTo parents branchId candidateId Set.empty
         }

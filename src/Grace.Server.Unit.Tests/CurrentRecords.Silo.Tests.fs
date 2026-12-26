@@ -174,6 +174,37 @@ type BranchChildSearchSiloTests() =
                 Assert.That(snd parent, Is.True, "A is deleted.")
             })
 
+    /// C moves to B after A's delete has found it under A, and before A tells it what to do. C stays live under B, and A is
+    /// deleted.
+    [<TestCase(true); TestCase(false)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ADeleteLeavesABranchThatMovesAwayMeanwhile(force: bool) =
+        let a, b, c = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+        run [ a, mainId; b, mainId; c, a ] (fun silo _ ->
+            task {
+                let mutable moves = 0
+
+                InProcessSilo.Outgoing <-
+                    Func<_, _> (fun context ->
+                        task {
+                            if context.MethodName = "HandleAsChildOf" then
+                                moves <- moves + 1
+                                do! move silo c b
+
+                            do! context.Invoke()
+                        }
+                        :> Task)
+
+                let! deleted = handle silo a (BranchCommand.DeleteLogical(force, "test", not force, None))
+                let! child = now silo c
+                let! parent = now silo a
+                Assert.That(moves, Is.EqualTo 1, "A found C and sent it one command.")
+                Assert.That(child, Is.EqualTo((b, false)), "C stays live under B.")
+                Assert.That(Result.isOk deleted, Is.True, $"%A{deleted}")
+                Assert.That(snd parent, Is.True, "A is deleted.")
+            })
+
     /// B's child was moved in, so a plain delete of B is refused, a forced one deletes the child, and a reassigning one
     /// moves it.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -208,7 +239,8 @@ type BranchChildSearchSiloTests() =
                     Assert.That(moved, Is.EqualTo((a, false)), "A reassigning delete of D moves E.")
                 })
 
-    /// A search that fails on its first page, or after returning one, refuses the delete and leaves every Branch live.
+    /// A search that fails on its first page, or after returning one, refuses the delete, says it can be tried again, and leaves
+    /// every Branch live.
     [<TestCase(false, 0); TestCase(true, 0); TestCase(true, 1)>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.AFailedSearchStopsTheDelete(force: bool, pagesBeforeFailure: int) =
@@ -221,7 +253,13 @@ type BranchChildSearchSiloTests() =
                 let! parent = now silo a
                 let! firstChild = now silo first
                 let! secondChild = now silo second
-                Assert.That(Result.isError deleted, Is.True, "The delete fails.")
+
+                match deleted with
+                | Ok deleted -> Assert.Fail $"%A{deleted}"
+                | Error error ->
+                    Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.BranchesCouldNotBeRead))
+                    Assert.That(string error.Properties["IsRetryable"], Is.EqualTo "true")
+
                 Assert.That([ parent; firstChild; secondChild ], Is.EqualTo([ mainId, false; a, false; a, false ]))
             })
 

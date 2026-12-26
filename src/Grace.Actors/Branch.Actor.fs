@@ -1428,6 +1428,18 @@ module Branch =
                     metadata
                     None
 
+            /// Applies a command that a parent sends to its child. The parent looked for its children earlier, so a child that has
+            /// moved away or been deleted since then changes nothing.
+            member this.HandleAsChildOf parentBranchId command metadata =
+                task {
+                    if branchDto.ParentBranchId = parentBranchId
+                       && branchDto.DeletedAt.IsNone then
+                        let! result = (this :> IBranchActor).Handle command metadata
+                        return Some result
+                    else
+                        return None
+                }
+
             /// The server supplies the caller's current paths separately from persisted event metadata.
             member this.HandleWithDirectoryPermissions command metadata permissions =
                 /// Checks whether command validation succeeded before emitting the domain event.
@@ -2111,7 +2123,8 @@ module Branch =
 
                                                                     // Recursively delete child branch with force
                                                                     match!
-                                                                        childBranchActorProxy.Handle
+                                                                        childBranchActorProxy.HandleAsChildOf
+                                                                            branchDto.BranchId
                                                                             (DeleteLogical(
                                                                                 true,
                                                                                 $"Parent branch {branchDto.BranchName} is being deleted.",
@@ -2120,8 +2133,9 @@ module Branch =
                                                                             ))
                                                                             childMetadata
                                                                         with
-                                                                    | Ok _ -> childBranchResults.Add($"Deleted child branch: {childBranch.BranchName}")
-                                                                    | Error error ->
+                                                                    | None -> ()
+                                                                    | Some (Ok _) -> childBranchResults.Add($"Deleted child branch: {childBranch.BranchName}")
+                                                                    | Some (Error error) ->
                                                                         log.LogError(
                                                                             "{CurrentInstant}: Error deleting child branch {ChildBranchId}: {Error}",
                                                                             getCurrentInstantExtended (),
@@ -2157,10 +2171,16 @@ module Branch =
 
                                                                     let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
 
-                                                                    match! childBranchActorProxy.Handle (UpdateParentBranch targetParentBranchId) childMetadata
+                                                                    match!
+                                                                        childBranchActorProxy.HandleAsChildOf
+                                                                            branchDto.BranchId
+                                                                            (UpdateParentBranch targetParentBranchId)
+                                                                            childMetadata
                                                                         with
-                                                                    | Ok _ -> childBranchResults.Add($"Reassigned child branch: {childBranch.BranchName}")
-                                                                    | Error error ->
+                                                                    | None -> ()
+                                                                    | Some (Ok _) ->
+                                                                        childBranchResults.Add($"Reassigned child branch: {childBranch.BranchName}")
+                                                                    | Some (Error error) ->
                                                                         log.LogError(
                                                                             "{CurrentInstant}: Error updating parent branch for child {ChildBranchId}: {Error}",
                                                                             getCurrentInstantExtended (),
@@ -2300,6 +2320,21 @@ module Branch =
                             | Ok event, _ -> return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Error error, _ -> return Error error
                         with
+                        | CurrentRecords.BranchSearchFailed cause ->
+                            log.LogError(
+                                cause,
+                                "{CurrentInstant}: Couldn't read the Branches of Repository {RepositoryId} for command {Command}. CorrelationId: {CorrelationId}.",
+                                getCurrentInstantExtended (),
+                                branchDto.RepositoryId,
+                                getDiscriminatedUnionCaseName command,
+                                metadata.CorrelationId
+                            )
+
+                            return
+                                Error(
+                                    (GraceError.Create (getErrorMessage BranchError.BranchesCouldNotBeRead) metadata.CorrelationId)
+                                        .enhance ("IsRetryable", "true")
+                                )
                         | ex ->
                             log.LogError(
                                 ex,
@@ -2308,7 +2343,7 @@ module Branch =
                                 getDiscriminatedUnionFullName command
                             )
 
-                            return Error(GraceError.CreateWithException ex (getErrorMessage BranchError.FailedWhileApplyingEvent) metadata.CorrelationId)
+                            return Error(GraceError.CreateWithException ex String.Empty metadata.CorrelationId)
                     }
 
                 task {

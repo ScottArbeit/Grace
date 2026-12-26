@@ -23,6 +23,7 @@ module Errors =
         | BranchIsNotBasedOnLatestPromotion
         | BranchNameAlreadyExists
         | BranchNameIsRequired
+        | BranchesCouldNotBeRead
         | CannotDeleteBranchesWithChildrenWithoutReassigningChildren
         | CannotSpecifyBothForceAndReassignChildBranches
         | CheckpointIsDisabled
@@ -90,6 +91,7 @@ module Errors =
             | BranchIsNotBasedOnLatestPromotion -> getLocalizedString StringResourceName.BranchIsNotBasedOnLatestPromotion
             | BranchNameAlreadyExists -> getLocalizedString StringResourceName.BranchNameAlreadyExists
             | BranchNameIsRequired -> getLocalizedString StringResourceName.BranchNameIsRequired
+            | BranchesCouldNotBeRead -> "Grace couldn't read this Repository's Branches. Try again."
             | CannotDeleteBranchesWithChildrenWithoutReassigningChildren ->
                 "You cannot delete a branch with children. Use --reassign-child-branches to reassign them to another parent, or --force to delete all child branches."
             | CannotSpecifyBothForceAndReassignChildBranches ->

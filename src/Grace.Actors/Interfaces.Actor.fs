@@ -143,6 +143,10 @@ module Interfaces =
         /// Validates incoming commands and converts them to events that are stored in the database.
         abstract member Handle: command: BranchCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
 
+        /// Handles a command that a parent sends to its child. Returns None, and changes nothing, when the child has moved away from
+        /// that parent or been deleted.
+        abstract member HandleAsChildOf: parentBranchId: BranchId -> command: BranchCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string> option>
+
         /// Checks the destination and changed paths in the same Branch turn as Reference creation.
         abstract member HandleWithDirectoryPermissions:
             command: BranchCommand ->
