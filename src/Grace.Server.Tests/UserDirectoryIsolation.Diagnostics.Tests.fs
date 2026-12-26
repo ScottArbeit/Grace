@@ -60,6 +60,29 @@ module UserDirectoryIsolationDiagnosticsTests =
                     ))
         )
 
+    /// Verifies the AppHost model's paths are inside the profile this run's launcher selected. It builds no AppHost.
+    [<Test>]
+    let ``AppHost paths are inside the selected user directory`` () =
+        let selected =
+            match Environment.GetEnvironmentVariable Grace.CLI.Tests.TestUserDirectory.VariableName with
+            | Grace.CLI.Tests.TestUserDirectory.SelectInTestProcess -> UserConfiguration.getUserGraceDirectory ()
+            | selected -> selected
+
+        Assert.That(Program.LocalStateRoot, Is.EqualTo(Path.Combine(selected, "aspire")))
+
+        for path in
+            [
+                Program.GetTestRunStateRoot "synthetic"
+                Program.GetTestRunLogDirectory "synthetic"
+            ] do
+            Assert.That(
+                path,
+                Does.StartWith(
+                    Program.LocalStateRoot
+                    + string Path.DirectorySeparatorChar
+                )
+            )
+
     /// Without a redirect, cleanup must fail before it works out a folder's path or removes anything. With one, it must
     /// remove every folder. The callbacks only record their calls, so this touches no files.
     [<Test>]

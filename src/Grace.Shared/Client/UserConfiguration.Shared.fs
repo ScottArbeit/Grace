@@ -129,6 +129,7 @@ module UserConfiguration =
     let getUserGraceDirectory () =
         match userGraceDirectoryOverride with
         | Some directory -> directory
+        | None when RepositorySearch.isLimited () -> invalidOp "Refusing to use the real user directory: these tests haven't chosen a throwaway one yet."
         | None ->
             let userProfile = getUserProfileDirectory ()
             Path.Combine(userProfile, ".grace")

@@ -122,4 +122,6 @@
     <PackageReference Update="FSharp.Core" Version="11.0.102" />
   </ItemGroup>
 
+  <Import Project="..\Grace.CLI.Tests\UserDirectoryIsolation.targets" />
+
 </Project>
