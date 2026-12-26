@@ -254,7 +254,7 @@ module DirectoryVersion =
             newFiles.ToArray()
 
     /// Checks whether a file version stores whole-file content instead of manifest-backed content.
-    let private isWholeFileContentReference (fileVersion: FileVersion) =
+    let isWholeFileContentReference (fileVersion: FileVersion) =
         (normalizeContentReference fileVersion)
             .ReferenceType = FileContentReferenceType.WholeFileContent
 
