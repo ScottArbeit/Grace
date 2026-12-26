@@ -414,7 +414,13 @@ module Access =
 
     /// Renders permission check results only when the selected output mode includes human-readable console text.
     let private renderPermissionCheck (parseResult: ParseResult) (result: PermissionCheckResult) =
-        if parseResult |> hasOutput then
+        if hasSelect parseResult then
+            ()
+        elif minimal parseResult then
+            match result with
+            | Allowed _ -> Console.Out.WriteLine("Allowed")
+            | Denied _ -> Console.Out.WriteLine("Denied")
+        elif hasOutput parseResult then
             match result with
             | Allowed reason -> AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Allowed[/]: {Markup.Escape(reason)}")
             | Denied reason -> AnsiConsole.MarkupLine($"[{Colors.Error}]Denied[/]: {Markup.Escape(reason)}")
@@ -957,14 +963,18 @@ module Access =
             }
 
     /// Executes the check permission command by binding ParseResult values to the SDK request and CLI output contract.
-    type CheckPermission() =
+    type CheckPermission internal (checkPermission: CheckPermissionParameters -> Task<GraceResult<PermissionCheckResult>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Uses the SDK for the registered command.
+        new() = CheckPermission(Access.CheckPermission)
 
         /// Runs the asynchronous check permission action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if verbose parseResult && not (hasSelect parseResult) then
+                        printParseResult parseResult
 
                     let resourceKind = parseResult.GetValue(Options.resourceKindRequired)
                     let graceIds = normalizeCheckPermissionIds parseResult resourceKind
@@ -1005,26 +1015,26 @@ module Access =
                             )
 
                         let! result =
-                            if parseResult |> hasOutput then
+                            if
+                                hasOutput parseResult
+                                && not (hasSelect parseResult)
+                            then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Checking permission.[/]")
-                                            let! response = Access.CheckPermission(parameters)
+                                            let! response = checkPermission parameters
                                             t0.Increment(100.0)
                                             return response
                                         })
                             else
-                                Access.CheckPermission(parameters)
+                                checkPermission parameters
 
-                        match result with
-                        | Ok graceReturnValue ->
-                            renderPermissionCheck parseResult graceReturnValue.ReturnValue
-                            return result |> renderOutput parseResult
-                        | Error error ->
-                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                            return result |> renderOutput parseResult
+                        result
+                        |> Result.iter (fun reply -> renderPermissionCheck parseResult reply.ReturnValue)
+
+                        return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
                 with
                 | ex ->
@@ -1035,14 +1045,18 @@ module Access =
             }
 
     /// Executes the can command by binding ParseResult values to the SDK request and CLI output contract.
-    type Can() =
+    type Can internal (checkPermission: CheckPermissionParameters -> Task<GraceResult<PermissionCheckResult>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Uses the same SDK operation as authorize check.
+        new() = Can(Access.CheckPermission)
 
         /// Runs the asynchronous can action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if verbose parseResult && not (hasSelect parseResult) then
+                        printParseResult parseResult
 
                     let graceIds = parseResult |> normalizeCanPermissionIds
 
@@ -1077,26 +1091,26 @@ module Access =
                             )
 
                         let! result =
-                            if parseResult |> hasOutput then
+                            if
+                                hasOutput parseResult
+                                && not (hasSelect parseResult)
+                            then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Checking permission.[/]")
-                                            let! response = Access.CheckPermission(parameters)
+                                            let! response = checkPermission parameters
                                             t0.Increment(100.0)
                                             return response
                                         })
                             else
-                                Access.CheckPermission(parameters)
+                                checkPermission parameters
 
-                        match result with
-                        | Ok graceReturnValue ->
-                            renderPermissionCheck parseResult graceReturnValue.ReturnValue
-                            return result |> renderOutput parseResult
-                        | Error error ->
-                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                            return result |> renderOutput parseResult
+                        result
+                        |> Result.iter (fun reply -> renderPermissionCheck parseResult reply.ReturnValue)
+
+                        return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
                 with
                 | ex ->
