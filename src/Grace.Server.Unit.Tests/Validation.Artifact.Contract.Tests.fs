@@ -87,7 +87,7 @@ type ValidationArtifactContractTests() =
     [<Test>]
     member _.ValidationResultRequiresStepsComputationAttemptWhenPromotionSetScopeIsProvided() =
         let parameters = RecordValidationResultParameters()
-        parameters.ValidationName <- "quick-scan"
+        parameters.ValidationName <- "unit-tests"
         parameters.ValidationVersion <- "1.0"
         parameters.Status <- "Pass"
         parameters.PromotionSetId <- Guid.NewGuid().ToString()
@@ -105,7 +105,7 @@ type ValidationArtifactContractTests() =
     [<Test>]
     member _.ValidationResultAcceptsValidPromotionSetScope() =
         let parameters = RecordValidationResultParameters()
-        parameters.ValidationName <- "quick-scan"
+        parameters.ValidationName <- "unit-tests"
         parameters.ValidationVersion <- "1.0"
         parameters.Status <- "Pass"
         parameters.PromotionSetId <- Guid.NewGuid().ToString()
