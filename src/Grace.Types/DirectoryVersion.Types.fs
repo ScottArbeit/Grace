@@ -6,9 +6,7 @@ open Grace.Types.Repository
 open Grace.Types.Common
 open NodaTime
 open MessagePack
-open Orleans
 open System
-open System.Collections.Generic
 open System.Runtime.Serialization
 
 /// Contains directory version helpers.

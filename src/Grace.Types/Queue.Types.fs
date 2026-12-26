@@ -1,6 +1,5 @@
 namespace Grace.Types
 
-open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Policy
 open Grace.Types.Common

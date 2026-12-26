@@ -58,7 +58,6 @@ open System
 open Microsoft.Extensions.DependencyInjection
 open System.Runtime.Serialization
 open System.Reflection
-open System.Text.RegularExpressions
 open Microsoft.Azure.Amqp
 open Azure.Core.Amqp
 
@@ -543,35 +542,6 @@ module Services =
             ()
         }
         :> Task
-
-    /// Prints a Cosmos DB QueryDefinition with parameters replaced for easier debugging.
-    let printQueryDefinition (queryDefinition: QueryDefinition) =
-        let sb = stringBuilderPool.Get()
-
-        try
-            sb.Append(queryDefinition.QueryText) |> ignore
-
-            queryDefinition.GetQueryParameters()
-            |> Seq.iter (fun struct (name, value: obj) ->
-                match value with
-                | :? int64 as intValue -> sb.Replace(name, $"{intValue}")
-                | :? int as intValue -> sb.Replace(name, $"{intValue}")
-                | :? double as doubleValue -> sb.Replace(name, $"{doubleValue}")
-                | :? bool as boolValue -> sb.Replace(name, $"{boolValue.ToString().ToLower()}")
-                | :? single as floatValue -> sb.Replace(name, $"{floatValue}")
-                | :? Guid as guidValue -> sb.Replace(name, $"\"{guidValue}\"")
-                | _ -> sb.Replace(name, $"\"{value}\"")
-                |> ignore)
-
-            // Replaces any leading spaces or tabs at the start of each line with four spaces (multiline) and then trims leading/trailing whitespace from the entire multi-line string.
-            let trimmedSql =
-                Regex
-                    .Replace(sb.ToString(), @"(?m)^[ \t]+", "    ")
-                    .Trim()
-
-            trimmedSql
-        finally
-            stringBuilderPool.Return sb
 
     /// Custom QueryRequestOptions that requests Index Metrics only in DEBUG build.
     let queryRequestOptions = QueryRequestOptions()
@@ -1232,8 +1202,6 @@ module Services =
                             .WithParameter("@grainType", StateName.Owner)
                             .WithParameter("@partitionKey", StateName.Owner)
 
-                    //logToConsole $"QueryDefinition in ownerNameExists:{Environment.NewLine}{printQueryDefinition queryDefinition}"
-
                     let iterator =
                         DefaultRetryPolicy.Execute (fun () ->
                             cosmosContainer.GetItemQueryIterator<OwnerEventValue>(queryDefinition, requestOptions = queryRequestOptions))
@@ -1794,7 +1762,6 @@ module Services =
                                     .WithParameter("@partitionKey", repositoryId)
 
                             use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchIdRecord>(queryDefinition))
-                            //logToConsole $"QueryDefinition in resolveBranchId:{Environment.NewLine}{printQueryDefinition queryDefinition}"
 
                             let! row = firstStoredRow iterator
 
@@ -2802,11 +2769,39 @@ module Services =
             return total, int64 distinct.Count, started, getCurrentInstant ()
         }
 
-    /// Queries every Artifact document in the existing repository partition, including empty State shells.
-    let internal readArtifactSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
+    /// Recognizes the item the Orleans Cosmos provider keeps after `ClearStateAsync`: no `State` property, and exactly the
+    /// identity the provider writes for that Artifact. The query has already matched both partition values.
+    /// `providerDocumentId` returns the provider's own document id for an Artifact.
+    let private isClearedArtifactDocument (providerDocumentId: ArtifactId -> string) (document: JsonElement) =
+        /// Requires one top-level string to equal the provider's value exactly.
+        let matches (name: string) (expected: string) =
+            let mutable value = Unchecked.defaultof<JsonElement>
+
+            document.TryGetProperty(name, &value)
+            && value.ValueKind = JsonValueKind.String
+            && String.Equals(value.GetString(), expected, StringComparison.Ordinal)
+
+        let mutable value = Unchecked.defaultof<JsonElement>
+        let mutable artifactId = Guid.Empty
+
+        document.ValueKind = JsonValueKind.Object
+        && not (document.TryGetProperty("State", &value))
+        && document.TryGetProperty("PartitionKey3", &value)
+        && value.ValueKind = JsonValueKind.String
+        && Guid.TryParse(value.GetString(), &artifactId)
+        && artifactId <> Guid.Empty
+        && matches "PartitionKey3" (artifactId.ToString "N")
+        && matches "GrainType" Grace.Actors.Constants.StateName.Artifact
+        && matches "id" (providerDocumentId artifactId)
+
+    /// Queries every Artifact document in the existing repository partition. Records that cleanup cleared hold no events;
+    /// the selected identity tells them from items that are missing their `State`.
+    let internal readArtifactSizeFromContainer (container: Container) providerDocumentId (scope: UsageScope) cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition(
+                    "SELECT c.id, c.GrainType, c.PartitionKey3, c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
+                )
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.Artifact)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
@@ -2822,7 +2817,11 @@ module Services =
 
                             return
                                 page.Resource
-                                |> Seq.map decodeArtifactSizeDocument
+                                |> Seq.map (fun document ->
+                                    if isClearedArtifactDocument providerDocumentId document then
+                                        Array.empty
+                                    else
+                                        decodeArtifactSizeDocument document)
                                 |> Seq.toArray,
                                 iterator.HasMoreResults
                         })
@@ -2831,18 +2830,19 @@ module Services =
         }
 
     /// Selects actor storage before acquiring a container for retained Artifact declarations.
-    let internal readArtifactSizeWith provider getContainer scope (cancellationToken: CancellationToken) =
+    let internal readArtifactSizeWith provider getContainer providerDocumentId scope (cancellationToken: CancellationToken) =
         task {
             match provider with
             | AzureCosmosDb ->
                 cancellationToken.ThrowIfCancellationRequested()
-                return! readArtifactSizeFromContainer (getContainer ()) scope cancellationToken
+                return! readArtifactSizeFromContainer (getContainer ()) providerDocumentId scope cancellationToken
             | MongoDB
             | Unknown -> return raise (NotSupportedException "Artifact size diagnosis is not supported by the configured actor state storage provider.")
         }
 
     /// Reads retained Artifact declarations through the configured provider until exhaustion, cancellation or failure.
-    let readArtifactSize scope cancellationToken = readArtifactSizeWith actorStateStorageProvider (fun () -> cosmosContainer) scope cancellationToken
+    let readArtifactSize providerDocumentId scope cancellationToken =
+        readArtifactSizeWith actorStateStorageProvider (fun () -> cosmosContainer) providerDocumentId scope cancellationToken
 
     /// Returns root directory version by directory version id data from Services storage or actor state.
     let internal getRootDirectoryVersionByDirectoryVersionId (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) correlationId =
@@ -5386,8 +5386,6 @@ module Services =
                         |> Seq.iteri (fun i referenceId ->
                             queryDefinition.WithParameter($"@referenceId{i}", $"{referenceId}")
                             |> ignore)
-
-                        //logToConsole $"In getReferencesByReferenceId(): QueryText:{Environment.NewLine}{printQueryDefinition queryDefinition}."
 
                         // Execute the query.
                         let iterator =

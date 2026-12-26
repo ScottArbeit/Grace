@@ -586,7 +586,7 @@ module BranchServerTestHelpers =
             Constants.InitialDirectorySize
 
     /// Defines gzip bytes behavior for the surrounding tests used by the server integration branch scenario.
-    let private gzipBytes (bytes: byte array) =
+    let gzipBytes (bytes: byte array) =
         use compressed = new MemoryStream()
         use gzipStream = new GZipStream(compressed, CompressionLevel.SmallestSize, leaveOpen = true)
         gzipStream.Write(bytes, 0, bytes.Length)
