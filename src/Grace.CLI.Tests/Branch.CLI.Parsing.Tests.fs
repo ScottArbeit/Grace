@@ -476,16 +476,25 @@ module BranchCommandParsingTests =
                                                blake3Hash |]
         |> ignore
 
-    /// Verifies that directory version zip command rejects malformed sha 256 prefix during parse.
-    [<Test>]
-    let ``directory version zip command rejects malformed SHA-256 prefix during parse`` () =
-        assertRepositoryCommandDoesNotParse [| "directory-version"
-                                               "get-zip-file"
-                                               "--directory-version-id"
-                                               Guid.NewGuid().ToString()
-                                               "--sha256-hash"
-                                               "not-sha" |]
-        |> ignore
+    /// Verifies that the directory version zip command finds its DirectoryVersion by ID and refuses the removed SHA-256 option, even with a valid hash.
+    [<TestCase("not-sha")>]
+    [<TestCase("abc1234")>]
+    [<TestCase("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")>]
+    let ``directory version zip command refuses the SHA-256 option`` hash =
+        let command =
+            [|
+                "directory-version"
+                "get-zip-file"
+                "--directory-version-id"
+                Guid.NewGuid().ToString()
+            |]
+
+        assertRepositoryCommandParses command |> ignore
+
+        let parseResult = assertRepositoryCommandDoesNotParse (Array.append command [| "--sha256-hash"; hash |])
+
+        parseResult.UnmatchedTokens
+        |> should contain "--sha256-hash"
 
     /// Verifies that forbidden branch annotate v1 options are unavailable.
     [<Test>]
