@@ -10,6 +10,7 @@ open Grace.Server.ApplicationContext
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open Orleans
 open Orleans.Hosting
@@ -126,6 +127,22 @@ module Orleans =
                         return Cosmos.CosmosDocumentKey(ids.GetId(grainType, grainId), values)
                     }
                 )
+
+    type ISiloBuilder with
+
+        /// Registers the Cosmos DB storage that Grace's actors save through. Every actor save passes through the wrapper that
+        /// retires the actor when the save fails (Issue #1674). Grace Server and the silo tests both call this.
+        member silo.AddGraceActorStorage(configure: Cosmos.CosmosGrainStorageOptions -> unit) =
+            // Only the wrapper asks for the storage under this name. Actors ask for GraceActorStorage.
+            let cosmosStorage = "cosmosactorstorage"
+
+            silo.Services.AddKeyedSingleton<Cosmos.IDocumentIdProvider, GraceDocumentIdProvider>(cosmosStorage)
+            |> ignore
+
+            Grace.Actors.RetireOnFailedSave.addStorage silo.Services Constants.GraceActorStorage Constants.backoffWithJitter (fun services ->
+                services.GetRequiredKeyedService<Storage.IGrainStorage> cosmosStorage)
+
+            silo.AddCosmosGrainStorage(cosmosStorage, configure)
 
     /// Centralizes pre‑ and post‑invoke behavior for all grains.
     type CorrelationLoggingFilter() =

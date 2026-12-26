@@ -1178,7 +1178,7 @@ type PromotionSetQueueRecoveryTests() =
                 let activateQueue () =
                     task {
                         let qa = Grace.Actors.PromotionQueue.PromotionQueueActor(queues.Activate())
-                        ActorTestHarness.attachGrain qa (GrainId.Create("promotionqueue", string branch)) factory (fun () -> retired <- true)
+                        ActorTestHarness.attachGrain qa (GrainId.Create("promotionqueue", string branch)) factory ignore
                         do! qa.OnActivateAsync CancellationToken.None
                         queue <- qa
                     }
@@ -1247,11 +1247,16 @@ type PromotionSetQueueRecoveryTests() =
                         $"Target branch advanced to terminal promotion {terminal}."
                         correlation
 
+                /// Fails a save and retires the actor, as RetireOnFailedSaveStorage does in a silo.
+                let failSave message =
+                    retired <- true
+                    failwith message
+
                 if outcome = "Rejected" then
-                    queues.BeforeCommit <- fun _ -> failwith "Rejected dequeue"
+                    queues.BeforeCommit <- fun _ -> failSave "Rejected dequeue"
 
                 if outcome = "LostReply" then
-                    queues.AfterCommit <- fun _ -> failwith "Lost dequeue acknowledgement"
+                    queues.AfterCommit <- fun _ -> failSave "Lost dequeue acknowledgement"
 
                 do! dispatch "notify"
                 Assert.That(dispatched, Is.EqualTo([ a; b; c ]), "Dispatch must continue after A.")
@@ -1270,7 +1275,6 @@ type PromotionSetQueueRecoveryTests() =
                 Assert.That(after.PromotionSetIds, Is.EqualTo([ b; c ]), "Live retry must remove A and preserve B/C order.")
                 Assert.That(dispatched, Is.EqualTo(if outcome = "Rejected" then [ a; b; c ] else [ b; c ]))
                 Assert.That(reads, Is.EqualTo(4))
-                Assert.That(retired, Is.EqualTo(outcome <> "Acknowledged"))
                 Assert.That(queues.Writes, Is.EqualTo(1))
                 let! history = queue.GetEvents "history"
                 Assert.That(history.Count, Is.EqualTo(5), "A rejected event must not leak into the next write.")

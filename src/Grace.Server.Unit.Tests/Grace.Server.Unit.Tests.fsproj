@@ -147,6 +147,7 @@
     <Compile Include="ArtifactSizeDiagnosis.Silo.Tests.fs" />
     <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
     <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />
+    <Compile Include="RetireOnFailedSave.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />

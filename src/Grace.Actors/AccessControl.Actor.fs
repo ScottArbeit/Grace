@@ -153,15 +153,16 @@ module AccessControl =
             else
                 Error(GraceError.Create $"AccessControl scope mismatch. Expected '{expectedKey}', got '{actualKey}'." correlationId)
 
-        /// Persists the updated AccessControl actor state through the Orleans storage provider.
+        /// Persists the updated AccessControl actor state through the Orleans storage provider. If that fails, the storage provider
+        /// retires this activation, because the change is already in memory (RetireOnFailedSaveStorage).
         member private this.SaveState() =
             task {
                 state.State <- accessControlState
 
                 if accessControlState.Assignments |> List.isEmpty then
-                    do! DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> state.ClearStateAsync())
+                    do! state.ClearStateAsync()
                 else
-                    do! DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> state.WriteStateAsync())
+                    do! state.WriteStateAsync()
             }
 
         /// Adds a role assignment event when the principal does not already hold the role.
