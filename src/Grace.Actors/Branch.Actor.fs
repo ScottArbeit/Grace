@@ -1261,8 +1261,7 @@ module Branch =
                     return Error graceError
             }
 
-        /// Serialize local renames and lookups for both spellings. Clear the old mapping before saving so a lost
-        /// write reply also leaves the next lookup to read what storage committed. Creation aliases aren't cached.
+        /// Hold both local name gates through the write and the cache updates. Only a saved name gets a mapping.
         member private this.Rename(newName, metadata: EventMetadata) =
             task {
                 let repo, id, oldName = branchDto.RepositoryId, branchDto.BranchId, branchDto.BranchName
@@ -1272,18 +1271,42 @@ module Branch =
                     nameLookupGate.AcquireAsync [ key oldName
                                                   key newName ]
 
-                let! current, _ = lookupBranchName branchDto.OwnerId branchDto.OrganizationId repo newName
+                let! current, created = lookupBranchName branchDto.OwnerId branchDto.OrganizationId repo newName
 
                 match current with
                 | Some other when other <> id -> return Error(GraceError.Create (getErrorMessage BranchError.BranchNameAlreadyExists) metadata.CorrelationId)
                 | _ ->
-                    if key oldName <> key newName then
-                        memoryCache.RemoveBranchNameEntry(repo, oldName)
-                        memoryCache.RemoveBranchNameEntry(repo, newName)
-                        let oldMapping = BranchName.CreateActorProxy repo oldName metadata.CorrelationId
-                        do! oldMapping.ClearBranchId id metadata.CorrelationId
+                    let changesKey = key oldName <> key newName
+                    let correlationId = metadata.CorrelationId
+                    let newMapping = BranchName.CreateActorProxy repo newName correlationId
 
-                    return! this.ApplyEvent { Event = NameSet newName; Metadata = metadata }
+                    /// A lookup on another server can refill the shared mapping during the write.
+                    /// Clear only this Branch's entry so a replacement keeps its name.
+                    let clearOldName () =
+                        if memoryCache.GetBranchNameEntry(repo, oldName) = Some id then
+                            memoryCache.RemoveBranchNameEntry(repo, oldName)
+
+                        let oldMapping = BranchName.CreateActorProxy repo oldName correlationId
+                        oldMapping.ClearBranchId id correlationId
+
+                    if changesKey then
+                        // If the write loses its reply, neither the outgoing name nor a cached creation
+                        // alias should hide the result stored in the Branch histories.
+                        do! clearOldName ()
+                        memoryCache.RemoveBranchNameEntry(repo, newName)
+
+                        match created with
+                        | Some originalId -> do! newMapping.ClearBranchId originalId correlationId
+                        | None -> ()
+
+                    let! result = this.ApplyEvent { Event = NameSet newName; Metadata = metadata }
+
+                    if Result.isOk result then
+                        if changesKey then do! clearOldName ()
+                        do! newMapping.SetBranchId id correlationId
+                        memoryCache.CreateBranchNameEntry(repo, newName, id)
+
+                    return result
             }
 
         interface IGraceReminderWithGuidKey with

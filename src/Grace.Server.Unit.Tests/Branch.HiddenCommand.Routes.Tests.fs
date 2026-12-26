@@ -563,6 +563,20 @@ type BranchHiddenCommandRouteTests() =
                                     Assert.That(actual, Is.EqualTo(expected: Guid option), name)
                                 }
 
+                            /// Check the first lookup, then force another through the BranchName actor alone.
+                            let expectImmediateLookup name =
+                                task {
+                                    let queries = container.Received.Length
+                                    do! expectName name (Some branchId)
+                                    Utilities.memoryCache.RemoveBranchNameEntry(repositoryId, name)
+                                    do! expectName name (Some branchId)
+                                    Assert.That(container.Received.Length, Is.EqualTo queries, $"Lookup of {name} queried storage after rename.")
+                                }
+
+                            /// Access the shared mapping independently of the local cache.
+                            let mapping name = Grace.Actors.Extensions.ActorProxy.BranchName.CreateActorProxy repositoryId name "cache"
+                            do! expectName "hidden-command" (Some branchId)
+                            do! expectName "occupied" (Some childId)
                             let before = document.Document
                             let! _ = rename reader "renamed" 403
 
@@ -577,11 +591,25 @@ type BranchHiddenCommandRouteTests() =
 
                             Assert.That(document.Document, Is.EqualTo before)
                             Assert.That(document.Writes, Is.Zero)
+                            do! expectName "occupied" (Some childId)
                             let! original = branch.Get "before"
+                            use _ = Assert.EnterMultipleScope()
                             let! _ = rename creator "Renamed" 200
-                            do! expectName "RENAMED" (Some branchId)
+                            do! expectImmediateLookup "RENAMED"
+
+                            let! oldMapping =
+                                (mapping "hidden-command")
+                                    .GetBranchId "after-rename"
+
+                            Assert.That(oldMapping, Is.EqualTo(None: Guid option), "A creation alias must not stay cached.")
                             do! expectName "hidden-command" (Some branchId)
+
+                            let alias = Utilities.memoryCache.GetBranchNameEntry(repositoryId, "hidden-command")
+                            Assert.That(alias, Is.EqualTo(None: Guid option))
+
+                            clearNames ()
                             let! _ = rename creator "reNAMED" 200
+                            do! expectImmediateLookup "Renamed"
                             clearNames ()
                             do! activate ()
                             let! renamed = branch.Get "after"
@@ -591,8 +619,32 @@ type BranchHiddenCommandRouteTests() =
                             Assert.That(renamed.BasedOn.ReferenceId, Is.EqualTo creationBase.ReferenceId)
                             do! expectName "renamed" (Some branchId)
                             do! expectName "child" (Some childId)
+                            // A failed save must leave the old name usable and the child's creation name uncached.
+                            let incoming = mapping "child"
+                            do! incoming.SetBranchId childId "stale"
+                            document.BeforeCommit <- fun _ -> raise (TimeoutException "Write refused.")
+                            let! failed = branch.Handle (BranchCommand.SetName "Child") (EventMetadata.New "failed-rename" creator)
+                            document.BeforeCommit <- ignore
+                            Assert.That(Result.isError failed, Is.True)
+                            let! afterFailure = incoming.GetBranchId "after-failure"
+                            Assert.That(afterFailure, Is.EqualTo(None: Guid option), "An unacknowledged write must force a fresh lookup.")
+                            do! expectName "child" (Some childId)
+                            do! expectName "renamed" (Some branchId)
+
+                            // Model stale entries for the child's original name and a lookup that puts the outgoing
+                            // name back in the shared actor while the save completes.
+                            Utilities.memoryCache.CreateBranchNameEntry(repositoryId, "child", childId)
+                            do! incoming.SetBranchId childId "stale"
+                            let outgoing = mapping "renamed"
+
+                            document.AfterCommit <-
+                                fun _ ->
+                                    (outgoing.SetBranchId branchId "late-lookup")
+                                        .GetAwaiter()
+                                        .GetResult()
+
                             let! _ = rename creator "Child" 200
-                            do! expectName "child" (Some branchId)
+                            do! expectImmediateLookup "CHILD"
                             do! expectName "renamed" None
                             clearNames ()
                             do! expectName "CHILD" (Some branchId)

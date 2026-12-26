@@ -1,5 +1,6 @@
 namespace Grace.Server.Tests
 
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
@@ -337,6 +338,7 @@ type BranchReferenceDestinationActorTests() =
 
                             branchControl <- handled
                         finally
+                            Grace.Shared.Utilities.memoryCache.RemoveBranchNameEntry(repositoryId, "branch-a-renamed")
                             Grace.Actors.Context.setCosmosContainer previous
 
                         let! events = branch.GetEvents "branch-a-read"
