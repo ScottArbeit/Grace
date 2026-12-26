@@ -23,6 +23,7 @@ module Errors =
         | BranchIsNotBasedOnLatestPromotion
         | BranchNameAlreadyExists
         | BranchNameIsRequired
+        | BranchesCouldNotBeRead
         | CannotDeleteBranchesWithChildrenWithoutReassigningChildren
         | CannotSpecifyBothForceAndReassignChildBranches
         | CheckpointIsDisabled
@@ -61,11 +62,13 @@ module Errors =
         | PromotionIsDisabled
         | PromotionNotAvailableBecauseThereAreNoPromotableReferences
         | MessageIsRequired
+        | NewParentIsBranchOrDescendant
         | ObjectCacheFileNotFound
         | OrganizationDoesNotExist
         | OwnerDoesNotExist
         | ParentBranchDoesNotExist
         | ParentBranchDoesNotAllowPromotions
+        | ParentBranchesFormALoop
         | ReferenceIdDoesNotExist
         | ReferenceTypeMustBeProvided
         | RepositoryDoesNotExist
@@ -89,6 +92,7 @@ module Errors =
             | BranchIsNotBasedOnLatestPromotion -> getLocalizedString StringResourceName.BranchIsNotBasedOnLatestPromotion
             | BranchNameAlreadyExists -> getLocalizedString StringResourceName.BranchNameAlreadyExists
             | BranchNameIsRequired -> getLocalizedString StringResourceName.BranchNameIsRequired
+            | BranchesCouldNotBeRead -> "Grace couldn't read this Repository's Branches. Try again."
             | CannotDeleteBranchesWithChildrenWithoutReassigningChildren ->
                 "You cannot delete a branch with children. Use --reassign-child-branches to reassign them to another parent, or --force to delete all child branches."
             | CannotSpecifyBothForceAndReassignChildBranches ->
@@ -134,6 +138,8 @@ module Errors =
             | PromotionNotAvailableBecauseThereAreNoPromotableReferences ->
                 getLocalizedString StringResourceName.PromotionNotAvailableBecauseThereAreNoPromotableReferences
             | MessageIsRequired -> getLocalizedString StringResourceName.MessageIsRequired
+            | NewParentIsBranchOrDescendant -> "A Branch can't become a child of itself or of a Branch under it."
+            | ParentBranchesFormALoop -> "This Branch's parents form a loop that leads back to it. Move it to another parent, then delete it."
             | ObjectCacheFileNotFound -> getLocalizedString StringResourceName.ObjectCacheFileNotFound
             | OrganizationDoesNotExist -> getLocalizedString StringResourceName.OrganizationDoesNotExist
             | OwnerDoesNotExist -> getLocalizedString StringResourceName.OwnerDoesNotExist

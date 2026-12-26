@@ -6308,7 +6308,7 @@ type BranchDeleteReferenceCascadeTests() =
                     .State[0]
             ]
 
-    /// Whether a stored history has more logical deletes than undeletes, as the child-branch query's filter counts them.
+    /// Whether a stored history has more logical deletes than undeletes.
     let isLogicallyDeleted (branchEvents: BranchEvent list) =
         let count predicate =
             branchEvents
@@ -6338,8 +6338,8 @@ type BranchDeleteReferenceCascadeTests() =
         System.Text.Json.JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, JsonSerializerOptions)
 
     /// Answers the queries a Branch grain or the subscriber sends, from the stored documents. A Reference query returns
-    /// the queried branch's References of the queried types, newest first, each as `listed` gives its row. The
-    /// child-branch query returns the children that aren't logically deleted. Every other query returns nothing.
+    /// the queried branch's References of the queried types, newest first, each as `listed` gives its row. The Branch query
+    /// returns every stored Branch. Every other query returns nothing.
     let answer
         (branches: (BranchId * StoredGrainDocument<List<BranchEvent>>) list)
         (references: (ReferenceDto * StoredGrainDocument<List<ReferenceEvent>>) list)
@@ -6378,19 +6378,13 @@ type BranchDeleteReferenceCascadeTests() =
         | Some grainType when grainType = Grace.Actors.Constants.StateName.Branch ->
             [
                 branches
-                |> List.filter (fun (_, document) ->
-                    let events = BranchDeleteCascadeStorage.storedEvents document
+                |> List.filter (fun (_, document) -> document.Document.IsSome)
+                |> List.map (fun (_, document) ->
+                    let events =
+                        BranchDeleteCascadeStorage.storedEvents document
+                        |> List.toArray
 
-                    let parentBranchId =
-                        events
-                        |> List.tryPick (fun branchEvent ->
-                            match branchEvent.Event with
-                            | BranchEventType.Created (_, _, parentBranchId, _, _, _, _, _, _, _, _) -> Some $"{parentBranchId}"
-                            | _ -> None)
-
-                    parentBranchId = parameter "@parentBranchId"
-                    && not (isLogicallyDeleted events))
-                |> List.map (fun (branchId, _) -> box (Grace.Actors.Services.BranchIdValue(branchId = branchId)))
+                    box (Grace.Actors.CurrentRecords.StoredEvents<BranchEvent>(State = events)))
                 |> List.toArray
             ]
         | _ -> [ Array.empty<obj> ]

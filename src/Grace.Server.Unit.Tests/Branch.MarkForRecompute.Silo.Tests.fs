@@ -1016,7 +1016,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                             |> Array.filter (fun r -> ids.Contains(string r.DirectoryId))
                             |> Array.map (RecordedReferenceStorage.storedRow >> box)
                         ]
-                    elif query.QueryText.Contains("@parentBranchId") then
+                    elif query.GetQueryParameters()
+                         |> Seq.exists (fun struct (_, value) -> string value = Grace.Actors.Constants.StateName.Branch) then
                         [ Array.empty ]
                     else
                         RecordedReferenceStorage.answer (references.ToArray()) query options)

@@ -1428,6 +1428,18 @@ module Branch =
                     metadata
                     None
 
+            /// Applies a command that a parent sends to its child. The parent looked for its children earlier, so a child that has
+            /// moved away or been deleted since then changes nothing.
+            member this.HandleAsChildOf parentBranchId command metadata =
+                task {
+                    if branchDto.ParentBranchId = parentBranchId
+                       && branchDto.DeletedAt.IsNone then
+                        let! result = (this :> IBranchActor).Handle command metadata
+                        return Some result
+                    else
+                        return None
+                }
+
             /// The server supplies the caller's current paths separately from persisted event metadata.
             member this.HandleWithDirectoryPermissions command metadata permissions =
                 /// Checks whether command validation succeeded before emitting the domain event.
@@ -1949,7 +1961,13 @@ module Branch =
                                     | EnableExternal enabled -> return Ok(EnabledExternal enabled)
                                     | EnableAutoRebase enabled -> return Ok(EnabledAutoRebase enabled)
                                     | SetPromotionMode promotionMode -> return Ok(PromotionModeSet promotionMode)
-                                    | UpdateParentBranch newParentBranchId -> return Ok(ParentBranchUpdated newParentBranchId)
+                                    | UpdateParentBranch newParentBranchId ->
+                                        let! wouldLoop = CurrentRecords.isBranchOrDescendant branchDto.RepositoryId branchDto.BranchId newParentBranchId
+
+                                        if wouldLoop then
+                                            return Error(GraceError.Create (getErrorMessage BranchError.NewParentIsBranchOrDescendant) metadata.CorrelationId)
+                                        else
+                                            return Ok(ParentBranchUpdated newParentBranchId)
                                     | BranchCommand.Assign (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
                                         match!
                                             addReferenceToCurrentBranch
@@ -2057,20 +2075,34 @@ module Branch =
                                     | RemoveReference referenceId -> return Ok(ReferenceRemoved referenceId)
                                     | DeleteLogical (force, deleteReason, reassignChildBranches, newParentBranchId) ->
                                         // Check for child branches
-                                        let! childBranches =
-                                            getChildBranches branchDto.RepositoryId branchDto.BranchId Int32.MaxValue false metadata.CorrelationId
+                                        let! childBranches = getChildBranches branchDto.RepositoryId branchDto.BranchId metadata.CorrelationId
 
-                                        if childBranches.Length > 0
-                                           && not reassignChildBranches
-                                           && not force then
-                                            // Cannot delete branch with children without reassigning or forcing deletion
-                                            return
-                                                Error(
-                                                    GraceError.Create
-                                                        (BranchError.getErrorMessage BranchError.CannotDeleteBranchesWithChildrenWithoutReassigningChildren)
-                                                        metadata.CorrelationId
-                                                )
-                                        else
+                                        // Where a reassigning delete moves the children.
+                                        let targetParentBranchId = defaultArg newParentBranchId branchDto.ParentBranchId
+
+                                        // Checked before any child changes, so a refusal changes nothing. Force comes first, as it does below.
+                                        let! refusal =
+                                            task {
+                                                if childBranches.Length = 0 then
+                                                    return None
+                                                elif force then
+                                                    // The delete would follow a loop back to this busy grain, and wait there until it times out.
+                                                    let! isInLoop =
+                                                        CurrentRecords.isInLiveParentLoop branchDto.RepositoryId branchDto.BranchId branchDto.ParentBranchId
+
+                                                    return if isInLoop then Some BranchError.ParentBranchesFormALoop else None
+                                                elif reassignChildBranches then
+                                                    let! wouldLoop =
+                                                        CurrentRecords.isBranchOrDescendant branchDto.RepositoryId branchDto.BranchId targetParentBranchId
+
+                                                    return if wouldLoop then Some BranchError.NewParentIsBranchOrDescendant else None
+                                                else
+                                                    return Some BranchError.CannotDeleteBranchesWithChildrenWithoutReassigningChildren
+                                            }
+
+                                        match refusal with
+                                        | Some error -> return Error(GraceError.Create (getErrorMessage error) metadata.CorrelationId)
+                                        | None ->
                                             // Track results for child branch operations
                                             let childBranchResults = System.Collections.Concurrent.ConcurrentBag<string>()
                                             let failedChildBranchIds = System.Collections.Concurrent.ConcurrentBag<BranchId>()
@@ -2094,7 +2126,8 @@ module Branch =
 
                                                                     // Recursively delete child branch with force
                                                                     match!
-                                                                        childBranchActorProxy.Handle
+                                                                        childBranchActorProxy.HandleAsChildOf
+                                                                            branchDto.BranchId
                                                                             (DeleteLogical(
                                                                                 true,
                                                                                 $"Parent branch {branchDto.BranchName} is being deleted.",
@@ -2103,8 +2136,9 @@ module Branch =
                                                                             ))
                                                                             childMetadata
                                                                         with
-                                                                    | Ok _ -> childBranchResults.Add($"Deleted child branch: {childBranch.BranchName}")
-                                                                    | Error error ->
+                                                                    | None -> ()
+                                                                    | Some (Ok _) -> childBranchResults.Add($"Deleted child branch: {childBranch.BranchName}")
+                                                                    | Some (Error error) ->
                                                                         log.LogError(
                                                                             "{CurrentInstant}: Error deleting child branch {ChildBranchId}: {Error}",
                                                                             getCurrentInstantExtended (),
@@ -2119,25 +2153,15 @@ module Branch =
                                                             ))
                                                     )
 
-                                            // getChildBranches finds children by the parent they were created under, and
-                                            // returns each one's current state. A child an earlier attempt of this delete
-                                            // already moved names its new parent now, so it stays where it was moved.
-                                            let childBranchesToReassign =
-                                                childBranches
-                                                |> Array.filter (fun childBranch -> childBranch.ParentBranchId = branchDto.BranchId)
-
+                                            // A child an earlier attempt of this delete already moved names its new parent
+                                            // now, so getChildBranches leaves it out and it stays where it was moved.
                                             if reassignChildBranches
-                                               && childBranchesToReassign.Length > 0
+                                               && childBranches.Length > 0
                                                && failedChildBranchIds.IsEmpty then
-                                                let targetParentBranchId =
-                                                    match newParentBranchId with
-                                                    | Some id -> id
-                                                    | None -> branchDto.ParentBranchId // Use the deleted branch's parent
-
                                                 // Reassign the child branches still under this branch to the new parent
                                                 do!
                                                     Parallel.ForEachAsync(
-                                                        childBranchesToReassign,
+                                                        childBranches,
                                                         Constants.ParallelOptions,
                                                         (fun childBranch ct ->
                                                             ValueTask(
@@ -2150,10 +2174,16 @@ module Branch =
 
                                                                     let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
 
-                                                                    match! childBranchActorProxy.Handle (UpdateParentBranch targetParentBranchId) childMetadata
+                                                                    match!
+                                                                        childBranchActorProxy.HandleAsChildOf
+                                                                            branchDto.BranchId
+                                                                            (UpdateParentBranch targetParentBranchId)
+                                                                            childMetadata
                                                                         with
-                                                                    | Ok _ -> childBranchResults.Add($"Reassigned child branch: {childBranch.BranchName}")
-                                                                    | Error error ->
+                                                                    | None -> ()
+                                                                    | Some (Ok _) ->
+                                                                        childBranchResults.Add($"Reassigned child branch: {childBranch.BranchName}")
+                                                                    | Some (Error error) ->
                                                                         log.LogError(
                                                                             "{CurrentInstant}: Error updating parent branch for child {ChildBranchId}: {Error}",
                                                                             getCurrentInstantExtended (),
@@ -2293,6 +2323,21 @@ module Branch =
                             | Ok event, _ -> return! this.ApplyEvent { Event = event; Metadata = metadata }
                             | Error error, _ -> return Error error
                         with
+                        | CurrentRecords.BranchSearchFailed cause ->
+                            log.LogError(
+                                cause,
+                                "{CurrentInstant}: Couldn't read the Branches of Repository {RepositoryId} for command {Command}. CorrelationId: {CorrelationId}.",
+                                getCurrentInstantExtended (),
+                                branchDto.RepositoryId,
+                                getDiscriminatedUnionCaseName command,
+                                metadata.CorrelationId
+                            )
+
+                            return
+                                Error(
+                                    (GraceError.Create (getErrorMessage BranchError.BranchesCouldNotBeRead) metadata.CorrelationId)
+                                        .enhance ("IsRetryable", "true")
+                                )
                         | ex ->
                             log.LogError(
                                 ex,

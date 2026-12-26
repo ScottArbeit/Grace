@@ -282,3 +282,56 @@ type RecordingCosmosContainer(answer: QueryDefinition -> Result<obj array, exn> 
             _onChanges: Container.ChangeFeedStreamHandlerWithManualCheckpoint
         ) : ChangeFeedProcessorBuilder =
         notUsed ()
+
+/// One stored grain record as a Cosmos query sees it: its two partition keys, and its State as JSON.
+type StoredCosmosRecord = { PartitionKey: string; GrainType: string; State: string }
+
+/// A Cosmos container stand-in that returns every stored record in the partition and of the grain type a query names, one
+/// record per page. Rows are read by the Cosmos serializer Grace configures, so they hold what Cosmos would return.
+type StoredRecordCosmosContainer(records: unit -> StoredCosmosRecord list) =
+    inherit RecordingCosmosContainer(fun _ -> [])
+
+    /// When set, how many pages a query on stored records returns before a read fails.
+    member val FailAfterPages: int option = None with get, set
+
+    override this.GetItemQueryIterator<'T>
+        (
+            queryDefinition: QueryDefinition,
+            _continuationToken: string,
+            _requestOptions: QueryRequestOptions
+        ) : FeedIterator<'T> =
+        this.Received.Add queryDefinition
+
+        let parameters =
+            queryDefinition.GetQueryParameters()
+            |> Seq.map (fun struct (name, value) -> name, string value)
+            |> Map.ofSeq
+
+        let read (record: StoredCosmosRecord) =
+            use stream = new MemoryStream(Text.Encoding.UTF8.GetBytes $"[{{\"State\":{record.State}}}]")
+            Grace.Server.Tests.ActorTestHarness.cosmosSerializer.FromStream<'T array> stream
+
+        // A Branch's own Reference queries aren't what these tests are about, so they find nothing.
+        let pages =
+            if parameters.Values
+               |> Seq.contains Grace.Actors.Constants.StateName.Reference then
+                []
+            elif parameters.Count <> 2 then
+                raise (NotSupportedException $"This stand-in can't evaluate: {queryDefinition.QueryText}")
+            else
+                let rows =
+                    records ()
+                    |> List.filter (fun record ->
+                        record.PartitionKey = parameters["@partitionKey"]
+                        && record.GrainType = parameters["@grainType"])
+                    |> List.map (read >> Ok)
+
+                match this.FailAfterPages with
+                | Some pageCount ->
+                    (rows |> List.truncate pageCount)
+                    @ [
+                        Error(CosmosException("The page could not be read.", HttpStatusCode.ServiceUnavailable, 0, String.Empty, 0.0) :> exn)
+                    ]
+                | None -> rows
+
+        new RecordingCosmosFeedIterator<'T>(pages) :> FeedIterator<'T>
