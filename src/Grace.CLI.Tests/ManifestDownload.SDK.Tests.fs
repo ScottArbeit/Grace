@@ -548,7 +548,15 @@ type ManifestDownloadSdkTests() =
                 | Ok () ->
                     Assert.That(existedPartway.Value, Is.False)
                     Assert.That(File.ReadAllBytes(cachePath) = payload, Is.True)
-                    Assert.That(Directory.GetFiles(Path.GetDirectoryName(cachePath)).Length, Is.EqualTo(1))
+
+                    Assert.That(
+                        Directory
+                            .GetFiles(
+                                Path.GetDirectoryName(cachePath)
+                            )
+                            .Length,
+                        Is.EqualTo(1)
+                    )
             })
 
     /// Verifies that an interrupted whole-file download leaves nothing in the object cache, and that the next one works.
