@@ -666,10 +666,10 @@ module Constants =
     //   each item, use ParallelOptions instead.
     let ServerStorageParallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 16)
 
-    /// Limits how many child folders a Grace Server loop processes at once when each child runs the same loop on its own children.
-    // The limit multiplies at every level of folders, so it stays small: four at a time in a tree five levels deep would allow
-    //   1,024 folders at once, enough to use up a small Cosmos DB database's throughput and the retries that follow.
-    let NestedServerStorageParallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = Math.Max(2, Environment.ProcessorCount))
+    /// Limits how many child DirectoryVersions the recursive read processes at once. Each child runs the same loop on its own children.
+    // The limit multiplies at every level, so it stays small on every machine: four at a time in a tree five levels deep would
+    //   allow 1,024 DirectoryVersions at once, enough to use up a small Cosmos DB database's throughput and the SDK's retries.
+    let NestedServerStorageParallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 2)
 
     /// Default directory size magic value.
     let InitialDirectorySize = int64 -1

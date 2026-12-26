@@ -2224,7 +2224,7 @@ module DirectoryVersion =
                         do!
                             Parallel.ForEachAsync(
                                 directoryVersion.Directories,
-                                Constants.NestedServerStorageParallelOptions,
+                                Constants.ParallelOptions,
                                 fun child _ ->
                                     ValueTask(
                                         task {
