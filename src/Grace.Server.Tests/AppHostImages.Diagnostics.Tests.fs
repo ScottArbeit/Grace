@@ -108,6 +108,8 @@ type AppHostImageTests() =
     /// way `docker pull` takes it. It removes the run folders the AppHost creates while building the model.
     let resolvedImagesAsync () =
         task {
+            // Check before the try, so a refused run never reaches the cleanup in finally.
+            Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
             let runId = $"images-{Guid.NewGuid():N}"
 
             let hostedTestRunProfile =
@@ -127,7 +129,6 @@ type AppHostImageTests() =
                 hostedTestRunProfile
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
                 use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
 
                 return
@@ -148,12 +149,7 @@ type AppHostImageTests() =
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                [
-                    Program.GetTestRunStateRoot runId
-                    Program.GetTestRunLogDirectory runId
-                ]
-                |> List.filter Directory.Exists
-                |> List.iter (fun runFolder -> Directory.Delete(runFolder, true))
+                TestRunFolders.remove runId
         }
 
     /// Reads the image list the Validate workflow pulls before the hosted tests start.
@@ -194,6 +190,8 @@ type AppHostOperationsTests() =
     [<Test>]
     member _.RetriedSweepUsesOnlyTheRunsOperationsDatabase() =
         task {
+            // Check before the try, so a refused run never reaches the cleanup in finally.
+            Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
             let runId = $"sql-{Guid.NewGuid():N}"
 
             let profile =
@@ -212,7 +210,6 @@ type AppHostOperationsTests() =
                 profile
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
                 use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
 
                 let server =
@@ -325,12 +322,7 @@ type AppHostOperationsTests() =
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                [
-                    Program.GetTestRunStateRoot runId
-                    Program.GetTestRunLogDirectory runId
-                ]
-                |> List.filter Directory.Exists
-                |> List.iter (fun folder -> Directory.Delete(folder, true))
+                TestRunFolders.remove runId
         }
 
 /// Starts the AppHost's own `redis` resource through Aspire, alone, under the hosted test profile, so the image Aspire
@@ -371,6 +363,8 @@ type AppHostRedisResourceTests() =
     [<Test>]
     member _.AspireStartsTheAppHostRedisResourceOnOfficialLatest() =
         task {
+            // Check before the try, so a refused run never reaches the cleanup in finally.
+            Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
             let runId = AspireTestHost.TestRunResources.newRunId (AspireTestHost.TestRunResources.currentOwner ()) DateTimeOffset.UtcNow (Guid.NewGuid())
 
             let redisContainer = $"redis-{runId}"
@@ -393,7 +387,6 @@ type AppHostRedisResourceTests() =
                 hostedTestRunProfile
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
                 let! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
 
                 let leftUnstarted =
@@ -477,10 +470,5 @@ type AppHostRedisResourceTests() =
                 originals
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
-                [
-                    Program.GetTestRunStateRoot runId
-                    Program.GetTestRunLogDirectory runId
-                ]
-                |> List.filter Directory.Exists
-                |> List.iter (fun runFolder -> Directory.Delete(runFolder, true))
+                TestRunFolders.remove runId
         }

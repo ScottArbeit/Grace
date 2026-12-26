@@ -2102,16 +2102,6 @@ type TestRunIsolationTests() =
             Constants.EnvironmentVariables.AzureServiceBusSubscription
         ]
 
-    /// Removes the state and log folders that building a run's AppHost model creates.
-    let removeRunFolders (runId: string) =
-        for folder in
-            [
-                Program.GetTestRunStateRoot runId
-                Program.GetTestRunLogDirectory runId
-            ] do
-            if System.IO.Directory.Exists folder then
-                System.IO.Directory.Delete(folder, true)
-
     /// The checkout these tests run from: the nearest folder above the test binaries that holds `.git`.
     let repositoryRoot () =
         let rec find (folder: System.IO.DirectoryInfo) =
@@ -2255,8 +2245,8 @@ type TestRunIsolationTests() =
     /// Delete only the unique model directories created by this fixture.
     [<OneTimeTearDown>]
     member _.CleanModelDirectories() =
-        removeRunFolders liveRunId
-        removeRunFolders exitedRunId
+        TestRunFolders.remove liveRunId
+        TestRunFolders.remove exitedRunId
 
     /// A run's teardown removes its own emulators and leaves every other run's, and DebugLocal's, in place.
     [<Test>]
@@ -3445,8 +3435,8 @@ type TestRunIsolationTests() =
                         ))
                 )
             finally
-                removeRunFolders planA.RunId
-                removeRunFolders planB.RunId
+                TestRunFolders.remove planA.RunId
+                TestRunFolders.remove planB.RunId
         }
 
     [<Test>]
@@ -3476,7 +3466,7 @@ type TestRunIsolationTests() =
                 Assert.That(Environment.GetEnvironmentVariable alias = "synthetic-hosted-test-value", Is.True)
             finally
                 Environment.SetEnvironmentVariable(alias, original)
-                removeRunFolders runId
+                TestRunFolders.remove runId
         }
 
     /// An isolated stack's Service Bus connection string is a setting of its Grace.Server alone: no other resource's
@@ -3564,7 +3554,7 @@ type TestRunIsolationTests() =
                         ))
                 )
             finally
-                removeRunFolders runId
+                TestRunFolders.remove runId
         }
 
     /// Grace.Server, launched as an isolated stack's Grace.Server, sends nothing to Azure Monitor even when its
@@ -3648,7 +3638,7 @@ type TestRunIsolationTests() =
                         ))
                 )
             finally
-                removeRunFolders runId
+                TestRunFolders.remove runId
         }
 
     /// DebugLocal's Grace.Server sends traces to the endpoint Aspire gives it for the dashboard. An endpoint set through
@@ -3717,7 +3707,7 @@ type TestRunIsolationTests() =
                         Assert.That(isolated, Is.EqualTo(Some Program.UnsetValue)))
                 )
             finally
-                removeRunFolders runId
+                TestRunFolders.remove runId
         }
 
     /// Only an isolated DebugLocal launch runs the AppHost without the Aspire dashboard, and only with its own run id.
@@ -3811,7 +3801,7 @@ type TestRunIsolationTests() =
                         Console.SetOut original
                 }
 
-            removeRunFolders runId
+            TestRunFolders.remove runId
             Assert.That(failure, Is.Not.EqualTo(None: string option))
             Assert.That(console.ToString(), Does.Contain "An isolated DebugLocal stack runs only")
         }
@@ -3879,5 +3869,5 @@ type TestRunIsolationTests() =
                         Assert.That(debugLocal[Constants.EnvironmentVariables.AzureServiceBusTopic], Is.EqualTo(Some "grace-test-1258")))
                 )
             finally
-                removeRunFolders runId
+                TestRunFolders.remove runId
         }
