@@ -116,10 +116,10 @@ type ValidationArtifactContractTests() =
                 |> Task.FromResult
 
             let! result = ValidationSet.listForBranch read repositoryId (string branchId) "list"
-            Assert.That(result, Is.EqualTo(Ok [ newer; first ] : Result<ValidationSetDto list, ValidationSetError>))
+            Assert.That(result, Is.EqualTo(Ok [ newer; first ]: Result<ValidationSetDto list, ValidationSetError>))
 
             let! empty = ValidationSet.listForBranch read repositoryId (string (Guid.NewGuid())) "list"
-            Assert.That(empty, Is.EqualTo(Ok [] : Result<ValidationSetDto list, ValidationSetError>))
+            Assert.That(empty, Is.EqualTo(Ok []: Result<ValidationSetDto list, ValidationSetError>))
         }
 
     /// An omitted or invalid Branch must fail before the Repository scan starts.
@@ -129,9 +129,16 @@ type ValidationArtifactContractTests() =
             /// A read would incorrectly accept a request without a usable Branch.
             let unexpectedRead _ _ _ = failwith "Unexpected ValidationSet read."
 
-            for raw in [ null; ""; " "; "invalid"; string Guid.Empty ] do
+            for raw in
+                [
+                    null
+                    ""
+                    " "
+                    "invalid"
+                    string Guid.Empty
+                ] do
                 let! result = ValidationSet.listForBranch unexpectedRead (Guid.NewGuid()) raw "invalid"
-                Assert.That(result, Is.EqualTo(Error ValidationSetError.InvalidTargetBranchId : Result<ValidationSetDto list, ValidationSetError>))
+                Assert.That(result, Is.EqualTo(Error ValidationSetError.InvalidTargetBranchId: Result<ValidationSetDto list, ValidationSetError>))
         }
 
     /// A failed page must not look like a successful empty list.
