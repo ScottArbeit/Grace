@@ -348,8 +348,9 @@ module Diff =
         /// Stores a parsed command value for handler execution.
         member val public BranchName = BranchName String.Empty with get, set
 
-    /// Builds and runs the diff request for a specific reference type.
-    let private diffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
+    /// Builds and runs the diff request for a specific reference type. JSON output runs the same steps as Normal and prints one
+    /// document, either the server's DiffDto envelope or the first error.
+    let private runDiffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
         task {
             if parseResult |> verbose then printParseResult parseResult
 
@@ -359,12 +360,33 @@ module Diff =
             | Ok _ ->
                 let! graceIds = getDirectoryWriteIds parseResult
 
-                if parseResult |> hasOutput then
+                let jsonOutput = parseResult |> json
+
+                if parseResult |> hasOutput || jsonOutput then
                     // The diff is printed after the progress display closes.
                     let fetchedDiff = ref None
 
+                    // The first error of a JSON run, which becomes its result. Other output prints each error as it happens.
+                    let jsonError = ref None
+
+                    /// Keeps a failed step's error for the JSON result, or prints it.
+                    let reportError (error: GraceError) message =
+                        if jsonOutput then
+                            if jsonError.Value.IsNone then jsonError.Value <- Some error
+                        else
+                            logToAnsiConsole Colors.Error message
+
+                    let fileErrors = ConcurrentQueue<string>()
+                    use _fileErrors = if jsonOutput then collectFileErrors fileErrors else null
+
+                    /// Stops a JSON run if a step gathered errors about single files, so it never returns a diff that leaves a file out.
+                    let stopOnFileErrors () =
+                        if not fileErrors.IsEmpty then
+                            let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
+                            raise (InvalidOperationException($"The working directory could not be compared. {details}"))
+
                     do!
-                        progress
+                        (progressForOutput parseResult)
                             .Columns(progressColumns)
                             .StartAsync(fun progressContext ->
                                 task {
@@ -410,7 +432,9 @@ module Diff =
                                         t0.Value <- 100.0
                                         t1.StartTask()
                                         let! differences = scanForDifferences previousGraceStatus
+                                        stopOnFileErrors ()
                                         let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+                                        stopOnFileErrors ()
                                         t1.Value <- 100.0
 
                                         t2.StartTask()
@@ -446,6 +470,7 @@ module Diff =
                                             match uploadResult with
                                             | Ok returnValue -> returnValue.ReturnValue
                                             | Error error ->
+                                                stopOnFileErrors ()
                                                 raise (InvalidOperationException($"Failed to upload changed files to object storage. {error.Error}"))
 
                                         t3.Value <- 100.0
@@ -550,10 +575,9 @@ module Diff =
                                                     let branchDto = returnValue.ReturnValue
                                                     promotions.Add(branchDto.BasedOn)
                                                 | Error error ->
-                                                    logToAnsiConsole Colors.Error (Markup.Escape($"Error in Branch.Get: {error}"))
+                                                    reportError error (Markup.Escape($"Error in Branch.Get: {error}"))
 
-                                                    if parseResult |> json || parseResult |> verbose then
-                                                        logToAnsiConsole Colors.Verbose (serialize error)
+                                                    if parseResult |> verbose then logToAnsiConsole Colors.Verbose (serialize error)
 
                                                 return Ok(GraceReturnValue.Create (promotions.ToArray()) graceIds.CorrelationId)
                                         }
@@ -568,11 +592,12 @@ module Diff =
                                                 //logToAnsiConsole Colors.Verbose $"Got latest reference: {references.First().ReferenceText}; {references.First().CreatedAt}; {getShortenedSha256Hash (references.First().Sha256Hash)}; {references.First().DirectoryId}."
                                                 references.First()
                                             else
-                                                logToAnsiConsole Colors.Error $"Error getting latest reference. No matching references were found."
+                                                let message = "Error getting latest reference. No matching references were found."
+                                                reportError (GraceError.Create message graceIds.CorrelationId) message
 
                                                 ReferenceDto.Default
                                         | Error error ->
-                                            logToAnsiConsole Colors.Error $"Error getting latest reference: {Markup.Escape(error.Error)}."
+                                            reportError error $"Error getting latest reference: {Markup.Escape(error.Error)}."
 
                                             ReferenceDto.Default
 
@@ -580,43 +605,69 @@ module Diff =
 
                                     // Sending diff request to server.
                                     t7.StartTask()
-                                    //logToAnsiConsole Colors.Verbose $"latestReference.DirectoryId: {latestReference.DirectoryId}; rootDirectoryId: {rootDirectoryId}."
-                                    let getDiffParameters =
-                                        GetDiffParameters(
-                                            OwnerId = graceIds.OwnerIdString,
-                                            OwnerName = graceIds.OwnerName,
-                                            OrganizationId = graceIds.OrganizationIdString,
-                                            OrganizationName = graceIds.OrganizationName,
-                                            RepositoryId = graceIds.RepositoryIdString,
-                                            RepositoryName = graceIds.RepositoryName,
-                                            DirectoryVersionId1 = latestReference.DirectoryId,
-                                            DirectoryVersionId2 = rootDirectoryId,
-                                            CorrelationId = graceIds.CorrelationId
-                                        )
 
-                                    let! getDiffResult = Diff.GetDiff(getDiffParameters)
+                                    // Without a Reference to compare with, a JSON run already has its error.
+                                    if jsonError.Value.IsNone then
+                                        //logToAnsiConsole Colors.Verbose $"latestReference.DirectoryId: {latestReference.DirectoryId}; rootDirectoryId: {rootDirectoryId}."
+                                        let getDiffParameters =
+                                            GetDiffParameters(
+                                                OwnerId = graceIds.OwnerIdString,
+                                                OwnerName = graceIds.OwnerName,
+                                                OrganizationId = graceIds.OrganizationIdString,
+                                                OrganizationName = graceIds.OrganizationName,
+                                                RepositoryId = graceIds.RepositoryIdString,
+                                                RepositoryName = graceIds.RepositoryName,
+                                                DirectoryVersionId1 = latestReference.DirectoryId,
+                                                DirectoryVersionId2 = rootDirectoryId,
+                                                CorrelationId = graceIds.CorrelationId
+                                            )
 
-                                    match getDiffResult with
-                                    | Ok returnValue -> fetchedDiff.Value <- Some returnValue.ReturnValue
-                                    | Error error ->
-                                        let s = StringExtensions.EscapeMarkup($"{error.Error}")
-                                        logToAnsiConsole Colors.Error $"Error submitting diff: {s}"
+                                        let! getDiffResult = Diff.GetDiff(getDiffParameters)
 
-                                        if parseResult |> json || parseResult |> verbose then
-                                            logToAnsiConsole Colors.Verbose (serialize error)
+                                        match getDiffResult with
+                                        | Ok returnValue -> fetchedDiff.Value <- Some returnValue
+                                        | Error error ->
+                                            let s = StringExtensions.EscapeMarkup($"{error.Error}")
+                                            reportError error $"Error submitting diff: {s}"
+
+                                            if parseResult |> verbose then logToAnsiConsole Colors.Verbose (serialize error)
 
                                     t7.Increment(100.0)
                                 //AnsiConsole.MarkupLine($"[{Colors.Important}]Differences: {differences.Count}.[/]")
                                 //AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
                                 })
 
-                    fetchedDiff.Value |> Option.iter printDiffResults
+                    match jsonError.Value, fetchedDiff.Value with
+                    | Some error, _ ->
+                        return
+                            (Error error: GraceResult<DiffDto>)
+                            |> renderOutput parseResult
+                    | None, Some returnValue when jsonOutput -> return Ok returnValue |> renderOutput parseResult
+                    | None, returnValue ->
+                        returnValue
+                        |> Option.iter (fun returnValue -> printDiffResults returnValue.ReturnValue)
 
-                    return 0
+                        return 0
                 else
-                    // Do the thing here
+                    // Minimal and Silent do not run the diff.
                     return 0
             | Error error -> return (Error error) |> renderOutput parseResult
+        }
+
+    /// Compares the working directory with the latest Reference of a type. System.CommandLine would send an exception to stderr
+    /// and leave stdout empty, so JSON output returns it as the command's error.
+    let private diffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
+        task {
+            try
+                return! runDiffToReferenceType parseResult referenceType
+            with
+            | ex when parseResult |> json ->
+                // A step that was waited on wraps its exception in an AggregateException.
+                let cause = ex.GetBaseException()
+
+                return
+                    (Error(GraceError.CreateWithException cause cause.Message (getCorrelationId parseResult)): GraceResult<DiffDto>)
+                    |> renderOutput parseResult
         }
 
     /// Executes the promotion handler command by binding ParseResult values to the SDK request and CLI output contract.
