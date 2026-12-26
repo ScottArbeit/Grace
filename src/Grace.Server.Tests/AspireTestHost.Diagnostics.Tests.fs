@@ -3721,8 +3721,9 @@ type TestRunIsolationTests() =
                     Constants.EnvironmentVariables.ApplicationInsightsConnectionString, syntheticConnectionString
                 ]
 
-            /// Grace.Server's configuration: its environment, then user secrets, which win. Both carry the synthetic
-            /// connection string, and the user secrets also say Azure Monitor is not disabled.
+            /// Grace.Server's configuration from its environment and its user secrets. Both carry the synthetic
+            /// connection string, and the user secrets also say Azure Monitor is not disabled. They come last here so
+            /// that nothing overrides them, although Grace.Server itself lets the environment win.
             let configuration =
                 ConfigurationBuilder()
                     .AddInMemoryCollection(

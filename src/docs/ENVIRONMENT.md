@@ -21,6 +21,27 @@ whose port the launch profile sets. To send them elsewhere, set `grace__otlp_end
   - `Local` (default): runs Azurite, the Cosmos emulator, and Redis locally and connects to Azure Service Bus.
   - `Azure`: uses real Azure resources from config, user secrets, or environment.
 
+## User secrets
+
+`Grace.Server` loads .NET user secrets only when `ASPNETCORE_ENVIRONMENT` is `Development`. They override appsettings, and
+environment variables override them, even when the variable is blank. Write a key with `:` where the environment variable
+name has `__`. For example, `grace__azure_storage__diff_container_name` becomes `grace:azure_storage:diff_container_name`.
+
+`Grace.Server` reads these documented settings only from environment variables, so it ignores them in user secrets and appsettings:
+
+- Azure Storage: `grace__azure_storage__connectionstring`, `grace__azure_storage__account_name`,
+  `grace__azure_storage__endpoint_suffix`, and `grace__azure_storage__key`
+- Cosmos DB: `grace__azurecosmosdb__endpoint`, and `grace__azurecosmosdb__connectionstring` for main storage and for
+  choosing between the connection string and the Azure identity
+- Pub-sub: `grace__pubsub__system` and every `grace__azure_service_bus__*` setting
+- `grace__authz__bootstrap__system_admin_users` and `grace__authz__bootstrap__system_admin_groups`
+- `grace__log_directory`
+- `GRACE_TESTING`
+
+`Grace.Aspire.AppHost` uses the same user secrets file. In a run it starts, it can read some of these settings from that
+file and pass them to `Grace.Server` as environment variables. A `Grace.Server` you start directly gets only the
+variables you set.
+
 ## Azure Service Bus for Local Aspire
 
 For DebugLocal, set `grace__azure_service_bus__connectionstring` to a development SAS policy with Send and Listen. Set `grace__azure_service_bus__topic` and
