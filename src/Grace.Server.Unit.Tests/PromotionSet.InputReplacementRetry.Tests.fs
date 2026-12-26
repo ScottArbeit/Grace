@@ -84,7 +84,11 @@ type PromotionSetInputReplacementRetryTests() =
                 let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.0)
 
                 if kind = typeof<IBranchActor> then
-                    ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ -> box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = main }))
+                    ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                        if methodInfo.Name = "GetLatestPromotion" then
+                            box (Task.FromResult ReferenceDto.Default)
+                        else
+                            box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = main }))
                     |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                     |> box
                 elif kind = typeof<IRepositoryActor> then

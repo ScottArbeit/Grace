@@ -1152,7 +1152,7 @@ module Review =
         result
 
     /// Implements execute candidate retry for the server request pipeline.
-    let private executeCandidateRetry (context: HttpContext) (identity: CandidateIdentityProjection) (promotionSet: PromotionSetDto) =
+    let internal executeCandidateRetry (context: HttpContext) (identity: CandidateIdentityProjection) (promotionSet: PromotionSetDto) =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
@@ -1162,6 +1162,11 @@ module Review =
 
             match! promotionSetActorProxy.Handle (PromotionSetCommand.RecomputeStepsIfStale(Option.Some "candidate retry")) metadata with
             | Error error -> return Error error
+            | Ok result when
+                result.Properties.ContainsKey("Status")
+                && string result.Properties["Status"] = "Succeeded"
+                ->
+                return Ok(createCandidateActionResult identity "retry" [] [ result.ReturnValue ])
             | Ok _ ->
                 let queueActorProxy = PromotionQueue.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
                 let mutable appliedOperations = [ "PromotionSet.RecomputeStepsIfStale" ]

@@ -124,6 +124,39 @@ type ServicesEffectivePromotionTests() =
                 }
         }
 
+    /// The query still sees the first Assign after the receiving Branch records a second one.
+    [<Test>]
+    member _.PromotionSetUsesNewerPrivateBranchPromotionWhenQueryLags() =
+        task {
+            let workflow = promotionSet ResourceVisibility.Public ResourceOwnership.RepositoryOwned None
+
+            /// Creates an Assign on the receiving Branch with its own root.
+            let assigned time =
+                { createDirectPromotionReference time ResourceVisibility.Private ResourceOwnership.RepositoryOwned None with
+                    RepositoryId = workflow.RepositoryId
+                    BranchId = workflow.TargetBranchId
+                }
+
+            let earlier = assigned (Instant.FromUnixTimeSeconds 100L)
+            let latest = assigned (earlier.CreatedAt + Duration.FromSeconds 1.0)
+            let queried = Services.tryGetLatestEffectivePromotionReferenceForPromotionSet workflow [ earlier ]
+            Assert.That(queried, Is.EqualTo(Some earlier))
+            let found = Option.get queried
+            let! selected = PromotionSet.selectCurrentPromotion workflow found latest (fun _ -> Task.FromResult latest)
+            Assert.That(selected, Is.EqualTo(Some(latest.ReferenceId, latest.DirectoryId, latest.CreatedAt)))
+
+            let hidden = { latest with Ownership = ResourceOwnership.ContributorOwned; CreatorUserId = Some "other" }
+            let deleted = { latest with DeletedAt = Some latest.CreatedAt }
+
+            for candidate in [ hidden; deleted ] do
+                for queriedBase in [ found; ReferenceDto.Default ] do
+                    let! visible = PromotionSet.selectCurrentPromotion workflow queriedBase latest (fun _ -> Task.FromResult candidate)
+                    Assert.That(visible.IsNone, Is.True, "An unusable newer installed Promotion must stop publication.")
+
+            let! current = PromotionSet.selectCurrentPromotion workflow latest earlier (fun _ -> Task.FromResult earlier)
+            Assert.That(current, Is.EqualTo(Some(latest.ReferenceId, latest.DirectoryId, latest.CreatedAt)))
+        }
+
     /// Verifies that latest effective promotion falls back from deleted terminals to direct promotion references.
     [<Test>]
     member _.LatestEffectivePromotionIgnoresDeletedTerminalReferencesAndSelectsDirectPromotion() =

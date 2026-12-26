@@ -507,8 +507,11 @@ type PromotionSetSerializationTests() =
                 elif kind = typeof<IBranchActor> then
                     box (
                         ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
-                        <| ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ ->
-                            box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = terminal }))
+                        <| ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                            if methodInfo.Name = "GetLatestPromotion" then
+                                box (Task.FromResult ReferenceDto.Default)
+                            else
+                                box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = terminal }))
                     )
                 elif kind = typeof<IRepositoryActor> then
                     box (
@@ -1139,9 +1142,12 @@ type PromotionSetQueueRecoveryTests() =
 
         let lookup =
             ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
-                Assert.That(methodInfo.Name, Is.EqualTo("Get"))
-                reads <- reads + 1
-                box (System.Threading.Tasks.Task.FromResult Grace.Types.Branch.BranchDto.Default))
+                if methodInfo.Name = "GetLatestPromotion" then
+                    box (System.Threading.Tasks.Task.FromResult Grace.Types.Reference.ReferenceDto.Default)
+                else
+                    Assert.That(methodInfo.Name, Is.EqualTo("Get"))
+                    reads <- reads + 1
+                    box (System.Threading.Tasks.Task.FromResult Grace.Types.Branch.BranchDto.Default))
 
         let factory =
             ActorTestHarness.grainFactory (fun kind key ->
@@ -1224,19 +1230,22 @@ type PromotionSetQueueRecoveryTests() =
                 let! before = queue.Get "before"
                 Assert.That(before.PromotionSetIds, Is.EqualTo([ a; b; c ]))
 
-                if status = "Succeeded" then
-                    let! repeat = actor.Handle (PromotionSetCommand.Apply([], Option.None)) (metadata "repeat")
+                for command in
+                    [
+                        PromotionSetCommand.Apply([], Option.None)
+                        PromotionSetCommand.RecomputeStepsIfStale Option.None
+                    ] do
+                    let! repeat = actor.Handle command (metadata "apply")
 
                     match repeat with
-                    | Error error -> Assert.That(error.Error, Is.EqualTo("PromotionSet has already been applied successfully."))
-                    | Ok _ -> Assert.Fail("Repeat Apply unexpectedly succeeded.")
+                    | Error error -> Assert.Fail(error.Error)
+                    | Ok result ->
+                        Assert.That(result.ReturnValue, Does.Contain("already applied"))
+                        Assert.That(result.Properties["Status"], Is.EqualTo("Succeeded"))
 
-                if status = "Running" then
-                    let! manual = actor.Handle (PromotionSetCommand.RecomputeStepsIfStale Option.None) (EventMetadata.New "manual" Constants.GraceSystemUser)
-
-                    match manual with
-                    | Error error -> Assert.That(error.Error, Is.EqualTo("PromotionSet steps are already computing."))
-                    | Ok _ -> Assert.Fail("Explicit recompute unexpectedly cleaned the queue.")
+                        match command with
+                        | PromotionSetCommand.Apply _ -> Assert.That(string result.Properties[nameof ReferenceId], Is.EqualTo(string terminal))
+                        | _ -> ()
 
                 Assert.That(queues.Writes, Is.Zero)
 
@@ -1280,4 +1289,24 @@ type PromotionSetQueueRecoveryTests() =
 
                 let! dto = actor.Get "after"
                 Assert.That(string dto.Status, Is.EqualTo(status))
+
+                // Lose a reply after storage accepts a change. The retiring actor cannot vouch for either outcome.
+                let _, document = documents |> List.find (fun (id, _) -> id = b)
+                document.AfterCommit <- fun _ -> failwith "Lost PromotionSet acknowledgement"
+                let! failed = actors[b].Handle (PromotionSetCommand.DeleteLogical(true, "uncertain")) (metadata "uncertain")
+                Assert.That(Result.isError failed, Is.True)
+                Assert.That(document.Writes, Is.EqualTo(1))
+                let! unknown = actors[ b ].GetOutcome "uncertain"
+                Assert.That(unknown.IsNone, Is.True)
+
+                let! stopped =
+                    task {
+                        try
+                            let! _ = Grace.Actors.Branch.readPromotionSetOutcome repository "unknown" b
+                            return false
+                        with
+                        | :? InvalidOperationException -> return true
+                    }
+
+                Assert.That(stopped, Is.True)
             })
