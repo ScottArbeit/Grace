@@ -79,9 +79,6 @@ module ClientIdentity =
         | Ok normalized -> configuredApiContractVersion <- Some normalized
         | Error message -> invalidArg (nameof apiContractVersion) message
 
-    /// Clears the API contract version override so requests use the released default.
-    let clearApiContractVersionOverride () = configuredApiContractVersion <- None
-
     /// Sets the opaque process identity used only to optimize live Grace Watch notification delivery.
     let configureWatchProcessId watchProcessId =
         if watchProcessId = Guid.Empty then
@@ -100,12 +97,6 @@ module ClientIdentity =
 
     /// Exposes the currently configured client identity for tests and host diagnostics.
     let tryGetConfiguredClientType () = configuredClientType
-
-    /// Exposes the optional API contract version override for tests and host diagnostics.
-    let tryGetConfiguredApiContractVersion () = configuredApiContractVersion
-
-    /// Exposes the optional Grace Watch process identity for tests and host diagnostics.
-    let tryGetConfiguredWatchProcessId () = configuredWatchProcessId
 
     /// Converts a client identity into the type and version header values expected by Grace Server.
     let private toHeaderValues clientType =
