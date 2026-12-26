@@ -70,21 +70,10 @@ module Utilities =
     /// Gets a future instant by adding the provided duration to the current time.
     let getFutureInstant (duration: Duration) = getCurrentInstant().Plus(duration)
 
-    /// Formats an instant as a string in ExtendedIso format.
+    /// Formats an instant as a string in ExtendedIso format, always with seven fractional digits.
     ///
-    /// Example: "2019-06-15T13:45:30.9040833Z".
-    let formatInstantExtended (instant: Instant) =
-        let instantString = instant.ToString(InstantPattern.ExtendedIso.PatternText, CultureInfo.InvariantCulture)
-
-        if instantString.Length = 28 then
-            instantString
-        else
-            // Pad the fractional seconds with zeros.
-            let zerosToAdd = 28 - instantString.Length
-            let extraZeros = String.replicate zerosToAdd "0"
-            $"{instantString.Substring(0, instantString.Length - 1)}{extraZeros}Z"
-
-    //$"{instant.ToString(InstantPattern.ExtendedIso.PatternText, CultureInfo.InvariantCulture),-28}"
+    /// Examples: "2019-06-15T13:45:30.9040833Z" and "2019-06-15T13:45:30.0000000Z".
+    let formatInstantExtended (instant: Instant) = instant.ToString("uuuu'-'MM'-'dd'T'HH':'mm':'ss'.'fffffff'Z'", CultureInfo.InvariantCulture)
 
     /// Gets the current instant as a string in ExtendedIso format.
     ///
