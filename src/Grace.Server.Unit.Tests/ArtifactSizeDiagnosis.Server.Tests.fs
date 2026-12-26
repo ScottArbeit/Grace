@@ -335,6 +335,7 @@ type ArtifactSizeDiagnosisTests() =
                         (fun () ->
                             acquired <- true
                             Unchecked.defaultof<Microsoft.Azure.Cosmos.Container>)
+                        string
                         scope
                         CancellationToken.None)
 
@@ -356,6 +357,7 @@ type ArtifactSizeDiagnosisTests() =
                         (fun () ->
                             acquired <- true
                             Unchecked.defaultof<Microsoft.Azure.Cosmos.Container>)
+                        string
                         scope
                         cancellation.Token)
 

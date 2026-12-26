@@ -5,6 +5,7 @@ import { stat, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
+import { computeBlake3Hex } from "../protocol/content-address.js";
 import { GraceError } from "./grace-error.js";
 import {
   DEFAULT_GRACE_BASE_URL,
@@ -192,7 +193,7 @@ export class GraceClient {
   }
 
   public async uploadFile(request: GraceUploadFileRequest): Promise<GraceUploadFileResult> {
-    const fileVersion = await createWholeFileVersion(request.filePath, request.relativePath);
+    const { fileBytes, fileVersion } = await readWholeFile(request.filePath, request.relativePath);
     const correlationId = request.correlationId ?? (await resolveValue(this.correlationId));
     const uriRequest = await this.request<Record<string, string>>({
       body: createStorageParameters({ ...request, correlationId }, {
@@ -212,7 +213,6 @@ export class GraceClient {
     });
 
     const uploadUri = readUploadUri(uriRequest.body, request.relativePath);
-    const fileBytes = await readFile(request.filePath);
     await emitProgress(request.onProgress, {
       bytesTransferred: 0,
       operation: "upload",
@@ -402,7 +402,14 @@ function serializeBody(body: unknown, headers: Headers): BodyInit | undefined {
   return JSON.stringify(body);
 }
 
-async function createWholeFileVersion(filePath: string, relativePath: string): Promise<GraceFileVersion> {
+/**
+ * Reads a file once and describes it as a whole-file FileVersion. The hashes and size come from the returned bytes, so
+ * uploading those bytes matches the FileVersion even if the file changes on disk afterward.
+ */
+async function readWholeFile(
+  filePath: string,
+  relativePath: string,
+): Promise<{ readonly fileBytes: Uint8Array; readonly fileVersion: GraceFileVersion }> {
   let fileInfo;
 
   try {
@@ -423,18 +430,22 @@ async function createWholeFileVersion(filePath: string, relativePath: string): P
   const sha256Hash = createHash("sha256").update(fileBytes).digest("hex");
 
   return {
-    BlobUri: "",
-    Class: "FileVersion",
-    ContentReference: {
-      Class: "FileContentReference",
-      Manifest: null,
-      ReferenceType: "WholeFileContent",
+    fileBytes,
+    fileVersion: {
+      BlobUri: "",
+      Class: "FileVersion",
+      ContentReference: {
+        Class: "FileContentReference",
+        Manifest: null,
+        ReferenceType: "WholeFileContent",
+      },
+      CreatedAt: fileInfo.mtime.toISOString(),
+      IsBinary: true,
+      Blake3Hash: computeBlake3Hex(fileBytes),
+      RelativePath: normalizeRelativePath(relativePath),
+      Sha256Hash: sha256Hash,
+      Size: fileBytes.byteLength,
     },
-    CreatedAt: fileInfo.mtime.toISOString(),
-    IsBinary: true,
-    RelativePath: normalizeRelativePath(relativePath),
-    Sha256Hash: sha256Hash,
-    Size: fileInfo.size,
   };
 }
 

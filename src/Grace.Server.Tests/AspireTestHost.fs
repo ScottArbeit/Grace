@@ -1797,6 +1797,28 @@ module AspireTestHost =
                     context.EnvironmentVariables[ "ASPNETCORE_URLS" ] <- Program.GetGraceServerTestListenUrl file)
             |> ignore
 
+    /// Fails a resource's start when something it waits for exits first. Aspire's own WaitFor stops only for a dependency
+    /// that exits before it is seen running. After that it waits for the dependency to become healthy, whatever happens, so
+    /// SQL Server crashing seconds after its container started kept Aspire's start waiting forever (Issue #1620).
+    ///
+    /// Call this before the application is built. Aspire runs these handlers in order and adds its own WaitFor handler when
+    /// it starts. The failure marks only the waiting resource FailedToStart. Nothing is canceled: Aspire's StartAsync, when
+    /// canceled, can return while it is still creating containers, and cleanup could then miss one.
+    let internal failStartWhenDependencyExits (builder: IDistributedApplicationBuilder) =
+        builder.Eventing.Subscribe<BeforeResourceStartedEvent> (fun (starting: BeforeResourceStartedEvent) (ct: CancellationToken) ->
+            task {
+                let notifications = starting.Services.GetRequiredService<ResourceNotificationService>()
+
+                for annotation in Seq.toArray starting.Resource.Annotations do
+                    match annotation with
+                    | :? WaitAnnotation as dependency when dependency.WaitType = WaitType.WaitUntilHealthy ->
+                        let! _ = notifications.WaitForResourceHealthyAsync(dependency.Resource.Name, WaitBehavior.StopOnResourceUnavailable, ct)
+                        ()
+                    | _ -> ()
+            }
+            :> Task)
+        |> ignore
+
     /// Describes a readiness failure with Grace.Server's Aspire state and logs and this run's container diagnostics.
     let private describeStartupFailure app notificationService resourceName env =
         FixtureDiagnostics.describeHttpReadinessFailureAsync
@@ -2052,6 +2074,7 @@ module AspireTestHost =
             |> ignore
 
             configurePeer builder graceServerResource runId withPeer
+            failStartWhenDependencyExits builder
             let! app = builder.BuildAsync()
             appToCleanup <- Some app
             logProgress "starting Aspire AppHost resources."

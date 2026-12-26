@@ -1819,10 +1819,11 @@ module GraceCommand =
                             source = resolveInvocationSource parseResult
                         }
 
-                // If this was foreground grace watch, delete the inter-process communication file.
+                // If this was foreground grace watch, delete the inter-process communication file, then release the Watch lock.
                 if not <| isNull (parseResult)
                    && parseResult |> isGraceWatchForeground then
                     deleteGraceWatchIpcFileIfOwned ()
+                    releaseGraceWatchLock ()
         })
             .Result
 

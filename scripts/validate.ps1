@@ -158,78 +158,6 @@ function Invoke-External([string]$Label, [scriptblock]$Command) {
     }
 }
 
-function Join-TestFilter([string[]]$Terms) {
-    if ($null -eq $Terms -or $Terms.Length -eq 0) {
-        throw "At least one test filter term is required."
-    }
-
-    $Terms -join "|"
-}
-
-function Get-FSharpProjectTypeFilterTerms([string]$ProjectPath) {
-    if (-not (Test-Path $ProjectPath)) {
-        throw "Test project '$ProjectPath' was not found."
-    }
-
-    $projectDirectory = Split-Path -Path $ProjectPath -Parent
-    [xml]$project = Get-Content -Path $ProjectPath -Raw
-    $terms = @()
-
-    foreach ($compileItem in $project.SelectNodes("//Compile")) {
-        $include = $compileItem.Include
-        if ([string]::IsNullOrWhiteSpace($include)) {
-            continue
-        }
-
-        $sourcePath = Join-Path $projectDirectory $include
-        if (-not (Test-Path $sourcePath)) {
-            throw "Compile item '$include' from '$ProjectPath' was not found."
-        }
-
-        $namespace = $null
-        foreach ($line in Get-Content -Path $sourcePath) {
-            if ($line -match '^\s*namespace\s+([A-Za-z0-9_.]+)') {
-                $namespace = $Matches[1]
-                continue
-            }
-
-            if ($line -match '^\s*type\s+(?!private\b)([A-Za-z_][A-Za-z0-9_]*)') {
-                if ([string]::IsNullOrWhiteSpace($namespace)) {
-                    continue
-                }
-
-                $terms += "FullyQualifiedName~$namespace.$($Matches[1])"
-            }
-        }
-    }
-
-    [string[]]($terms | Select-Object -Unique)
-}
-
-function Get-ServerUnitTestFilterTerms {
-    $terms = Get-FSharpProjectTypeFilterTerms "src/Grace.Server.Unit.Tests/Grace.Server.Unit.Tests.fsproj"
-    if ($terms.Length -eq 0) {
-        throw "No server unit test filter terms were discovered."
-    }
-
-    [string[]]$terms
-}
-
-function Get-FastTestFilterTerms {
-    $terms = @(
-        "FullyQualifiedName~Grace.Authorization.Tests",
-        "FullyQualifiedName~Grace.CLI.Tests",
-        "FullyQualifiedName~Grace.Operations.Tests",
-        "FullyQualifiedName~Grace.Types.Tests"
-    )
-
-    [string[]]($terms + (Get-ServerUnitTestFilterTerms))
-}
-
-function Get-FastTestFilter {
-    Join-TestFilter (Get-FastTestFilterTerms)
-}
-
 # -Full runs every test with no time limit of its own, so one test that never finishes holds the job until its own
 # timeout. The VSTest blame collector stops a test host that goes 10 minutes without a test starting or finishing, takes
 # no dump, and writes a sequence file naming any test that started and didn't finish.
@@ -394,12 +322,14 @@ function Invoke-FullSolutionTests([string]$Configuration) {
     Remove-EmptyTestResultsDirectory $resultsDirectory
 }
 
-function Invoke-SolutionTests([string]$Configuration, [bool]$UseFastFilter) {
-    $testFilter = if ($UseFastFilter) { Get-FastTestFilter } else { $null }
+# -Fast runs the unit part from test-part.ps1 with no filter, exactly as Validate's fast job does, so the two always run
+# the same projects. That part leaves out Grace.Server.Tests, the only project that starts Aspire.
+function Invoke-SolutionTests([string]$Configuration, [bool]$RunFast) {
+    $fastTarget = if ($RunFast) { (& (Join-Path $PSScriptRoot "test-part.ps1") -Part unit).Target } else { $null }
 
-    if ($Part) { Write-Host "Test part: $Part" } else { Write-Host "Test target: src/Grace.slnx" }
-    if ($UseFastFilter) {
-        Write-Host ("Test filter: {0}" -f $testFilter)
+    if ($Part) { Write-Host "Test part: $Part" } else { Write-Host ("Test target: {0}" -f ($RunFast ? $fastTarget : "src/Grace.slnx")) }
+    if ($RunFast) {
+        Write-Host "Test filter: none (-Fast runs every test project in src/Grace.slnx except Grace.Server.Tests)."
     } elseif (-not $Part) {
         Write-Host "Test filter: none (-Full runs every test project in src/Grace.slnx)."
         Write-Host "Progress note: VSTest may buffer test-host progress output; wait for the Grace.Server.Tests summary before treating quiet output as a hang."
@@ -407,7 +337,7 @@ function Invoke-SolutionTests([string]$Configuration, [bool]$UseFastFilter) {
     }
 
     $previousServerCleanup = $env:GRACE_TEST_SERVER_CLEANUP
-    $setServerCleanupForRun = -not $UseFastFilter -and [string]::IsNullOrWhiteSpace($env:GRACE_TEST_SERVER_CLEANUP)
+    $setServerCleanupForRun = -not $RunFast -and [string]::IsNullOrWhiteSpace($env:GRACE_TEST_SERVER_CLEANUP)
 
     if ($setServerCleanupForRun) {
         $env:GRACE_TEST_SERVER_CLEANUP = "0"
@@ -415,10 +345,10 @@ function Invoke-SolutionTests([string]$Configuration, [bool]$UseFastFilter) {
     }
 
     try {
-        if ($UseFastFilter) {
-            Write-Host ("Running: ./scripts/dotnet-test.ps1 `"src/Grace.slnx`" -c {0} --no-build --no-restore --filter `"{1}`"" -f $Configuration, $testFilter)
-            Invoke-External "Grace solution tests" {
-                & (Join-Path $PSScriptRoot "dotnet-test.ps1") "src/Grace.slnx" -c $Configuration --no-build --no-restore --filter $testFilter
+        if ($RunFast) {
+            Write-Host ("Running: ./scripts/dotnet-test.ps1 `"{0}`" -c {1} --no-build --no-restore" -f $fastTarget, $Configuration)
+            Invoke-External "Grace unit tests" {
+                & (Join-Path $PSScriptRoot "dotnet-test.ps1") $fastTarget -c $Configuration --no-build --no-restore
             }
         } else {
             Invoke-FullSolutionTests $Configuration

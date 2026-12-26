@@ -31,6 +31,7 @@
 		<Compile Include="Library\LibraryConflictCopyMove.CLI.fs" />
 		<Compile Include="Library\LibraryLocalState.CLI.fs" />
 		<Compile Include="SelectProjection.CLI.fs" />
+		<Compile Include="Command\WatchSession.CLI.fs" />
 		<Compile Include="Command\Services.CLI.fs" />
 		<Compile Include="Command\Common.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdate.Coordination.CLI.fs" />
@@ -51,7 +52,6 @@
 		<Compile Include="Command\Library.CLI.fs" />
 		<Compile Include="Command\Diff.CLI.fs" />
 		<Compile Include="Command\Branch.CLI.fs" />
-		<Compile Include="Command\Reference.CLI.fs" />
 		<Compile Include="Command\DirectoryVersion.CLI.fs" />
 		<Compile Include="Command\Watch.CLI.fs" />
 		<Compile Include="Command\Maintenance.CLI.fs" />
