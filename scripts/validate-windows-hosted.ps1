@@ -151,6 +151,8 @@ $settings = @{
     TEMP = $temporary
     TMPDIR = $temporary
     DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE = 'true'
+    # The fresh CLI home triggers first-run setup, but the Windows certificate store outlives this run.
+    DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
 }
 $previous = @{}
 $resultLease = $null

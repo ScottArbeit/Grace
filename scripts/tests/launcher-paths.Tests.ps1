@@ -88,7 +88,10 @@ public class Recorder {
         File.AppendAllText(Path.Combine(root, "dotnet"), line + "|" + Environment.CurrentDirectory + Environment.NewLine);
         if (!Directory.Exists(Read("TMP"))) return 17;
         if (args[0] == "build") {
-            if (args[1].Contains("Grace.Server.Tests")) return Read("SCENARIO") == "success" ? 0 : 19;
+            if (args[1].Contains("Grace.Server.Tests")) {
+                File.WriteAllText(Path.Combine(root, "build-certificate-setting"), Read("DOTNET_GENERATE_ASPNET_CERTIFICATE"));
+                return Read("SCENARIO") == "success" ? 0 : 19;
+            }
             int output = Array.IndexOf(args, "--output");
             string bin = output < 0 ? Path.Combine(root, args[1], "bin/Release/net11.0") : args[output + 1];
             Directory.CreateDirectory(bin);
@@ -123,6 +126,7 @@ function Invoke-Case([string]$Scenario, [switch]$HelpCheck) {
             Set-Content -LiteralPath "$root/write-trx.ps1" -Value @'
 $directory = $args[[array]::IndexOf($args, '--results-directory') + 1]
 $name = $args[[array]::IndexOf($args, '--logger') + 1].Split('=')[-1]
+Set-Content -LiteralPath "$env:CASE_ROOT/test-certificate-setting" -Value $env:DOTNET_GENERATE_ASPNET_CERTIFICATE
 Set-Content -LiteralPath "$directory/$name" -Value '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><Results><UnitTestResult testName="synthetic" outcome="Passed"/></Results></TestRun>'
 exit 0
 '@
@@ -144,6 +148,8 @@ exit 0
     $info.Environment['CASE_ROOT'] = $root
     $info.Environment['SCENARIO'] = $Scenario
     $info.Environment['DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE'] = 'true'
+    # The hosted runner must override even a caller that enables certificate generation.
+    if (-not $HelpCheck) { $info.Environment['DOTNET_GENERATE_ASPNET_CERTIFICATE'] = 'true' }
     foreach ($name in 'TMP', 'TEMP', 'TMPDIR') { $info.Environment[$name] = $temp }
     foreach ($name in 'HOME', 'USERPROFILE', 'DOTNET_CLI_HOME') { $info.Environment[$name] = "$root/caller" }
     $child = [Diagnostics.Process]::Start($info)
@@ -188,6 +194,9 @@ exit 0
         }
     } elseif ($Scenario -in 'safe', 'success', 'linked-cache', 'replaced') {
         if ($dotnet.Count -ne 1) { throw "Expected the recording build. $log" }
+        if ((Get-Content -LiteralPath "$root/build-certificate-setting") -cne 'false') {
+            throw 'The hosted build did not disable ASP.NET certificate generation.'
+        }
         $runHome = $dotnet[0].Split('|')[1]
         foreach ($line in $calls + $dotnet) {
             $fields = $line.Split('|')
@@ -199,6 +208,9 @@ exit 0
         $results = Split-Path $runHome
         if ((Get-Content -LiteralPath "$results/evidence") -ne 'keep') { throw 'Lost sibling evidence.' }
         if ($Scenario -eq 'success') {
+            if ((Get-Content -LiteralPath "$root/test-certificate-setting") -cne 'false') {
+                throw 'The test launcher did not inherit disabled ASP.NET certificate generation.'
+            }
             $trx = [IO.Directory]::GetFiles($results, '*.trx')
             if ($child.ExitCode -or $log -notmatch 'Posted windows-hosted = success' -or $trx.Count -ne 1 -or
                 (Get-Content -LiteralPath $trx[0]) -notmatch 'testName="synthetic"') { throw "Expected a preserved TRX. $log" }
