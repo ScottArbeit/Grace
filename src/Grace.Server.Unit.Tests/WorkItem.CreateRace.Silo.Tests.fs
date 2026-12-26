@@ -93,7 +93,7 @@ type WorkItemCreateRaceSiloTests() =
                         StorageAccountName = "create-race-test"
                     }
 
-                let workItem = silo.GrainFactory.GetGrain<IWorkItemActor> workItemId
+                let workItem = silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId)
                 let workItemGrainId = GrainExtensions.GetGrainId workItem
                 let mutable beforeAppend: unit -> Task = fun () -> Task.CompletedTask
 
