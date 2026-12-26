@@ -447,10 +447,6 @@ module Constants =
         [<Literal>]
         let GracePubSubSystem = "grace__pubsub__system"
 
-        /// Allows anonymous access to the Prometheus scraping endpoint when set to true.
-        [<Literal>]
-        let GraceMetricsAllowAnonymous = "grace__metrics__allow_anonymous"
-
         /// Azure Service Bus connection string
         [<Literal>]
         let AzureServiceBusConnectionString = "grace__azure_service_bus__connectionstring"
@@ -672,6 +668,10 @@ module Constants =
     /// The name of the inter-process communication file used by grace watch to share status with other invocations of Grace.
     [<Literal>]
     let IpcFileName = "graceWatchStatus.json"
+
+    /// The name of the file that a running `grace watch` holds open.
+    [<Literal>]
+    let WatchLockFileName = "graceWatch.lock"
 
     /// The name of the file to let `grace watch` know that `grace rebase` or `grace switch` is underway.
     [<Literal>]

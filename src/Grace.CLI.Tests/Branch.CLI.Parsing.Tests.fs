@@ -175,8 +175,11 @@ module BranchCommandParsingTests =
                             "--output"
                             "Json" |]
 
-        Common.HashOptions.bindVersionHashLookupMode parseResult
-        |> should equal (Common.HashOptions.Blake3VersionHashLookup blake3Hash)
+        Common.HashOptions.getSha256CompatibilityHashPrefix parseResult
+        |> should equal String.Empty
+
+        Common.HashOptions.getBlake3HashPrefix parseResult
+        |> should equal blake3Hash
 
         let displayMode = Common.HashOptions.bindVersionHashDisplayMode parseResult
         displayMode.FullHashes |> should equal true
@@ -195,8 +198,11 @@ module BranchCommandParsingTests =
                             sha256Hash
                             "--full-sha" |]
 
-        Common.HashOptions.bindVersionHashLookupMode parseResult
-        |> should equal (Common.HashOptions.Sha256CompatibilityVersionHashLookup sha256Hash)
+        Common.HashOptions.getSha256CompatibilityHashPrefix parseResult
+        |> should equal sha256Hash
+
+        Common.HashOptions.getBlake3HashPrefix parseResult
+        |> should equal String.Empty
 
         let displayMode = Common.HashOptions.bindVersionHashDisplayMode parseResult
         displayMode.FullHashes |> should equal true
@@ -214,8 +220,11 @@ module BranchCommandParsingTests =
                             "--blake3-hash"
                             shortestHashPrefix |]
 
-        Common.HashOptions.bindVersionHashLookupMode prefixResult
-        |> should equal (Common.HashOptions.Blake3VersionHashLookup shortestHashPrefix)
+        Common.HashOptions.getSha256CompatibilityHashPrefix prefixResult
+        |> should equal String.Empty
+
+        Common.HashOptions.getBlake3HashPrefix prefixResult
+        |> should equal shortestHashPrefix
 
         let fullResult =
             assertParses [| "branch"
@@ -223,8 +232,11 @@ module BranchCommandParsingTests =
                             "--sha256-hash"
                             uppercaseSha256Hash |]
 
-        Common.HashOptions.bindVersionHashLookupMode fullResult
-        |> should equal (Common.HashOptions.Sha256CompatibilityVersionHashLookup sha256Hash)
+        Common.HashOptions.getSha256CompatibilityHashPrefix fullResult
+        |> should equal sha256Hash
+
+        Common.HashOptions.getBlake3HashPrefix fullResult
+        |> should equal String.Empty
 
     /// Verifies that branch version hash lookup accepts server valid short prefixes.
     [<TestCase("--sha256-hash", "ab", TestName = "branch version hash accepts 2-character SHA-256 prefix")>]
@@ -365,8 +377,11 @@ module BranchCommandParsingTests =
         Branch.switchHashLocatorEvidence sha256Hash blake3Hash
         |> should equal (sha256Hash, blake3Hash)
 
-        Common.HashOptions.bindVersionHashLookupMode parseResult
-        |> should equal (Common.HashOptions.PairedVersionHashLookup(sha256Hash, blake3Hash))
+        Common.HashOptions.getSha256CompatibilityHashPrefix parseResult
+        |> should equal sha256Hash
+
+        Common.HashOptions.getBlake3HashPrefix parseResult
+        |> should equal blake3Hash
 
     /// Verifies that branch switch hash locator evidence supports single hash forms.
     [<Test>]

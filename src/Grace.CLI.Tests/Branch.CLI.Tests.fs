@@ -1116,6 +1116,7 @@ module BranchCommandTests =
                         RepositoryName = RepositoryName configuration.RepositoryName
                         BranchId = configuration.BranchId
                         BranchName = BranchName configuration.BranchName
+                        ConfigurationVersionId = configuration.ConfigurationVersionId
                         RootDirectory = configuration.RootDirectory
                         HasPendingWatchWork = false
                         IsWorkingTreeClean = true
@@ -1255,6 +1256,109 @@ module BranchCommandTests =
                             Assert.Fail(
                                 $"Expected operations:{Environment.NewLine}{String.concat Environment.NewLine saveSwitchOperationSequence}{Environment.NewLine}Actual operations:{Environment.NewLine}{String.concat Environment.NewLine actualOperations}"
                             ))
+            finally
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
+
+    /// A failed download names its file, and a file name can look like Spectre markup. The user must still see the real error.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    let ``Save Reference switch names a bracketed file whose download fails`` (outputFormat: string) =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+            let currentBytes = [| 1uy; 2uy; 3uy |]
+            let selectedBytes = [| 7uy; 8uy; 9uy |]
+            let currentStatus, _ = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "tracked.bin" currentBytes
+            let _, selectedRoot = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "[draft].bin" selectedBytes
+
+            let branch =
+                { BranchDto.Default with
+                    BranchId = configuration.BranchId
+                    BranchName = BranchName configuration.BranchName
+                    RepositoryId = configuration.RepositoryId
+                    SaveEnabled = true
+                }
+
+            let selectedReference =
+                { ReferenceDto.Default with ReferenceId = targetReferenceId; BranchId = branch.BranchId; DirectoryId = selectedRoot.DirectoryVersionId }
+
+            try
+                File.WriteAllBytes(Path.Combine(configuration.RootDirectory, "tracked.bin"), currentBytes)
+
+                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile currentStatus
+                |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+                let watchStatus =
+                    {
+                        UpdatedAt = getCurrentInstant ()
+                        IsStartupClaim = false
+                        RepositoryId = configuration.RepositoryId
+                        RepositoryName = RepositoryName configuration.RepositoryName
+                        BranchId = configuration.BranchId
+                        BranchName = BranchName configuration.BranchName
+                        ConfigurationVersionId = configuration.ConfigurationVersionId
+                        RootDirectory = configuration.RootDirectory
+                        HasPendingWatchWork = false
+                        IsWorkingTreeClean = true
+                        RootDirectoryId = currentStatus.RootDirectoryId
+                        RootDirectorySha256Hash = currentStatus.RootDirectorySha256Hash
+                        RootDirectoryBlake3Hash = currentStatus.RootDirectoryBlake3Hash
+                        LastFileUploadInstant = Instant.MinValue
+                        LastDirectoryVersionInstant = Instant.MinValue
+                        DirectoryIds = HashSet<DirectoryVersionId>(currentStatus.Index.Keys)
+                    }
+
+                let watchStatusFile = Services.IpcFileName()
+
+                Directory.CreateDirectory(Path.GetDirectoryName(watchStatusFile))
+                |> ignore
+
+                File.WriteAllText(watchStatusFile, serialize watchStatus)
+                configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+
+                // A directory with the cached file's name makes saving the download fail.
+                selectedRoot.Files[0].ToFileVersion
+                |> Services.getLocalObjectCachePathForFileVersion
+                |> Directory.CreateDirectory
+                |> ignore
+
+                withSaveSwitchLoopback
+                    branch
+                    branch
+                    selectedReference
+                    [| selectedRoot |]
+                    Array.empty
+                    Array.empty
+                    selectedBytes
+                    (fun () -> ())
+                    (fun serverUri _ _ _ ->
+                        configuration.ServerUri <- serverUri
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
+
+                        let exitCode, output =
+                            captureOutput (fun () ->
+                                (new Branch.Switch())
+                                    .InvokeAsync(
+                                        parse [| "branch"
+                                                 "switch"
+                                                 "--reference-id"
+                                                 targetReferenceId.ToString()
+                                                 "--output"
+                                                 outputFormat |],
+                                        CancellationToken.None
+                                    )
+                                    .GetAwaiter()
+                                    .GetResult())
+
+                        exitCode |> should equal -1
+
+                        output
+                        |> should contain "Some files could not be downloaded from object storage."
+
+                        output |> should contain "[draft].bin"
+
+                        File.ReadAllBytes(Path.Combine(configuration.RootDirectory, "tracked.bin"))
+                        |> should equal currentBytes)
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
@@ -1527,6 +1631,7 @@ module BranchCommandTests =
                         RepositoryName = RepositoryName configuration.RepositoryName
                         BranchId = configuration.BranchId
                         BranchName = BranchName configuration.BranchName
+                        ConfigurationVersionId = configuration.ConfigurationVersionId
                         RootDirectory = configuration.RootDirectory
                         HasPendingWatchWork = false
                         IsWorkingTreeClean = true
@@ -1647,6 +1752,7 @@ module BranchCommandTests =
             RepositoryName = RepositoryName current.RepositoryName
             BranchId = current.BranchId
             BranchName = BranchName current.BranchName
+            ConfigurationVersionId = current.ConfigurationVersionId
             RootDirectory = current.RootDirectory
             HasPendingWatchWork = false
             IsWorkingTreeClean = true
@@ -1660,7 +1766,7 @@ module BranchCommandTests =
 
     /// Wraps a status snapshot in the inspection shape consumed by branch switch preflight.
     let private branchSwitchWatchInspection persistedMode status =
-        { Exists = true; Status = Some status; PersistedMode = persistedMode; SafetyFlags = status.SafetyFlags; ReadError = None }
+        { Exists = true; Status = Some status; PersistedMode = persistedMode; SafetyFlags = status.SafetyFlags; ReadError = None; WatchIsRunning = true }
 
     /// Builds clean durable journal evidence for branch switch preflight tests.
     let private cleanPendingJournalSummary () : LocalStateDb.WatchJournalPendingWorkSummary =
@@ -2420,7 +2526,7 @@ module BranchCommandTests =
             let currentIpcFile = Services.IpcFileName()
             let foreignRoot = Path.Combine(Path.GetTempPath(), $"grace-branch-switch-foreign-ipc-{Guid.NewGuid():N}")
 
-            let foreignIpcFile = Services.IpcFileNameForIdentity (Guid.NewGuid()) current.RepositoryName foreignRoot (Guid.NewGuid()) current.BranchName
+            let foreignIpcFile = Services.IpcFileNameForRootDirectory foreignRoot
 
             try
                 let foreignStatus =
@@ -2647,6 +2753,7 @@ module BranchCommandTests =
                             "requiresExplicitResync"
                         |]
                     ReadError = None
+                    WatchIsRunning = false
                 }
 
             let unreadableStatus: GraceWatchStatusInspection =
@@ -2660,6 +2767,7 @@ module BranchCommandTests =
                             "requiresExplicitResync"
                         |]
                     ReadError = Some "The Grace Watch status file exists but could not be read."
+                    WatchIsRunning = true
                 }
 
             let staleStatus =

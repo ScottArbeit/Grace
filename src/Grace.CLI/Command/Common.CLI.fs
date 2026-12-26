@@ -350,13 +350,6 @@ module Common =
             | Blake3
             | Sha256Compatibility
 
-        /// Models version hash lookup mode values passed between the parser and common handlers.
-        type VersionHashLookupMode =
-            | NoVersionHashLookup
-            | Blake3VersionHashLookup of blake3HashPrefix: string
-            | Sha256CompatibilityVersionHashLookup of sha256HashPrefix: string
-            | PairedVersionHashLookup of sha256HashPrefix: string * blake3HashPrefix: string
-
         /// Defines structured data exchanged by CLI helpers.
         type VersionHashDisplayMode = { FullHashes: bool; ShowSha256: bool; UsedDeprecatedFullSha: bool }
 
@@ -454,17 +447,6 @@ module Common =
                     with
                 | Ok normalized -> Some normalized
                 | Error _ -> None
-
-        /// Normalizes bind version hash lookup mode values used by hash-based version lookup and display options.
-        let bindVersionHashLookupMode (parseResult: ParseResult) =
-            let sha256Hash = explicitOptionValue OptionName.Sha256Hash Sha256Compatibility parseResult
-            let blake3Hash = explicitOptionValue OptionName.Blake3Hash Blake3 parseResult
-
-            match sha256Hash, blake3Hash with
-            | Some sha256Hash, Some blake3Hash -> PairedVersionHashLookup(sha256Hash, blake3Hash)
-            | Some sha256Hash, None -> Sha256CompatibilityVersionHashLookup sha256Hash
-            | None, Some blake3Hash -> Blake3VersionHashLookup blake3Hash
-            | None, None -> NoVersionHashLookup
 
         /// Reads sha256 compatibility hash prefix from ParseResult, local configuration, or Grace ids.
         let getSha256CompatibilityHashPrefix (parseResult: ParseResult) =

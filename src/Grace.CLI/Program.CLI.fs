@@ -1439,8 +1439,12 @@ module GraceCommand =
 
                     let argvToParse = if args.Length = 0 then [| helpOptions[0] |] else argvNormalized
 
-                    // Build only the requested top-level command's subtree; unrecognized input gets the full tree.
-                    let rootCommand = buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
+                    // Build only the requested top-level command's subtree; unrecognized input gets the full tree. Reporting the
+                    // version needs no commands at all.
+                    let rootCommand =
+                        match argvToParse with
+                        | [| "--version" |] -> createRootCommand []
+                        | _ -> buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
 
                     let parsed, expandedArgv = parseWithExpandedArguments rootCommand argvToParse
                     parseResult <- parsed
@@ -1815,10 +1819,11 @@ module GraceCommand =
                             source = resolveInvocationSource parseResult
                         }
 
-                // If this was foreground grace watch, delete the inter-process communication file.
+                // If this was foreground grace watch, delete the inter-process communication file, then release the Watch lock.
                 if not <| isNull (parseResult)
                    && parseResult |> isGraceWatchForeground then
                     deleteGraceWatchIpcFileIfOwned ()
+                    releaseGraceWatchLock ()
         })
             .Result
 

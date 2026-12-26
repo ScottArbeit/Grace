@@ -1890,6 +1890,7 @@ module Watch =
         | Ok snapshot ->
             resetConfiguration ()
             Current() |> ignore
+            renewHeldConfigurationVersion ()
             clearShouldIgnoreCache ()
             activeWatchIgnoreSnapshot <- Some snapshot
             configureWatchPathComparisonForCurrentRepository ()
@@ -3691,7 +3692,7 @@ module Watch =
 
     /// Distinguishes a verified clean recovery from a verified dirty recovery publication that must retain retry state.
     type private ResyncRecoveryPublicationResult =
-        /// The recovered status is clean, inspected as usable and healthy, and has no fresh pending-work evidence.
+        /// The recovered status is clean and healthy, is confirmed as Watch's own, and has no fresh pending-work evidence.
         | VerifiedCleanRecoveryPublication
         /// Recovery wrote and verified a dirty IPC snapshot, so latch and resync retirement remain forbidden.
         | VerifiedDirtyRecoveryPublication
@@ -3953,6 +3954,7 @@ module Watch =
         && status.RepositoryName = current.RepositoryName
         && status.BranchId = current.BranchId
         && status.BranchName = current.BranchName
+        && status.ConfigurationVersionId = current.ConfigurationVersionId
         && String.Equals(status.RootDirectory, current.RootDirectory, watchPathComparison)
         && status.HasPendingWatchWork = hasPendingWork
         && status.IsWorkingTreeClean = not hasPendingWork
@@ -4123,14 +4125,14 @@ module Watch =
         tryPublishWatchIpcWithPendingWorkEvidenceProbeResult readPendingWorkEvidence expectedStatus expectedDirectoryIds writeSnapshot
         |> isPendingWatchWorkPublicationVerified
 
-    /// Verifies that the inspected Watch IPC snapshot is a usable healthy clean publication of the expected status.
+    /// Verifies that Watch can confirm the inspected IPC snapshot as its own healthy clean publication of the expected status.
     let private isUsableHealthyCleanPendingWorkPublication expectedStatus expectedDirectoryIds (inspection: GraceWatchStatusInspection) =
-        inspection.IsUsable
+        inspection.IsConfirmedByWatch
         && inspection.EffectiveMode = Some GraceWatchRuntimeMode.HealthyIncremental
         && (inspection.Status
             |> Option.exists (statusMatchesExpectedPendingWorkPublication expectedStatus expectedDirectoryIds false))
 
-    /// Reads the inspected Watch IPC snapshot and proves it is usable, healthy, clean, and matches the expected status.
+    /// Reads the inspected Watch IPC snapshot and confirms it is Watch's own healthy, clean publication of the expected status.
     let private tryVerifyUsableHealthyCleanPendingWorkPublication expectedStatus expectedDirectoryIds =
         try
             inspectGraceWatchStatus().GetAwaiter().GetResult()
@@ -4225,6 +4227,7 @@ module Watch =
     /// Publishes a clean or dirty Watch IPC transition and reports whether the exact snapshot was verified on disk.
     let private tryPublishPendingWatchWorkTransitionIfNeeded () =
         lock watchStatusPublishLock (fun () ->
+            use _ = holdConfigurationVersionForWatchStatus ()
             let pendingEvidence = readPendingWatchWorkEvidence ()
             let hasPendingWork = pendingEvidence.HasPendingWork
             let mutable transitionWasPublished = false
@@ -4399,6 +4402,8 @@ module Watch =
     /// Publishes a final clean materialization snapshot only while pending work is empty and durable status identity remains current.
     let private tryPublishCurrentBranchMaterializationCleanStatus () =
         lock watchStatusPublishLock (fun () ->
+            use _ = holdConfigurationVersionForWatchStatus ()
+
             if (readPendingWatchWorkEvidence ()).HasPendingWork then
                 false
             elif currentGraceWatchRuntimeMode ()
@@ -4453,6 +4458,7 @@ module Watch =
     /// Replaces an unproven clean materialization snapshot with a verified dirty IPC state before degraded resync begins.
     let private tryPublishCurrentBranchMaterializationDirtyStatus () =
         lock watchStatusPublishLock (fun () ->
+            use _ = holdConfigurationVersionForWatchStatus ()
             let pendingEvidence = readPendingWatchWorkEvidence ()
 
             if not pendingEvidence.HasPendingWork then
@@ -5054,23 +5060,18 @@ module Watch =
             Colors.Error
             $"Grace Watch could not retire previous branch IPC after transition marker deletion at {completedUtc:O}; verifying old IPC downgrade before target publication: {Markup.Escape(failure)}."
 
-        if retryOrDowngradePreviousBranchWatchIpc previousIpcFileName failure then
-            try
+        let retired = retryOrDowngradePreviousBranchWatchIpc previousIpcFileName failure
+
+        let deferredReason =
+            Grace.CLI.WatchSession.activateBranchAfterRetireFailure retired (fun () ->
                 reloadConfigurationForTransitionCompletion ()
                 rebindUpdateMarkerWatcherAfterTransitionCompletion ()
-                publishNonIncrementalTransitionCompletionStatus $"previous branch IPC retirement failed: {failure}"
-                None
-            with
-            | ex ->
-                let reason = $"branch transition completion could not reload target configuration after previous branch IPC retirement failed: {ex.Message}"
+                publishNonIncrementalTransitionCompletionStatus $"previous branch IPC retirement failed: {failure}")
 
-                logToAnsiConsole
-                    Colors.Error
-                    $"Grace Watch could not publish target branch resync IPC after previous branch IPC retirement failed at {completedUtc:O}: {Markup.Escape(ex.Message)}."
+        deferredReason
+        |> Option.iter (fun reason -> logToAnsiConsole Colors.Important $"{Markup.Escape(reason)} Grace Watch will try again on the next timer tick.")
 
-                Some reason
-        else
-            None
+        deferredReason
 
     /// Completes a Grace-owned branch transition, then records any failed target activation after releasing the status publication monitor.
     let private completeGraceUpdateTransitionAfterMarkerDeletion completedUtc =
@@ -5122,6 +5123,8 @@ module Watch =
                             false
 
                     if reloadedConfiguration then
+                        use _ = holdConfigurationVersionForWatchStatus ()
+
                         try
                             let refreshedStatus =
                                 readGraceStatusFileForTransitionCompletion()
@@ -5513,7 +5516,11 @@ module Watch =
         | Some _, _, _, _ -> "unreadableStatus"
         | None, false, _, _ -> "notRunning"
         | None, true, None, _ -> "unreadableStatus"
-        | None, true, Some _, _ when not inspection.IsFresh -> "staleStatus"
+        | None, true, Some _, _ when
+            not inspection.IsFresh
+            || not inspection.WatchIsRunning
+            ->
+            "staleStatus"
         | None, true, Some status, _ when status.IsStartupClaim -> "startingUp"
         | None, true, Some _, Some GraceWatchRuntimeMode.HealthyIncremental when trustInspection.DurableInspectionError.IsSome -> "durableStatusUnavailable"
         | None, true, Some _, Some GraceWatchRuntimeMode.HealthyIncremental when trustInspection.HasDurablePendingRows -> "resynchronizing"
@@ -5550,7 +5557,9 @@ module Watch =
             |> Option.defaultValue "Unavailable"
 
         {
-            IsRunning = inspection.IsLiveProcess
+            IsRunning =
+                inspection.IsLiveProcess
+                && inspection.WatchIsRunning
             CanUseIncrementalStatus = trustInspection.CanUseIncrementalStatus
             Mode = mode
             Reason = reason
@@ -6792,6 +6801,8 @@ module Watch =
 
     /// Publishes and verifies the dirty materialization boundary before target change can begin.
     let private tryPublishCurrentBranchMaterializationPendingStatus () =
+        use _ = holdConfigurationVersionForWatchStatus ()
+
         try
             let expectedStatus =
                 readGraceStatusFileForPendingWorkTransition()
@@ -6973,7 +6984,7 @@ module Watch =
             |> Array.map (fun reason -> reason.Description)
             |> String.concat "; "
             |> Blocked
-        elif inspection.IsUsable
+        elif inspection.IsConfirmedByWatch
              || inspectionMatchesOwnedPendingPublication then
             if not (hasReadableLocalStateDbAuthority ()) then
                 Degraded "missing local-state DB authority"
@@ -7874,6 +7885,9 @@ module Watch =
                 logToAnsiConsole Colors.Error "GraceWatch is already running."
                 raise (WatchCommandExit -1)
 
+            // Read the saved configuration again now that this Watch owns the working directory.
+            adoptSavedConfigurationVersion ()
+            use _ = holdConfigurationVersionForWatchStatus ()
             afterWatchStartupClaim ()
 
             let! initializedStateAfterClaim = requireInitializedLocalStateForWatch true cachedOperationalConfiguration operationalConfiguration
@@ -7915,7 +7929,7 @@ module Watch =
 
                 match inspection.Status with
                 | Some status when
-                    inspection.IsUsable
+                    inspection.IsConfirmedByWatch
                     && status.RootDirectoryId = initializedState.Status.RootDirectoryId
                     && status.RootDirectorySha256Hash = initializedState.Status.RootDirectorySha256Hash
                     && status.RootDirectoryBlake3Hash = initializedState.Status.RootDirectoryBlake3Hash
@@ -9784,11 +9798,11 @@ module Watch =
                         $"Error in processChangedFiles: Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"
             elif pendingWatchWorkTransitionNeedsPublication () then
                 publishPendingWatchWorkTransitionIfNeeded ()
-            // Refresh the file every (just under) 5 minutes to indicate that `grace watch` is still alive.
-            elif
-                graceWatchStatusUpdateTime
-                < getCurrentInstant().Minus(Duration.FromMinutes(4.8))
-            then
+            // Refresh the file every (just under) 5 minutes to indicate that `grace watch` is still alive, and right after a
+            // configuration save so commands can use the status again.
+            elif graceWatchStatusUpdateTime < getCurrentInstant()
+                     .Minus(Duration.FromMinutes(4.8))
+                 || publishedConfigurationVersionIsOutdated () then
                 let runtimeMode = currentGraceWatchRuntimeMode ()
 
                 if
@@ -10641,14 +10655,20 @@ module Watch =
                     let mutable libraryWatchState = LibraryWatch.initialState DateTime.UtcNow startupLibraryCatalog
 
                     graceStatus <- GraceStatus.Default
-                    do! processChangedFiles ()
 
                     do!
-                        completeStartupRecoveryIfPendingWorkDrainedWithReplay
-                            readGraceStatusFile
-                            updateGraceWatchInterprocessFile
-                            processChangedFiles
-                            (fun () -> replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken))
+                        task {
+                            adoptSavedConfigurationVersion ()
+                            use _ = holdConfigurationVersionForWatchStatus ()
+                            do! processChangedFiles ()
+
+                            do!
+                                completeStartupRecoveryIfPendingWorkDrainedWithReplay
+                                    readGraceStatusFile
+                                    updateGraceWatchInterprocessFile
+                                    processChangedFiles
+                                    (fun () -> replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken))
+                        }
 
                     // Create a timer to process the file changes detected by the FileSystemWatcher.
                     // This timer is the reason that there's a delay in stopping `grace watch`.
@@ -10687,28 +10707,34 @@ module Watch =
                         widenWatchLibraryExclusion selectedLibraries
 
                         do!
-                            runWatchTimerLocalRecoveryPass
-                                (fun () ->
-                                    task {
-                                        do!
-                                            processLocalStatusRevisionCheck
-                                                (fun () -> Grace.CLI.LocalStateDb.readLocalStatusRevision operationalConfiguration.GraceStatusFile)
-                                                recordGraceStatusRefreshObservation
-                                                requestGraceWatchExplicitResync
+                            task {
+                                adoptSavedConfigurationVersion ()
+                                use _ = holdConfigurationVersionForWatchStatus ()
 
-                                        // Grace Status may have changed from branch switch, or other commands.
-                                        if graceStatusHasChanged then
-                                            let refreshGeneration = currentGraceStatusRefreshGeneration ()
-                                            let! updatedGraceStatus = readGraceStatusFile ()
+                                do!
+                                    runWatchTimerLocalRecoveryPass
+                                        (fun () ->
+                                            task {
+                                                do!
+                                                    processLocalStatusRevisionCheck
+                                                        (fun () -> Grace.CLI.LocalStateDb.readLocalStatusRevision operationalConfiguration.GraceStatusFile)
+                                                        recordGraceStatusRefreshObservation
+                                                        requestGraceWatchExplicitResync
 
-                                            do! publishGraceStatusRefreshSnapshot refreshGeneration updatedGraceStatus updateGraceWatchInterprocessFile
-                                    })
-                                readGraceStatusFile
-                                updateGraceWatchInterprocessFile
-                                processChangedFiles
-                                hasPendingWatchWork
-                                isGraceWatchResyncPending
-                                (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken)
+                                                // Grace Status may have changed from branch switch, or other commands.
+                                                if graceStatusHasChanged then
+                                                    let refreshGeneration = currentGraceStatusRefreshGeneration ()
+                                                    let! updatedGraceStatus = readGraceStatusFile ()
+
+                                                    do! publishGraceStatusRefreshSnapshot refreshGeneration updatedGraceStatus updateGraceWatchInterprocessFile
+                                            })
+                                        readGraceStatusFile
+                                        updateGraceWatchInterprocessFile
+                                        processChangedFiles
+                                        hasPendingWatchWork
+                                        isGraceWatchResyncPending
+                                        (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken)
+                            }
 
                         let! tick = periodicTimer.WaitForNextTickAsync()
                         ticked <- tick

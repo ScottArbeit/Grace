@@ -179,6 +179,23 @@ module Storage =
                 return! readStringResponseWithLifecycle response correlationId (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage)
         }
 
+    /// Decompresses a downloaded gzip file into another file, and closes both.
+    let private decompressFile (compressedPath: string) (targetPath: string) =
+        task {
+            use compressedStream = File.Open(compressedPath, fileStreamOptionsRead)
+            use gzStream = new GZipStream(compressedStream, CompressionMode.Decompress)
+            use fileWriter = File.Open(targetPath, fileStreamOptionsWrite)
+            do! gzStream.CopyToAsync(fileWriter)
+        }
+
+    /// Deletes a temporary file if it exists. One that can't be deleted is harmless, because its name is never used again.
+    let private deleteTemporaryFile (path: string) =
+        try
+            File.Delete(path)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> ()
+
     /// Gets a file from object storage and saves it to the local object directory.
     let GetFileFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId =
         task {
@@ -197,67 +214,45 @@ module Storage =
                         let blobUriWithSasToken = downloadUriReturnValue.ReturnValue
                         //logToConsole $"response.StatusCode: {response.StatusCode}; blobUriWithSasToken: {blobUriWithSasToken}"
 
-                        let relativeDirectory =
-                            if fileVersion.RelativeDirectory = Constants.RootDirectoryPath then
-                                String.Empty
-                            else
-                                getNativeFilePath fileVersion.RelativeDirectory
+                        let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, getLocalObjectCacheFileName fileVersion)
 
-                        let localObjectCacheFileName = getLocalObjectCacheFileName fileVersion
-
-                        let tempFilePath = Path.Combine(Path.GetTempPath(), relativeDirectory, localObjectCacheFileName)
-
-                        let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, localObjectCacheFileName)
-
-                        let tempFileInfo = FileInfo(tempFilePath)
-                        let objectFileInfo = FileInfo(objectFilePath)
-
-                        Directory.CreateDirectory(tempFileInfo.Directory.FullName)
+                        Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath))
                         |> ignore
 
-                        Directory.CreateDirectory(objectFileInfo.Directory.FullName)
-                        |> ignore
-                        //logToConsole $"tempFilePath: {tempFilePath}; objectFilePath: {objectFilePath}"
+                        // Every later command trusts a file that has its final name in the object cache. So the file gets that name only
+                        // when it is complete, even if this process is killed.
+                        let downloadPath = getTemporarySiblingPath objectFilePath
+                        let decompressedPath = getTemporarySiblingPath objectFilePath
 
-                        // Download the file from object storage.
-                        let blobClient = BlobClient(Uri(blobUriWithSasToken))
-                        let! azureResponse = blobClient.DownloadToAsync(tempFilePath)
+                        try
+                            // Download the file from object storage.
+                            let blobClient = BlobClient(Uri(blobUriWithSasToken))
+                            let! azureResponse = blobClient.DownloadToAsync(downloadPath)
 
-                        if not <| azureResponse.IsError then
-                            //File.Move(tempFilePath, objectFilePath, overwrite = true)
-                            if fileVersion.IsBinary then
-                                File.Move(tempFilePath, objectFilePath, overwrite = true)
+                            if not <| azureResponse.IsError then
+                                if fileVersion.IsBinary then
+                                    File.Move(downloadPath, objectFilePath, overwrite = true)
+                                else
+                                    do! decompressFile downloadPath decompressedPath
+                                    File.Move(decompressedPath, objectFilePath, overwrite = true)
+
+                                return
+                                    GraceReturnValue.Create "Retrieved all files from object storage." correlationId
+                                    |> fun value ->
+                                        value.enhance downloadUriReturnValue.Properties
+                                        |> Ok
                             else
-                                use tempFileStream = tempFileInfo.OpenRead()
-                                use gzStream = new GZipStream(tempFileStream, CompressionMode.Decompress, leaveOpen = false)
-                                use fileWriter = objectFileInfo.OpenWrite()
+                                let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
 
-                                do! gzStream.CopyToAsync(fileWriter)
-                                //logToConsole $"In GetFileFromObjectStorage: After CopyToAsync(). {fileVersion.RelativePath}"
+                                error.Properties.Add("StatusCode", $"HTTP {azureResponse.Status}")
+                                error.Properties.Add("ReasonPhrase", $"Reason: {azureResponse.ReasonPhrase}")
 
-                                do! fileWriter.FlushAsync()
-                            //logToConsole $"In GetFileFromObjectStorage: After FlushAsync(). {fileVersion.RelativePath}"
-
-                            //logToConsole $"After tempFileInfo.Delete(). {fileVersion.RelativePath}"
-
-                            tempFileInfo.Delete()
-
-                            return
-                                GraceReturnValue.Create "Retrieved all files from object storage." correlationId
-                                |> fun value ->
-                                    value.enhance downloadUriReturnValue.Properties
-                                    |> Ok
-                        else
-                            tempFileInfo.Delete()
-
-                            let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
-
-                            error.Properties.Add("StatusCode", $"HTTP {azureResponse.Status}")
-                            error.Properties.Add("ReasonPhrase", $"Reason: {azureResponse.ReasonPhrase}")
-
-                            return
-                                error.enhance downloadUriReturnValue.Properties
-                                |> Error
+                                return
+                                    error.enhance downloadUriReturnValue.Properties
+                                    |> Error
+                        finally
+                            deleteTemporaryFile downloadPath
+                            deleteTemporaryFile decompressedPath
                     | Error error -> return Error error
                 | AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | GoogleCloudStorage -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)

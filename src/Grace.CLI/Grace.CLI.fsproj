@@ -30,6 +30,7 @@
 		<Compile Include="Library\LibraryConflictCopyMove.CLI.fs" />
 		<Compile Include="Library\LibraryLocalState.CLI.fs" />
 		<Compile Include="SelectProjection.CLI.fs" />
+		<Compile Include="Command\WatchSession.CLI.fs" />
 		<Compile Include="Command\Services.CLI.fs" />
 		<Compile Include="Command\Common.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdate.Coordination.CLI.fs" />
