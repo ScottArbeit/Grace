@@ -547,3 +547,74 @@ module UnionCaseNamesTests =
     [<TestCaseSource(nameof unions)>]
     let ``union Names match reflected case names`` (unionType: Type) (names: string array) =
         Assert.That(names, Is.EqualTo(reflectedCaseNames unionType), unionType.FullName)
+
+/// Covers turning a `/repository/setConflictResolutionPolicy` request into the policy a Repository stores (Issue #1694).
+///
+/// Ways it could fail: the threshold is dropped or replaced by 0; an omitted threshold doesn't get the documented 0.8;
+/// an end of the range is refused; a value outside the range, infinity, or NaN is accepted; NoConflicts starts to depend
+/// on a threshold it doesn't use; or an unknown policy name is accepted.
+[<Parallelizable(ParallelScope.All)>]
+module ConflictResolutionPolicyRequestTests =
+
+    /// Reads a request body as Grace Server does and converts it to a policy.
+    let private policyFromRequest (json: string) =
+        let parameters = deserialize<Grace.Shared.Parameters.Repository.SetConflictResolutionPolicyParameters> json
+        Grace.Shared.Validation.Repository.toConflictResolutionPolicy parameters.ConflictResolutionPolicy parameters.ConfidenceThreshold
+
+    /// Applies the policy to a new Repository, then reads the Repository back from its JSON.
+    let private storeAndReadBack policy =
+        let repositoryEvent = { Event = ConflictResolutionPolicySet policy; Metadata = EventMetadata.New "corr-1694" Constants.GraceSystemUser }
+
+        let stored =
+            RepositoryDto.Default
+            |> RepositoryDto.UpdateDto repositoryEvent
+            |> serialize
+            |> deserialize<RepositoryDto>
+
+        stored.ConflictResolutionPolicy
+
+    /// Requires that the request converts, and that the Repository then reads back `expected`.
+    let private assertStored (expected: ConflictResolutionPolicy) (json: string) =
+        match policyFromRequest json with
+        | Ok policy -> Assert.That(serialize (storeAndReadBack policy), Is.EqualTo(serialize expected))
+        | Error error -> Assert.Fail($"Expected {expected}, but the request was refused with {error}.")
+
+    /// Verifies the Repository keeps the threshold it was sent, including both ends of the range.
+    [<TestCase("0.9", 0.9f)>]
+    [<TestCase("0.0", 0.0f)>]
+    [<TestCase("1.0", 1.0f)>]
+    let ``ConflictsAllowed keeps the requested threshold`` (threshold: string) (expected: float32) =
+        $"""{{"ConflictResolutionPolicy":"ConflictsAllowed","ConfidenceThreshold":{threshold}}}"""
+        |> assertStored (ConflictsAllowed expected)
+
+    /// Verifies a request without a threshold gets the default of 0.8.
+    [<Test>]
+    let ``ConflictsAllowed without a threshold uses the default`` () =
+        """{"ConflictResolutionPolicy":"ConflictsAllowed"}"""
+        |> assertStored (ConflictsAllowed 0.8f)
+
+    /// Verifies thresholds outside 0.0 to 1.0 are refused. Grace's JSON options read "NaN" and "Infinity" from strings.
+    [<TestCase("-0.01")>]
+    [<TestCase("1.01")>]
+    [<TestCase("\"NaN\"")>]
+    [<TestCase("\"Infinity\"")>]
+    [<TestCase("\"-Infinity\"")>]
+    let ``ConflictsAllowed refuses a threshold outside the range`` (threshold: string) =
+        match policyFromRequest $"""{{"ConflictResolutionPolicy":"ConflictsAllowed","ConfidenceThreshold":{threshold}}}""" with
+        | Error error -> Assert.That(error, Is.EqualTo Grace.Shared.Validation.Errors.InvalidConflictResolutionPolicy)
+        | Ok policy -> Assert.Fail($"The threshold {threshold} was accepted as {serialize policy}.")
+
+    /// Verifies NoConflicts is stored whatever threshold comes with it, because it doesn't use one.
+    [<TestCase("0.8")>]
+    [<TestCase("5.0")>]
+    [<TestCase("\"NaN\"")>]
+    let ``NoConflicts ignores the threshold`` (threshold: string) =
+        $"""{{"ConflictResolutionPolicy":"NoConflicts","ConfidenceThreshold":{threshold}}}"""
+        |> assertStored (NoConflicts())
+
+    /// Verifies a policy name that doesn't exist is refused.
+    [<Test>]
+    let ``an unknown policy name is refused`` () =
+        match policyFromRequest """{"ConflictResolutionPolicy":"ConflictsAllowedWithConfidence","ConfidenceThreshold":0.9}""" with
+        | Error error -> Assert.That(error, Is.EqualTo Grace.Shared.Validation.Errors.InvalidConflictResolutionPolicy)
+        | Ok policy -> Assert.Fail($"An unknown policy name was accepted as {serialize policy}.")
