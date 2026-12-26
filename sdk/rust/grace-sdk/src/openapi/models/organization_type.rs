@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 /// The OrganizationType determines whether the Organization is visible to the public or not.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum OrganizationType {
-    #[serde(rename = "Public")]
+    #[serde(rename = "public")]
     Public,
-    #[serde(rename = "Private")]
+    #[serde(rename = "private")]
     Private,
 
 }
@@ -25,8 +25,8 @@ pub enum OrganizationType {
 impl std::fmt::Display for OrganizationType {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Public => write!(f, "Public"),
-            Self::Private => write!(f, "Private"),
+            Self::Public => write!(f, "public"),
+            Self::Private => write!(f, "private"),
         }
     }
 }

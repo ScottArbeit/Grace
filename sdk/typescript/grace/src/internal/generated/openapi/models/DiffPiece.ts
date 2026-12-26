@@ -22,7 +22,7 @@ import {
 } from './ChangeType.js';
 
 /**
- *
+ * One line, or part of a line, in a diff. Grace leaves out Type when the piece is unchanged, and leaves out Text when an imaginary piece only fills space opposite an inserted or deleted line.
  * @export
  * @interface DiffPiece
  */
@@ -44,13 +44,13 @@ export interface DiffPiece {
      * @type {string}
      * @memberof DiffPiece
      */
-    Text: string;
+    Text?: string;
     /**
      *
      * @type {ChangeType}
      * @memberof DiffPiece
      */
-    Type: ChangeType;
+    Type?: ChangeType;
 }
 
 
@@ -59,8 +59,6 @@ export interface DiffPiece {
  * Check if a given object implements the DiffPiece interface.
  */
 export function instanceOfDiffPiece(value: object): value is DiffPiece {
-    if (!('Text' in value) || value['Text'] === undefined) return false;
-    if (!('Type' in value) || value['Type'] === undefined) return false;
     return true;
 }
 
@@ -76,8 +74,8 @@ export function DiffPieceFromJSONTyped(json: any, ignoreDiscriminator: boolean):
 
         'Position': json['Position'] == null ? undefined : json['Position'],
         'SubPieces': json['SubPieces'] == null ? undefined : ((json['SubPieces'] as Array<any>).map(DiffPieceFromJSON)),
-        'Text': json['Text'],
-        'Type': ChangeTypeFromJSON(json['Type']),
+        'Text': json['Text'] == null ? undefined : json['Text'],
+        'Type': json['Type'] == null ? undefined : ChangeTypeFromJSON(json['Type']),
     };
 }
 

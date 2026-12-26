@@ -13,13 +13,13 @@
  */
 
 import { mapValues } from '../runtime.js';
-import type { ReferenceType } from './ReferenceType.js';
+import type { ReferenceTypeName } from './ReferenceTypeName.js';
 import {
-    ReferenceTypeFromJSON,
-    ReferenceTypeFromJSONTyped,
-    ReferenceTypeToJSON,
-    ReferenceTypeToJSONTyped,
-} from './ReferenceType.js';
+    ReferenceTypeNameFromJSON,
+    ReferenceTypeNameFromJSONTyped,
+    ReferenceTypeNameToJSON,
+    ReferenceTypeNameToJSONTyped,
+} from './ReferenceTypeName.js';
 
 /**
  * Reference that contributed annotation source rows.
@@ -41,10 +41,10 @@ export interface AnnotationSourceReference {
     ReferenceId: string;
     /**
      *
-     * @type {ReferenceType}
+     * @type {ReferenceTypeName}
      * @memberof AnnotationSourceReference
      */
-    ReferenceType: ReferenceType;
+    ReferenceType: ReferenceTypeName;
     /**
      *
      * @type {string}
@@ -97,7 +97,7 @@ export function AnnotationSourceReferenceFromJSONTyped(json: any, ignoreDiscrimi
 
         'SourceReferenceId': json['SourceReferenceId'],
         'ReferenceId': json['ReferenceId'],
-        'ReferenceType': ReferenceTypeFromJSON(json['ReferenceType']),
+        'ReferenceType': ReferenceTypeNameFromJSON(json['ReferenceType']),
         'ReferenceText': json['ReferenceText'],
         'DirectoryVersionId': json['DirectoryVersionId'],
         'CreatedAt': json['CreatedAt'] == null ? undefined : (new Date(json['CreatedAt'])),
@@ -118,7 +118,7 @@ export function AnnotationSourceReferenceToJSONTyped(value?: AnnotationSourceRef
 
         'SourceReferenceId': value['SourceReferenceId'],
         'ReferenceId': value['ReferenceId'],
-        'ReferenceType': ReferenceTypeToJSON(value['ReferenceType']),
+        'ReferenceType': ReferenceTypeNameToJSON(value['ReferenceType']),
         'ReferenceText': value['ReferenceText'],
         'DirectoryVersionId': value['DirectoryVersionId'],
         'CreatedAt': value['CreatedAt'] == null ? value['CreatedAt'] : value['CreatedAt'].toISOString(),

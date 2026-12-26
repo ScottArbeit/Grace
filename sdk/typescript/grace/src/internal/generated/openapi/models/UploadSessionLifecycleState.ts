@@ -18,17 +18,17 @@
  * @export
  */
 export const UploadSessionLifecycleState = {
-    NotStarted: 'NotStarted',
-    Started: 'Started',
-    Discovering: 'Discovering',
-    UploadingBlocks: 'UploadingBlocks',
-    ClaimingRanges: 'ClaimingRanges',
-    FinalizingManifest: 'FinalizingManifest',
-    Finalized: 'Finalized',
-    Abandoned: 'Abandoned',
-    Expired: 'Expired',
-    RetentionPending: 'RetentionPending',
-    StateDeleted: 'StateDeleted'
+    NotStarted: 'notStarted',
+    Started: 'started',
+    Discovering: 'discovering',
+    UploadingBlocks: 'uploadingBlocks',
+    ClaimingRanges: 'claimingRanges',
+    FinalizingManifest: 'finalizingManifest',
+    Finalized: 'finalized',
+    Abandoned: 'abandoned',
+    Expired: 'expired',
+    RetentionPending: 'retentionPending',
+    StateDeleted: 'stateDeleted'
 } as const;
 export type UploadSessionLifecycleState = typeof UploadSessionLifecycleState[keyof typeof UploadSessionLifecycleState];
 

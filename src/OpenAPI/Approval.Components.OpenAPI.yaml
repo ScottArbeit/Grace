@@ -126,42 +126,42 @@ ApprovalRequestHistoryParameters:
 OutboundUrlSafety:
   type: string
   enum:
-    - PublicHttps
-    - LocalUnsafeDevOnly
+    - publicHttps
+    - localUnsafeDevOnly
 ApprovalTimeoutAction:
   type: string
   enum:
-    - Reject
-    - Expire
+    - reject
+    - expire
 ApprovalPolicyStatus:
   type: string
   enum:
-    - Enabled
-    - Disabled
-    - Deleted
+    - enabled
+    - disabled
+    - deleted
 ApprovalRequestStatus:
   type: string
   enum:
-    - Pending
-    - Approved
-    - Rejected
-    - Expired
-    - Cancelled
-    - Superseded
+    - pending
+    - approved
+    - rejected
+    - expired
+    - cancelled
+    - superseded
 ApprovalDecision:
   type: string
   enum:
-    - Approve
-    - Reject
+    - approve
+    - reject
 PromotionSetApprovalState:
   type: string
   enum:
-    - NotRequired
-    - Pending
-    - Approved
-    - Rejected
-    - Expired
-    - Stale
+    - notRequired
+    - pending
+    - approved
+    - rejected
+    - expired
+    - stale
 ScopedOutboundUrl:
   type: object
   properties:

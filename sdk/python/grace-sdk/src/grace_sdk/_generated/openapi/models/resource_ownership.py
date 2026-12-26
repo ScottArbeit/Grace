@@ -27,8 +27,8 @@ class ResourceOwnership(str, Enum):
     """
     allowed enum values
     """
-    REPOSITORYOWNED = 'RepositoryOwned'
-    CONTRIBUTOROWNED = 'ContributorOwned'
+    REPOSITORYOWNED = 'repositoryOwned'
+    CONTRIBUTOROWNED = 'contributorOwned'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

@@ -27,7 +27,7 @@ from grace_sdk._generated.openapi.models.annotation_line_range import Annotation
 from grace_sdk._generated.openapi.models.annotation_source_reference import AnnotationSourceReference
 from grace_sdk._generated.openapi.models.annotation_source_row import AnnotationSourceRow
 from grace_sdk._generated.openapi.models.annotation_span import AnnotationSpan
-from grace_sdk._generated.openapi.models.reference_type import ReferenceType
+from grace_sdk._generated.openapi.models.reference_type_name import ReferenceTypeName
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -40,7 +40,7 @@ class BranchAnnotationApiDto(BaseModel):
     requested_line_range: AnnotationLineRange = Field(alias="RequestedLineRange")
     target_reference_id: UUID = Field(alias="TargetReferenceId")
     path: StrictStr = Field(alias="Path")
-    reference_type_filter: List[ReferenceType] = Field(alias="ReferenceTypeFilter")
+    reference_type_filter: List[ReferenceTypeName] = Field(alias="ReferenceTypeFilter")
     max_references: StrictInt = Field(alias="MaxReferences")
     include_line_text: StrictBool = Field(alias="IncludeLineText")
     lines: List[AnnotationLine] = Field(alias="Lines")

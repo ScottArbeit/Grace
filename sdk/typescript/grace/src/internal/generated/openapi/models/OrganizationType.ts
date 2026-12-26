@@ -18,8 +18,8 @@
  * @export
  */
 export const OrganizationType = {
-    Public: 'Public',
-    Private: 'Private'
+    Public: 'public',
+    Private: 'private'
 } as const;
 export type OrganizationType = typeof OrganizationType[keyof typeof OrganizationType];
 

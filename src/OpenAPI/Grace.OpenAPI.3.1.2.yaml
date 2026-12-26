@@ -64,7 +64,7 @@ paths:
                   Subject: promotion-set.apply
                   RequiredResponder: user:bob
                   NotificationUrl: https://approvals.example.net/grace
-                  NotificationUrlSafety: PublicHttps
+                  NotificationUrlSafety: publicHttps
                   AcknowledgeUnsafeLocalDevelopment: false
                   TimeoutSeconds: 3600
                   OnTimeout: Reject
@@ -394,7 +394,7 @@ paths:
                   EventName: promotion-set.applied
                   EventVersion: 1
                   Url: https://hooks.example.net/grace
-                  UrlSafety: PublicHttps
+                  UrlSafety: publicHttps
                   AcknowledgeUnsafeLocalDevelopment: false
                   SigningSecretVersion: secret-v1
                   MaxAttempts: 8
@@ -2537,7 +2537,7 @@ paths:
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   OrganizationName: alice-org
-                  OrganizationType: Public
+                  OrganizationType: public
       responses:
         '200':
           $ref: '#/components/responses/OrganizationCommandResponse'
@@ -2571,7 +2571,7 @@ paths:
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   OrganizationName: alice-org
-                  SearchVisibility: Visible
+                  SearchVisibility: visible
       responses:
         '200':
           $ref: '#/components/responses/OrganizationCommandResponse'
@@ -2834,7 +2834,7 @@ paths:
                   Principal: user:alice
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
-                  OwnerType: Public
+                  OwnerType: public
       responses:
         '200':
           $ref: '#/components/responses/OwnerCommandResponse'
@@ -2863,7 +2863,7 @@ paths:
                   Principal: user:alice
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
-                  SearchVisibility: Visible
+                  SearchVisibility: visible
       responses:
         '200':
           $ref: '#/components/responses/OwnerCommandResponse'
@@ -3044,7 +3044,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
       responses:
         '200':
           $ref: '#/components/responses/RepositoryCommandResponse'
@@ -3079,8 +3079,8 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
-                  Visibility: Private
+                  ObjectStorageProvider: azureBlobStorage
+                  Visibility: private
       responses:
         '200':
           $ref: '#/components/responses/RepositoryCommandResponse'
@@ -3115,7 +3115,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   NewName: sample-repository-renamed
       responses:
         '200':
@@ -3151,7 +3151,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   SaveDays: 30
       responses:
         '200':
@@ -3187,7 +3187,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   CheckpointDays: 90
       responses:
         '200':
@@ -3223,8 +3223,8 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
-                  Status: Active
+                  ObjectStorageProvider: azureBlobStorage
+                  Status: active
       responses:
         '200':
           $ref: '#/components/responses/RepositoryCommandResponse'
@@ -3259,7 +3259,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   DefaultServerApiVersion: '2026-06-04'
       responses:
         '200':
@@ -3295,7 +3295,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   RecordSaves: true
       responses:
         '200':
@@ -3331,7 +3331,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   Description: Repository for release candidates.
       responses:
         '200':
@@ -3367,7 +3367,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   Force: false
                   DeleteReason: Repository retired.
       responses:
@@ -3404,7 +3404,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
       responses:
         '200':
           $ref: '#/components/responses/RepositoryCommandResponse'
@@ -3439,7 +3439,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
       responses:
         '200':
           $ref: '#/components/responses/RepositoryBooleanResponse'
@@ -3474,7 +3474,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
       responses:
         '200':
           $ref: '#/components/responses/RepositoryBooleanResponse'
@@ -3509,7 +3509,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
       responses:
         '200':
           $ref: '#/components/responses/RepositoryResponse'
@@ -3544,7 +3544,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   IncludeDeleted: false
                   MaxCount: 50
       responses:
@@ -3581,7 +3581,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   ReferenceIds:
                     - c8f9bac8-d489-46c7-917f-b36b7d9efa9a
                   MaxCount: 50
@@ -3619,7 +3619,7 @@ paths:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
                   RepositoryName: sample-repository
-                  ObjectStorageProvider: AzureBlobStorage
+                  ObjectStorageProvider: azureBlobStorage
                   IncludeDeleted: false
                   MaxCount: 50
                   BranchIds:
@@ -5714,7 +5714,7 @@ components:
         Principal: user:alice
         RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
         ReferenceId: c8f9bac8-d489-46c7-917f-b36b7d9efa9a
-        ReferenceType: Commit
+        ReferenceType: commit
         ReferenceText: Capture release candidate.
     RepositoryParameters:
       description: Parameters shared by public endpoints in the /repository route family.
@@ -7042,32 +7042,34 @@ components:
     OwnerType:
       type: string
       enum:
-        - Public
-        - Private
-      example: Public
+        - public
+        - private
+      example: public
     OrganizationType:
       type: string
       enum:
-        - Public
-        - Private
+        - public
+        - private
       summary: The OrganizationType determines whether the Organization is visible to the public or not.
       description: The OrganizationType determines whether the Organization is visible to the public or not.
-      example: Public
+      example: public
     SearchVisibility:
       type: string
       enum:
-        - Visible
-        - NotVisible
-      example: NotVisible
+        - visible
+        - notVisible
+      example: notVisible
     ReferenceType:
       type: string
       enum:
-        - Promotion
-        - Commit
-        - Checkpoint
-        - Save
-        - Tag
-      example: Commit
+        - promotion
+        - commit
+        - checkpoint
+        - save
+        - tag
+        - external
+        - rebase
+      example: commit
     CommonParameters:
       description: Common parameters that are used across (almost) every endpoint in Grace.
       type: object
@@ -7122,7 +7124,7 @@ components:
         BlobUri: ''
         ContentReference:
           Class: FileContentReference
-          ReferenceType: WholeFileContent
+          ReferenceType: wholeFileContent
           Manifest: null
     DirectoryVersion:
       type: object
@@ -7307,14 +7309,14 @@ components:
     FileSystemEntryType:
       type: string
       enum:
-        - Directory
-        - File
+        - directory
+        - file
     DifferenceType:
       type: string
       enum:
-        - Add
-        - Change
-        - Delete
+        - add
+        - change
+        - delete
     FileSystemDifference:
       type: object
       properties:
@@ -7372,6 +7374,7 @@ components:
         - SideBySideOld
         - SideBySideNew
     DiffPiece:
+      description: One line, or part of a line, in a diff. Grace leaves out Type when the piece is unchanged, and leaves out Text when an imaginary piece only fills space opposite an inserted or deleted line.
       type: object
       properties:
         Position:
@@ -7385,52 +7388,43 @@ components:
           type: string
         Type:
           $ref: '#/components/schemas/ChangeType'
-      required:
-        - Text
-        - Type
     ChangeType:
-      type: integer
+      type: string
       enum:
-        - 0
-        - 1
-        - 2
-        - 3
-        - 4
-      enumNames:
-        - Unchanged
-        - Deleted
-        - Inserted
-        - Imaginary
-        - Modified
+        - unchanged
+        - deleted
+        - inserted
+        - imaginary
+        - modified
     ObjectStorageProvider:
       type: string
       enum:
-        - AWSS3
-        - AzureBlobStorage
-        - GoogleCloudStorage
-        - Unknown
+        - awsS3
+        - azureBlobStorage
+        - googleCloudStorage
+        - unknown
     RepositoryVisibility:
       type: string
       enum:
-        - Private
-        - Public
+        - private
+        - public
     RepositoryStatus:
       type: string
       enum:
-        - Active
-        - Suspended
-        - Closed
-        - Deleted
+        - active
+        - suspended
+        - closed
+        - deleted
     OutboundUrlSafety:
       type: string
       enum:
-        - PublicHttps
-        - LocalUnsafeDevOnly
+        - publicHttps
+        - localUnsafeDevOnly
     ApprovalTimeoutAction:
       type: string
       enum:
-        - Reject
-        - Expire
+        - reject
+        - expire
     ApprovalScope:
       type: object
       properties:
@@ -7471,23 +7465,23 @@ components:
     ApprovalPolicyStatus:
       type: string
       enum:
-        - Enabled
-        - Disabled
-        - Deleted
+        - enabled
+        - disabled
+        - deleted
     ApprovalRequestStatus:
       type: string
       enum:
-        - Pending
-        - Approved
-        - Rejected
-        - Expired
-        - Cancelled
-        - Superseded
+        - pending
+        - approved
+        - rejected
+        - expired
+        - cancelled
+        - superseded
     ApprovalDecision:
       type: string
       enum:
-        - Approve
-        - Reject
+        - approve
+        - reject
     ApprovalRequestDecision:
       type: object
       properties:
@@ -7530,17 +7524,17 @@ components:
     WebhookRuleStatus:
       type: string
       enum:
-        - Enabled
-        - Disabled
-        - Deleted
+        - enabled
+        - disabled
+        - deleted
     WebhookDeliveryStatus:
       type: string
       enum:
-        - Pending
-        - Succeeded
-        - RetryScheduled
-        - Failed
-        - DeadLettered
+        - pending
+        - succeeded
+        - retryScheduled
+        - failed
+        - deadLettered
     WorkItemParameters:
       allOf:
         - $ref: '#/components/schemas/CommonParameters'
@@ -7573,14 +7567,14 @@ components:
       type: string
       description: Branch, reference, and promotion-set audience values implemented by Grace.
       enum:
-        - Private
-        - Public
+        - private
+        - public
     ResourceOwnership:
       type: string
       description: Principal family that owns a branch, reference, or promotion-set workflow.
       enum:
-        - RepositoryOwned
-        - ContributorOwned
+        - repositoryOwned
+        - contributorOwned
     BranchCommandReturnValue:
       description: Grace response envelope returned by branch command endpoints.
       type: object
@@ -7681,6 +7675,18 @@ components:
       required:
         - StartLine
         - EndLine
+    ReferenceTypeName:
+      description: ReferenceType name in an annotation. Annotations carry the name as text, so it is PascalCase here and camelCase in ReferenceType.
+      type: string
+      enum:
+        - Promotion
+        - Commit
+        - Checkpoint
+        - Save
+        - Tag
+        - External
+        - Rebase
+      example: Commit
     AnnotationLine:
       description: One annotated target line.
       type: object
@@ -7759,7 +7765,7 @@ components:
         ReferenceId:
           $ref: '#/components/schemas/ReferenceId'
         ReferenceType:
-          $ref: '#/components/schemas/ReferenceType'
+          $ref: '#/components/schemas/ReferenceTypeName'
         ReferenceText:
           $ref: '#/components/schemas/ReferenceText'
         DirectoryVersionId:
@@ -7792,7 +7798,7 @@ components:
         ReferenceTypeFilter:
           type: array
           items:
-            $ref: '#/components/schemas/ReferenceType'
+            $ref: '#/components/schemas/ReferenceTypeName'
         MaxReferences:
           type: integer
           format: int32
@@ -7943,7 +7949,7 @@ components:
         DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
         Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
         Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-        ReferenceType: Save
+        ReferenceType: save
         ReferenceText: Current branch reference
         Links: []
         CreatedAt: '2026-06-04T18:15:00Z'
@@ -7998,7 +8004,7 @@ components:
         ReferenceType:
           type: string
           enum:
-            - Save
+            - save
         ReferenceText:
           type: string
           enum:
@@ -8059,7 +8065,7 @@ components:
         DirectoryId: 00000000-0000-0000-0000-000000000000
         Sha256Hash: ''
         Blake3Hash: ''
-        ReferenceType: Save
+        ReferenceType: save
         ReferenceText: ''
         Links: []
         CreatedAt: '2000-01-01T00:00:00Z'
@@ -8198,7 +8204,7 @@ components:
             DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
             Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
             Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-            ReferenceType: Save
+            ReferenceType: save
             ReferenceText: Current branch reference
             Links: []
             CreatedAt: '2026-06-04T18:15:00Z'
@@ -8223,7 +8229,7 @@ components:
             DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
             Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
             Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-            ReferenceType: Save
+            ReferenceType: save
             ReferenceText: Current branch reference
             Links: []
             CreatedAt: '2026-06-04T18:15:00Z'
@@ -8238,7 +8244,7 @@ components:
             DirectoryId: 00000000-0000-0000-0000-000000000000
             Sha256Hash: ''
             Blake3Hash: ''
-            ReferenceType: Save
+            ReferenceType: save
             ReferenceText: ''
             Links: []
             CreatedAt: '2000-01-01T00:00:00Z'
@@ -8253,7 +8259,7 @@ components:
             DirectoryId: 00000000-0000-0000-0000-000000000000
             Sha256Hash: ''
             Blake3Hash: ''
-            ReferenceType: Save
+            ReferenceType: save
             ReferenceText: ''
             Links: []
             CreatedAt: '2000-01-01T00:00:00Z'
@@ -8268,7 +8274,7 @@ components:
             DirectoryId: 00000000-0000-0000-0000-000000000000
             Sha256Hash: ''
             Blake3Hash: ''
-            ReferenceType: Save
+            ReferenceType: save
             ReferenceText: ''
             Links: []
             CreatedAt: '2000-01-01T00:00:00Z'
@@ -8283,7 +8289,7 @@ components:
             DirectoryId: 00000000-0000-0000-0000-000000000000
             Sha256Hash: ''
             Blake3Hash: ''
-            ReferenceType: Save
+            ReferenceType: save
             ReferenceText: ''
             Links: []
             CreatedAt: '2000-01-01T00:00:00Z'
@@ -8322,7 +8328,7 @@ components:
           DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
           Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
           Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-          ReferenceType: Commit
+          ReferenceType: commit
           ReferenceText: Capture release candidate.
           CreatedAt: '2026-06-04T18:15:00Z'
         EventTime: '2026-06-04T18:15:00Z'
@@ -8695,7 +8701,7 @@ components:
             DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
             Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
             Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-            ReferenceType: Commit
+            ReferenceType: commit
             ReferenceText: Capture release candidate.
             CreatedAt: '2026-06-04T18:15:00Z'
         EventTime: '2026-06-04T18:15:00Z'
@@ -9061,8 +9067,8 @@ components:
         ReferenceType:
           type: string
           enum:
-            - WholeFileContent
-            - FileManifest
+            - wholeFileContent
+            - fileManifest
         Manifest:
           anyOf:
             - $ref: '#/components/schemas/FileManifest'
@@ -9301,9 +9307,9 @@ components:
           OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
           OrganizationName: alice-org
           OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-          OrganizationType: Public
+          OrganizationType: public
           Description: Engineering organization for Alice's projects.
-          SearchVisibility: Visible
+          SearchVisibility: visible
           CreatedAt: '2026-06-04T18:15:00Z'
           DeleteReason: ''
         EventTime: '2026-06-04T18:15:00Z'
@@ -9363,9 +9369,9 @@ components:
           Class: OwnerDto
           OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
           OwnerName: alice
-          OwnerType: Public
+          OwnerType: public
           Description: Source control owner for Alice's projects.
-          SearchVisibility: Visible
+          SearchVisibility: visible
           CreatedAt: '2026-06-04T18:15:00Z'
           DeleteReason: ''
         EventTime: '2026-06-04T18:15:00Z'
@@ -9622,17 +9628,17 @@ components:
       description: Lifecycle state for a manifest upload session.
       type: string
       enum:
-        - NotStarted
-        - Started
-        - Discovering
-        - UploadingBlocks
-        - ClaimingRanges
-        - FinalizingManifest
-        - Finalized
-        - Abandoned
-        - Expired
-        - RetentionPending
-        - StateDeleted
+        - notStarted
+        - started
+        - discovering
+        - uploadingBlocks
+        - claimingRanges
+        - finalizingManifest
+        - finalized
+        - abandoned
+        - expired
+        - retentionPending
+        - stateDeleted
     BlockUploadIntent:
       description: Registered intent to upload a logical ContentBlock range.
       type: object
@@ -10171,12 +10177,12 @@ components:
     PromotionSetApprovalState:
       type: string
       enum:
-        - NotRequired
-        - Pending
-        - Approved
-        - Rejected
-        - Expired
-        - Stale
+        - notRequired
+        - pending
+        - approved
+        - rejected
+        - expired
+        - stale
   parameters:
     CorrelationIdHeader:
       name: X-Correlation-Id
@@ -10281,7 +10287,7 @@ components:
       description: Diagnostic lifecycle state for manifest upload-session responses. Invalid or unknown values must be treated as diagnostics only and must not be used as authentication or authorization proof.
       schema:
         $ref: '#/components/schemas/UploadSessionLifecycleState'
-      example: Finalized
+      example: finalized
     UploadSessionLifecycleReason:
       description: Optional diagnostic explanation for a lifecycle-state response header.
       schema:
@@ -10545,7 +10551,7 @@ components:
                     DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
                     Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
                     Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-                    ReferenceType: Save
+                    ReferenceType: save
                     ReferenceText: Current branch reference
                     Links: []
                     CreatedAt: '2026-06-04T18:15:00Z'
@@ -10570,7 +10576,7 @@ components:
                     DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
                     Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
                     Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-                    ReferenceType: Save
+                    ReferenceType: save
                     ReferenceText: Current branch reference
                     Links: []
                     CreatedAt: '2026-06-04T18:15:00Z'
@@ -10585,7 +10591,7 @@ components:
                     DirectoryId: 00000000-0000-0000-0000-000000000000
                     Sha256Hash: ''
                     Blake3Hash: ''
-                    ReferenceType: Save
+                    ReferenceType: save
                     ReferenceText: ''
                     Links: []
                     CreatedAt: '2000-01-01T00:00:00Z'
@@ -10600,7 +10606,7 @@ components:
                     DirectoryId: 00000000-0000-0000-0000-000000000000
                     Sha256Hash: ''
                     Blake3Hash: ''
-                    ReferenceType: Save
+                    ReferenceType: save
                     ReferenceText: ''
                     Links: []
                     CreatedAt: '2000-01-01T00:00:00Z'
@@ -10615,7 +10621,7 @@ components:
                     DirectoryId: 00000000-0000-0000-0000-000000000000
                     Sha256Hash: ''
                     Blake3Hash: ''
-                    ReferenceType: Save
+                    ReferenceType: save
                     ReferenceText: ''
                     Links: []
                     CreatedAt: '2000-01-01T00:00:00Z'
@@ -10630,7 +10636,7 @@ components:
                     DirectoryId: 00000000-0000-0000-0000-000000000000
                     Sha256Hash: ''
                     Blake3Hash: ''
-                    ReferenceType: Save
+                    ReferenceType: save
                     ReferenceText: ''
                     Links: []
                     CreatedAt: '2000-01-01T00:00:00Z'
@@ -10659,7 +10665,7 @@ components:
                   DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
                   Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
                   Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-                  ReferenceType: Commit
+                  ReferenceType: commit
                   ReferenceText: Capture release candidate.
                   CreatedAt: '2026-06-04T18:15:00Z'
                 EventTime: '2026-06-04T18:15:00Z'
@@ -10844,9 +10850,9 @@ components:
                   OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
                   OrganizationName: alice-org
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
-                  OrganizationType: Public
+                  OrganizationType: public
                   Description: Engineering organization for Alice's projects.
-                  SearchVisibility: Visible
+                  SearchVisibility: visible
                   CreatedAt: '2026-06-04T18:15:00Z'
                   DeleteReason: ''
                 EventTime: '2026-06-04T18:15:00Z'
@@ -10898,9 +10904,9 @@ components:
                   Class: OwnerDto
                   OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
                   OwnerName: alice
-                  OwnerType: Public
+                  OwnerType: public
                   Description: Source control owner for Alice's projects.
-                  SearchVisibility: Visible
+                  SearchVisibility: visible
                   CreatedAt: '2026-06-04T18:15:00Z'
                   DeleteReason: ''
                 EventTime: '2026-06-04T18:15:00Z'

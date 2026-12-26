@@ -14,15 +14,15 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum WebhookDeliveryStatus {
-    #[serde(rename = "Pending")]
+    #[serde(rename = "pending")]
     Pending,
-    #[serde(rename = "Succeeded")]
+    #[serde(rename = "succeeded")]
     Succeeded,
-    #[serde(rename = "RetryScheduled")]
+    #[serde(rename = "retryScheduled")]
     RetryScheduled,
-    #[serde(rename = "Failed")]
+    #[serde(rename = "failed")]
     Failed,
-    #[serde(rename = "DeadLettered")]
+    #[serde(rename = "deadLettered")]
     DeadLettered,
 
 }
@@ -30,11 +30,11 @@ pub enum WebhookDeliveryStatus {
 impl std::fmt::Display for WebhookDeliveryStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Pending => write!(f, "Pending"),
-            Self::Succeeded => write!(f, "Succeeded"),
-            Self::RetryScheduled => write!(f, "RetryScheduled"),
-            Self::Failed => write!(f, "Failed"),
-            Self::DeadLettered => write!(f, "DeadLettered"),
+            Self::Pending => write!(f, "pending"),
+            Self::Succeeded => write!(f, "succeeded"),
+            Self::RetryScheduled => write!(f, "retryScheduled"),
+            Self::Failed => write!(f, "failed"),
+            Self::DeadLettered => write!(f, "deadLettered"),
         }
     }
 }

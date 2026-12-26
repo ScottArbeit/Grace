@@ -1,6 +1,7 @@
 namespace Grace.Types.Tests
 
 open DiffPlex.DiffBuilder.Model
+open FSharp.Reflection
 open Grace.Shared
 open Grace.Types.Common
 open NodaTime
@@ -15,7 +16,7 @@ open YamlDotNet.RepresentationModel
 
 /// Walks a serialized Grace payload through a bundled OpenAPI schema. Structural defects (a $ref that does not resolve,
 /// object or array nesting the schema does not describe, an undeclared property) are kept apart from value mismatches
-/// (scalar type, enum member, omitted required property), so a test can fail on the first kind and pin the second.
+/// (scalar type, enum member, omitted required property), so a test can check either kind on its own.
 module OpenApiStructureWalker =
 
     /// Holds what one walk found.
@@ -254,94 +255,6 @@ type OpenApiDiffStructureTests() =
     /// Serializes a Diff response with the server's JSON options.
     let serializedDiffResponse () = JsonSerializer.Serialize(diffResponse (), Constants.JsonSerializerOptions)
 
-    /// Lists, per payload occurrence, the value mismatches every current export inherits from unchanged main, derived from
-    /// the Diff objects themselves rather than from the walk:
-    /// - response enums are camelCase while the schema lists PascalCase members (DifferenceType, FileSystemEntryType);
-    /// - ChangeType is written as a camelCase string while the schema says integer;
-    /// - an Unchanged DiffPiece omits Type, because the serializer skips default values;
-    /// - an Imaginary DiffPiece with null Text omits Text, for the same reason.
-    /// They are outside the structural repair. Any other omission or mismatch, on any piece, is a test failure.
-    let inheritedValueMismatches (diff: Grace.Types.Diff.DiffDto) =
-        let findings = List<string>()
-
-        let camelCase (text: string) = $"{Char.ToLowerInvariant(text[0])}{text.Substring(1)}"
-
-        diff.Differences
-        |> Seq.iteri (fun index difference ->
-            let path = $"ReturnValue.Differences[{index}]"
-
-            let differenceType =
-                match difference.DifferenceType with
-                | DifferenceType.Add -> "Add"
-                | DifferenceType.Change -> "Change"
-                | DifferenceType.Delete -> "Delete"
-
-            let entryType =
-                match difference.FileSystemEntryType with
-                | FileSystemEntryType.Directory -> "Directory"
-                | FileSystemEntryType.File -> "File"
-
-            findings.Add($"{path}.DifferenceType: sends \"{camelCase differenceType}\", but schema DifferenceType allows [Add, Change, Delete]")
-            findings.Add($"{path}.FileSystemEntryType: sends \"{camelCase entryType}\", but schema FileSystemEntryType allows [Directory, File]"))
-
-        let rec addPiece (path: string) (piece: DiffPiece) =
-            if piece.Type = ChangeType.Unchanged then
-                findings.Add($"{path}: omits required property 'Type' of schema DiffPiece")
-            else
-                findings.Add($"{path}.Type: sends string \"{camelCase (string piece.Type)}\", but schema ChangeType has type integer")
-
-            if isNull piece.Text
-               && piece.Type = ChangeType.Imaginary then
-                findings.Add($"{path}: omits required property 'Text' of schema DiffPiece")
-
-            piece.SubPieces
-            |> Seq.iteri (fun index subPiece -> addPiece $"{path}.SubPieces[{index}]" subPiece)
-
-        diff.FileDiffs
-        |> Seq.iteri (fun fileIndex fileDiff ->
-            for name, sections in
-                [
-                    "InlineDiff", fileDiff.InlineDiff
-                    "SideBySideOld", fileDiff.SideBySideOld
-                    "SideBySideNew", fileDiff.SideBySideNew
-                ] do
-                sections
-                |> Seq.iteri (fun sectionIndex section ->
-                    section
-                    |> Array.iteri (fun pieceIndex piece -> addPiece $"ReturnValue.FileDiffs[{fileIndex}].{name}[{sectionIndex}][{pieceIndex}]" piece)))
-
-        findings |> Seq.sort |> List.ofSeq
-
-    /// Returns the walk's value mismatches that are not inherited, and the inherited ones the walk did not report.
-    let unexplainedValueMismatches (walked: string list) =
-        let expected =
-            inheritedValueMismatches (diffResponse ()).ReturnValue
-            |> Set.ofList
-
-        let actual = walked |> Set.ofList
-
-        Assert.That(walked.Length, Is.EqualTo(actual.Count), "A value mismatch was reported twice for the same payload path")
-        Set.difference actual expected |> Set.toList, Set.difference expected actual |> Set.toList
-
-    /// Finds the first SideBySideNew piece whose serialized Type is "modified", with its payload path.
-    let firstModifiedSideBySideNewPiece (payload: JsonNode) =
-        (payload
-         |> property "ReturnValue"
-         |> property "FileDiffs"
-         |> element 0
-         |> property "SideBySideNew")
-            .AsArray()
-        |> Seq.mapi (fun sectionIndex section -> sectionIndex, section.AsArray())
-        |> Seq.collect (fun (sectionIndex, pieces) ->
-            pieces
-            |> Seq.mapi (fun pieceIndex piece -> sectionIndex, pieceIndex, piece))
-        |> Seq.find (fun (_, _, piece) ->
-            let serializedType = piece["Type"]
-
-            not (isNull serializedType)
-            && serializedType.GetValue<string>() = "modified")
-        |> fun (sectionIndex, pieceIndex, piece) -> $"ReturnValue.FileDiffs[0].SideBySideNew[{sectionIndex}][{pieceIndex}]", piece.AsObject()
-
     /// Walks the serialized Diff response through one export's DiffReturnValue schema.
     let walkDiffResponse (exportFileName: string) (json: string) =
         let root = OpenApiStructureWalker.loadDocument (openApiPath exportFileName)
@@ -387,7 +300,7 @@ type OpenApiDiffStructureTests() =
             "DiffPiece", [ "properties"; "Type" ], "ChangeType"
         ]
 
-    /// Checks that every serialized Diff field reaches a resolvable schema with the same object and array nesting.
+    /// Checks that every serialized Diff field reaches a resolvable schema with the same nesting, type and enum values.
     [<TestCase("Grace.OpenAPI.yaml")>]
     [<TestCase("Grace.OpenAPI.3.1.2.yaml")>]
     member _.``serialized Diff response follows the DiffReturnValue schema structure``(exportFileName: string) =
@@ -418,77 +331,7 @@ type OpenApiDiffStructureTests() =
 
         Assert.That(result.Structural, Is.Empty, String.Join(Environment.NewLine, result.Structural))
 
-        let unexpected, unreported = unexplainedValueMismatches result.Values
-        Assert.That(result.Values, Is.Not.Empty, "The walk reported none of the inherited value mismatches")
-
-        Assert.That(
-            unexpected,
-            Is.Empty,
-            "Not inherited from main:"
-            + Environment.NewLine
-            + String.Join(Environment.NewLine, unexpected)
-        )
-
-        Assert.That(
-            unreported,
-            Is.Empty,
-            "Inherited but not reported:"
-            + Environment.NewLine
-            + String.Join(Environment.NewLine, unreported)
-        )
-
-    /// Checks that a modified piece losing Text is reported on its own, even though Imaginary pieces already omit Text.
-    [<Test>]
-    member _.``a modified DiffPiece that omits Text is not absorbed by the inherited Imaginary omission``() =
-        let payload = JsonNode.Parse(serializedDiffResponse ())
-        let path, piece = firstModifiedSideBySideNewPiece payload
-        Assert.That(piece.Remove("Text"), Is.True)
-
-        let result = walkDiffResponse "Grace.OpenAPI.yaml" (payload.ToJsonString())
-        let unexpected, unreported = unexplainedValueMismatches result.Values
-
-        Assert.That(result.Structural, Is.Empty, String.Join(Environment.NewLine, result.Structural))
-
-        Assert.That(
-            unexpected,
-            Is.EqualTo(
-                [
-                    $"{path}: omits required property 'Text' of schema DiffPiece"
-                ]
-            )
-        )
-
-        Assert.That(unreported, Is.Empty, String.Join(Environment.NewLine, unreported))
-
-    /// Checks that a non-Unchanged piece losing Type is reported on its own, even though Unchanged pieces already omit Type.
-    [<Test>]
-    member _.``a modified DiffPiece that omits Type is not absorbed by the inherited Unchanged omission``() =
-        let payload = JsonNode.Parse(serializedDiffResponse ())
-        let path, piece = firstModifiedSideBySideNewPiece payload
-        Assert.That(piece.Remove("Type"), Is.True)
-
-        let result = walkDiffResponse "Grace.OpenAPI.yaml" (payload.ToJsonString())
-        let unexpected, unreported = unexplainedValueMismatches result.Values
-
-        Assert.That(result.Structural, Is.Empty, String.Join(Environment.NewLine, result.Structural))
-
-        Assert.That(
-            unexpected,
-            Is.EqualTo(
-                [
-                    $"{path}: omits required property 'Type' of schema DiffPiece"
-                ]
-            )
-        )
-
-        Assert.That(
-            unreported,
-            Is.EqualTo(
-                [
-                    $"{path}.Type: sends string \"modified\", but schema ChangeType has type integer"
-                ]
-            )
-        )
+        Assert.That(result.Values, Is.Empty, String.Join(Environment.NewLine, result.Values))
 
     /// Checks that each shared Diff reference names its intended component, and that the component exists.
     [<TestCase("Grace.OpenAPI.yaml")>]
@@ -613,3 +456,182 @@ type OpenApiDiffStructureTests() =
             ),
             String.Join(Environment.NewLine, result.Structural)
         )
+
+/// Reads the values Grace writes for its enum-like types.
+module OpenApiWireValues =
+
+    /// Returns every case of a union without fields.
+    let unionCases<'T> () =
+        FSharpType.GetUnionCases typeof<'T>
+        |> Array.map (fun case -> case.Name, (FSharpValue.MakeUnion(case, [||]) :?> 'T))
+        |> List.ofArray
+
+    /// Returns the text the server writes for a value that serializes to a JSON string.
+    let wireText (value: 'T) = JsonSerializer.Deserialize<string>(JsonSerializer.Serialize(value, Constants.JsonSerializerOptions))
+
+    /// Pairs an OpenAPI component with the text the server writes for each case of a union.
+    let union<'T> schemaName = schemaName, unionCases<'T> () |> List.map (snd >> wireText)
+
+/// Compares the enum values in both checked-in OpenAPI exports with the values Grace's own types produce through
+/// Constants.JsonSerializerOptions, which Grace Server uses for its responses.
+[<Parallelizable(ParallelScope.All)>]
+type OpenApiEnumWireTests() =
+
+    /// Loads one checked-in export.
+    let loadExport (fileName: string) = OpenApiStructureWalker.loadDocument (Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "OpenAPI", fileName)))
+
+    /// Every named OpenAPI enum that describes a Grace type, with the values the server writes for that type.
+    let wireEnums () =
+        [
+            OpenApiWireValues.union<OwnerType> "OwnerType"
+            OpenApiWireValues.union<OrganizationType> "OrganizationType"
+            OpenApiWireValues.union<SearchVisibility> "SearchVisibility"
+            OpenApiWireValues.union<ReferenceType> "ReferenceType"
+            OpenApiWireValues.union<FileSystemEntryType> "FileSystemEntryType"
+            OpenApiWireValues.union<DifferenceType> "DifferenceType"
+            "ChangeType",
+            Enum.GetValues<ChangeType>()
+            |> Seq.map OpenApiWireValues.wireText
+            |> List.ofSeq
+            OpenApiWireValues.union<ObjectStorageProvider> "ObjectStorageProvider"
+            OpenApiWireValues.union<RepositoryType> "RepositoryVisibility"
+            OpenApiWireValues.union<Grace.Types.Visibility.ResourceVisibility> "ResourceVisibility"
+            OpenApiWireValues.union<Grace.Types.Visibility.ResourceOwnership> "ResourceOwnership"
+            OpenApiWireValues.union<RepositoryStatus> "RepositoryStatus"
+            OpenApiWireValues.union<Grace.Types.UploadSession.UploadSessionLifecycleState> "UploadSessionLifecycleState"
+            OpenApiWireValues.union<Grace.Types.Webhooks.OutboundUrlSafety> "OutboundUrlSafety"
+            OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalTimeoutAction> "ApprovalTimeoutAction"
+            OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalPolicyStatus> "ApprovalPolicyStatus"
+            OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalRequestStatus> "ApprovalRequestStatus"
+            OpenApiWireValues.union<Grace.Types.Webhooks.ApprovalDecision> "ApprovalDecision"
+            OpenApiWireValues.union<Grace.Types.Webhooks.PromotionSetApprovalState> "PromotionSetApprovalState"
+            OpenApiWireValues.union<Grace.Types.Webhooks.WebhookRuleStatus> "WebhookRuleStatus"
+            OpenApiWireValues.union<Grace.Types.Webhooks.WebhookDeliveryStatus> "WebhookDeliveryStatus"
+        ]
+
+    /// Builds an annotation that names every ReferenceType in its filter and in one source Reference.
+    let annotation () =
+        let referenceTypes =
+            OpenApiWireValues.unionCases<ReferenceType> ()
+            |> List.map snd
+            |> Array.ofList
+
+        Grace.Types.Annotation.BranchAnnotationDto.Create(
+            { StartLine = 1; EndLine = 1 },
+            Guid.Parse("c8f9bac8-d489-46c7-917f-b36b7d9efa9a"),
+            "src/App.fs",
+            referenceTypes,
+            Grace.Types.Annotation.DefaultMaxReferences,
+            false,
+            Array.empty,
+            Array.empty,
+            Array.empty,
+            Array.empty,
+            [|
+                Grace.Types.Annotation.AnnotationSourceReference.Default
+            |]
+        )
+
+    /// Checks each named enum against every case of its type, so a missing, extra or misspelled value fails.
+    [<TestCase("Grace.OpenAPI.yaml")>]
+    [<TestCase("Grace.OpenAPI.3.1.2.yaml")>]
+    member _.``named enums list exactly the values the server writes``(exportFileName: string) =
+        let schemas =
+            loadExport exportFileName
+            |> OpenApiStructureWalker.tryChild "components"
+            |> Option.bind (OpenApiStructureWalker.tryChild "schemas")
+
+        let problems =
+            wireEnums ()
+            |> List.choose (fun (schemaName, written) ->
+                let schema =
+                    schemas
+                    |> Option.bind (OpenApiStructureWalker.tryChild schemaName)
+
+                let schemaType =
+                    schema
+                    |> Option.bind (OpenApiStructureWalker.tryChild "type")
+                    |> Option.bind OpenApiStructureWalker.scalarText
+
+                let listed =
+                    match
+                        schema
+                        |> Option.bind (OpenApiStructureWalker.tryChild "enum")
+                        with
+                    | Some (:? YamlSequenceNode as members) ->
+                        members.Children
+                        |> Seq.choose OpenApiStructureWalker.scalarText
+                        |> List.ofSeq
+                    | _ -> []
+
+                if schemaType = Some "string"
+                   && List.sort listed = List.sort written then
+                    None
+                else
+                    let listedText = String.Join(", ", listed)
+                    let writtenText = String.Join(", ", written)
+                    Some $"{schemaName}: type {schemaType} lists [{listedText}], but the server writes [{writtenText}]")
+
+        Assert.That(problems, Is.Empty, String.Join(Environment.NewLine, problems))
+
+    /// Checks that whole responses use only enum values their schemas list. Missing and undeclared fields are ignored
+    /// here because Issue #1757 owns them.
+    [<TestCase("Grace.OpenAPI.yaml")>]
+    [<TestCase("Grace.OpenAPI.3.1.2.yaml")>]
+    member _.``serialized responses use only enum values their schemas list``(exportFileName: string) =
+        let root = loadExport exportFileName
+
+        let approvalPolicy = { Grace.Types.Webhooks.ApprovalPolicy.Default with NotificationUrl = Some Grace.Types.Webhooks.ScopedOutboundUrl.Default }
+
+        let fileVersion =
+            FileVersion.CreateWithHashes
+                "src/large.bin"
+                (Sha256Hash "805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243")
+                (Blake3Hash "9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d")
+                "https://example.test/blob"
+                true
+                4096L
+
+        let payloads: (string * obj) list =
+            [
+                "RepositoryDto", box Grace.Types.Repository.RepositoryDto.Default
+                "ReferenceApiDto", box Grace.Types.Reference.ReferenceDto.Default
+                "ReferenceDefaultSentinel", box Grace.Types.Reference.ReferenceDto.Default
+                "ApprovalPolicy", box approvalPolicy
+                "UploadSessionDto", box Grace.Types.UploadSession.UploadSessionDto.Default
+                "FileVersion", box fileVersion
+                "BranchAnnotationApiDto", box (annotation ())
+            ]
+
+        let problems =
+            payloads
+            |> List.collect (fun (schemaName, payload) ->
+                use document = JsonDocument.Parse(JsonSerializer.Serialize(payload, payload.GetType(), Constants.JsonSerializerOptions))
+
+                (OpenApiStructureWalker.walk root schemaName document.RootElement)
+                    .Values
+                |> List.filter (fun problem -> problem.Contains(" allows [", StringComparison.Ordinal))
+                |> List.map (fun problem -> $"{schemaName} {problem}"))
+
+        Assert.That(problems, Is.Empty, String.Join(Environment.NewLine, problems))
+
+    /// Checks that clients generated from the older PascalCase files can still send requests. The server reads some
+    /// fields through the serializer and parses others from strings, so both ways must accept both spellings.
+    [<Test>]
+    member _.``requests accept the older PascalCase spelling and the listed one``() =
+        for name, expected in OpenApiWireValues.unionCases<ReferenceType> () do
+            for spelling in
+                [
+                    name
+                    OpenApiWireValues.wireText expected
+                ] do
+                Assert.That(JsonSerializer.Deserialize<ReferenceType>($"\"{spelling}\"", Constants.JsonSerializerOptions), Is.EqualTo(expected))
+                Assert.That(Utilities.discriminatedUnionFromString<ReferenceType> spelling, Is.EqualTo(Some expected))
+
+        for expected in Enum.GetValues<FileContentReferenceType>() do
+            for spelling in
+                [
+                    string expected
+                    OpenApiWireValues.wireText expected
+                ] do
+                Assert.That(JsonSerializer.Deserialize<FileContentReferenceType>($"\"{spelling}\"", Constants.JsonSerializerOptions), Is.EqualTo(expected))

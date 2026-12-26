@@ -15,27 +15,27 @@ use serde::{Deserialize, Serialize};
 /// Lifecycle state for a manifest upload session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum UploadSessionLifecycleState {
-    #[serde(rename = "NotStarted")]
+    #[serde(rename = "notStarted")]
     NotStarted,
-    #[serde(rename = "Started")]
+    #[serde(rename = "started")]
     Started,
-    #[serde(rename = "Discovering")]
+    #[serde(rename = "discovering")]
     Discovering,
-    #[serde(rename = "UploadingBlocks")]
+    #[serde(rename = "uploadingBlocks")]
     UploadingBlocks,
-    #[serde(rename = "ClaimingRanges")]
+    #[serde(rename = "claimingRanges")]
     ClaimingRanges,
-    #[serde(rename = "FinalizingManifest")]
+    #[serde(rename = "finalizingManifest")]
     FinalizingManifest,
-    #[serde(rename = "Finalized")]
+    #[serde(rename = "finalized")]
     Finalized,
-    #[serde(rename = "Abandoned")]
+    #[serde(rename = "abandoned")]
     Abandoned,
-    #[serde(rename = "Expired")]
+    #[serde(rename = "expired")]
     Expired,
-    #[serde(rename = "RetentionPending")]
+    #[serde(rename = "retentionPending")]
     RetentionPending,
-    #[serde(rename = "StateDeleted")]
+    #[serde(rename = "stateDeleted")]
     StateDeleted,
 
 }
@@ -43,17 +43,17 @@ pub enum UploadSessionLifecycleState {
 impl std::fmt::Display for UploadSessionLifecycleState {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::NotStarted => write!(f, "NotStarted"),
-            Self::Started => write!(f, "Started"),
-            Self::Discovering => write!(f, "Discovering"),
-            Self::UploadingBlocks => write!(f, "UploadingBlocks"),
-            Self::ClaimingRanges => write!(f, "ClaimingRanges"),
-            Self::FinalizingManifest => write!(f, "FinalizingManifest"),
-            Self::Finalized => write!(f, "Finalized"),
-            Self::Abandoned => write!(f, "Abandoned"),
-            Self::Expired => write!(f, "Expired"),
-            Self::RetentionPending => write!(f, "RetentionPending"),
-            Self::StateDeleted => write!(f, "StateDeleted"),
+            Self::NotStarted => write!(f, "notStarted"),
+            Self::Started => write!(f, "started"),
+            Self::Discovering => write!(f, "discovering"),
+            Self::UploadingBlocks => write!(f, "uploadingBlocks"),
+            Self::ClaimingRanges => write!(f, "claimingRanges"),
+            Self::FinalizingManifest => write!(f, "finalizingManifest"),
+            Self::Finalized => write!(f, "finalized"),
+            Self::Abandoned => write!(f, "abandoned"),
+            Self::Expired => write!(f, "expired"),
+            Self::RetentionPending => write!(f, "retentionPending"),
+            Self::StateDeleted => write!(f, "stateDeleted"),
         }
     }
 }

@@ -27,8 +27,8 @@ class ApprovalDecision(str, Enum):
     """
     allowed enum values
     """
-    APPROVE = 'Approve'
-    REJECT = 'Reject'
+    APPROVE = 'approve'
+    REJECT = 'reject'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

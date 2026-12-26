@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 /// Principal family that owns a branch, reference, or promotion-set workflow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum ResourceOwnership {
-    #[serde(rename = "RepositoryOwned")]
+    #[serde(rename = "repositoryOwned")]
     RepositoryOwned,
-    #[serde(rename = "ContributorOwned")]
+    #[serde(rename = "contributorOwned")]
     ContributorOwned,
 
 }
@@ -25,8 +25,8 @@ pub enum ResourceOwnership {
 impl std::fmt::Display for ResourceOwnership {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::RepositoryOwned => write!(f, "RepositoryOwned"),
-            Self::ContributorOwned => write!(f, "ContributorOwned"),
+            Self::RepositoryOwned => write!(f, "repositoryOwned"),
+            Self::ContributorOwned => write!(f, "contributorOwned"),
         }
     }
 }

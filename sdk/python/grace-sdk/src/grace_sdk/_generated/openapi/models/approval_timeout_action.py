@@ -27,8 +27,8 @@ class ApprovalTimeoutAction(str, Enum):
     """
     allowed enum values
     """
-    REJECT = 'Reject'
-    EXPIRE = 'Expire'
+    REJECT = 'reject'
+    EXPIRE = 'expire'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

@@ -114,8 +114,8 @@ class ReferenceDefaultSentinel(BaseModel):
     @field_validator('reference_type')
     def reference_type_validate_enum(cls, value):
         """Validates the enum"""
-        if value not in set(['Save']):
-            raise ValueError("must be one of enum values ('Save')")
+        if value not in set(['save']):
+            raise ValueError("must be one of enum values ('save')")
         return value
 
     @field_validator('reference_text')

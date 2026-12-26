@@ -126,25 +126,25 @@ components:
 
     OwnerType:
       type: string
-      enum: [Public, Private]
-      example: Public
+      enum: [public, private]
+      example: public
 
     OrganizationType:
       type: string
-      enum: [Public, Private]
+      enum: [public, private]
       summary: The OrganizationType determines whether the Organization is visible to the public or not.
       description: The OrganizationType determines whether the Organization is visible to the public or not.
-      example: Public
+      example: public
 
     SearchVisibility:
       type: string
-      enum: [Visible, NotVisible]
-      example: NotVisible
+      enum: [visible, notVisible]
+      example: notVisible
 
     ReferenceType:
       type: string
-      enum: [Promotion, Commit, Checkpoint, Save, Tag]
-      example: Commit
+      enum: [promotion, commit, checkpoint, save, tag, external, rebase]
+      example: commit
     
     CommonParameters:
       description: Common parameters that are used across (almost) every endpoint in Grace.
@@ -194,7 +194,7 @@ components:
         BlobUri: ''
         ContentReference:
           Class: FileContentReference
-          ReferenceType: WholeFileContent
+          ReferenceType: wholeFileContent
           Manifest: null
 
     DirectoryVersion:
@@ -396,15 +396,15 @@ components:
     FileSystemEntryType:
       type: string
       enum:
-        - Directory
-        - File
+        - directory
+        - file
 
     DifferenceType:
       type: string
       enum:
-        - Add
-        - Change
-        - Delete
+        - add
+        - change
+        - delete
 
     FileSystemDifference:
       type: object
@@ -465,6 +465,9 @@ components:
         - SideBySideNew
 
     DiffPiece:
+      description: >-
+        One line, or part of a line, in a diff. Grace leaves out Type when the piece is unchanged, and leaves out Text
+        when an imaginary piece only fills space opposite an inserted or deleted line.
       type: object
       properties:
         Position:
@@ -478,57 +481,48 @@ components:
           type: string
         Type:
           $ref: '#/components/schemas/ChangeType'
-      required:
-        - Text
-        - Type
 
     ChangeType:
-      type: integer
+      type: string
       enum:
-        - 0
-        - 1
-        - 2
-        - 3
-        - 4
-      enumNames:
-        - Unchanged
-        - Deleted
-        - Inserted
-        - Imaginary
-        - Modified
+        - unchanged
+        - deleted
+        - inserted
+        - imaginary
+        - modified
 
     ObjectStorageProvider:
       type: string
       enum:
-        - AWSS3
-        - AzureBlobStorage
-        - GoogleCloudStorage
-        - Unknown
+        - awsS3
+        - azureBlobStorage
+        - googleCloudStorage
+        - unknown
 
     RepositoryVisibility:
       type: string
       enum:
-        - Private
-        - Public
+        - private
+        - public
 
     ResourceVisibility:
       type: string
       description: Branch, reference, and promotion-set audience values implemented by Grace.
       enum:
-        - Private
-        - Public
+        - private
+        - public
 
     ResourceOwnership:
       type: string
       description: Principal family that owns a branch, reference, or promotion-set workflow.
       enum:
-        - RepositoryOwned
-        - ContributorOwned
+        - repositoryOwned
+        - contributorOwned
 
     RepositoryStatus:
       type: string
       enum:
-        - Active
-        - Suspended
-        - Closed
-        - Deleted
+        - active
+        - suspended
+        - closed
+        - deleted

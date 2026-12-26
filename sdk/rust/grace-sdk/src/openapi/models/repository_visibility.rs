@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum RepositoryVisibility {
-    #[serde(rename = "Private")]
+    #[serde(rename = "private")]
     Private,
-    #[serde(rename = "Public")]
+    #[serde(rename = "public")]
     Public,
 
 }
@@ -24,8 +24,8 @@ pub enum RepositoryVisibility {
 impl std::fmt::Display for RepositoryVisibility {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Private => write!(f, "Private"),
-            Self::Public => write!(f, "Public"),
+            Self::Private => write!(f, "private"),
+            Self::Public => write!(f, "public"),
         }
     }
 }

@@ -27,9 +27,9 @@ class WebhookRuleStatus(str, Enum):
     """
     allowed enum values
     """
-    ENABLED = 'Enabled'
-    DISABLED = 'Disabled'
-    DELETED = 'Deleted'
+    ENABLED = 'enabled'
+    DISABLED = 'disabled'
+    DELETED = 'deleted'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

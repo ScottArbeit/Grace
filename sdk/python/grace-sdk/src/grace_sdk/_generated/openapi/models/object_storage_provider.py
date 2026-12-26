@@ -27,10 +27,10 @@ class ObjectStorageProvider(str, Enum):
     """
     allowed enum values
     """
-    AWSS3 = 'AWSS3'
-    AZUREBLOBSTORAGE = 'AzureBlobStorage'
-    GOOGLECLOUDSTORAGE = 'GoogleCloudStorage'
-    UNKNOWN = 'Unknown'
+    AWSS3 = 'awsS3'
+    AZUREBLOBSTORAGE = 'azureBlobStorage'
+    GOOGLECLOUDSTORAGE = 'googleCloudStorage'
+    UNKNOWN = 'unknown'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:
