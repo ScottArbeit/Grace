@@ -104,6 +104,7 @@ class OrganizationsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "OrganizationCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -173,6 +174,7 @@ class OrganizationsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "OrganizationCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -242,6 +244,7 @@ class OrganizationsApi:
         _response_types_map: Dict[str, Optional[str]] = {
             '200': "OrganizationCommandReturnValue",
             '400': "GraceError",
+            '403': "str",
             '500': "GraceError",
         }
         response_data = self.api_client.call_api(
@@ -287,7 +290,8 @@ class OrganizationsApi:
         if 'Accept' not in _header_params:
             _header_params['Accept'] = self.api_client.select_header_accept(
                 [
-                    'application/json'
+                    'application/json',
+                    'text/plain'
                 ]
             )
 
