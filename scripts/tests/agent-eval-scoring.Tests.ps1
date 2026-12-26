@@ -215,7 +215,7 @@ try {
 
     # 18. The saved row has fixed reasons only. The marker stands for private text that a reply, judge, check or error repeats.
     $leaky = New-SyntheticRun 'private-marker reply' @(@{ Name = 'PowerShell'; Command = 'private-marker command'; Result = 'x' }) -Models 'model-1'
-    $s = Get-TrialChecks $leaky @{ Checks = @{ 'stopped-early' = { throw 'private-marker error' }; 'task-done' = { param($Run) $Run.Calls.Command -match 'marker' } } } $temp
+    $s = Get-TrialChecks $leaky @{ Checks = @{ 'stopped-early' = { throw 'private-marker error' }; 'task-done' = { param($Run) @($Run.Calls.Command) -match 'marker' } } } $temp
     $s.Diagnostics['clear-writing'] = 'private-marker judge explanation'
     $row = New-TrialRow -Case c -Trial 1 -Outcome completed -Seconds 1 -Run $leaky -Scored $s -JudgeErrors 'clear-writing'
     Assert-Equal @($false, $true, 'check-error', $null) @(((ConvertTo-Json $row -Depth 8) -match 'private-marker'), $row.Checks['task-done'], $row.Unscored['stopped-early'], $row.Error) 'A scored row has no free text'
