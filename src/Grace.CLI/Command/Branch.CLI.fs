@@ -896,7 +896,7 @@ module Branch =
                     task {
                         // Reading a missing database would create it, so check first.
                         if File.Exists(Current().GraceStatusFile) then
-                            let! status = readGraceStatusFile ()
+                            let! status = readGraceStatusMeta ()
                             return Some status
                         else
                             return None
