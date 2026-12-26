@@ -12,8 +12,17 @@ Each file in cases/ holds one case: the prompt, optional setup, and its checks. 
 Run `./New-AgentEvalVariant.ps1 baseline` once first.
 
 The score is the average pass rate over failure classes, so a class with many checks doesn't outweigh the others.
-clear-writing and task-done are reported but not scored.
-Tune on the dev cases only. Use the holdout cases to confirm that a change helps on prompts it wasn't tuned on.
+clear-writing and task-done are reported but not scored. Every completed reply is scored on the checks that apply to it,
+including a reply without tool calls. Timeouts and infrastructure failures aren't scored. They lower the completion rate,
+which is reported next to the score.
+
+result.json records the models, Claude Code version, benchmark revision, cases, and a hash of the variant, so
+Compare-AgentEval.ps1 can refuse runs that aren't equivalent. It doesn't record the variant's text. The run folder has a
+private copy of that.
+
+Tune on the dev cases only. Use the holdout cases to check a change on prompts it wasn't tuned on. Once you tune on a
+holdout result, it no longer does that job. The cases were picked because agents had failed them, so a score isn't an
+estimate of how often agents fail in general. Percentages in case comments are counts from past sessions.
 .EXAMPLE
 ./Invoke-AgentEval.ps1 -Variant baseline -Trials 3
 ./Invoke-AgentEval.ps1 -Variant candidate -Case inline-requires -Trials 5
@@ -61,6 +70,19 @@ $null = New-Item -ItemType Directory -Force $runPath
 Copy-Item -LiteralPath $variantPath "$runPath/variant" -Recurse
 Import-Module "$PSScriptRoot/AgentEval.psm1"
 Assert-InstructionsReachModel "$runPath/variant" (Join-Path $StateRoot 'w')
+# What must match before two runs can be compared. The variant appears only as a hash.
+$metadata = [ordered]@{
+    Split             = $Split
+    Model             = $Model
+    JudgeModel        = $JudgeModel
+    AgentVersion      = "$(& (Get-Command claude -CommandType Application | Select-Object -First 1).Source --version)"
+    BenchmarkRevision = Get-ContentRevision $PSScriptRoot 'cases', 'data', 'tools', 'AgentEval.psm1', 'Invoke-AgentEval.ps1'
+    Commit            = $Commit
+    TimeoutSeconds    = $TimeoutSeconds
+    VariantVersion    = Get-ContentRevision "$runPath/variant"
+    Cases             = @($cases.BaseName)
+    Trials            = $Trials
+}
 $jobs = foreach ($t in 1..$Trials) { foreach ($c in $cases) { [pscustomobject]@{ File = $c.FullName; Id = $c.BaseName; Trial = $t } } }
 Write-Host "$runId`: $($cases.Count) cases x $Trials trials on $Model"
 
@@ -69,6 +91,7 @@ $rows = $jobs | ForEach-Object -ThrottleLimit $Throttle -Parallel {
     Import-Module "$root/AgentEval.psm1"
     $case = & $job.File; $name = "$($job.Id)-$($job.Trial)"; $clock = [Diagnostics.Stopwatch]::StartNew()
     $box = Join-Path $using:StateRoot "w/$(([guid]::NewGuid()).ToString('N').Substring(0, 8))"; $work = "$box/Grace"
+    $outcome = 'infrastructure-failure'; $judgeErrors = @()
     try {
         git clone -q --shared $using:origin $work
         # Lay the variant over the checkout without showing it as the agent's own changes.
@@ -89,15 +112,19 @@ $rows = $jobs | ForEach-Object -ThrottleLimit $Throttle -Parallel {
         if ((Get-Item "$v/append-system-prompt.md").Length) { $arguments += '--append-system-prompt-file', "$v/append-system-prompt.md" }
         $exit = Invoke-Claude $work $case.Prompt $arguments "$runPath/$name.jsonl" "$root/tools" $using:TimeoutSeconds
         $run = Read-AgentRun "$runPath/$name.jsonl"
-        if (-not $run.Ok -or -not $run.Calls.Count) { throw "Claude Code did not finish (exit $exit): $($run.Final)" }
-        $checks = Get-CommonChecks $run @($case['AllowedWords'] ?? @()); $why = @{}
-        foreach ($k in $case.Checks.Keys) { $checks[$k] = & $case.Checks[$k] $run $work }
+        $outcome = Get-TrialOutcome $run $exit
+        if ($outcome -ne 'completed') { throw "Claude Code did not finish (exit $exit): $($run.Final)" }
+        $scored = Get-TrialChecks $run $case $work; $checks = $scored.Checks; $why = $scored.Why
         if ($case['Judge']) {
-            foreach ($k in $case.Judge.Keys) { $j = Invoke-Judge $box $case.Prompt $run $case.Judge[$k] "$runPath/$name.judge-$k.json" $using:JudgeModel; $checks[$k] = [bool]$j.pass; $why[$k] = $j.why }
+            foreach ($k in $case.Judge.Keys) {
+                # A broken judge loses its own verdict, not the reply's other checks.
+                try { $j = Invoke-Judge $box $case.Prompt $run $case.Judge[$k] "$runPath/$name.judge-$k.json" $using:JudgeModel; $checks[$k] = [bool]$j.pass; $why[$k] = $j.why }
+                catch { $checks[$k] = $null; $why[$k] = "$_"; $judgeErrors += $k }
+            }
         }
-        $row = [pscustomobject]@{ Case = $job.Id; Trial = $job.Trial; Seconds = [int]$clock.Elapsed.TotalSeconds; Turns = $run.Turns; Cost = $run.Cost; Checks = $checks; Why = $why; Error = $null }
+        $row = [pscustomobject]@{ Case = $job.Id; Trial = $job.Trial; Outcome = $outcome; Seconds = [int]$clock.Elapsed.TotalSeconds; Turns = $run.Turns; Cost = $run.Cost; Checks = $checks; Why = $why; JudgeErrors = $judgeErrors; Error = $null }
     }
-    catch { $row = [pscustomobject]@{ Case = $job.Id; Trial = $job.Trial; Seconds = [int]$clock.Elapsed.TotalSeconds; Turns = 0; Cost = 0; Checks = @{}; Why = @{}; Error = "$_" } }
+    catch { $row = [pscustomobject]@{ Case = $job.Id; Trial = $job.Trial; Outcome = $outcome; Seconds = [int]$clock.Elapsed.TotalSeconds; Turns = 0; Cost = 0; Checks = @{}; Why = @{}; JudgeErrors = @(); Error = "$_" } }
     finally { if (Test-Path $box) { Remove-Item -LiteralPath $box -Recurse -Force -ErrorAction SilentlyContinue } }
     Write-Host ("{0,-26} {1,4}s {2}" -f $name, $row.Seconds, ($row.Error ?? ('fails: ' + (@($row.Checks.Keys | Where-Object { $row.Checks[$_] -eq $false }) -join ', '))))
     $row
@@ -105,9 +132,9 @@ $rows = $jobs | ForEach-Object -ThrottleLimit $Throttle -Parallel {
 
 # Save first, then score the saved rows, so Compare-AgentEval.ps1 reads exactly what is scored here.
 $file = "$runPath/result.json"
-[ordered]@{ Run = $runId; Variant = $Variant; Split = $Split; Model = $Model; Commit = $Commit; Trials = $Trials; Cost = ($rows | Measure-Object Cost -Sum).Sum; Rows = $rows } |
+[ordered]@{ Run = $runId; Variant = $Variant; Metadata = $metadata; Cost = ($rows | Measure-Object Cost -Sum).Sum; Rows = $rows } |
     ConvertTo-Json -Depth 8 | Set-Content $file
 $rows = (Get-Content $file -Raw | ConvertFrom-Json).Rows
 $result = Measure-AgentEval $rows
 $result.Classes | Format-Table -AutoSize | Out-Host
-Write-Host "Score $($result.Score); $(@($rows | Where-Object Error).Count) trials without a result. $file"
+Write-Host "$runId`: $(Format-AgentEvalSummary $result) $file"

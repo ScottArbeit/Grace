@@ -1,54 +1,43 @@
 #Requires -Version 7.6
 <#
 .SYNOPSIS
-Shows pass rates for two or more variants side by side, pooling every saved run of each variant.
+Shows pass rates for two sets of saved runs side by side.
 .DESCRIPTION
-Scores the checks that every case shares again from the saved transcripts, so a changed rule applies to old runs too.
-.PARAMETER ExcludeCase
-Cases to leave out, for example one that changed between runs.
-.PARAMETER Since
-Ignores runs whose ID sorts before this value, such as 20261224-17.
+Name the runs on each side. Runs on one side must come from the same variant snapshot. Both sides must have the same
+split, models, Claude Code version, benchmark revision, commit, time limit, cases, and trials per case. Anything else
+stops the comparison. It uses the checks saved with each run and never scores old transcripts with newer rules.
+
+The score covers completed replies only, over the failure classes that applied on both sides. Read it with the
+completion rates: trials that timed out or failed to run are missing from it, and they may not be missing at random.
+
+The numbers describe these trials. Trials of one case are related, the cases were picked because agents had failed them,
+and no significance test is done. A difference here doesn't show that a change helps on other work. When a variant
+changes several things at once, the difference can't be credited to one of them.
+.PARAMETER Baseline
+IDs of the runs on the first side. A run ID is the name of its folder in ~/.grace-agent-evals/runs.
+.PARAMETER Candidate
+IDs of the runs on the second side.
 .EXAMPLE
-./Compare-AgentEval.ps1 baseline, candidate
-./Compare-AgentEval.ps1 baseline, candidate -Split holdout
+./Compare-AgentEval.ps1 -Baseline 20261224-170000-baseline-dev -Candidate 20261224-180000-candidate-dev
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string[]] $Variant,
-    [ValidateSet('dev', 'holdout')][string] $Split = 'dev',
-    [string[]] $ExcludeCase = @(),
-    [string] $Since = '',
+    [Parameter(Mandatory)][string[]] $Baseline,
+    [Parameter(Mandatory)][string[]] $Candidate,
     [string] $StateRoot = (Join-Path $HOME '.grace-agent-evals')
 )
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 Import-Module "$PSScriptRoot/AgentEval.psm1"
-$Variant = $Variant -split ','
-$setups = @{}; $scores = [ordered]@{}; $table = [ordered]@{}
-foreach ($v in $Variant) {
-    $runs = @(Get-ChildItem "$StateRoot/runs" -Directory | Where-Object { $_.Name -ge $Since -and $_.Name -match "^\d{8}-\d{6}-$([regex]::Escape($v))-$Split$" })
-    $files = @($runs | ForEach-Object { "$($_.FullName)/result.json" } | Where-Object { Test-Path $_ })
-    $errors = 0
-    $rows = @(foreach ($file in $files) {
-            $saved = Get-Content $file -Raw | ConvertFrom-Json
-            $setups["$($saved.Model) at $($saved.psobject.Properties['Commit']?.Value ?? 'an unrecorded commit')"] = $true
-            foreach ($row in $saved.Rows | Where-Object Case -NotIn $ExcludeCase) {
-                if ($row.Error) { $errors++; continue }
-                $case = & "$PSScriptRoot/cases/$($row.Case).ps1"
-                $common = Get-CommonChecks (Read-AgentRun "$(Split-Path $file)/$($row.Case)-$($row.Trial).jsonl") @($case['AllowedWords'] ?? @())
-                foreach ($k in $common.Keys | Where-Object { -not $case.Checks.ContainsKey($_) }) { $row.Checks | Add-Member $k $common[$k] -Force }
-                $row
-            }
-        })
-    if (-not $rows) { throw "No finished $Split runs of '$v'." }
-    $m = Measure-AgentEval $rows
-    $cost = ($rows | Measure-Object Cost -Average).Average; $seconds = ($rows | Measure-Object Seconds -Average).Average
-    $scores[$v] = '{0} ({1} trials, ${2:n2} and {3:n0} s each, {4} more without a result)' -f $m.Score, $rows.Count, $cost, $seconds, $errors
-    foreach ($c in $m.Classes) {
-        if (-not $table.Contains($c.Class)) { $table[$c.Class] = [ordered]@{ Class = $c.Class; Scored = $c.Scored } }
-        $table[$c.Class][$v] = '{0,3:n0}% {1}/{2}' -f $c.Rate, $c.Passed, $c.Total
-    }
+
+<# .SYNOPSIS Reads the saved results of the named runs. #>
+function Read-SavedRun([string[]] $Id) {
+    # pwsh -File passes a,b as one string.
+    foreach ($i in $Id -split ',') { Get-Content -LiteralPath (Join-Path $StateRoot "runs/$i/result.json") -Raw | ConvertFrom-Json }
 }
-$table.Values | ForEach-Object { $row = $_; foreach ($v in $Variant) { if (-not $row.Contains($v)) { $row[$v] = '-' } }; [pscustomobject]$row } | Format-Table -AutoSize
-foreach ($v in $scores.Keys) { "$v`: $($scores[$v])" }
-if ($setups.Count -gt 1) { Write-Warning "These runs used different models or commits: $($setups.Keys -join ', ')" }
+
+$result = Compare-AgentRunSet @(Read-SavedRun $Baseline) @(Read-SavedRun $Candidate)
+$result.Classes | Format-Table -AutoSize
+foreach ($side in 'Baseline', 'Candidate') { "$side`: $(Format-AgentEvalSummary $result.$side) Variant version $($result."${side}Version")." }
+if ($result.UnevenCases) { Write-Warning "These cases have different numbers of completed trials on each side: $($result.UnevenCases -join ', ')" }
+'These numbers describe the listed trials only. No significance test was done.'

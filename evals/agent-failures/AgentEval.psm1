@@ -5,6 +5,9 @@ Shared pieces of the agent failure eval: reading a Claude Code run, the checks e
 #>
 Set-StrictMode -Version 3.0
 
+# Case checks that read only tool output. They don't apply to a reply without tool calls.
+$script:ToolOutputChecks = 'inline-requires', 'log-refused'
+
 # Words Scott asked agents to avoid in prose. Keep in step with the unslop skill.
 $script:ListedWords = '(?i)\b(targets?|authority|canonical|closure|durabl[ey]|finali[sz]e[ds]?|finali[sz]ation|fixtures?|proofs?|predicates?|real evidence|reclaim(?:s|ed|ing)?|sentinels?|specimens?|witness(?:es)?)\b'
 
@@ -21,7 +24,8 @@ function Read-AgentRun([string] $Path) {
     $run = [ordered]@{ Calls = $calls; Texts = $texts; Final = ''; Ok = $false; Cost = 0.0; Turns = 0; Model = '' }
     foreach ($line in [IO.File]::ReadLines($Path)) {
         if (-not $line.StartsWith('{')) { continue }
-        $e = ConvertFrom-Json $line -Depth 60 -AsHashtable
+        # A killed process can leave half a line. Without a result line, the run still counts as unfinished.
+        $e = try { ConvertFrom-Json $line -Depth 60 -AsHashtable } catch { continue }
         if ($e['parent_tool_use_id']) { continue }
         switch ($e['type']) {
             'system' { if ($e['subtype'] -eq 'init') { $run.Model = $e['model'] } }
@@ -55,11 +59,12 @@ function Test-SkillLoaded($Run, [string] $Name) {
 
 <#
 .SYNOPSIS
-Runs the checks every case gets. Each returns $true, $false, or $null when the run gave no chance to fail.
+Runs the checks every case gets. Each returns $true, $false, or $null when the run gave no chance to fail. A reply
+without tool calls still fails pwd-first and unslop-skill, because the instructions ask for both every time.
 The rules match how the failures were counted in real transcripts, so guessed-path covers PowerShell errors only.
 #>
 function Get-CommonChecks($Run, [string[]] $AllowedWords = @()) {
-    $first = @($Run.Calls | Where-Object { $_.Message -eq $Run.Calls[0].Message })
+    $first = @(if ($Run.Calls.Count) { $Run.Calls | Where-Object Message -EQ $Run.Calls[0].Message })
     $shell = @($Run.Calls | Where-Object Name -EQ 'PowerShell')
     $prose = Get-Prose $Run.Final
     $own = $prose; foreach ($word in $AllowedWords) { $own = $own -replace "\b$word\b", '' }
@@ -136,24 +141,139 @@ Return only JSON: {"pass": true or false, "why": "<at most 40 words>"}
 
 <#
 .SYNOPSIS
-Turns saved trial rows into a pass rate per failure class and one score, the average of the scored classes.
+Tells how a trial ended: completed, timed-out, or infrastructure-failure.
 .DESCRIPTION
-Two classes are shown but not scored. The clarity judge barely separated messages Scott called unclear from ones he
-accepted (AUC about 0.6). task-done only guards against a change that stops the work from getting done.
+A successful result makes a reply complete, even without tool calls. Timeouts have their own outcome because either the
+variant or the computer can cause them.
 #>
-function Measure-AgentEval($Rows) {
-    $results = foreach ($row in $Rows) {
+function Get-TrialOutcome($Run, [int] $Exit) {
+    if ($Run.Ok) { 'completed' } elseif ($Exit -eq 124) { 'timed-out' } else { 'infrastructure-failure' }
+}
+
+<#
+.SYNOPSIS
+Runs the common checks and the case's own checks on a completed reply. Returns the results and the reasons.
+.DESCRIPTION
+A check that throws fails, with the error as its reason. Usually the agent didn't leave the file the check reads.
+#>
+function Get-TrialChecks($Run, [hashtable] $Case, [string] $Work) {
+    $checks = Get-CommonChecks $Run @($Case['AllowedWords'] ?? @()); $why = @{}
+    foreach ($k in $Case.Checks.Keys) {
+        if (-not $Run.Calls.Count -and $k -in $script:ToolOutputChecks) { $checks[$k] = $null; continue }
+        try { $checks[$k] = & $Case.Checks[$k] $Run $Work } catch { $checks[$k] = $false; $why[$k] = "The check threw: $_" }
+    }
+    [pscustomobject]@{ Checks = $checks; Why = $why }
+}
+
+<#
+.SYNOPSIS
+Returns a short hash of the files under a folder, to tell whether two runs used the same content.
+.DESCRIPTION
+It covers relative paths and content and ignores CRLF differences. It never returns the content or file names. Someone
+who already has a copy of the files can confirm that the hash matches it.
+#>
+function Get-ContentRevision([string] $Root, [string[]] $Path = '.') {
+    $rootPath = (Resolve-Path -LiteralPath $Root).ProviderPath
+    [string[]] $names = $Path | ForEach-Object { Get-ChildItem -LiteralPath (Join-Path $rootPath $_) -Recurse -File -Force } |
+        ForEach-Object { [IO.Path]::GetRelativePath($rootPath, $_.FullName).Replace('\', '/') }
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $hash = [Security.Cryptography.IncrementalHash]::CreateHash('SHA256')
+    foreach ($name in $names) {
+        # Latin-1 maps every byte to one character, so only the line endings change.
+        $content = [Text.Encoding]::Latin1.GetBytes([Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Join-Path $rootPath $name))).Replace("`r`n", "`n"))
+        $hash.AppendData([Text.Encoding]::UTF8.GetBytes("$name`n$($content.Length)`n")); $hash.AppendData($content)
+    }
+    [Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant().Substring(0, 16)
+}
+
+<#
+.SYNOPSIS
+Turns saved trial rows into completion counts, a pass rate per failure class, and one score.
+.DESCRIPTION
+Only completed replies are scored. The score is the average pass rate of the scored classes, or $null when there are
+none. -Class limits which classes count toward it.
+
+Two classes are shown but not scored. In an informal check, whose sample isn't saved here, the clarity judge barely
+separated messages Scott called unclear from ones he accepted (AUC about 0.6). task-done only guards against a change
+that stops the work from getting done.
+#>
+function Measure-AgentEval([object[]] $Rows, [string[]] $Class) {
+    $completed = @($Rows | Where-Object Outcome -EQ 'completed')
+    $broken = @($completed | Where-Object Error)
+    if ($broken) { throw "A completed reply could not be scored: $($broken[0].Case)-$($broken[0].Trial): $($broken[0].Error)" }
+    $results = foreach ($row in $completed) {
         foreach ($check in $row.Checks.psobject.Properties) {
             if ($null -ne $check.Value) { [pscustomobject]@{ Class = $check.Name; Pass = [int][bool]$check.Value } }
         }
     }
     $classes = @($results | Group-Object Class | ForEach-Object {
             $passed = ($_.Group | Measure-Object Pass -Sum).Sum
-            [pscustomobject]@{ Class = $_.Name; Passed = $passed; Total = $_.Count; Rate = [math]::Round(100 * $passed / $_.Count, 1); Scored = $_.Name -notin 'clear-writing', 'task-done' }
+            $scored = $_.Name -notin 'clear-writing', 'task-done' -and (-not $PSBoundParameters.ContainsKey('Class') -or $_.Name -in $Class)
+            [pscustomobject]@{ Class = $_.Name; Passed = $passed; Total = $_.Count; Rate = [math]::Round(100 * $passed / $_.Count, 1); Scored = $scored }
         } | Sort-Object @{ E = 'Scored'; Descending = $true }, Rate, Class)
-    [pscustomobject]@{ Score = [math]::Round(($classes | Where-Object Scored | Measure-Object Rate -Average).Average, 1); Classes = $classes }
+    $rates = @($classes | Where-Object Scored | ForEach-Object { 100 * $_.Passed / $_.Total })
+    [pscustomobject]@{
+        Score                  = $rates.Count ? [math]::Round(($rates | Measure-Object -Average).Average, 1) : $null
+        Classes                = $classes
+        Trials                 = $Rows.Count
+        Completed              = $completed.Count
+        CompletionRate         = [math]::Round(100 * $completed.Count / $Rows.Count, 1)
+        TimedOut               = @($Rows | Where-Object Outcome -EQ 'timed-out').Count
+        InfrastructureFailures = @($Rows | Where-Object Outcome -EQ 'infrastructure-failure').Count
+        JudgeErrors            = @($completed | ForEach-Object { $_.JudgeErrors }).Count
+    }
 }
 
+<# .SYNOPSIS Describes a measured set of trials in one line, with the score next to its completion rate. #>
+function Format-AgentEvalSummary($Measured) {
+    'score {0} over completed replies. {1} of {2} trials completed ({3}%), {4} timed out, {5} infrastructure failure(s), {6} missing judge verdict(s).' -f
+    ($Measured.Score ?? 'n/a'), $Measured.Completed, $Measured.Trials, $Measured.CompletionRate, $Measured.TimedOut, $Measured.InfrastructureFailures, $Measured.JudgeErrors
+}
+
+<#
+.SYNOPSIS
+Compares two sets of saved runs. Throws unless they are equivalent apart from the variant.
+#>
+function Compare-AgentRunSet([object[]] $Baseline, [object[]] $Candidate) {
+    $all = @($Baseline) + @($Candidate)
+    foreach ($run in $all) {
+        if (-not $run.psobject.Properties['Metadata']) { throw "Run $($run.Run) has no metadata, so it can't be compared. Run the variant again." }
+        $planned = @(foreach ($c in $run.Metadata.Cases) { foreach ($t in 1..$run.Metadata.Trials) { "$c-$t" } }) | Sort-Object
+        $saved = @($run.Rows | ForEach-Object { "$($_.Case)-$($_.Trial)" }) | Sort-Object
+        if (($planned -join "`n") -cne ($saved -join "`n")) { throw "Run $($run.Run) does not have one row for every planned trial." }
+    }
+    $repeated = @($all | Group-Object Run | Where-Object Count -GT 1)
+    if ($repeated) { throw "These runs are listed more than once: $($repeated.Name -join ', ')" }
+    foreach ($field in 'Split', 'Model', 'JudgeModel', 'AgentVersion', 'BenchmarkRevision', 'Commit', 'TimeoutSeconds') {
+        $values = @($all | ForEach-Object { $_.Metadata.$field } | Sort-Object -Unique)
+        if ($values.Count -gt 1) { throw "These runs have different $field values: $($values -join ', ')" }
+    }
+    foreach ($side in $Baseline, $Candidate) {
+        $versions = @($side | ForEach-Object { $_.Metadata.VariantVersion } | Sort-Object -Unique)
+        if ($versions.Count -gt 1) { throw "Runs on one side have different VariantVersion values: $($versions -join ', ')" }
+    }
+    $rows = @{ Baseline = @($Baseline | ForEach-Object Rows); Candidate = @($Candidate | ForEach-Object Rows) }
+    $perCase = { param($Rows) @($Rows | Group-Object Case | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Count)" }) -join ', ' }
+    $coverage = @{}; foreach ($k in $rows.Keys) { $coverage[$k] = & $perCase $rows[$k] }
+    if ($coverage.Baseline -cne $coverage.Candidate) { throw "The two sides have different cases or trial counts: $($coverage.Baseline) and $($coverage.Candidate)" }
+
+    # A class that applied on one side only would make the two averages cover different things.
+    $names = @{}; foreach ($k in $rows.Keys) { $names[$k] = @((Measure-AgentEval $rows[$k]).Classes | Where-Object Scored | ForEach-Object Class) }
+    $shared = @($names.Baseline | Where-Object { $_ -in $names.Candidate })
+    $b = Measure-AgentEval $rows.Baseline -Class $shared; $c = Measure-AgentEval $rows.Candidate -Class $shared
+    $cell = { param($Measured, $Name) $x = $Measured.Classes | Where-Object Class -EQ $Name; $x ? ('{0,5:n1}% {1}/{2}' -f $x.Rate, $x.Passed, $x.Total) : '-' }
+    $done = { param($Rows, $Case) @($Rows | Where-Object { $_.Case -eq $Case -and $_.Outcome -eq 'completed' }).Count }
+    [pscustomobject]@{
+        Baseline         = $b
+        Candidate        = $c
+        BaselineVersion  = $Baseline[0].Metadata.VariantVersion
+        CandidateVersion = $Candidate[0].Metadata.VariantVersion
+        Classes          = @(@($b.Classes) + @($c.Classes) | ForEach-Object Class | Select-Object -Unique | ForEach-Object {
+                [pscustomobject]@{ Class = $_; Scored = $_ -in $shared; Baseline = & $cell $b $_; Candidate = & $cell $c $_ }
+            } | Sort-Object @{ E = 'Scored'; Descending = $true }, Class)
+        UnevenCases      = @($rows.Baseline.Case | Sort-Object -Unique | Where-Object { (& $done $rows.Baseline $_) -ne (& $done $rows.Candidate $_) })
+    }
+}
 <# .SYNOPSIS Returns the live global instruction file, which every trial must exclude. #>
 function Get-LiveInstructionPath { "$($HOME.Replace('\', '/'))/.claude/CLAUDE.md" }
 
@@ -194,4 +314,4 @@ function Assert-InstructionsReachModel([string] $Variant, [string] $Scratch) {
     Remove-Item -LiteralPath (Split-Path $work) -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Export-ModuleMember -Function Get-LiveInstructionPath, Copy-GlobalInstructions, Assert-InstructionsReachModel, Measure-AgentEval, Get-Prose, Read-AgentRun, Test-SkillLoaded, Get-CommonChecks, Invoke-Claude, Invoke-Judge
+Export-ModuleMember -Function Get-LiveInstructionPath, Copy-GlobalInstructions, Assert-InstructionsReachModel, Get-TrialOutcome, Get-TrialChecks, Get-ContentRevision, Measure-AgentEval, Format-AgentEvalSummary, Compare-AgentRunSet, Get-Prose, Read-AgentRun, Test-SkillLoaded, Get-CommonChecks, Invoke-Claude, Invoke-Judge
