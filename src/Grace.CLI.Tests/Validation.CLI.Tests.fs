@@ -12,7 +12,6 @@ open NUnit.Framework
 open Spectre.Console
 open System
 open System.IO
-open System.Text.Json
 open System.Threading.Tasks
 
 /// Covers validation-set create and validation-result record with fake services. Nothing here contacts a server.
@@ -308,8 +307,8 @@ module ValidationCommandTests =
             |> should contain "validation set ID is invalid"
         | result -> Assert.Fail($"Expected an error and no request, but got {result}.")
 
-    /// Runs validation-set create in the Verbose output mode with a fake service, renders the result as the command does,
-    /// and returns what was written.
+    /// Runs validation-set create in the Verbose output mode with a fake service and renders the result as the command does.
+    /// Returns the exit code, what was written, and the ValidationSetId that was sent.
     let private createVerboseOutput extraArgs =
         let parseResult =
             [ "validation-set"; "create" ]
@@ -317,63 +316,107 @@ module ValidationCommandTests =
               @ [ "--branch"; string mainBranchId ] @ extraArgs
             |> parseWithOutput "Verbose"
 
-        captureOutput (fun () ->
-            let result =
-                (ValidationCommand.createValidationSetWith
-                    (fun _ -> failwith "A BranchId needs no lookup.")
-                    (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create "Validation set command succeeded." "corr")))
-                    parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+        let mutable sentId = String.Empty
+        let mutable exitCode = Int32.MinValue
 
-            Common.renderOutput parseResult result |> ignore)
+        /// Accepts the request with the text and an envelope property, as Grace Server does.
+        let create (parameters: Parameters.Validation.CreateValidationSetParameters) =
+            sentId <- parameters.ValidationSetId
 
-    /// Runs validation-result record in the Verbose output mode with a fake service, renders the result as the command
-    /// does, and returns what was written.
+            (GraceReturnValue.Create "Validation set command succeeded." "corr")
+                .enhance ("Path", "/validation-set/create")
+            |> Ok
+            |> Task.FromResult
+
+        let output =
+            captureOutput (fun () ->
+                let result =
+                    (ValidationCommand.createValidationSetWith (fun _ -> failwith "A BranchId needs no lookup.") create parseResult)
+                        .GetAwaiter()
+                        .GetResult()
+
+                exitCode <- Common.renderOutput parseResult result)
+
+        exitCode, output, sentId
+
+    /// Runs validation-result record in the Verbose output mode with a fake service and renders the result as the command
+    /// does. Returns the exit code and what was written.
     let private recordVerboseOutput extraArgs =
         let parseResult =
             [ "validation-result"; "record" ]
             @ recordArgs "" "" @ extraArgs
             |> parseWithOutput "Verbose"
 
-        captureOutput (fun () ->
-            let result =
-                (ValidationCommand.recordValidationResultWith
-                    (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create { ValidationResultDto.Default with ValidationName = "tests" } "corr")))
-                    parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+        let mutable exitCode = Int32.MinValue
 
-            Common.renderOutput parseResult result |> ignore)
-
-    /// A script that reads --select output must get one JSON document, even in the Verbose output mode. This command returns
-    /// text, which has no properties to select, so that document is the selection error.
-    [<Test>]
-    let ``validation-set create writes only JSON for Verbose with select`` () =
         let output =
+            captureOutput (fun () ->
+                let result =
+                    (ValidationCommand.recordValidationResultWith
+                        (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create { ValidationResultDto.Default with ValidationName = "tests" } "corr")))
+                        parseResult)
+                        .GetAwaiter()
+                        .GetResult()
+
+                exitCode <- Common.renderOutput parseResult result)
+
+        exitCode, output
+
+    /// A script that creates a validation set needs its ID, and must get only that value even in the Verbose output mode.
+    [<Test>]
+    let ``validation-set create writes only the selected JSON for Verbose with select`` () =
+        let exitCode, output, sentId =
             createVerboseOutput [ "--select"
                                   "ValidationSetId" ]
 
         output
-        |> should not' (contain "Parameter values:")
+        |> should equal ($"\"{sentId}\"" + Environment.NewLine)
 
-        use document = JsonDocument.Parse output
+        exitCode |> should equal 0
 
-        document
-            .RootElement
-            .GetProperty("Error")
-            .GetString()
-        |> should contain "ValidationSetId"
+    /// Without --select, the Verbose output still has the options, the created ID, and the server's envelope.
+    [<Test>]
+    let ``validation-set create keeps its Verbose output without select`` () =
+        let exitCode, output, sentId = createVerboseOutput []
 
-        createVerboseOutput []
-        |> should contain "Parameter values:"
+        for expected in
+            [
+                "Parameter values:"
+                "Created validation set"
+                sentId
+                "CorrelationId: \"corr\""
+                "/validation-set/create"
+            ] do
+            output |> should contain expected
+
+        exitCode |> should equal 0
+
+    /// --schema must describe the ReturnValue that --select reads.
+    [<Test>]
+    let ``validation-set create declares ValidationSetId in its schema`` () =
+        match CommandOutputContract.commandIdentity [ "validation-set" ] "create"
+              |> CommandOutputContract.tryFind
+            with
+        | Some entry ->
+            entry.SupportsSelect |> should equal true
+
+            CommandOutputContract.introspectionDocument CommandOutputContract.IntrospectionKind.Schema entry
+            |> Utilities.serialize
+            |> should contain "ValidationSetId"
+        | None -> Assert.Fail("validation-set create has no output contract.")
 
     /// A script that reads --select output must get only the selected value, even in the Verbose output mode.
     [<Test>]
     let ``validation-result record writes only the selected JSON for Verbose with select`` () =
-        recordVerboseOutput [ "--select"
-                              "ValidationName" ]
+        let exitCode, output =
+            recordVerboseOutput [ "--select"
+                                  "ValidationName" ]
+
+        output
         |> should equal ("\"tests\"" + Environment.NewLine)
 
+        exitCode |> should equal 0
+
         recordVerboseOutput []
+        |> snd
         |> should contain "Parameter values:"

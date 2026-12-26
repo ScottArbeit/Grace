@@ -20,6 +20,9 @@ open System.Threading.Tasks
 
 /// Groups the validation-set and validation-result command parsers, handlers, and output helpers.
 module ValidationCommand =
+    /// The JSON result of validation-set create. Grace Server returns only text, so the CLI supplies the ID it sent.
+    type CreateValidationSetResult = { ValidationSetId: ValidationSetId }
+
     /// Defines the options parsed by the validation command handlers.
     module private Options =
         let branch =
@@ -261,7 +264,16 @@ module ValidationCommand =
                         | Error error -> return Error error
                         | Ok returnValue ->
                             writeForPeople parseResult $"[green]Created validation set[/] {validationSetId} [green]for Branch[/] {branchId}"
-                            return Ok returnValue
+
+                            // Keep the server's envelope, so only ReturnValue differs from the response.
+                            return
+                                Ok
+                                    {
+                                        ReturnValue = { ValidationSetId = validationSetId }
+                                        EventTime = returnValue.EventTime
+                                        CorrelationId = returnValue.CorrelationId
+                                        Properties = returnValue.Properties
+                                    }
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
