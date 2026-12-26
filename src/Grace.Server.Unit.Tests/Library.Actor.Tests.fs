@@ -3296,6 +3296,9 @@ type LibraryActorTests() =
         let fileId = LibraryDecision.deterministicGuid repositoryId itemId "file"
         let occupantId = LibraryDecision.deterministicGuid repositoryId itemId "occupant"
 
+        // The same on every call, so two seeded trees compare equal.
+        let seededVersion name = LibraryDecision.deterministicGuid repositoryId itemId $"{name}-namespace"
+
         let parentOf level =
             if level = 0 then
                 deletedParent
@@ -3329,7 +3332,7 @@ type LibraryActorTests() =
             seedSlot storage { Parent = ns.Parent; Name = ns.Name; OccupantItemId = None }
 
         let file =
-            { liveItem fileId ItemKind.File (parentOf depth) fileName (Guid.NewGuid()) with
+            { liveItem fileId ItemKind.File (parentOf depth) fileName (seededVersion "file") with
                 Content =
                     Some
                         {
@@ -3346,7 +3349,10 @@ type LibraryActorTests() =
 
         for level in depth .. -1 .. 1 do
             let name = if level = 1 then outerName else $"F{level}"
-            seedDeleted (liveItem folderIds[level - 1] ItemKind.Directory (parentOf (level - 1)) name (Guid.NewGuid())) (int64 (3 + depth - level))
+
+            seedDeleted
+                (liveItem folderIds[level - 1] ItemKind.Directory (parentOf (level - 1)) name (seededVersion $"folder-{level}"))
+                (int64 (3 + depth - level))
 
         match occupant with
         | "folder" -> seedOccupant storage (liveItem occupantId ItemKind.Directory configuredParent occupantName (Guid.NewGuid()))
@@ -3360,9 +3366,8 @@ type LibraryActorTests() =
         storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), controlWith catalog 10L items (depth + 1))
         storage, folderIds, fileId, occupantId
 
-    /// #1144: an edit of `fileId` from a copy that never saw it deleted, with its upload registered for the fake grains.
-    member private _.EditOf(fileId: Guid) =
-        let operation = Guid.NewGuid()
+    /// Registers a finished upload for `operation` with the fake grains, and returns its session.
+    member private _.UploadFor(operation: Guid) =
         let upload = preparedUpload (timestamp.Plus(Duration.FromDays 36500))
 
         let upload =
@@ -3374,6 +3379,11 @@ type LibraryActorTests() =
             }
 
         LibraryTestGrainFactory.Register(repositoryId, upload)
+        upload.UploadSessionId
+
+    /// #1144: an edit of `fileId` from a copy that never saw it deleted, with its upload registered for the fake grains.
+    member private this.EditOf(fileId: Guid) =
+        let operation = Guid.NewGuid()
 
         LibraryChangeCommand.UpdateContent(
             operation,
@@ -3381,8 +3391,18 @@ type LibraryActorTests() =
             fileId,
             None,
             { ItemId = fileId; ExpectedContentVersionId = contentVersionId; ExpectedContentRevision = "before-delete" },
-            upload.UploadSessionId
+            this.UploadFor operation
         )
+
+    /// #1687: a new file or folder named `name` inside `folderId`, from a copy that never saw that folder deleted.
+    member private this.CreateIn (itemKind: string) (folderId: Guid) (name: string) =
+        let operation = Guid.NewGuid()
+        let parent = { Kind = "item"; LibraryPath = None; ItemId = Some folderId }
+
+        if itemKind = ItemKind.File then
+            LibraryChangeCommand.CreateFile(operation, $"create-{operation:N}", parent, name, this.UploadFor operation)
+        else
+            LibraryChangeCommand.CreateDirectory(operation, $"create-{operation:N}", parent, name)
 
     /// Reads one current item back.
     member private _.ItemIn (storage: LibraryMemoryTestStorage) (id: Guid) =
@@ -3545,10 +3565,13 @@ type LibraryActorTests() =
     /// between any two of their writes. For every write, this fails it, starts a new actor over the same storage (as a
     /// restarted silo would) and resubmits the same edit. Each run ends exactly as a run without the crash does: each
     /// folder restored once, and the edit's receipt naming the file's change. On main, the edit is rejected.
-    member private this.CrashBetweenSteps() =
+    member private this.CrashBetweenSteps() = this.CrashAtEveryWrite(fun _ fileId -> this.EditOf fileId)
+
+    /// Runs the crash story above for the change `submitted` builds from the inner deleted folder and the deleted file.
+    member private this.CrashAtEveryWrite(submitted: Guid -> Guid -> LibraryChangeCommand) =
         task {
             let baseline, folderIds, fileId, _ = this.DeletedTree(2, "none")
-            let edit = this.EditOf fileId
+            let edit = submitted folderIds[1] fileId
             let baselineActor, _ = actorOver baseline LibraryTestGrainFactory.Instance.Value
             let before = baseline.WriteCount
             let! expected = baselineActor.Submit edit "user:test" authorization "corr-baseline"
@@ -3631,11 +3654,14 @@ type LibraryActorTests() =
 
     /// #1144: an edit of a file in one deleted folder, crashed at the first write that leaves the folder back and the file
     /// still deleted, and repaired. Returns the edit, its storage, the folder and the file.
-    member private this.FolderBackFileDeleted() =
+    member private this.FolderBackFileDeleted() = this.FolderBackOnly(fun _ fileId -> this.EditOf fileId)
+
+    /// Finds the crash above for the change `submitted` builds from the deleted folder and the deleted file.
+    member private this.FolderBackOnly(submitted: Guid -> Guid -> LibraryChangeCommand) =
         // Tries each write in turn until a crash there leaves that state.
         let rec find write =
             let storage, folderIds, fileId, _ = this.DeletedTree(1, "none")
-            let edit = this.EditOf fileId
+            let edit = submitted folderIds[0] fileId
             let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
             storage.FailWrite write
 
@@ -3655,10 +3681,10 @@ type LibraryActorTests() =
             if (this.ItemIn storage folderIds[0])
                 .Tombstone
                 .IsNone
-               && (this.ItemIn storage fileId).Tombstone.IsSome then
+               && (this.Journaled storage).Length = 1 then
                 edit, storage, folderIds[0], fileId
             elif write > 40 then
-                failwith "No crash left the folder back and the file deleted."
+                failwith "No crash left only the folder back."
             else
                 find (write + 1)
 
@@ -3672,68 +3698,7 @@ type LibraryActorTests() =
         let edit, storage, folderId, fileId = this.FolderBackFileDeleted()
 
         task {
-            // Another copy deletes the restored, empty folder: its tombstone, its vacated slot, its journal record.
-            let control = storedControl storage
-            let cursor = control.CommittedCursor + 1L
-            let folder = this.ItemIn storage folderId
-            let publicCursor = LibraryTokens.cursor tokenKey repositoryId cursor
-
-            let deletedAgain =
-                { folder with
-                    LastChangeCursor = publicCursor
-                    Namespace = None
-                    Tombstone =
-                        Some
-                            {
-                                DeletedAt = timestamp
-                                DeletedBy = "user:other"
-                                DeleteCursor = publicCursor
-                                LastNamespace = folder.Namespace.Value
-                                LastContentVersionId = None
-                            }
-                }
-
-            storage.Store(
-                "Grace.Library.Item.v2",
-                LibraryRecords.key [ repositoryId.ToString("D")
-                                     "item"
-                                     folderId.ToString("D") ],
-                { SchemaVersion = 1; Item = deletedAgain; LastCursor = cursor }
-            )
-
-            storage.Store(
-                "Grace.Library.Slot.v2",
-                LibraryRecords.key [ repositoryId.ToString("D")
-                                     "slot"
-                                     LibraryDecision.slotKey this.SharedRoot "F1" ],
-                { SchemaVersion = 1; Slot = { Parent = this.SharedRoot; Name = "F1"; OccupantItemId = None }; LastCursor = cursor }
-            )
-
-            storage.Store(
-                LibraryRecords.changeType,
-                LibraryRecords.changeKey repositoryId cursor,
-                {
-                    SchemaVersion = 1
-                    Cursor = cursor
-                    RequestHash = "delete-again"
-                    CorrelationId = "corr-delete-again"
-                    Change =
-                        {
-                            OperationId = Guid.NewGuid()
-                            ChangeKind = ChangeKind.Delete
-                            AcceptedAt = timestamp
-                            AcceptedBy = "user:other"
-                            LibraryCatalogVersion = control.Catalog.Version
-                            Item = deletedAgain
-                            Conflict = None
-                        }
-                    PriorNamespace = folder.Namespace
-                    AddedItemRecord = false
-                    AddedSlotRecord = false
-                }
-            )
-
-            storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), { control with CommittedCursor = cursor })
+            this.DeleteAgain storage folderId
 
             let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
             let! receipt = actor.Submit edit "user:test" authorization "corr-resubmit"
@@ -3767,6 +3732,71 @@ type LibraryActorTests() =
                         Assert.That(this.HasReceipt storage restore.Change.OperationId, Is.True))
             )
         }
+
+    /// Another copy deletes the restored, empty folder: its tombstone, its vacated slot, its journal record.
+    member private this.DeleteAgain (storage: LibraryMemoryTestStorage) (folderId: Guid) =
+        let control = storedControl storage
+        let cursor = control.CommittedCursor + 1L
+        let folder = this.ItemIn storage folderId
+        let publicCursor = LibraryTokens.cursor tokenKey repositoryId cursor
+
+        let deletedAgain =
+            { folder with
+                LastChangeCursor = publicCursor
+                Namespace = None
+                Tombstone =
+                    Some
+                        {
+                            DeletedAt = timestamp
+                            DeletedBy = "user:other"
+                            DeleteCursor = publicCursor
+                            LastNamespace = folder.Namespace.Value
+                            LastContentVersionId = None
+                        }
+            }
+
+        storage.Store(
+            "Grace.Library.Item.v2",
+            LibraryRecords.key [ repositoryId.ToString("D")
+                                 "item"
+                                 folderId.ToString("D") ],
+            { SchemaVersion = 1; Item = deletedAgain; LastCursor = cursor }
+        )
+
+        storage.Store(
+            "Grace.Library.Slot.v2",
+            LibraryRecords.key [ repositoryId.ToString("D")
+                                 "slot"
+                                 LibraryDecision.slotKey this.SharedRoot "F1" ],
+            { SchemaVersion = 1; Slot = { Parent = this.SharedRoot; Name = "F1"; OccupantItemId = None }; LastCursor = cursor }
+        )
+
+        storage.Store(
+            LibraryRecords.changeType,
+            LibraryRecords.changeKey repositoryId cursor,
+            {
+                SchemaVersion = 1
+                Cursor = cursor
+                RequestHash = "delete-again"
+                CorrelationId = "corr-delete-again"
+                Change =
+                    {
+                        OperationId = Guid.NewGuid()
+                        ChangeKind = ChangeKind.Delete
+                        AcceptedAt = timestamp
+                        AcceptedBy = "user:other"
+                        LibraryCatalogVersion = control.Catalog.Version
+                        Item = deletedAgain
+                        Conflict = None
+                    }
+                PriorNamespace = folder.Namespace
+                AddedItemRecord = false
+                AddedSlotRecord = false
+            }
+        )
+
+        storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), { control with CommittedCursor = cursor })
+
 
     /// Registers `edit`'s upload again as finished one window before `deadline`, so its deadline moves there.
     member private _.MoveDeadline (edit: LibraryChangeCommand) (deadline: Instant) =
@@ -4373,6 +4403,205 @@ type LibraryActorTests() =
             }
             :> Task)
 
+    /// #1687: a new file or folder inside folders another copy deleted brings each folder back as the same item, top down,
+    /// then is created inside them under its own operation. Resubmitting it after a restart returns the same receipt and
+    /// writes nothing. On f50f376f6, the actor threw and the copy that sent it stayed blocked.
+    member private this.NewItemFreeName(itemKind: string, depth: int) =
+        task {
+            let storage, folderIds, _, _ = this.DeletedTree(depth, "none")
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let create = this.CreateIn itemKind folderIds[depth - 1] "new"
+            let! receipt = actor.Submit create "user:test" authorization "corr-new"
+            let receipt = receiptOf receipt
+            Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+            let created = receipt.Change.Value.Item
+            let journaled = this.Journaled storage
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(created.ItemKind, Is.EqualTo itemKind)
+                    Assert.That(created.Namespace.Value.Name, Is.EqualTo "new")
+                    Assert.That(created.Namespace.Value.Parent.ItemId, Is.EqualTo(Some folderIds[depth - 1]))
+                    Assert.That(created.Content.IsSome, Is.EqualTo((itemKind = ItemKind.File)))
+
+                    Assert.That(
+                        journaled
+                        |> Array.map (fun record -> record.Change.Item.ItemId),
+                        Is.EqualTo(Array.append folderIds [| created.ItemId |]),
+                        "Each folder comes back top down, then the new item."
+                    )
+
+                    for level in 1..depth do
+                        let folder = this.ItemIn storage folderIds[level - 1]
+                        Assert.That(folder.Tombstone.IsNone, Is.True, $"F{level} is still deleted.")
+                        Assert.That(folder.Namespace.Value.Name, Is.EqualTo $"F{level}")
+                        Assert.That(this.HasReceipt storage journaled[level - 1].Change.OperationId, Is.True)
+
+                    // The seeded tree has a record and a slot for each folder and the deleted file; only the new item adds one.
+                    Assert.That((storedControl storage).ItemRecordCount, Is.EqualTo(depth + 2))
+                    Assert.That((storedControl storage).SlotRecordCount, Is.EqualTo(depth + 2)))
+            )
+
+            let writes = storage.WriteCount
+            let restarted, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! again = restarted.Submit create "user:test" authorization "corr-new-again"
+            Assert.That(receiptOf again, Is.EqualTo receipt)
+            Assert.That(storage.WriteCount, Is.EqualTo writes, "Resubmitting wrote something.")
+        }
+
+    /// #1687: another copy took the deleted folder's name. A live folder there takes the new item in and the deleted
+    /// folder stays deleted. A file there keeps the name, and the folder comes back at its conflict-copy name.
+    member private this.NewItemNameTaken(occupant: string) =
+        task {
+            let storage, folderIds, _, occupantId = this.DeletedTree(1, occupant)
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let create = this.CreateIn ItemKind.File folderIds[0] "new"
+            let! receipt = actor.Submit create "user:test" authorization "corr-new-taken"
+            let receipt = receiptOf receipt
+            Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+            let folder = this.ItemIn storage folderIds[0]
+            let parentId = receipt.Change.Value.Item.Namespace.Value.Parent.ItemId
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(this.OccupantIn storage this.SharedRoot "F1", Is.EqualTo(Some occupantId))
+
+                    if occupant = "folder" then
+                        Assert.That(folder.Tombstone.IsSome, Is.True, "The deleted folder stays deleted.")
+                        Assert.That(parentId, Is.EqualTo(Some occupantId))
+                    else
+                        let expectedName = Validation.Library.conflictName "Shared" "F1" (LibraryDecision.operationId create) 0
+                        Assert.That(folder.Tombstone.IsNone, Is.True)
+                        Assert.That(folder.Namespace.Value.Name, Is.EqualTo expectedName)
+                        Assert.That(parentId, Is.EqualTo(Some folderIds[0])))
+            )
+        }
+
+    /// #1687: a create refused for its path, its upload, a record limit or a taken restore operation brings no folder back.
+    member private this.NewItemRefused(cause: string) =
+        task {
+            let configuredRoot = if cause = "path" then longRoot else "Shared"
+            let storage, folderIds, _, _ = this.DeletedTree(2, "none", configuredRoot = configuredRoot)
+            let name = if cause = "path" then String.replicate 200 "n" else "new"
+            let create = this.CreateIn ItemKind.File folderIds[1] name
+            let control = storedControl storage
+            let full = LibraryDecision.MaximumRecordCount
+
+            match cause with
+            | "upload" ->
+                this.MoveDeadline
+                    create
+                    (SystemClock
+                        .Instance
+                        .GetCurrentInstant()
+                        .Minus(Duration.FromSeconds 1.0))
+            | "items" -> storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), { control with ItemRecordCount = full })
+            | "slots" -> storage.Store("Grace.Library.Control.v2", repositoryId.ToString("D"), { control with SlotRecordCount = full })
+            | "operation" ->
+                let inner = this.ItemIn storage folderIds[1]
+
+                let taken =
+                    LibraryDecision.restoreFolderOperationId repositoryId (LibraryDecision.operationId create) inner.ItemId inner.Tombstone.Value.DeleteCursor
+
+                let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+
+                let! unrelated =
+                    actor.Submit (LibraryChangeCommand.CreateDirectory(taken, "unrelated", this.SharedRoot, "unrelated")) "user:test" authorization "corr-taken"
+
+                Assert.That((receiptOf unrelated).Outcome, Is.EqualTo OutcomeKind.Accepted)
+            | _ -> ()
+
+            let before = storedControl storage
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! result = actor.Submit create "user:test" authorization "corr-refused"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    match cause with
+                    | "path" -> Assert.That((receiptOf result).ReasonCode, Is.EqualTo(Some RejectionReason.PathTooLong))
+                    | "upload" -> Assert.That((receiptOf result).ReasonCode, Is.EqualTo(Some RejectionReason.PreparedContentExpired))
+                    | "operation" ->
+                        Assert.That(result, Is.EqualTo(Error RejectionReason.OperationIdentityMismatch: Result<LibraryOperationReceiptDto, string>))
+                    | _ -> Assert.That(Result.isError result, Is.True, "A create past the record limit must be refused.")
+
+                    Assert.That(storedControl storage, Is.EqualTo before, "Nothing was committed.")
+
+                    for id in folderIds do
+                        Assert.That((this.ItemIn storage id).Tombstone.IsSome, Is.True, "The folder stays deleted."))
+            )
+        }
+
+    /// #1687: a create crashed after its folder came back, and another copy deleted the folder again. Resubmitting the
+    /// create restores the folder again under a new operation and creates one item.
+    member private this.NewItemFolderDeletedAgain() =
+        let create, storage, folderId, _ = this.FolderBackOnly(fun folderId _ -> this.CreateIn ItemKind.File folderId "new")
+
+        task {
+            this.DeleteAgain storage folderId
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! receipt = actor.Submit create "user:test" authorization "corr-resubmit"
+            let receipt = receiptOf receipt
+            Assert.That(receipt.Outcome, Is.EqualTo OutcomeKind.Accepted, $"Got {receipt.Outcome} {receipt.ReasonCode}.")
+
+            let restores =
+                this.Journaled storage
+                |> Array.filter (fun record ->
+                    record.Change.Item.ItemId = folderId
+                    && record.Change.ChangeKind = ChangeKind.CreateDirectory)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(receipt.Change.Value.Item.Namespace.Value.Parent.ItemId, Is.EqualTo(Some folderId))
+
+                    Assert.That((this.ItemIn storage folderId).Tombstone.IsNone, Is.True, "The folder is back again.")
+
+                    Assert.That(restores.Length, Is.EqualTo 2, "The folder is restored once for each delete.")
+                    Assert.That((this.Journaled storage).Length, Is.EqualTo 4, "Two restores, one delete and one create."))
+            )
+        }
+
+    /// #1687: a move into a deleted folder gets a permanent itemTombstoned receipt, and nothing moves or comes back. On
+    /// f50f376f6, the actor threw.
+    member private this.MoveIntoDeletedFolder() =
+        task {
+            let storage, folderIds, _, occupantId = this.DeletedTree(1, "none")
+            let moving = liveItem occupantId ItemKind.File this.SharedRoot "moving.txt" (Guid.NewGuid())
+            seedOccupant storage moving
+            let before = storedControl storage
+
+            let move =
+                LibraryChangeCommand.Move(
+                    Guid.NewGuid(),
+                    "move-into-deleted",
+                    occupantId,
+                    { ItemId = occupantId; ExpectedNamespaceVersion = moving.Namespace.Value.NamespaceVersion },
+                    { Kind = "item"; LibraryPath = None; ItemId = Some folderIds[0] }
+                )
+
+            let actor, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! receipt = actor.Submit move "user:test" authorization "corr-move"
+            let receipt = receiptOf receipt
+            let restarted, _ = actorOver storage LibraryTestGrainFactory.Instance.Value
+            let! again = restarted.Submit move "user:test" authorization "corr-move-again"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(receipt.ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned))
+                    Assert.That(receiptOf again, Is.EqualTo receipt)
+                    Assert.That(this.ItemIn storage occupantId, Is.EqualTo moving, "The item stays where it was.")
+
+                    Assert.That(
+                        (this.ItemIn storage folderIds[0])
+                            .Tombstone
+                            .IsSome,
+                        Is.True,
+                        "The folder stays deleted."
+                    )
+
+                    Assert.That(storedControl storage, Is.EqualTo before))
+            )
+        }
+
     /// Runs one #1144 story in this process. Only a child process started by `folderRestoreInChild` calls it.
     member this.RunFolderRestore(scenario: string) : Task =
         match scenario with
@@ -4423,6 +4652,21 @@ type LibraryActorTests() =
                      - Duration.FromMinutes 16L)
 
             this.PrepareAgain upload operation (Ok upload) :> Task
+        | "new-file-1" -> this.NewItemFreeName(ItemKind.File, 1) :> Task
+        | "new-file-2" -> this.NewItemFreeName(ItemKind.File, 2) :> Task
+        | "new-folder-1" -> this.NewItemFreeName(ItemKind.Directory, 1) :> Task
+        | "new-folder-2" -> this.NewItemFreeName(ItemKind.Directory, 2) :> Task
+        | "new-file-name-taken-by-folder" -> this.NewItemNameTaken "folder" :> Task
+        | "new-file-name-taken-by-file" -> this.NewItemNameTaken "file" :> Task
+        | "new-file-crash" -> this.CrashAtEveryWrite(fun folderId _ -> this.CreateIn ItemKind.File folderId "new") :> Task
+        | "new-folder-crash" -> this.CrashAtEveryWrite(fun folderId _ -> this.CreateIn ItemKind.Directory folderId "new") :> Task
+        | "new-file-refused-path" -> this.NewItemRefused "path" :> Task
+        | "new-file-refused-upload" -> this.NewItemRefused "upload" :> Task
+        | "new-file-refused-items" -> this.NewItemRefused "items" :> Task
+        | "new-file-refused-slots" -> this.NewItemRefused "slots" :> Task
+        | "new-file-refused-operation" -> this.NewItemRefused "operation" :> Task
+        | "new-file-deleted-again" -> this.NewItemFolderDeletedAgain() :> Task
+        | "move-into-deleted" -> this.MoveIntoDeletedFolder() :> Task
         | other -> invalidArg (nameof scenario) $"No #1144 story is named {other}."
 
     /// The child process's entry: runs one story and prints why it failed, if it did.
@@ -4488,6 +4732,116 @@ type LibraryActorTests() =
     /// #1134: an edit that goes into another copy's live folder checks its path by that folder's own name.
     [<TestCase("live-folder-same-length"); TestCase("live-folder-too-long")>]
     member _.AnEditIntoAnotherCopysFolderChecksThePathByThatFoldersName(scenario: string) = folderRestoreInChild scenario
+
+    /// #1687: a new item inside deleted folders is kept, by the rules an edit follows, whatever took the folder's name
+    /// and wherever a crash lands. A create that's refused, and any move into a deleted folder, brings nothing back.
+    [<TestCase("new-file-1");
+      TestCase("new-file-2");
+      TestCase("new-folder-1");
+      TestCase("new-folder-2");
+      TestCase("new-file-name-taken-by-folder");
+      TestCase("new-file-name-taken-by-file");
+      TestCase("new-file-crash");
+      TestCase("new-folder-crash");
+      TestCase("new-file-refused-path");
+      TestCase("new-file-refused-upload");
+      TestCase("new-file-refused-items");
+      TestCase("new-file-refused-slots");
+      TestCase("new-file-refused-operation");
+      TestCase("new-file-deleted-again");
+      TestCase("move-into-deleted")>]
+    member _.ANewItemOrMoveUnderADeletedFolder(scenario: string) = folderRestoreInChild scenario
+
+    /// #1687: a parent that never existed, or that is a file, isn't a deleted folder. A create or move into one throws the
+    /// error it threw before #1687 and saves nothing, so submitting it again gets the same error and no receipt.
+    [<TestCase("create-file", "missing");
+      TestCase("create-file", "file");
+      TestCase("create-directory", "missing");
+      TestCase("create-directory", "file");
+      TestCase("move", "missing");
+      TestCase("move", "file")>]
+    member this.AParentThatWasNeverAFolderKeepsItsErrorAndSavesNoReceipt(change: string, parentState: string) =
+        task {
+
+
+            let operation = Guid.NewGuid()
+            let parentId = Guid.NewGuid()
+            let parent = { Kind = "item"; LibraryPath = None; ItemId = Some parentId }
+            let moving = liveItem (Guid.NewGuid()) ItemKind.File longRootParent "moving.txt" (Guid.NewGuid())
+
+            let actor, storage, provider =
+                memoryActor (controlWith longRootCatalog 1L 2 2) (fun storage ->
+                    seedOccupant storage moving
+
+                    if parentState = "file" then
+                        seedOccupant storage (liveItem parentId ItemKind.File longRootParent "parent.txt" (Guid.NewGuid())))
+
+            use _provider = provider
+
+            let command =
+                match change with
+                | "create-file" -> LibraryChangeCommand.CreateFile(operation, change, parent, "new", Guid.NewGuid())
+                | "create-directory" -> LibraryChangeCommand.CreateDirectory(operation, change, parent, "new")
+                | _ ->
+                    LibraryChangeCommand.Move(
+                        operation,
+                        change,
+                        moving.ItemId,
+                        { ItemId = moving.ItemId; ExpectedNamespaceVersion = moving.Namespace.Value.NamespaceVersion },
+                        parent
+                    )
+
+            let before = storedControl storage
+            let writes = storage.WriteCount
+
+            for attempt in 1..2 do
+                let! error =
+                    Assert.ThrowsAsync<InvalidOperationException>(
+                        Func<Task>(fun () -> actor.Submit command "user:test" authorization $"corr-{attempt}" :> Task)
+                    )
+
+                Assert.That(error.Message, Is.EqualTo "The Library parent does not identify a live directory.")
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(this.HasReceipt storage operation, Is.False, "No receipt is saved.")
+                    Assert.That(storage.WriteCount, Is.EqualTo writes, "Nothing is written.")
+                    Assert.That(storedControl storage, Is.EqualTo before)
+                    Assert.That(this.ItemIn storage moving.ItemId, Is.EqualTo moving))
+            )
+
+        }
+
+    /// #1687: a create into a known deleted folder whose Library is gone can't bring the folder back, so it still gets a
+    /// saved itemTombstoned receipt, as an edit of a deleted file there does.
+    [<Test>]
+    member this.ACreateInADeletedFolderWhoseLibraryIsGoneIsRejectedOnce() =
+        task {
+            let storage, folderIds, _, _ = this.DeletedTree(1, "none", deletedRoot = "Gone")
+            let actor, provider = actorOver storage null
+            use _provider = provider
+            let create = this.CreateIn ItemKind.Directory folderIds[0] "new"
+            let! first = actor.Submit create "user:test" authorization "corr-gone"
+            let writes = storage.WriteCount
+            let! again = actor.Submit create "user:test" authorization "corr-gone-again"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That((receiptOf first).ReasonCode, Is.EqualTo(Some RejectionReason.ItemTombstoned))
+                    Assert.That(receiptOf again, Is.EqualTo(receiptOf first))
+                    Assert.That(this.HasReceipt storage (LibraryDecision.operationId create), Is.True)
+                    Assert.That(storage.WriteCount, Is.EqualTo writes, "Resubmitting wrote something.")
+
+                    Assert.That(
+                        (this.ItemIn storage folderIds[0])
+                            .Tombstone
+                            .IsSome,
+                        Is.True
+                    )
+
+                    Assert.That(this.Journaled storage, Is.Empty))
+            )
+        }
 
     /// #1145 "Long upload": a submit 61 minutes after its upload finished is rejected as expired by the window alone,
     /// while the session is still RetentionPending with its binding and manifest.

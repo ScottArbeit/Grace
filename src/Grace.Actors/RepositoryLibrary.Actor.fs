@@ -58,8 +58,8 @@ type RepositoryLibraryActor
     let baselineShardType = "Grace.Library.BaselineShard.v2"
     let baselineManifestType = "Grace.Library.BaselineManifest.v2"
 
-    /// #1144: the upload an edit was admitted with, by its operation, while that one Submit call brings the edit's deleted
-    /// folders back and then decides the edit again. Set and cleared within that call only; a separate resubmit reads and
+    /// #1144, #1687: the upload an edit or a new file was admitted with, by its operation, while that one Submit call brings
+    /// its deleted folders back and then decides it again. Set and cleared within that call only; a separate resubmit reads and
     /// validates its upload again. The grain isn't reentrant, so no other call can see it.
     let mutable admittedUpload: (Guid * LibraryContentLocationDocument) option = None
 
@@ -701,9 +701,9 @@ type RepositoryLibraryActor
 
         loop 0
 
-    /// #1144: where an edit of a deleted file puts the file, when it reads its last parent. A live parent is used as it
-    /// is. A deleted folder comes back by the same rules as the file: to its name when that's free, beside a file there at
-    /// its conflict-copy name, named by the edit's operation, and into the live folder there when another copy made one,
+    /// #1144, #1687: where an edit of a deleted file, or a new item, goes when `parent` may be deleted. A live parent is used
+    /// as it is. A deleted folder comes back by the same rules as the file: to its name when that's free, beside a file there at
+    /// its conflict-copy name, named by the submitted operation, and into the live folder there when another copy made one,
     /// as same-name folders merge (#1127), so that folder stays deleted. Returns the parent and its path once every folder
     /// on the way is back, and the folders to bring back first, top down, each with where it goes and whether that slot
     /// is recorded. Returns None when the way up doesn't reach a configured root through folders.
@@ -727,8 +727,9 @@ type RepositoryLibraryActor
                         && record.Item.Tombstone.IsNone
                         && record.Item.Namespace.IsSome
                         ->
-                        let! path = resolveParentPath repositoryId catalog current
-                        return Some(current, path, [])
+                        let live = record.Item.Namespace.Value
+                        let! parentPath = resolveParentPath repositoryId catalog live.Parent
+                        return Some(current, parentPath + "/" + live.Name, [])
                     | Some (record, _) when
                         record.Item.ItemKind = ItemKind.Directory
                         && record.Item.Tombstone.IsSome
@@ -782,6 +783,21 @@ type RepositoryLibraryActor
             }
 
         loop parent
+
+    /// #1687: whether `parent` names a folder that was deleted. A parent that never existed, or that is a file, doesn't, so
+    /// it keeps resolveParentPath's error.
+    let isDeletedFolder repositoryId (parent: LibraryParentDto) =
+        task {
+            match parent.Kind, parent.LibraryPath, parent.ItemId with
+            | "item", None, Some folderId ->
+                match! readItem repositoryId folderId with
+                | Some (record, _) ->
+                    return
+                        record.Item.ItemKind = ItemKind.Directory
+                        && record.Item.Tombstone.IsSome
+                | None -> return false
+            | _ -> return false
+        }
 
     /// #1144: whether any of these operations already has a receipt.
     let anyReceipt repositoryId (operationIds: Guid list) =
@@ -1245,136 +1261,241 @@ type RepositoryLibraryActor
                                         return Ok receipt
                                     }
 
+                                // #1144, #1687: the operations that bring back `folders`, in the same order.
+                                let restoreOperationIdsOf (folders: LibraryItemDto list) =
+                                    folders
+                                    |> List.map (fun folder ->
+                                        LibraryDecision.restoreFolderOperationId repositoryId operationId folder.ItemId folder.Tombstone.Value.DeleteCursor)
+
+                                // Within the call that admitted the upload, it stays admitted: the content location it wrote
+                                // keeps the bytes readable, and upload cleanup never removes accepted manifests or blocks.
+                                let admitUpload uploadSessionId =
+                                    match admittedUpload with
+                                    | Some (admittedOperationId, location) when admittedOperationId = operationId -> Task.FromResult(Ok location)
+                                    | _ -> resolveUpload repositoryId operationId principalId uploadSessionId correlationId
+
+                                // #1144, #1687: commits one deleted folder's return as its own change under
+                                // `restoreOperationId`, then decides this command again from the new state. Every check for the
+                                // whole restore has already passed, and `upload` stays admitted for the rest of this call.
+                                let restoreFolderThenDecideAgain (deleted: LibraryItemDto) parent name recorded conflict restoreOperationId upload =
+                                    task {
+                                        let item =
+                                            { deleted with
+                                                LastChangeCursor = publicCursor
+                                                Namespace =
+                                                    Some
+                                                        {
+                                                            Parent = parent
+                                                            Name = name
+                                                            NamespaceVersion = LibraryDecision.deterministicGuid repositoryId restoreOperationId "namespace"
+                                                        }
+                                                Tombstone = None
+                                            }
+
+                                        let change =
+                                            acceptedChange restoreOperationId ChangeKind.CreateDirectory now principalId control.Catalog.Version item conflict
+
+                                        let! _ =
+                                            acceptedRecord cursor requestHash correlationId change None false (not recorded)
+                                            |> reserveItem repositoryId etag control
+
+                                        admittedUpload <-
+                                            upload
+                                            |> Option.map (fun location -> operationId, location)
+
+                                        try
+                                            return! (this :> IRepositoryLibraryActor).Submit command principalId authorization correlationId
+                                        finally
+                                            admittedUpload <- None
+                                    }
+
                                 // A create is decided against the slot as it is now, so two copies that create the same
                                 // name both keep their version (#1127). A free name takes the new item. The same bytes, or
                                 // a folder on a folder, merge into the item already there: the create is journaled as a
                                 // change of that item, and only its last-change cursor moves, so no other copy's
                                 // preconditions break. Anything else becomes a conflict copy beside it, named by this
-                                // create's own operation, as a stale edit's is.
+                                // create's own operation, as a stale edit's is. #1687: when its folder was deleted, the
+                                // folders come back first by the rules an edit follows (see restore), after every check for
+                                // them and the new item has passed, so a refused create brings nothing back.
                                 let create itemKind changeKind submittedParent submittedName uploadSessionId =
                                     task {
-                                        let parent = canonicalParent control.Catalog submittedParent
                                         let name = LibraryDecision.normalizeName submittedName
-                                        let! parentPath = resolveParentPath repositoryId control.Catalog parent
 
-                                        match LibraryDecision.placementRejection control.Catalog (parentPath + "/" + name) with
-                                        | Some reason ->
-                                            let! receipt = reject repositoryId operationId requestHash reason control.Catalog
-                                            return Ok receipt
+                                        let requestedParent = canonicalParent control.Catalog submittedParent
+
+                                        match! planRestore repositoryId control.Catalog operationId requestedParent with
                                         | None ->
-                                            let! recorded, occupantId = readOccupant repositoryId parent name
+                                            // Only a deleted folder that can't come back gets a receipt. Any other parent
+                                            // without a plan isn't a live folder, and resolving it throws.
+                                            let! folderWasDeleted = isDeletedFolder repositoryId requestedParent
 
-                                            let! occupant =
-                                                match occupantId with
-                                                | None -> Task.FromResult None
-                                                | Some occupantId ->
-                                                    task {
-                                                        match! readItem repositoryId occupantId with
-                                                        | Some (record, _) when
-                                                            record.Item.Tombstone.IsNone
-                                                            && record.Item.Namespace.IsSome
-                                                            ->
-                                                            return Some record.Item
-                                                        | _ -> return invalidOp "A Library slot names an item that isn't live."
-                                                    }
+                                            if not folderWasDeleted then
+                                                let! _ = resolveParentPath repositoryId control.Catalog requestedParent
+                                                ()
 
-                                            // A free name over the record limit is refused before the upload is resolved,
-                                            // as it was before #1127. An occupied name can't be: whether the create merges
-                                            // depends on its content, so a conflict copy refused after this can leave a
-                                            // content location no change names, as a refused stale edit can. A later change
-                                            // with the same bytes reuses it, and every other read starts from an accepted item.
-                                            let freeNameAtCapacity =
-                                                occupant.IsNone
-                                                && LibraryDecision.exceedsRecordCapacity control.ItemRecordCount control.SlotRecordCount true (not recorded)
+                                            let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
+                                            return Ok receipt
+                                        | Some (parent, parentPath, folders) ->
+                                            let restoreOperationIds =
+                                                folders
+                                                |> List.map (fun folder -> folder.Folder)
+                                                |> restoreOperationIdsOf
 
-                                            let! content =
-                                                match uploadSessionId with
-                                                | Some uploadSessionId when not freeNameAtCapacity ->
-                                                    task {
-                                                        match! resolveUpload repositoryId operationId principalId uploadSessionId correlationId with
-                                                        | Ok location -> return Ok(Some location.Content)
-                                                        | Error reason -> return Error reason
-                                                    }
-                                                | _ -> Task.FromResult(Ok None)
+                                            let! restoreTaken = anyReceipt repositoryId restoreOperationIds
 
-                                            match freeNameAtCapacity, content with
-                                            | true, _ -> return Error "The Library current-record capacity has been reached."
-                                            | false, Error reason ->
+                                            let placement =
+                                                (folders |> List.map (fun folder -> folder.Path))
+                                                @ [ parentPath + "/" + name ]
+                                                |> List.tryPick (LibraryDecision.placementRejection control.Catalog)
+
+                                            match placement with
+                                            | _ when restoreTaken -> return Error RejectionReason.OperationIdentityMismatch
+                                            | Some reason ->
                                                 let! receipt = reject repositoryId operationId requestHash reason control.Catalog
                                                 return Ok receipt
-                                            | false, Ok content ->
-                                                let newItem itemName =
-                                                    {
-                                                        ItemId = LibraryDecision.deterministicGuid repositoryId operationId "item"
-                                                        ItemKind = itemKind
-                                                        LastChangeCursor = publicCursor
-                                                        Namespace =
-                                                            Some
-                                                                {
-                                                                    Parent = parent
-                                                                    Name = itemName
-                                                                    NamespaceVersion = LibraryDecision.deterministicGuid repositoryId operationId "namespace"
-                                                                }
-                                                        Content = content
-                                                        ContentRevision = content |> Option.map (fun _ -> publicCursor)
-                                                        Tombstone = None
-                                                    }
+                                            | None ->
+                                                let! recorded, occupantId = readOccupant repositoryId parent name
 
-                                                let contentVersion (value: LibraryContentVersionDto option) =
-                                                    value
-                                                    |> Option.map (fun content -> content.ContentVersionId)
+                                                let! occupant =
+                                                    match occupantId with
+                                                    | None -> Task.FromResult None
+                                                    | Some occupantId ->
+                                                        task {
+                                                            match! readItem repositoryId occupantId with
+                                                            | Some (record, _) when
+                                                                record.Item.Tombstone.IsNone
+                                                                && record.Item.Namespace.IsSome
+                                                                ->
+                                                                return Some record.Item
+                                                            | _ -> return invalidOp "A Library slot names an item that isn't live."
+                                                        }
 
-                                                match occupant with
-                                                | None ->
-                                                    let change =
-                                                        acceptedChange operationId changeKind now principalId control.Catalog.Version (newItem name) None
+                                                // A free name over the record limit is refused before the upload is resolved,
+                                                // as it was before #1127. An occupied name can't be: whether the create merges
+                                                // depends on its content, so a conflict copy refused after this can leave a
+                                                // content location no change names, as a refused stale edit can. A later change
+                                                // with the same bytes reuses it, and every other read starts from an accepted item.
+                                                // The slots the folders add are counted with it, so the restore can't stop part way
+                                                // for capacity. Only a free name needs them: a folder still to come back is empty.
+                                                let addedSlots =
+                                                    (folders
+                                                     |> List.filter (fun folder -> not folder.Recorded)
+                                                     |> List.length)
+                                                    + (if recorded then 0 else 1)
 
-                                                    return!
-                                                        acceptedRecord cursor requestHash correlationId change None true (not recorded)
-                                                        |> submit
-                                                | Some existing when
-                                                    existing.ItemKind = itemKind
-                                                    && (itemKind = ItemKind.Directory
-                                                        || contentVersion existing.Content = contentVersion content)
-                                                    ->
-                                                    let item = { existing with LastChangeCursor = publicCursor }
-                                                    let change = acceptedChange operationId changeKind now principalId control.Catalog.Version item None
+                                                let freeNameAtCapacity =
+                                                    occupant.IsNone
+                                                    && LibraryDecision.exceedsRecordCapacity
+                                                        control.ItemRecordCount
+                                                        (control.SlotRecordCount + max 0 (addedSlots - 1))
+                                                        true
+                                                        (addedSlots > 0)
 
-                                                    return!
-                                                        acceptedRecord cursor requestHash correlationId change existing.Namespace false false
-                                                        |> submit
-                                                | Some existing ->
-                                                    let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent parentPath name operationId
+                                                let! upload =
+                                                    match uploadSessionId with
+                                                    | Some uploadSessionId when not freeNameAtCapacity ->
+                                                        task {
+                                                            match! admitUpload uploadSessionId with
+                                                            | Ok location -> return Ok(Some location)
+                                                            | Error reason -> return Error reason
+                                                        }
+                                                    | _ -> Task.FromResult(Ok None)
 
-                                                    match LibraryDecision.placementRejection control.Catalog (parentPath + "/" + conflictName) with
-                                                    | Some reason ->
-                                                        let! receipt = reject repositoryId operationId requestHash reason control.Catalog
-                                                        return Ok receipt
-                                                    | None when
-                                                        LibraryDecision.exceedsRecordCapacity
-                                                            control.ItemRecordCount
-                                                            control.SlotRecordCount
-                                                            true
-                                                            (not conflictRecorded)
-                                                        ->
-                                                        return Error "The Library current-record capacity has been reached."
-                                                    | None ->
-                                                        let conflict =
-                                                            { OriginalItemId = existing.ItemId; BaseContentVersionId = None; BaseContentRevision = None }
+                                                match freeNameAtCapacity, upload with
+                                                | true, _ -> return Error "The Library current-record capacity has been reached."
+                                                | false, Error reason ->
+                                                    let! receipt = reject repositoryId operationId requestHash reason control.Catalog
+                                                    return Ok receipt
+                                                | false, Ok upload ->
+                                                    let content =
+                                                        upload
+                                                        |> Option.map (fun location -> location.Content)
 
-                                                        let change =
-                                                            acceptedChange
-                                                                operationId
-                                                                changeKind
-                                                                now
-                                                                principalId
-                                                                control.Catalog.Version
-                                                                (newItem conflictName)
-                                                                (Some conflict)
+                                                    let newItem itemName =
+                                                        {
+                                                            ItemId = LibraryDecision.deterministicGuid repositoryId operationId "item"
+                                                            ItemKind = itemKind
+                                                            LastChangeCursor = publicCursor
+                                                            Namespace =
+                                                                Some
+                                                                    {
+                                                                        Parent = parent
+                                                                        Name = itemName
+                                                                        NamespaceVersion =
+                                                                            LibraryDecision.deterministicGuid repositoryId operationId "namespace"
+                                                                    }
+                                                            Content = content
+                                                            ContentRevision = content |> Option.map (fun _ -> publicCursor)
+                                                            Tombstone = None
+                                                        }
+
+                                                    let contentVersion (value: LibraryContentVersionDto option) =
+                                                        value
+                                                        |> Option.map (fun content -> content.ContentVersionId)
+
+                                                    match occupant with
+                                                    | None when not folders.IsEmpty ->
+                                                        let folder = folders.Head
 
                                                         return!
-                                                            acceptedRecord cursor requestHash correlationId change None true (not conflictRecorded)
+                                                            restoreFolderThenDecideAgain
+                                                                folder.Folder
+                                                                folder.Parent
+                                                                folder.Name
+                                                                folder.Recorded
+                                                                folder.Conflict
+                                                                restoreOperationIds.Head
+                                                                upload
+                                                    | None ->
+                                                        let change =
+                                                            acceptedChange operationId changeKind now principalId control.Catalog.Version (newItem name) None
+
+                                                        return!
+                                                            acceptedRecord cursor requestHash correlationId change None true (not recorded)
                                                             |> submit
+                                                    | Some existing when
+                                                        existing.ItemKind = itemKind
+                                                        && (itemKind = ItemKind.Directory
+                                                            || contentVersion existing.Content = contentVersion content)
+                                                        ->
+                                                        let item = { existing with LastChangeCursor = publicCursor }
+                                                        let change = acceptedChange operationId changeKind now principalId control.Catalog.Version item None
+
+                                                        return!
+                                                            acceptedRecord cursor requestHash correlationId change existing.Namespace false false
+                                                            |> submit
+                                                    | Some existing ->
+                                                        let! conflictName, conflictRecorded = chooseConflictSlot repositoryId parent parentPath name operationId
+
+                                                        match LibraryDecision.placementRejection control.Catalog (parentPath + "/" + conflictName) with
+                                                        | Some reason ->
+                                                            let! receipt = reject repositoryId operationId requestHash reason control.Catalog
+                                                            return Ok receipt
+                                                        | None when
+                                                            LibraryDecision.exceedsRecordCapacity
+                                                                control.ItemRecordCount
+                                                                control.SlotRecordCount
+                                                                true
+                                                                (not conflictRecorded)
+                                                            ->
+                                                            return Error "The Library current-record capacity has been reached."
+                                                        | None ->
+                                                            let conflict =
+                                                                { OriginalItemId = existing.ItemId; BaseContentVersionId = None; BaseContentRevision = None }
+
+                                                            let change =
+                                                                acceptedChange
+                                                                    operationId
+                                                                    changeKind
+                                                                    now
+                                                                    principalId
+                                                                    control.Catalog.Version
+                                                                    (newItem conflictName)
+                                                                    (Some conflict)
+
+                                                            return!
+                                                                acceptedRecord cursor requestHash correlationId change None true (not conflictRecorded)
+                                                                |> submit
                                     }
 
                                 // #1143: an edit of a deleted file wins over the delete. The deleted item itself comes back
@@ -1434,12 +1555,8 @@ type RepositoryLibraryActor
                                                 // is written, a rejection receipt included.
                                                 let restoreOperationIds =
                                                     folders
-                                                    |> List.map (fun folder ->
-                                                        LibraryDecision.restoreFolderOperationId
-                                                            repositoryId
-                                                            operationId
-                                                            folder.Folder.ItemId
-                                                            folder.Folder.Tombstone.Value.DeleteCursor)
+                                                    |> List.map (fun folder -> folder.Folder)
+                                                    |> restoreOperationIdsOf
 
                                                 let! restoreTaken = anyReceipt repositoryId restoreOperationIds
 
@@ -1457,14 +1574,7 @@ type RepositoryLibraryActor
                                                     ->
                                                     return Error "The Library current-slot capacity has been reached."
                                                 | None ->
-                                                    // Within the call that admitted the upload, it stays admitted: the
-                                                    // content location it wrote keeps the bytes readable, and upload
-                                                    // cleanup never removes accepted manifests or blocks.
-                                                    let! upload =
-                                                        match admittedUpload with
-                                                        | Some (admittedOperationId, location) when admittedOperationId = operationId ->
-                                                            Task.FromResult(Ok location)
-                                                        | _ -> resolveUpload repositoryId operationId principalId uploadSessionId correlationId
+                                                    let! upload = admitUpload uploadSessionId
 
                                                     match upload with
                                                     | Error reason ->
@@ -1472,42 +1582,16 @@ type RepositoryLibraryActor
                                                         return Ok receipt
                                                     | Ok location when not folders.IsEmpty ->
                                                         let folder = folders.Head
-                                                        let restoreOperationId = restoreOperationIds.Head
 
-                                                        let item =
-                                                            { folder.Folder with
-                                                                LastChangeCursor = publicCursor
-                                                                Namespace =
-                                                                    Some
-                                                                        {
-                                                                            Parent = folder.Parent
-                                                                            Name = folder.Name
-                                                                            NamespaceVersion =
-                                                                                LibraryDecision.deterministicGuid repositoryId restoreOperationId "namespace"
-                                                                        }
-                                                                Tombstone = None
-                                                            }
-
-                                                        let change =
-                                                            acceptedChange
-                                                                restoreOperationId
-                                                                ChangeKind.CreateDirectory
-                                                                now
-                                                                principalId
-                                                                control.Catalog.Version
-                                                                item
+                                                        return!
+                                                            restoreFolderThenDecideAgain
+                                                                folder.Folder
+                                                                folder.Parent
+                                                                folder.Name
+                                                                folder.Recorded
                                                                 folder.Conflict
-
-                                                        let! _ =
-                                                            acceptedRecord cursor requestHash correlationId change None false (not folder.Recorded)
-                                                            |> reserveItem repositoryId etag control
-
-                                                        admittedUpload <- Some(operationId, location)
-
-                                                        try
-                                                            return! (this :> IRepositoryLibraryActor).Submit command principalId authorization correlationId
-                                                        finally
-                                                            admittedUpload <- None
+                                                                restoreOperationIds.Head
+                                                                (Some location)
                                                     | Ok location ->
                                                         let item =
                                                             { deleted with
@@ -1704,6 +1788,9 @@ type RepositoryLibraryActor
                                 | LibraryChangeCommand.Move (_, _, itemId, namespacePrecondition, submittedParent) ->
                                     let destinationParent = canonicalParent control.Catalog submittedParent
 
+                                    // #1687: a move doesn't bring a deleted destination back.
+                                    let! destinationWasDeleted = isDeletedFolder repositoryId destinationParent
+
                                     match! readItem repositoryId itemId with
                                     | None ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemMissing control.Catalog
@@ -1713,6 +1800,9 @@ type RepositoryLibraryActor
                                         return Ok receipt
                                     | Some (current, _) when not (namespaceMatches current.Item namespacePrecondition) ->
                                         let! receipt = reject repositoryId operationId requestHash RejectionReason.NamespaceChanged control.Catalog
+                                        return Ok receipt
+                                    | Some _ when destinationWasDeleted ->
+                                        let! receipt = reject repositoryId operationId requestHash RejectionReason.ItemTombstoned control.Catalog
                                         return Ok receipt
                                     | Some (current, _) ->
                                         let prior = current.Item.Namespace.Value
