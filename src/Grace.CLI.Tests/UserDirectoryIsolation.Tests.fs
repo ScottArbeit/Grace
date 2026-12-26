@@ -6,31 +6,6 @@ open NUnit.Framework
 open System
 open System.Diagnostics
 open System.IO
-open System.Reflection
-
-/// Keeps the tests, and the CLI processes they start, away from the real per-user .grace directory. Setting USERPROFILE
-/// isn't enough: on Windows, .NET finds the user profile through the known-folder API and ignores that variable.
-module internal TestUserDirectory =
-
-    /// Tells the startup hook in a child process which directory to use. Only this test project reads it.
-    [<Literal>]
-    let VariableName = "GRACE_CLI_TESTS_USER_DIRECTORY"
-
-    /// Uses a directory as the user's .grace directory while the action runs, then goes back to the previous one.
-    let using (directory: string) (action: unit -> unit) =
-        let previous = UserConfiguration.userGraceDirectoryOverride
-        UserConfiguration.userGraceDirectoryOverride <- Some directory
-
-        try
-            action ()
-        finally
-            UserConfiguration.userGraceDirectoryOverride <- previous
-
-    /// Gives a grace.dll process the test's user directory. Every test that starts grace.dll must call this. Other
-    /// programs must not get the hook, because they may be unable to load this assembly.
-    let addTo (startInfo: ProcessStartInfo) =
-        startInfo.Environment[ VariableName ] <- UserConfiguration.getUserGraceDirectory ()
-        startInfo.Environment[ "DOTNET_STARTUP_HOOKS" ] <- Assembly.GetExecutingAssembly().Location
 
 /// Verifies that neither the test process nor a CLI process it starts uses the real per-user .grace directory.
 [<NonParallelizable>]
@@ -79,35 +54,3 @@ module UserDirectoryIsolationTests =
                 Assert.That(output.Result, Does.Contain("Could not parse"), error.Result))
         finally
             Directory.Delete(root, true)
-
-namespace global
-
-open Grace.CLI.Tests
-open Grace.Shared.Client
-open NUnit.Framework
-open System
-open System.IO
-
-/// Runs before Main in each grace.dll process the tests start, and points that process at the test's user directory. .NET
-/// requires this exact type name outside any namespace. See DOTNET_STARTUP_HOOKS.
-type internal StartupHook =
-    /// Applies the user directory chosen by the test process.
-    static member Initialize() : unit =
-        UserConfiguration.userGraceDirectoryOverride <-
-            Environment.GetEnvironmentVariable(TestUserDirectory.VariableName)
-            |> Option.ofObj
-
-/// Gives the whole test run a temporary user directory. NUnit applies a fixture outside any namespace to every test.
-[<SetUpFixture>]
-type UserDirectorySetUp() =
-    let directory = Path.Combine(Path.GetTempPath(), $"grace-cli-tests-user-{Guid.NewGuid():N}")
-
-    /// Redirects this process before the first test.
-    [<OneTimeSetUp>]
-    member _.Redirect() =
-        Directory.CreateDirectory(directory) |> ignore
-        UserConfiguration.userGraceDirectoryOverride <- Some directory
-
-    /// Removes the temporary user directory after the last test. The redirect stays until the process exits.
-    [<OneTimeTearDown>]
-    member _.Remove() = Directory.Delete(directory, true)

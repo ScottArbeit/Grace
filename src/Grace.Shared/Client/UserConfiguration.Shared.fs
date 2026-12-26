@@ -122,7 +122,7 @@ module UserConfiguration =
             else
                 Environment.CurrentDirectory
 
-    /// Replaces the per-user .grace directory while tests run. Nothing outside Grace.CLI.Tests sets it.
+    /// Replaces the per-user .grace directory while tests run. Only Grace.CLI.Tests and Grace.Server.Tests set it.
     let mutable internal userGraceDirectoryOverride: string option = None
 
     /// Gets user grace directory.

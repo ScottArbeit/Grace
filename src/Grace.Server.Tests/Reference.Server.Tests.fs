@@ -590,6 +590,7 @@ module ReferenceCliTestHelpers =
                 Constants.EnvironmentVariables.GraceServerUri
             ] <- graceServerBaseAddress
 
+            Grace.CLI.Tests.TestUserDirectory.addTo startInfo
             startInfo.ArgumentList.Add(cliAssembly)
 
             for argument in arguments do

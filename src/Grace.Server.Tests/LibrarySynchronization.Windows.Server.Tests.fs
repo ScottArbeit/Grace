@@ -501,6 +501,7 @@ module LibrarySynchronizationWindowsServerTests =
             for name, value in environment do
                 startInfo.Environment[ name ] <- value
 
+            Grace.CLI.Tests.TestUserDirectory.addTo startInfo
             startInfo.ArgumentList.Add(cliAssembly)
 
             for argument in arguments do
@@ -780,6 +781,8 @@ module LibrarySynchronizationWindowsServerTests =
         startInfo.Environment[
             Constants.EnvironmentVariables.GraceToken
         ] <- token
+
+        Grace.CLI.Tests.TestUserDirectory.addTo startInfo
 
         startInfo.ArgumentList.Add(
             Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "Grace.CLI", "bin", "Release", "net11.0", "grace.dll"))

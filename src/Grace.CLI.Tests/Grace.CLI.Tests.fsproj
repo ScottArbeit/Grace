@@ -11,6 +11,7 @@
 	</PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="UserDirectoryIsolation.fs" />
     <Compile Include="UserDirectoryIsolation.Tests.fs" />
     <Compile Include="Agent.CLI.Parsing.Tests.fs" />
     <Compile Include="Agent.CLI.Tests.fs" />

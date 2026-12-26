@@ -2127,7 +2127,8 @@ type TestRunIsolationTests() =
         find (System.IO.DirectoryInfo(AppContext.BaseDirectory))
 
 
-    /// Asks the isolated DebugLocal launcher for the plan it would start from `worktreeRoot`, without starting it.
+    /// Asks the isolated DebugLocal launcher for the plan it would start from `worktreeRoot`, without starting it. The
+    /// launcher gets the test run's temporary profile, so its paths match the AppHost's.
     let isolatedLaunchPlanAsync (worktreeRoot: string) =
         task {
             let root = repositoryRoot ()
@@ -2135,8 +2136,10 @@ type TestRunIsolationTests() =
 
             let launchSettings = System.IO.Path.Combine(root, "src", "Grace.Aspire.AppHost", "Properties", "launchSettings.json")
 
+            let profile = System.IO.Path.GetDirectoryName(Grace.Shared.Client.UserConfiguration.getUserGraceDirectory ())
+
             let command =
-                $"Import-Module '{modulePath}' -Force; New-IsolatedDebugLocalPlan -RepoRoot '{worktreeRoot}' -LaunchSettingsPath '{launchSettings}' | ConvertTo-Json -Depth 6 -Compress"
+                $"Import-Module '{modulePath}' -Force; New-IsolatedDebugLocalPlan -RepoRoot '{worktreeRoot}' -LaunchSettingsPath '{launchSettings}' -UserProfile '{profile}' | ConvertTo-Json -Depth 6 -Compress"
 
             let startInfo = System.Diagnostics.ProcessStartInfo("pwsh")
 
