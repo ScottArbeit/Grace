@@ -2294,24 +2294,79 @@ module HelpDoesNotReadConfigTests =
             File.Exists(Path.Combine(root, ".grace", "graceconfig.json"))
             |> should equal false)
 
+    /// Gives the action a function that replaces the handler of every leaf command below a command. Every original handler is
+    /// put back when the action ends, even if it throws. Each module builds its commands once per process, so a handler left
+    /// in place would also run in later tests.
+    let private withReplacedHandlers (handler: CommandLine.ParseResult -> int) (action: (CommandLine.Command -> unit) -> 'T) =
+        let originals = Stack<_>()
+
+        /// Saves and replaces the handler of every leaf command below the given command.
+        let rec replaceHandlers (command: CommandLine.Command) =
+            if command.Subcommands.Count = 0 then
+                originals.Push(struct (command, command.Action))
+                command.SetAction(fun (parseResult: CommandLine.ParseResult) -> handler parseResult)
+            else
+                command.Subcommands |> Seq.iter replaceHandlers
+
+        try
+            action replaceHandlers
+        finally
+            // The newest entry goes first, so a command replaced twice ends with its original handler.
+            for struct (command, original) in originals do
+                command.Action <- original
+
+    /// Verifies that the original handlers come back after the action returns or throws. The commands exist only in this test.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``replaced handlers are restored`` (throws: bool) =
+        let root = CommandLine.RootCommand()
+        let group = CommandLine.Command("group")
+        let withHandler = CommandLine.Command("with-handler")
+        let withoutHandler = CommandLine.Command("without-handler")
+        withHandler.SetAction(fun (_: CommandLine.ParseResult) -> 11)
+        group.Subcommands.Add withHandler
+        group.Subcommands.Add withoutHandler
+        root.Subcommands.Add group
+        let original = withHandler.Action
+
+        /// Runs a command from this test's own tree and returns its exit code.
+        let invoke (name: string) = root.Parse([| "group"; name |]).Invoke()
+
+        /// Replaces the handlers twice, checks that the replacements run, and then throws if asked to.
+        let replaceAndInvoke () =
+            withReplacedHandlers
+                (fun _ -> 22)
+                (fun replaceHandlers ->
+                    replaceHandlers root
+                    replaceHandlers root
+                    invoke "with-handler" |> should equal 22
+                    invoke "without-handler" |> should equal 22
+                    if throws then invalidOp "made-up failure")
+
+        if throws then
+            Assert.Throws<InvalidOperationException>(fun () -> replaceAndInvoke ())
+            |> ignore
+        else
+            replaceAndInvoke ()
+
+        Assert.That(withHandler.Action, Is.SameAs original)
+        Assert.That(withoutHandler.Action, Is.Null)
+        invoke "with-handler" |> should equal 11
+
     /// Runs the CLI with every command handler replaced by a fake that counts its calls and renders the given result. No
     /// real handler runs, no request is sent, and no user configuration or history is read. Returns the exit code, stdout,
     /// stderr, and the number of fake handler calls.
     let private runWithFakeHandlers (result: GraceResult<'T>) (args: string array) =
         let mutable handlerCalls = 0
 
-        /// Replaces the handler of every leaf command below the given command.
-        let rec replaceHandlers (command: CommandLine.Command) =
-            if command.Subcommands.Count = 0 then
-                command.SetAction (fun (parseResult: CommandLine.ParseResult) ->
-                    handlerCalls <- handlerCalls + 1
-                    Common.renderOutput parseResult result)
-            else
-                command.Subcommands |> Seq.iter replaceHandlers
+        /// Counts the call and renders the given result.
+        let fakeHandler parseResult =
+            handlerCalls <- handlerCalls + 1
+            Common.renderOutput parseResult result
 
         /// Builds the real command tree for the requested top-level command, then replaces its handlers.
-        let buildCommands topLevelToken =
-            // Without a top-level command, the tree is shared with other tests and must not be changed.
+        let buildCommands replaceHandlers topLevelToken =
+            // Each test names a top-level command, so only that command's handlers need replacing.
             topLevelToken
             |> Option.isSome
             |> should equal true
@@ -2323,7 +2378,9 @@ module HelpDoesNotReadConfigTests =
         let history: GraceCommand.InvocationHistory = { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> ()) }
         let mutable exitCode = 0
 
-        let standardOut, standardError = captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.runWithCommands buildCommands history args)
+        let standardOut, standardError =
+            withReplacedHandlers fakeHandler (fun replaceHandlers ->
+                captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.runWithCommands (buildCommands replaceHandlers) history args))
 
         exitCode, standardOut, standardError, handlerCalls
 
