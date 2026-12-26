@@ -8,7 +8,8 @@ around '--', because PowerShell removes a plain one.
 
 dotnet, MSBuild and the test host all use the temporary directory before any test code can check it, so a check inside the
 tests is too late. This script doesn't use the caller's temporary directory. On Windows it creates a new one in this checkout's
-TestResults directory. Elsewhere it uses /tmp itself, because a longer path would exceed the limit on Unix socket paths.
+TestResults directory. Elsewhere it uses /tmp itself, because a longer path would exceed the limit on Unix socket paths. It
+fails before dotnet starts when /tmp is a link or isn't a directory.
 
 UserDirectoryIsolation.targets then names a throwaway user directory in it for each project, and refuses to start the tests
 without this script. The real HOME and USERPROFILE stay, so dotnet, NuGet and user secrets work as usual.
@@ -58,7 +59,9 @@ if ($IsWindows) {
     $directory = [IO.Path]::Combine($results, [guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Path $directory | Out-Null
 } else {
-    $directory = '/tmp'
+    $directory = & (Join-Path $PSScriptRoot 'test-directory.ps1') -Path '/tmp'
+    # test-directory.ps1 has refused a link by now, so this looks at /tmp itself. It allows a path where nothing exists yet.
+    if (-not [IO.Directory]::Exists($directory)) { throw "Refusing to run Grace tests: '$directory' isn't a directory." }
 }
 
 $settings = @{

@@ -283,12 +283,13 @@ exit `$LASTEXITCODE
         if ($LASTEXITCODE -ne 0) { throw 'subst failed.' }
         try {
             $run = Invoke-Script "${drive}:\checkout\scripts\dotnet-test.ps1" @('x.fsproj')
+            # This comes before the next call, because Invoke-Script removes the record.
+            if (Test-Path -LiteralPath $record) { throw 'dotnet was started.' }
             # A lookup would find the link first and report that instead.
             $linked = Invoke-Script (Join-Path $scripts 'test-directory.ps1') @('-Path', "${drive}:\linked\TestResults")
         } finally {
             & "$env:SystemRoot/System32/subst.exe" "${drive}:" /D
         }
-        if (Test-Path -LiteralPath $record) { throw 'dotnet was started.' }
         if (Test-Path -LiteralPath (Join-Path $checkout 'TestResults')) { throw 'It created TestResults.' }
         foreach ($refused in $run, $linked) {
             if ($refused.Exit -eq 0 -or $refused.Output -notmatch 'ordinary local drive') { throw "It did not refuse the drive: $($refused.Output)" }
@@ -307,6 +308,35 @@ exit `$LASTEXITCODE
             if ($run.Output -notmatch 'Refusing to run Grace tests') { throw "It did not refuse: $($run.Output)" }
             if ($run.Exit -eq 0 -or (Test-Path -LiteralPath $record)) { throw 'dotnet was started.' }
             if (Test-Path -LiteralPath (Join-Path $actual 'TestResults')) { throw 'It created TestResults.' }
+        }
+    }
+
+    foreach ($place in 'a directory', 'a link', 'a file', 'missing') {
+        $expected = $place -eq 'a directory' ? 'uses' : 'refuses'
+        Test-Case "outside Windows the launcher $expected /tmp when it is $place" {
+            # The copies take the scripts' path for other systems, with a made-up directory instead of /tmp. Windows reads a path
+            # that starts with / on the current drive, which is this repository's.
+            $checkout = Join-Path $work "other-$([guid]::NewGuid().ToString('N').Substring(0, 4))"
+            $temporary = Join-Path $checkout 'tmp'
+            $written = $temporary.Substring(2).Replace('\', '/')
+            New-Checkout $checkout
+            foreach ($script in 'dotnet-test.ps1', 'test-directory.ps1') {
+                $copy = Join-Path $checkout "scripts/$script"
+                Set-Content -LiteralPath $copy -Value (Get-Content -LiteralPath $copy -Raw).Replace('$IsWindows', '$false').Replace("'/tmp'", "'$written'")
+            }
+            switch ($place) {
+                'a directory' { New-Item -ItemType Directory -Path $temporary | Out-Null }
+                'a link' { New-Item -ItemType Junction -Path $temporary -Target $protected | Out-Null }
+                'a file' { New-Item -ItemType File -Path $temporary | Out-Null }
+            }
+            $run = Invoke-Script (Join-Path $checkout 'scripts/dotnet-test.ps1') @('x.fsproj')
+            if ($place -eq 'a directory') {
+                Assert-Equal $run.Exit 0 'The exit code'
+                Assert-Equal (Read-Record).TMP $written 'TMP'
+            } else {
+                if (Test-Path -LiteralPath $record) { throw 'dotnet was started.' }
+                if ($run.Exit -eq 0 -or $run.Output -notmatch 'Refusing to run Grace tests') { throw "It did not refuse: $($run.Output)" }
+            }
         }
     }
 
