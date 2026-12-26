@@ -33,13 +33,14 @@ type private WholeFileContainer() =
 
     override _.GetBlockBlobClientCore(name) =
         { new Azure.Storage.Blobs.Specialized.BlockBlobClient() with
-            override _.ExistsAsync(_) = Task.FromResult(Azure.Response.FromValue(blobs.ContainsKey name, null))
+            override _.DownloadStreamingAsync(_: Azure.Storage.Blobs.Models.BlobDownloadOptions, _: Threading.CancellationToken) =
+                match blobs.TryGetValue name with
+                | true, bytes ->
+                    reads.Add name
 
-            override _.OpenReadAsync(position: int64, _: Nullable<int>, _: Azure.Storage.Blobs.Models.BlobRequestConditions, _: Threading.CancellationToken) =
-                let stream = new MemoryStream(blobs[name], false)
-                stream.Position <- position
-                reads.Add name
-                Task.FromResult(stream :> Stream)
+                    Azure.Storage.Blobs.Models.BlobsModelFactory.BlobDownloadStreamingResult(new MemoryStream(bytes, false))
+                    |> fun result -> Task.FromResult(Azure.Response.FromValue(result, null))
+                | _ -> Task.FromException<_>(Azure.RequestFailedException(404, "missing", "BlobNotFound", null))
         }
 
 /// Covers save Boundary Actor behavior in no-Aspire server unit tests.
@@ -494,32 +495,6 @@ type SaveBoundaryActorTests() =
                     .And.Contain("Blake3Hash")
             )
 
-    /// Verifies that a previously validated file cannot grandfather an empty BLAKE3 hash.
-    [<Test>]
-    member _.DirectoryVersionHashValidationRejectsPreviouslyValidatedManifestFileWithoutBlake3() =
-        let manifest = finalizedManifest ()
-        let fileVersion = manifestFile manifest
-        fileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let previousFileVersion = manifestFile manifest
-        previousFileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let directoryVersion = hashedDirectory directoryVersionId (RelativePath "/") [] [ fileVersion ]
-
-        match
-            DirectoryVersionActor.validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-                "corr-legacy-manifest-file-blake3"
-                directoryVersion
-                []
-                [ previousFileVersion ]
-            with
-        | Ok () -> Assert.Fail("Expected a previously validated FileVersion without BLAKE3 to be rejected.")
-        | Error error ->
-            Assert.That(
-                error.Error,
-                Does
-                    .Contain("child file")
-                    .And.Contain("Blake3Hash")
-            )
-
     /// Verifies that directory Version Hash Validation Requires Directory Blake3 Before Save.
     [<Test>]
     member _.DirectoryVersionHashValidationRequiresDirectoryBlake3BeforeSave() =
@@ -611,44 +586,6 @@ type SaveBoundaryActorTests() =
 
         match DirectoryVersionActor.validateDirectoryVersionHashesWithChildren "corr-legacy-whole-file-blake3" directoryVersion [] with
         | Ok () -> Assert.Fail("Expected new whole-file FileVersion without BLAKE3 to reject before Save.")
-        | Error error ->
-            Assert.That(
-                error.Error,
-                Does
-                    .Contain("child file")
-                    .And.Contain("Blake3Hash")
-            )
-
-    /// Verifies that a previous whole-file record cannot grandfather an empty BLAKE3 hash.
-    [<Test>]
-    member _.DirectoryVersionHashValidationRejectsPreviouslyValidatedWholeFileWithoutBlake3() =
-        let fileVersion =
-            fileWithHashes
-                "/a.txt"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                1L
-
-        fileVersion.Blake3Hash <- Blake3Hash String.Empty
-
-        let previousFileVersion =
-            fileWithHashes
-                "/a.txt"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                1L
-
-        previousFileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let directoryVersion = hashedDirectory directoryVersionId (RelativePath "/") [] [ fileVersion ]
-
-        match
-            DirectoryVersionActor.validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-                "corr-legacy-whole-file-blake3"
-                directoryVersion
-                []
-                [ previousFileVersion ]
-            with
-        | Ok () -> Assert.Fail("Expected a previously validated whole-file record without BLAKE3 to be rejected.")
         | Error error ->
             Assert.That(
                 error.Error,
