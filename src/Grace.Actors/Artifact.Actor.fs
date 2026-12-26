@@ -407,6 +407,20 @@ module Artifact =
                                 && artifact.ArtifactId <> ArtifactId.Empty
                                 ->
                                 return Error(GraceError.Create "Artifact already exists." eventMetadata.CorrelationId)
+                            // Cleanup clears an Artifact's events, but Cosmos keeps its item (DeleteStateOnClear is false in
+                            // Program.Server.fs). An ETag with no Artifact therefore means cleanup already finished for this
+                            // ArtifactId. A delayed or repeated Create must not bring it back, so the kept item stays as it is.
+                            // AddSummary derives its ArtifactId from the correlation ID, so its callers need a new one of those.
+                            | command when
+                                String.Equals(command, ArtifactCommandNames.Create, StringComparison.OrdinalIgnoreCase)
+                                && not (String.IsNullOrWhiteSpace eventState.Etag)
+                                ->
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            "This ArtifactId was used by a removed Artifact. Use a new ArtifactId, or a new correlation ID for a summary or prompt."
+                                            eventMetadata.CorrelationId
+                                    )
                             | command when
                                 not (String.Equals(command, ArtifactCommandNames.Create, StringComparison.OrdinalIgnoreCase))
                                 && artifact.ArtifactId = ArtifactId.Empty

@@ -72,8 +72,19 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
     /// The version before the last committed write.
     member val PreviousVersion = 0L with get, set
 
-    /// The stored document's ETag, or null when nothing is stored.
-    member this.CurrentEtag = if this.Document.IsSome then $"v{this.Version}" else null
+    /// When true, a clear leaves an item with no state and a new ETag, as Cosmos grain storage does when
+    /// `DeleteStateOnClear` is false. Off by default, where a clear leaves nothing.
+    member val KeepItemOnClear = false with get, set
+
+    /// True while storage holds only the item a clear left behind.
+    member val HoldsClearedItem = false with get, set
+
+    /// The stored item's ETag, or null when nothing is stored.
+    member this.CurrentEtag =
+        if this.Document.IsSome || this.HoldsClearedItem then
+            $"v{this.Version}"
+        else
+            null
 
     /// Starts one activation's view of the stored document.
     member this.Activate() =
@@ -96,7 +107,7 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
 
             member _.Etag =
                 if this.EnforceEtag then etag.Value
-                elif this.Document.IsSome then "stored"
+                elif this.Document.IsSome || this.HoldsClearedItem then "stored"
                 else null
 
             member _.RecordExists = if this.EnforceEtag then recordExists.Value else this.Document.IsSome
@@ -139,6 +150,7 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                     this.PreviousDocument <- this.Document
                     this.PreviousVersion <- this.Version
                     this.Document <- Some(save current.Value)
+                    this.HoldsClearedItem <- false
                     this.Version <- this.Version + 1L
                     this.Writes <- this.Writes + 1
                     this.AfterCommit current.Value
@@ -156,9 +168,10 @@ type StoredGrainDocument<'T>(save: 'T -> obj, load: obj -> 'T, createEmpty: unit
                     Task.FromException(staleEtag ())
                 else
                     this.Document <- None
+                    this.HoldsClearedItem <- this.KeepItemOnClear
                     this.Version <- this.Version + 1L
                     current.Value <- createEmpty ()
-                    etag.Value <- null
+                    etag.Value <- this.CurrentEtag
                     recordExists.Value <- false
                     Task.CompletedTask
         }

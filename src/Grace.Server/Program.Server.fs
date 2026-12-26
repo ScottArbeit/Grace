@@ -487,6 +487,11 @@ module Program =
 
                             logToConsole $"Configuring Cosmos DB grain storage with database '{options.DatabaseName}' and container '{options.ContainerName}'."
 
+                            // Keep the item, without its state, when a grain clears its state. ArtifactActor refuses to create
+                            // an Artifact again when it finds the ETag of a cleared item, so deleting items here would let a
+                            // delayed Create reuse the ArtifactId. False is also the provider's default.
+                            options.DeleteStateOnClear <- false
+
                             // All Cosmos DB resources should be created prior to starting Grace.
                             options.IsResourceCreationEnabled <- false
 
