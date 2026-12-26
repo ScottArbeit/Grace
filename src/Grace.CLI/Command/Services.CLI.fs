@@ -4062,6 +4062,14 @@ module Services =
     /// Reads Watch IPC status for diagnostics without logging file paths, stack traces, or raw JSON.
     let inspectGraceWatchStatus () = inspectGraceWatchStatusAtPath (IpcFileName())
 
+    /// Reports whether a command must leave local state alone because a status it already read may belong to a running Watch.
+    /// This looks at the lock again, because WatchIsRunning was read before the status and can miss a Watch that is starting.
+    let internal watchBlocksLocalStateChange rootDirectory statusReportsLiveWatch =
+        WatchSession.mustRefuse statusReportsLiveWatch (fun () ->
+            IpcFileNameForRootDirectory rootDirectory
+            |> watchLockFileName
+            |> watchLockOperations.Observe)
+
     /// Builds the persisted Grace Watch status snapshot used by check and startup coordination.
     let private createGraceWatchStatusWithPendingWork
         (pendingWorkOverride: bool option)
