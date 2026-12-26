@@ -5979,29 +5979,49 @@ module Branch =
                 return -1
         }
 
-    /// Executes the rebase command by binding ParseResult values to the SDK request and CLI output contract.
-    type Rebase() =
+    /// Runs Rebase with the working directory's status and the caller's ReferenceId.
+    type Rebase internal (run: GraceIds -> ParseResult -> Task<int>) =
         inherit AsynchronousCommandLineAction()
 
-        /// Runs the asynchronous rebase action when System.CommandLine dispatches the parsed command.
+        /// Reads local status before applying the parent Branch's changes.
+        new() =
+            Rebase (fun graceIds parseResult ->
+                task {
+                    let! graceStatus = readGraceStatusFile ()
+                    return! rebaseHandler graceIds graceStatus (getOrCreateReferenceId parseResult)
+                })
+
+        /// Check both selectors before creating the Watch marker or reading local status.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
-                Directory.CreateDirectory(Path.GetDirectoryName(updateInProgressFileName ()))
-                |> ignore
+                let current = Current()
+                let ids = getNormalizedIdsAndNames parseResult
 
-                try
-                    if parseResult |> verbose then printParseResult parseResult
+                let idMatches =
+                    isOptionResultImplicit parseResult OptionName.BranchId
+                    || ids.BranchId = current.BranchId
 
-                    do! File.WriteAllTextAsync(updateInProgressFileName (), "`grace rebase` is in progress.")
+                let nameMatches =
+                    isNull ids.BranchName
+                    || String.Equals(ids.BranchName, current.BranchName, StringComparison.OrdinalIgnoreCase)
 
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let! graceStatus = readGraceStatusFile ()
+                if current.BranchId = BranchId.Empty
+                   || not idMatches
+                   || not nameMatches then
+                    let error = GraceError.Create "Rebase requires the configured Branch. Switch to the Branch you want to rebase first." ids.CorrelationId
+                    return renderOutput parseResult (GraceResult.Error error)
+                else
+                    // A name alone leaves the normalized ID empty. Save and Rebase both need the configured ID.
+                    let graceIds = { ids with BranchId = current.BranchId; BranchIdString = string current.BranchId }
+                    let marker = updateInProgressFileName ()
 
-                    let! result = rebaseHandler graceIds graceStatus (getOrCreateReferenceId parseResult)
-                    return result
-                finally
-                    if File.Exists(updateInProgressFileName ()) then
-                        File.Delete(updateInProgressFileName ())
+                    try
+                        if parseResult |> verbose then printParseResult parseResult
+
+                        do! File.WriteAllTextAsync(marker, "`grace rebase` is in progress.")
+                        return! run graceIds parseResult
+                    finally
+                        if File.Exists(marker) then File.Delete(marker)
             }
 
     /// Models parent branch references state values passed between the parser and branch handlers.
