@@ -5,6 +5,8 @@
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <!-- These tests serve no static files. SDK 11.0.100 fails a Debug build when one web project references another with this on. -->
+    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
     <SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
   </PropertyGroup>
   <ItemGroup>

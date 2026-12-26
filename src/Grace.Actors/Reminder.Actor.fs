@@ -2,11 +2,9 @@ namespace Grace.Actors
 
 open Orleans
 open Orleans.Runtime
-open Grace.Actors
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -18,7 +16,6 @@ open Grace.Shared.Utilities
 open Microsoft.Extensions.Logging
 open NodaTime
 open System
-open System.Collections.Concurrent
 open System.Runtime.ExceptionServices
 open System.Threading.Tasks
 
