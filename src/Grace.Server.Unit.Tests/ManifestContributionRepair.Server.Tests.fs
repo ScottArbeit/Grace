@@ -401,7 +401,7 @@ type ManifestContributionRepairServerTests() =
                             Task.FromResult ExactRelationshipWriteOutcome.Changed
                 }
 
-            let error =
+            let! error =
                 Assert.ThrowsAsync<InvalidOperationException>(fun () ->
                     repairMissingRelationshipWith repairDependencies report action CancellationToken.None :> Task)
 
@@ -507,7 +507,8 @@ type ManifestContributionRepairServerTests() =
                     Assert.That(evidence.RebuiltCount, Is.EqualTo(Some expectedRebuilt))
 
                     for execute in [ false; true ] do
-                        let! refused = repairWith repairDependencies "2026-12-25T21:10:00Z" "corr-missing-link" CancellationToken.None (readBound 20) signed execute
+                        let! refused =
+                            repairWith repairDependencies "2026-12-25T21:10:00Z" "corr-missing-link" CancellationToken.None (readBound 20) signed execute
 
                         Assert.That(refused.Outcome, Is.EqualTo RepairOutcome.IncompleteRetain, refused.Message)
                         Assert.That(refused.ProposedActions, Is.Empty)

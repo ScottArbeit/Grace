@@ -354,7 +354,8 @@ module ManifestContributionRepair =
             match mutation.Target with
             | RepairMutationTarget.Counter (counter, _) ->
                 aboveRelationships |> Array.contains counter
-                || missingRelationshipCounters |> Array.contains counter
+                || missingRelationshipCounters
+                   |> Array.contains counter
             | RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship) ->
                 mutation.Action.Kind = "GetOrAddExactRelationship"
                 || aboveRelationships
