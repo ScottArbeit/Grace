@@ -74,6 +74,7 @@ module CommandOutputContractRegistryTests =
         | "--role" -> "RepositoryReader"
         | "--search-visibility" -> "Visible"
         | "--status" -> "Active"
+        | "--steps-computation-attempt" -> "1"
         | "--type" -> "summary"
         | "--url" -> "https://example.test/webhook"
         | name when name.EndsWith("-file", StringComparison.OrdinalIgnoreCase) -> "input.txt"

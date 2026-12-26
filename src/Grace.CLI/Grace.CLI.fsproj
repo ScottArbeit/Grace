@@ -63,6 +63,7 @@
                 <Compile Include="Command\Webhook.CLI.fs" />
                 <Compile Include="Command\Approval.CLI.fs" />
                 <Compile Include="Command\PromotionSet.CLI.fs" />
+                <Compile Include="Command\Validation.CLI.fs" />
                 <Compile Include="Command\Agent.CLI.fs" />
                 <Compile Include="Command\Access.CLI.fs" />
 		<Compile Include="Command\Admin.CLI.fs" />
