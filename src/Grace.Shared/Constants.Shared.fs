@@ -673,6 +673,10 @@ module Constants =
     [<Literal>]
     let IpcFileName = "graceWatchStatus.json"
 
+    /// The name of the file that a running `grace watch` holds open.
+    [<Literal>]
+    let WatchLockFileName = "graceWatch.lock"
+
     /// The name of the file to let `grace watch` know that `grace rebase` or `grace switch` is underway.
     [<Literal>]
     let UpdateInProgressFileName = "graceUpdateInProgress.txt"

@@ -156,6 +156,7 @@ module MaintenanceCliTests =
                 RepositoryName = RepositoryName current.RepositoryName
                 BranchId = current.BranchId
                 BranchName = BranchName current.BranchName
+                ConfigurationVersionId = current.ConfigurationVersionId
                 RootDirectory = current.RootDirectory
                 HasPendingWatchWork = false
                 IsWorkingTreeClean = true
