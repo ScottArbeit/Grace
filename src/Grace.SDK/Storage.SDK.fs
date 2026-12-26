@@ -536,7 +536,6 @@ module Storage =
             with
             | ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
-                logToConsole $"exception: {exceptionResponse.ToString()}"
                 return Error(GraceError.Create (exceptionResponse.ToString()) parameters.CorrelationId)
         }
 
@@ -559,7 +558,6 @@ module Storage =
             with
             | ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
-                logToConsole $"exception: {exceptionResponse.ToString()}"
                 return Error(GraceError.Create (exceptionResponse.ToString()) parameters.CorrelationId)
         }
 
@@ -582,7 +580,6 @@ module Storage =
             with
             | ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
-                logToConsole $"exception: {exceptionResponse.ToString()}"
                 return Error(GraceError.Create (exceptionResponse.ToString()) parameters.CorrelationId)
         }
 
@@ -605,7 +602,6 @@ module Storage =
             with
             | ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
-                logToConsole $"exception: {exceptionResponse.ToString()}"
                 return Error(GraceError.Create (exceptionResponse.ToString()) parameters.CorrelationId)
         }
 
@@ -634,7 +630,6 @@ module Storage =
             with
             | ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
-                logToConsole $"exception: {exceptionResponse.ToString()}"
                 return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)
         }
 

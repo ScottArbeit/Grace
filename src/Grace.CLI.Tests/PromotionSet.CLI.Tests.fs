@@ -3,10 +3,14 @@ namespace Grace.CLI.Tests
 open FsUnit
 open Grace.CLI
 open Grace.CLI.Command
+open Grace.Shared
+open Grace.Shared.Client.Configuration
 open Grace.Shared.Utilities
 open Grace.Types.Artifact
+open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.PromotionSet
+open Grace.Types.Queue
 open NUnit.Framework
 open Spectre.Console
 open System
@@ -290,6 +294,186 @@ module PromotionSetCommandTests =
             exitCode |> should equal -1
         finally
             if File.Exists tempFile then File.Delete tempFile
+
+    /// Runs the action in a temporary connected working directory with the supplied current Branch.
+    let private withCurrentBranch (branchId: BranchId) (action: unit -> unit) =
+        let tempDir = Path.Combine(Path.GetTempPath(), $"grace-promotion-set-tests-{Guid.NewGuid():N}")
+        let graceDir = Path.Combine(tempDir, Constants.GraceConfigDirectory)
+        let originalDir = Environment.CurrentDirectory
+        Directory.CreateDirectory(graceDir) |> ignore
+
+        try
+            GraceConfiguration(
+                OwnerId = ownerId,
+                OrganizationId = organizationId,
+                RepositoryId = repositoryId,
+                RepositoryName = "current-repository",
+                BranchId = branchId,
+                BranchName = "current-branch"
+            )
+            |> saveConfigFile (Path.Combine(graceDir, Constants.GraceConfigFileName))
+
+            Environment.CurrentDirectory <- tempDir
+            resetConfiguration ()
+            action ()
+        finally
+            Environment.CurrentDirectory <- originalDir
+            resetConfiguration ()
+            Directory.Delete(tempDir, true)
+
+    /// Runs list with fake services and returns its result, the queue requests, and the Branch lookups.
+    let private runList (args: string array) =
+        let queueRequests = ResizeArray<Parameters.Queue.QueueStatusParameters>()
+        let branchLookups = ResizeArray<Parameters.Branch.GetBranchParameters>()
+        let namedBranchId = Guid.Parse("11111111-1111-1111-1111-111111111111")
+
+        /// Finds every named Branch under one fixed ID.
+        let getBranch parameters =
+            branchLookups.Add parameters
+            Task.FromResult(Ok(GraceReturnValue.Create { BranchDto.Default with BranchId = namedBranchId } "corr"))
+
+        /// Returns a queue that holds one PromotionSet whose ID is the requested Branch ID.
+        let getQueueStatus (parameters: Parameters.Queue.QueueStatusParameters) =
+            queueRequests.Add parameters
+            let branchId = Guid.Parse parameters.TargetBranchId
+            Task.FromResult(Ok(GraceReturnValue.Create { PromotionQueue.Default with TargetBranchId = branchId; PromotionSetIds = [ branchId ] } "corr"))
+
+        /// Returns the requested PromotionSet.
+        let getPromotionSet (parameters: Parameters.PromotionSet.GetPromotionSetParameters) =
+            Task.FromResult(Ok(GraceReturnValue.Create { PromotionSetDto.Default with PromotionSetId = Guid.Parse parameters.PromotionSetId } "corr"))
+
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                Array.append
+                    [|
+                        "promotion-set"
+                        "list"
+                        "--output"
+                        "Silent"
+                        "--correlation-id"
+                        "corr"
+                    |]
+                    args
+            )
+
+        parseResult.Errors.Count |> should equal 0
+
+        let result =
+            (PromotionSetCommand.listPromotionSetsWith getBranch getQueueStatus getPromotionSet parseResult)
+                .GetAwaiter()
+                .GetResult()
+
+        result, List.ofSeq queueRequests, List.ofSeq branchLookups
+
+    /// Requires a refusal that asks for --branch before anything is sent.
+    let private assertBranchRequired (args: string array) =
+        match runList args with
+        | Error error, [], [] ->
+            error.Error
+            |> should contain "A Branch is required"
+
+            error.Error |> should contain "--branch"
+        | result -> Assert.Fail($"Expected a request for --branch before any service call, but got {result}.")
+
+    /// Omitting --branch must send the same requests and return the same PromotionSets as naming the current Branch.
+    [<Test>]
+    let ``promotion-set list defaults to the current Branch`` () =
+        let currentBranchId = Guid.NewGuid()
+
+        withCurrentBranch currentBranchId (fun () ->
+            for repository in
+                [
+                    [||]
+                    [|
+                        "--repository-id"
+                        string repositoryId
+                    |]
+                ] do
+                match runList repository, runList (Array.append repository [| "--branch"; string currentBranchId |]) with
+                | (Ok omitted, [ omittedRequest ], []), (Ok explicitBranch, [ explicitRequest ], []) ->
+                    omittedRequest.TargetBranchId
+                    |> should equal (string currentBranchId)
+
+                    omittedRequest.RepositoryId
+                    |> should equal (string repositoryId)
+
+                    serialize omittedRequest
+                    |> should equal (serialize explicitRequest)
+
+                    serialize omitted.ReturnValue
+                    |> should equal (serialize explicitBranch.ReturnValue)
+                | results -> Assert.Fail($"Expected both lists to succeed, but got {results}."))
+
+    /// A Branch ID or name on the command line still wins over the current Branch, in any Repository.
+    [<Test>]
+    let ``promotion-set list keeps an explicit Branch ID or name`` () =
+        withCurrentBranch (Guid.NewGuid()) (fun () ->
+            let otherRepositoryId = string (Guid.NewGuid())
+            let explicitBranchId = string (Guid.NewGuid())
+
+            match
+                runList [| "--repository-id"
+                           otherRepositoryId
+                           "--branch"
+                           explicitBranchId |]
+                with
+            | Ok _, [ request ], [] ->
+                request.TargetBranchId
+                |> should equal explicitBranchId
+
+                request.RepositoryId
+                |> should equal otherRepositoryId
+            | result -> Assert.Fail($"Expected the explicit Branch ID to be used without a lookup, but got {result}.")
+
+            match
+                runList [| "--repository-id"
+                           otherRepositoryId
+                           "--branch"
+                           "release" |]
+                with
+            | Ok _, [ request ], [ lookup ] ->
+                lookup.BranchName |> should equal "release"
+
+                lookup.RepositoryId
+                |> should equal otherRepositoryId
+
+                request.TargetBranchId
+                |> should equal "11111111-1111-1111-1111-111111111111"
+            | result -> Assert.Fail($"Expected the Branch name to be looked up, but got {result}."))
+
+    /// The current Branch belongs only to the current RepositoryId, and a name alone can't show that the ID matches.
+    [<Test>]
+    let ``promotion-set list requires a Branch when the Repository is not known to be current`` () =
+        withCurrentBranch (Guid.NewGuid()) (fun () ->
+            assertBranchRequired [| "--repository-id"
+                                    string (Guid.NewGuid()) |]
+
+            assertBranchRequired [| "--repository-name"
+                                    "other-repository" |])
+
+    /// A connected working directory without a Branch has no default to use.
+    [<Test>]
+    let ``promotion-set list requires a Branch when none is configured`` () = withCurrentBranch Guid.Empty (fun () -> assertBranchRequired [||])
+
+    /// The help must say what happens when --branch is omitted.
+    [<Test>]
+    let ``promotion-set list help documents the current Branch default`` () =
+        let command =
+            GraceCommand
+                .fullRootCommand
+                .Value
+                .Parse(
+                    [| "promotion-set"; "list" |]
+                )
+                .CommandResult
+                .Command
+
+        let branchOption =
+            command.Options
+            |> Seq.find (fun option -> option.Name = "--branch")
+
+        branchOption.Description
+        |> should contain "[default: current branch]"
 
     /// Sets ansi console output needed by the conflicts show scenarios.
     let private setAnsiConsoleOutput (writer: TextWriter) =

@@ -1,7 +1,6 @@
 namespace Grace.Server.Unit.Tests
 
 open Grace.Server.Tests.Measurement
-open Grace.Types.Common
 open NUnit.Framework
 open System
 open System.Collections.Generic

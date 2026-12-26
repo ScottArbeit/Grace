@@ -103,6 +103,7 @@ module WatchTests =
         for arg in args do
             startInfo.ArgumentList.Add(arg)
 
+        TestUserDirectory.addTo startInfo
         use proc = new Process()
         proc.StartInfo <- startInfo
 

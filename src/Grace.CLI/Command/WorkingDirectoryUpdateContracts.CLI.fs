@@ -566,6 +566,8 @@ module internal WorkingDirectoryUpdateContracts =
                                         else
                                             bytesByPath[windowsPathKey path] <- bytes
                                 with
+                                // The caller cancelled. A timeout inside the reader leaves this token alone, so it stays a read failure.
+                                | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> raise ex
                                 | ex -> byteError <- Some $"Prepared-content reader failed for '{path}': {ex.Message}"
 
                                 fileIndex <- fileIndex + 1

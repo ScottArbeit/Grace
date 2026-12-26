@@ -10,7 +10,6 @@ open Grace.Types.ManifestContributionAccounting
 open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.Reference
 open Grace.Types.RepositoryContentCounter
-open Microsoft.Azure.Cosmos
 open NUnit.Framework
 open StackExchange.Redis
 open System
@@ -18,7 +17,6 @@ open System.Collections.Generic
 open System.Diagnostics
 open System.Globalization
 open System.IO
-open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks

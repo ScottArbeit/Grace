@@ -31,7 +31,7 @@ type ApplyFailureTests() =
         let scopes = LoggerExternalScopeProvider() :> IExternalScopeProvider
         let logger = Grace.Server.Program.FileLogger("ValidateIdsMiddleware.Server", LogLevel.Error, writer, (fun () -> scopes)) :> ILogger
         use scope = scopes.Push($"SpanId:1234567890abcdef, TraceId:{trace}, ParentId:0123456789abcdef => {detail}")
-        logger.LogError(error, "2026-12-12T12:36:29Z: An unhandled exception occurred in the ValidateIdsMiddleware middleware.")
+        logger.LogError(error, "2026-12-12T12:36:29Z: An unhandled exception occurred while handling the request.")
 
     /// Write a middleware failure with private scope data.
     let log = logWithScope "private-scope"

@@ -28,16 +28,6 @@ module private QueueIntegrationTestHelpers =
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
 
-    /// Builds get policy parameters for route calls.
-    let getPolicyParameters (repositoryId: string) (branchId: string) =
-        let parameters = Parameters.Policy.GetPolicyParameters()
-        parameters.OwnerId <- ownerId
-        parameters.OrganizationId <- organizationId
-        parameters.RepositoryId <- repositoryId
-        parameters.TargetBranchId <- branchId
-        parameters.CorrelationId <- generateCorrelationId ()
-        parameters
-
     /// Builds queue status parameters for route calls.
     let queueStatusParameters (repositoryId: string) (branchId: string) =
         let parameters = Parameters.Queue.QueueStatusParameters()
@@ -98,18 +88,6 @@ module private QueueIntegrationTestHelpers =
         request.Headers.Add(Constants.CorrelationIdHeaderKey, generateCorrelationId ())
         request.Content <- content
         Client.SendAsync(request)
-
-    /// Gets JSON property from the running test server.
-    let getJsonProperty (name: string) (element: JsonElement) =
-        let mutable property = Unchecked.defaultof<JsonElement>
-
-        if element.TryGetProperty(name, &property) then
-            property
-        elif element.TryGetProperty($"{Char.ToLowerInvariant(name[0])}{name.Substring(1)}", &property) then
-            property
-        else
-            Assert.Fail($"Expected JSON property '{name}' in {element.GetRawText()}.")
-            Unchecked.defaultof<JsonElement>
 
     /// Waits for for branch to become observable in the test host.
     let waitForBranchAsync (repositoryId: string) (branchId: string) =
