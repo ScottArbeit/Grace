@@ -3601,3 +3601,127 @@ module BranchCommandTests =
                 checkpoints[2].ReferenceId
                 checkpoints[1].ReferenceId
             |]
+
+    /// In-memory stand-ins for what `grace branch create` reads and writes when it selects the new Branch.
+    type private CreatedBranchState(status: GraceStatus option) =
+        /// The Branch in the last configuration written.
+        member val SavedBranch: (BranchId * BranchName) option = None with get, set
+        /// The remote-event boundaries, by repository and Branch.
+        member val Boundaries = Dictionary<struct (RepositoryId * BranchId), ReferenceMaterializationBoundaryDto>()
+        /// The boundary requests sent to the server.
+        member val Requests = List<ResolveReferenceEventBoundaryParameters>()
+
+        /// Builds operations whose server answers with the given function.
+        member this.Operations answer : Branch.CreatedBranchOperations =
+            {
+                SaveConfiguration = fun configuration -> this.SavedBranch <- Some(configuration.BranchId, configuration.BranchName)
+                ReadLocalStatus = fun () -> Task.FromResult status
+                ReadBoundary =
+                    fun repositoryId branchId ->
+                        match this.Boundaries.TryGetValue(struct (repositoryId, branchId)) with
+                        | true, boundary -> Task.FromResult(Some boundary)
+                        | _ -> Task.FromResult None
+                ResolveBoundary =
+                    fun parameters ->
+                        this.Requests.Add parameters
+                        Task.FromResult(answer parameters)
+                EstablishBoundary =
+                    fun _ boundary _ ->
+                        this.Boundaries.Add(struct (boundary.RepositoryId, boundary.BranchId), boundary)
+                        Task.FromResult boundary
+            }
+
+    /// The local root that `grace repository init` saved on the first Branch. The new Branch's base has a different root.
+    let private initializedStatus =
+        { GraceStatus.Default with
+            RootDirectoryId = Guid.Parse("16490000-0000-4000-8000-000000000001")
+            RootDirectorySha256Hash = Sha256Hash "initialized-sha256"
+            RootDirectoryBlake3Hash = Blake3Hash "initialized-blake3"
+        }
+
+    /// Builds the boundary that pairs the initialized local root with a cursor on one Branch.
+    let private initializedBoundary boundaryBranchId cursor =
+        { ReferenceMaterializationBoundaryDto.Default with
+            RepositoryId = repositoryId
+            BranchId = boundaryBranchId
+            DirectoryId = initializedStatus.RootDirectoryId
+            Sha256Hash = initializedStatus.RootDirectorySha256Hash
+            Blake3Hash = initializedStatus.RootDirectoryBlake3Hash
+            EventCursor = cursor
+        }
+
+    /// Selects a new Branch named dev from a folder on another Branch.
+    let private selectDev (operations: Branch.CreatedBranchOperations) devBranchId =
+        let configuration =
+            GraceConfiguration(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId, BranchId = branchId, BranchName = "main")
+
+        (Branch.selectCreatedBranch operations configuration devBranchId "dev" correlationId CancellationToken.None)
+            .GetAwaiter()
+            .GetResult()
+
+    /// Verifies that the new Branch gets the boundary Watch requires at startup, for the root already on disk.
+    [<Test>]
+    let ``branch create gives the new Branch a boundary for the current local root`` () =
+        let devBranchId = Guid.NewGuid()
+        let state = CreatedBranchState(Some initializedStatus)
+        let mainBoundary = initializedBoundary branchId "main-cursor"
+        state.Boundaries.Add(struct (repositoryId, branchId), mainBoundary)
+
+        let result = selectDev (state.Operations(fun _ -> Ok(GraceReturnValue.Create (initializedBoundary devBranchId "dev-cursor") correlationId))) devBranchId
+
+        Assert.That(Result.isOk result, Is.True)
+        Assert.That(state.SavedBranch, Is.EqualTo(Some(devBranchId, BranchName "dev")))
+        Assert.That(state.Boundaries.ContainsKey(struct (repositoryId, devBranchId)), Is.True, "The new Branch has no remote-event boundary.")
+        Assert.That(state.Boundaries[struct (repositoryId, devBranchId)], Is.EqualTo(initializedBoundary devBranchId "dev-cursor"))
+        Assert.That(state.Boundaries[struct (repositoryId, branchId)], Is.EqualTo mainBoundary)
+
+        let request = Seq.exactlyOne state.Requests
+        Assert.That(request.RepositoryId, Is.EqualTo(string repositoryId))
+        Assert.That(request.BranchId, Is.EqualTo(string devBranchId))
+        Assert.That(request.DirectoryVersionId, Is.EqualTo initializedStatus.RootDirectoryId)
+        Assert.That(request.Sha256Hash, Is.EqualTo initializedStatus.RootDirectorySha256Hash)
+        Assert.That(request.Blake3Hash, Is.EqualTo initializedStatus.RootDirectoryBlake3Hash)
+
+    /// Verifies that a failed lookup, or an answer for another Branch, is reported and stores no boundary.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``branch create reports when the new Branch gets no boundary`` answersForAnotherBranch =
+        let devBranchId = Guid.NewGuid()
+        let state = CreatedBranchState(Some initializedStatus)
+
+        let answer _ =
+            if answersForAnotherBranch then
+                Ok(GraceReturnValue.Create (initializedBoundary branchId "main-cursor") correlationId)
+            else
+                Error(GraceError.Create "synthetic lookup failure" correlationId)
+
+        match selectDev (state.Operations answer) devBranchId with
+        | Ok () -> Assert.Fail("Branch create reported success without a boundary.")
+        | Error error ->
+            Assert.That(error.Error, Does.Contain "was created and selected")
+            Assert.That(state.SavedBranch, Is.EqualTo(Some(devBranchId, BranchName "dev")))
+            Assert.That(state.Boundaries, Is.Empty)
+
+    /// Verifies that a folder with no saved root still selects the new Branch, without asking the server for a boundary.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``branch create without a local root only selects the new Branch`` hasEmptyStatus =
+        let devBranchId = Guid.NewGuid()
+        let state = CreatedBranchState(if hasEmptyStatus then Some GraceStatus.Default else None)
+        let result = selectDev (state.Operations(fun _ -> failwith "No boundary should be requested.")) devBranchId
+
+        Assert.That(Result.isOk result, Is.True)
+        Assert.That(state.SavedBranch, Is.EqualTo(Some(devBranchId, BranchName "dev")))
+        Assert.That(state.Boundaries, Is.Empty)
+
+    /// Verifies that repeating a create with the same BranchId keeps the cursor already saved for that Branch.
+    [<Test>]
+    let ``branch create keeps a boundary the Branch already has`` () =
+        let devBranchId = Guid.NewGuid()
+        let state = CreatedBranchState(Some initializedStatus)
+        let existing = initializedBoundary devBranchId "existing-cursor"
+        state.Boundaries.Add(struct (repositoryId, devBranchId), existing)
+        let result = selectDev (state.Operations(fun _ -> failwith "No boundary should be requested.")) devBranchId
+
+        Assert.That(Result.isOk result, Is.True)
+        Assert.That(state.Boundaries[struct (repositoryId, devBranchId)], Is.EqualTo existing)
