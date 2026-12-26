@@ -157,7 +157,7 @@ module Configuration =
             else
                 Ok graceConfiguration
         with
-        | ex -> Error $"Exception: {ex.Message}{Environment.NewLine}Stack trace: {ex.StackTrace}"
+        | ex -> Error ex.Message
 
     /// Gets grace ignore entries.
     let private getGraceIgnoreEntries graceIgnorePath =
@@ -336,7 +336,7 @@ module Configuration =
         match tryCurrent () with
         | Ok configuration -> configuration
         | Error (ConfigurationFileNotFound errorMessage) -> invalidOp errorMessage
-        | Error (ConfigurationFileMalformed (_, errorMessage)) -> invalidOp errorMessage
+        | Error (ConfigurationFileMalformed (path, errorMessage)) -> invalidOp $"Could not read the Grace configuration file '{path}'. {errorMessage}"
 
     // graceConfiguration <- GraceConfiguration()
     // graceConfiguration.IsPopulated <- true
@@ -376,11 +376,13 @@ module Configuration =
 
     /// Contains colors helpers.
     module Colors =
+        /// The configured themes, or the default theme when the configuration file is missing or can't be read.
+        /// This runs while the module initializes, so an exception here would break every later use of Configuration.
+        /// The command that needs the configuration reports the problem.
         let themes =
-            if configurationFileExists () then
-                Current().Themes
-            else
-                [| Theme.DefaultTheme |]
+            match tryCurrent () with
+            | Ok configuration -> configuration.Themes
+            | Error _ -> [| Theme.DefaultTheme |]
 
         let theme = themes[0]
         let Added = theme.DisplayColorOptions[DisplayColor.Added]

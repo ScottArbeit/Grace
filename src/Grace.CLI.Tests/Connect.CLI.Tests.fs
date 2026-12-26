@@ -64,7 +64,6 @@ module ConnectTests =
             let tempDir = Path.Combine(Path.GetTempPath(), $"grace-connect-tests-{Guid.NewGuid():N}")
             Directory.CreateDirectory(tempDir) |> ignore
             let originalDir = Environment.CurrentDirectory
-            let previousConfiguration = if configurationFileExists () then Some(Current()) else None
 
             try
                 Environment.CurrentDirectory <- tempDir
@@ -74,9 +73,7 @@ module ConnectTests =
             finally
                 Environment.CurrentDirectory <- originalDir
 
-                match previousConfiguration with
-                | Some configuration -> updateConfiguration configuration
-                | None -> resetConfiguration ()
+                resetConfiguration ()
 
                 SqliteConnection.ClearAllPools()
 
@@ -1400,6 +1397,7 @@ module ConnectTests =
 
         startInfo.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "grace.dll"))
         arguments |> Array.iter startInfo.ArgumentList.Add
+        TestUserDirectory.addTo startInfo
         Diagnostics.Process.Start startInfo
 
     /// Runs the built CLI to completion and returns its exit code with everything it printed.

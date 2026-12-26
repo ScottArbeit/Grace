@@ -15,15 +15,13 @@
 		<NoWarn>67;1057,3391</NoWarn>
 		<Platforms>AnyCPU</Platforms>
 		<FSharpPreferNetFrameworkTools>False</FSharpPreferNetFrameworkTools>
-		<OtherFlags>--test:GraphBasedChecking</OtherFlags>
-		<OtherFlags>--test:ParallelOptimization</OtherFlags>
-		<OtherFlags>--test:ParallelIlxGen</OtherFlags>
 		<AssemblyTitle>Grace Version Control System CLI</AssemblyTitle>
 		<AssemblyName>grace</AssemblyName>
 	</PropertyGroup>
 	<ItemGroup>
 		<Compile Include="Log.CLI.fs" />
 		<Compile Include="Text.CLI.fs" />
+		<Compile Include="ArgumentText.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdateContracts.CLI.fs" />
 		<Compile Include="Command\ConnectZipStaging.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdate.Transition.CLI.fs" />

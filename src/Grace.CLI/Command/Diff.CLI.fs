@@ -27,12 +27,12 @@ open System.CommandLine.Invocation
 open System.CommandLine.Parsing
 open System.Linq
 open System.IO
+open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Spectre.Console
 open Spectre.Console
-open Spectre.Console.Rendering
 open Grace.Shared.Parameters.Storage
 
 /// Groups the diff command parser, handlers, and output helpers.
@@ -207,78 +207,139 @@ module Diff =
         |> ``Sha256Hash1 must be a valid SHA-256 hash value``
         >>= ``Sha256Hash2 must be a valid SHA-256 hash value``
 
-    /// Renders line results only when the selected output mode includes human-readable console text.
-    let private renderLine (diffLine: DiffPiece) =
-        if not <| diffLine.Position.HasValue then
-            $"        {diffLine.Text.EscapeMarkup()}"
+    /// Shows control characters as visible text, so a file or path written by someone else cannot send commands to the reader's terminal. Tabs are kept.
+    let private showControlCharacters (text: string) =
+        /// Tests whether a terminal could act on the character instead of drawing it.
+        let isUnsafe character = Char.IsControl character && character <> '\t'
+
+        if isNull text then
+            String.Empty
+        elif String.exists isUnsafe text then
+            text
+            |> String.collect (fun character ->
+                if not <| isUnsafe character then string character
+                elif character <= '\u007f' then $"^{char (int character ^^^ 0x40)}"
+                else $"<U+{int character:X4}>")
         else
-            $"{diffLine.Position, 6:D}: {diffLine.Text.EscapeMarkup()}"
+            text
 
-    /// Reads markup from ParseResult, local configuration, or Grace ids.
-    let private getMarkup (diffLine: DiffPiece) =
-        match diffLine.Type with
-        | ChangeType.Deleted -> Markup($"[{Colors.Deleted}]-{renderLine diffLine}[/]")
-        | ChangeType.Inserted -> Markup($"[{Colors.Added}]+{renderLine diffLine}[/]")
-        | ChangeType.Modified -> Markup($"[{Colors.Changed}]~{renderLine diffLine}[/]")
-        | ChangeType.Imaginary -> Markup($"[{Colors.Deemphasized}] {renderLine diffLine}[/]")
-        | ChangeType.Unchanged -> Markup($"[{Colors.Important}] {renderLine diffLine}[/]")
-        | _ -> Markup($"[{Colors.Important}] {diffLine.Text}[/]")
+    /// Waits for this many characters before writing diff text to the console.
+    [<Literal>]
+    let private FlushThreshold = 16384
 
-    let markupList = List<IRenderable>()
-    /// Adds options or child commands to a command definition.
-    let addToOutput (markup: IRenderable) = markupList.Add markup
-
-    /// Renders inline diff results only when the selected output mode includes human-readable console text.
-    let renderInlineDiff (inlineDiff: List<DiffPiece []>) =
-        for i = 0 to inlineDiff.Count - 1 do
-            for diffLine in inlineDiff[i] do
-                addToOutput (getMarkup diffLine)
-
-            if not <| (i = inlineDiff.Count - 1) then
-                addToOutput (Markup($"[{Colors.Deemphasized}]-------[/]"))
-            else
-                addToOutput (Markup(String.Empty))
-
-    /// Formats print diff results data for Spectre.Console output.
+    /// Prints a diff. Lines are written as plain text with colour codes into one buffer, because rendering each line through Spectre.Console asks the terminal for its size several times per line.
     let printDiffResults (diffDto: DiffDto) =
-        if diffDto.HasDifferences then
-            addToOutput (Markup($"[{Colors.Important}]Differences found.[/]"))
+        let buffer = stringBuilderPool.Get()
 
-            for diff in diffDto.Differences do
-                match diff.FileSystemEntryType with
-                | FileSystemEntryType.File ->
-                    addToOutput (
-                        Markup($"[{Colors.Important}]{getDiscriminatedUnionCaseName diff.DifferenceType}[/] [{Colors.Highlighted}]{diff.RelativePath}[/]")
-                    )
-                | FileSystemEntryType.Directory ->
-                    if diff.DifferenceType <> DifferenceType.Change then
-                        addToOutput (
-                            Markup($"[{Colors.Important}]{getDiscriminatedUnionCaseName diff.DifferenceType}[/] [{Colors.Highlighted}]{diff.RelativePath}[/]")
-                        )
+        try
+            // This console renders headings into the buffer with the real console's settings and a width that is read once.
+            let profile = AnsiConsole.Profile
+            use bufferWriter = new StringWriter(buffer)
+            let bufferConsole = AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput(bufferWriter)))
+            bufferConsole.Profile.Width <- profile.Width
+            bufferConsole.Profile.Capabilities <- profile.Capabilities
 
-            for fileDiff in diffDto.FileDiffs.OrderBy(fun fileDiff -> fileDiff.RelativePath) do
-                //addToOutput ((new Rule($"[{Colors.Important}]{fileDiff.RelativePath}[/]")).LeftAligned())
-                if fileDiff.CreatedAt1 > fileDiff.CreatedAt2 then
-                    addToOutput (
-                        (new Rule(
-                            $"[{Colors.Important}]{fileDiff.RelativePath} | {getShortSha256Hash fileDiff.FileSha1} - {fileDiff.CreatedAt1 |> ago} | {getShortSha256Hash fileDiff.FileSha2} - {fileDiff.CreatedAt2 |> ago}[/]"
-                        ))
+            // Console.Out sends 256 characters at a time, and a terminal does work for each piece. Send it larger pieces.
+            let output =
+                if profile.Out.IsTerminal then
+                    new StreamWriter(Console.OpenStandardOutput(), profile.Out.Writer.Encoding, FlushThreshold) :> TextWriter
+                else
+                    profile.Out.Writer
+
+            /// Writes the buffered text to the real console.
+            let flush () =
+                output.Write(buffer.ToString())
+                output.Flush()
+                buffer.Clear() |> ignore
+
+            /// Gets the codes Spectre writes before and after text in a colour. Both are empty when colour is off.
+            let getColorCodes (color: string) =
+                bufferConsole.Write(Markup($"[{color}]|[/]"))
+                let codes = buffer.ToString().Split('|')
+                buffer.Clear() |> ignore
+                struct (codes[0], codes[1])
+
+            let deleted = getColorCodes Colors.Deleted
+            let added = getColorCodes Colors.Added
+            let changed = getColorCodes Colors.Changed
+            let deemphasized = getColorCodes Colors.Deemphasized
+            let important = getColorCodes Colors.Important
+            let highlighted = getColorCodes Colors.Highlighted
+
+            /// Adds coloured text to the buffer.
+            let append struct (before: string, after: string) (text: string) =
+                buffer.Append(before).Append(text).Append(after)
+                |> ignore
+
+            /// Ends the current line, and writes the buffer once it is large enough.
+            let endLine () =
+                buffer.AppendLine() |> ignore
+
+                if buffer.Length >= FlushThreshold then flush ()
+
+            /// Adds one diff line with its change marker and line number.
+            let appendDiffLine (diffLine: DiffPiece) =
+                let struct (color, marker) =
+                    match diffLine.Type with
+                    | ChangeType.Deleted -> struct (deleted, '-')
+                    | ChangeType.Inserted -> struct (added, '+')
+                    | ChangeType.Modified -> struct (changed, '~')
+                    | ChangeType.Imaginary -> struct (deemphasized, ' ')
+                    | _ -> struct (important, ' ')
+
+                let lineNumber = if diffLine.Position.HasValue then $"{diffLine.Position, 6:D}: " else "        "
+                append color $"{marker}{lineNumber}{showControlCharacters diffLine.Text}"
+                endLine ()
+
+            if diffDto.HasDifferences then
+                append important "Differences found."
+                endLine ()
+
+                for diff in diffDto.Differences do
+                    if diff.FileSystemEntryType = FileSystemEntryType.File
+                       || diff.DifferenceType <> DifferenceType.Change then
+                        append important (getDiscriminatedUnionCaseName diff.DifferenceType)
+                        buffer.Append(' ') |> ignore
+                        append highlighted (showControlCharacters diff.RelativePath)
+                        endLine ()
+
+                for fileDiff in diffDto.FileDiffs.OrderBy(fun fileDiff -> fileDiff.RelativePath) do
+                    let version1 = $"{getShortSha256Hash fileDiff.FileSha1} - {fileDiff.CreatedAt1 |> ago}"
+                    let version2 = $"{getShortSha256Hash fileDiff.FileSha2} - {fileDiff.CreatedAt2 |> ago}"
+
+                    let versions =
+                        if fileDiff.CreatedAt1 > fileDiff.CreatedAt2 then
+                            $"{version1} | {version2}"
+                        else
+                            $"{version2} | {version1}"
+
+                    let heading = Markup.Escape($"{showControlCharacters fileDiff.RelativePath} | {versions}")
+
+                    bufferConsole.Write(
+                        Rule($"[{Colors.Important}]{heading}[/]")
                             .LeftJustified()
                     )
-                else
-                    addToOutput (
-                        (new Rule(
-                            $"[{Colors.Important}]{fileDiff.RelativePath} | {getShortSha256Hash fileDiff.FileSha2} - {fileDiff.CreatedAt2 |> ago} | {getShortSha256Hash fileDiff.FileSha1} - {fileDiff.CreatedAt1 |> ago}[/]"
-                        ))
-                            .LeftJustified()
-                    )
 
-                if fileDiff.IsBinary then
-                    addToOutput (Markup($"[{Colors.Important}]Binary file.[/]"))
-                else
-                    renderInlineDiff fileDiff.InlineDiff
-        else
-            addToOutput (Markup($"[{Colors.Highlighted}]No differences found.[/]"))
+                    endLine ()
+
+                    if fileDiff.IsBinary then
+                        append important "Binary file."
+                        endLine ()
+                    else
+                        for i = 0 to fileDiff.InlineDiff.Count - 1 do
+                            for diffLine in fileDiff.InlineDiff[i] do
+                                appendDiffLine diffLine
+
+                            if i < fileDiff.InlineDiff.Count - 1 then append deemphasized "-------"
+
+                            endLine ()
+            else
+                append highlighted "No differences found."
+                endLine ()
+
+            flush ()
+        finally
+            stringBuilderPool.Return buffer
 
     /// Formats the diff summary against the latest reference of the requested type.
     type GetDiffByReferenceTypeParameters() =
@@ -299,6 +360,9 @@ module Diff =
                 let! graceIds = getDirectoryWriteIds parseResult
 
                 if parseResult |> hasOutput then
+                    // The diff is printed after the progress display closes.
+                    let fetchedDiff = ref None
+
                     do!
                         progress
                             .Columns(progressColumns)
@@ -533,9 +597,7 @@ module Diff =
                                     let! getDiffResult = Diff.GetDiff(getDiffParameters)
 
                                     match getDiffResult with
-                                    | Ok returnValue ->
-                                        let diffDto = returnValue.ReturnValue
-                                        printDiffResults diffDto
+                                    | Ok returnValue -> fetchedDiff.Value <- Some returnValue.ReturnValue
                                     | Error error ->
                                         let s = StringExtensions.EscapeMarkup($"{error.Error}")
                                         logToAnsiConsole Colors.Error $"Error submitting diff: {s}"
@@ -548,8 +610,7 @@ module Diff =
                                 //AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
                                 })
 
-                    for markup in markupList do
-                        writeMarkup markup
+                    fetchedDiff.Value |> Option.iter printDiffResults
 
                     return 0
                 else
@@ -631,6 +692,9 @@ module Diff =
                     let! graceIds = getDirectoryWriteIds parseResult
 
                     if parseResult |> hasOutput then
+                        // The diff is printed after the progress display closes.
+                        let fetchedDiff = ref None
+
                         do!
                             progress
                                 .Columns(progressColumns)
@@ -788,16 +852,14 @@ module Diff =
 
                                         match! Diff.GetDiffBySha256Hash(getDiffBySha256HashParameters) with
                                         | Ok returnValue ->
-                                            let diffDto = returnValue.ReturnValue
-                                            printDiffResults diffDto
+                                            fetchedDiff.Value <- Some returnValue.ReturnValue
                                             t6.Value <- 100.0
                                         | Error error -> logToAnsiConsole Colors.Error $"Failed to get diff by sha256 hash. {error}"
 
                                         t6.Value <- 100.0
                                     })
 
-                        for markup in markupList do
-                            writeMarkup markup
+                        fetchedDiff.Value |> Option.iter printDiffResults
 
                         return 0
                     else
@@ -844,11 +906,7 @@ module Diff =
                             if parseResult |> json then
                                 return Ok returnValue |> renderOutput parseResult
                             else
-                                let diffDto = returnValue.ReturnValue
-                                printDiffResults diffDto
-
-                                for markup in markupList do
-                                    writeMarkup markup
+                                printDiffResults returnValue.ReturnValue
 
                                 return 0
                         | Error error ->

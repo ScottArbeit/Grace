@@ -746,3 +746,276 @@ module WorkItemCommandTests =
             parseResult.Errors.Count = 0
         else
             parseResult.Invoke() = -1
+
+/// Checks the requests built by the attachment commands. Every server call is a fake, so nothing opens a connection,
+/// and the connected working copy is an in-memory configuration.
+[<NonParallelizable>]
+module WorkItemAttachmentRequestTests =
+    open Grace.CLI.Command
+    open Grace.Shared
+    open Grace.Types.Common
+    open Grace.Types.WorkItem
+
+    let private ownerId = Guid.NewGuid()
+    let private organizationId = Guid.NewGuid()
+    let private repositoryId = Guid.NewGuid()
+    let private workItemId = Guid.NewGuid()
+    let private artifactId = Guid.NewGuid()
+
+    let private nameOptions =
+        [|
+            "--owner-name"
+            "named-owner"
+            "--organization-name"
+            "named-organization"
+            "--repository-name"
+            "named-repository"
+        |]
+
+    let private idOptions =
+        [|
+            "--owner-id"
+            ownerId.ToString()
+            "--organization-id"
+            organizationId.ToString()
+            "--repository-id"
+            repositoryId.ToString()
+        |]
+
+    let private expectedNames =
+        [
+            ""
+            "named-owner"
+            ""
+            "named-organization"
+            ""
+            "named-repository"
+        ]
+
+    let private expectedIds =
+        [
+            ownerId.ToString()
+            ""
+            organizationId.ToString()
+            ""
+            repositoryId.ToString()
+            ""
+        ]
+
+    /// Lists the ID and name a request sends for the Owner, Organization, and Repository, with absent values as "".
+    let private scopeOf (parameters: Parameters.WorkItem.WorkItemParameters) =
+        [
+            parameters.OwnerId
+            parameters.OwnerName
+            parameters.OrganizationId
+            parameters.OrganizationName
+            parameters.RepositoryId
+            parameters.RepositoryName
+        ]
+        |> List.map (fun value -> if isNull value then String.Empty else value)
+
+    /// Parses one attachment command with the real root command and Silent output.
+    let private parse (args: string array) =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "--output"
+                    "Silent"
+                    "workitem"
+                    "attachments"
+                    yield! args
+                |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+        parseResult
+
+    /// Runs an action as if the current directory were connected to a Repository with the given IDs.
+    let private withConnectedConfiguration connectedOwnerId connectedOrganizationId connectedRepositoryId (action: unit -> unit) =
+        try
+            useDefaultConfiguration ()
+            let configuration = Current()
+            configuration.OwnerId <- connectedOwnerId
+            configuration.OrganizationId <- connectedOrganizationId
+            configuration.RepositoryId <- connectedRepositoryId
+            action ()
+        finally
+            resetConfiguration ()
+
+    /// Runs one attachment command against fakes and returns each request's route and scope in the order they were sent.
+    let private requestsSentBy verb (scopeOptions: string array) =
+        let requests = ResizeArray<string * string list>()
+
+        /// Records a request and returns a successful server answer.
+        let answer route parameters value =
+            requests.Add(route, scopeOf parameters)
+            Task.FromResult(Ok(GraceReturnValue.Create value "test"))
+
+        match verb with
+        | "add" ->
+            let parseResult =
+                parse [| "add"
+                         "42"
+                         "--type"
+                         "summary"
+                         "--text"
+                         "inline summary"
+                         yield! scopeOptions |]
+
+            let result =
+                (WorkItemCommand.attachmentsAddHandlerWith
+                    (fun parameters -> answer "get" parameters { WorkItemDto.Default with WorkItemId = workItemId })
+                    (fun graceIds uploadedWorkItemId _ input ->
+                        uploadedWorkItemId |> should equal workItemId
+
+                        Encoding.UTF8.GetString input.Bytes
+                        |> should equal "inline summary"
+
+                        let scope =
+                            Parameters.WorkItem.WorkItemParameters(
+                                OwnerId = graceIds.OwnerIdString,
+                                OwnerName = graceIds.OwnerName,
+                                OrganizationId = graceIds.OrganizationIdString,
+                                OrganizationName = graceIds.OrganizationName,
+                                RepositoryId = graceIds.RepositoryIdString,
+                                RepositoryName = graceIds.RepositoryName
+                            )
+
+                        requests.Add("upload", scopeOf scope)
+                        Task.FromResult(Ok artifactId))
+                    (fun parameters -> answer "link" parameters "linked")
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Result.isOk result |> should equal true
+        | "delete" ->
+            let parseResult =
+                parse [| "delete"
+                         "42"
+                         "--artifact-id"
+                         artifactId.ToString()
+                         "--delete-reason"
+                         "obsolete"
+                         yield! scopeOptions |]
+
+            let result =
+                (WorkItemCommand.attachmentsDeleteHandlerWith
+                    (fun parameters ->
+                        parameters.ArtifactId
+                        |> should equal (artifactId.ToString())
+
+                        parameters.DeleteReason |> should equal "obsolete"
+
+                        answer "delete" parameters Unchecked.defaultof<_>)
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Result.isOk result |> should equal true
+        | "undelete" ->
+            let parseResult =
+                parse [| "undelete"
+                         "42"
+                         "--artifact-id"
+                         artifactId.ToString()
+                         yield! scopeOptions |]
+
+            let result =
+                (WorkItemCommand.attachmentsUndeleteHandlerWith
+                    (fun parameters ->
+                        parameters.ArtifactId
+                        |> should equal (artifactId.ToString())
+
+                        answer "undelete" parameters "restored")
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Result.isOk result |> should equal true
+        | other -> invalidArg (nameof verb) other
+
+        List.ofSeq requests
+
+    /// Pairs each request a command must send with the scope that every one of them must carry.
+    let private expectedRequests verb scope =
+        match verb with
+        | "add" ->
+            [
+                "get", scope
+                "upload", scope
+                "link", scope
+            ]
+        | route -> [ route, scope ]
+
+    /// Verifies that names reach the server without IDs, even when the current directory is connected to another Repository.
+    [<TestCase("add")>]
+    [<TestCase("delete")>]
+    [<TestCase("undelete")>]
+    let ``workitem attachments send names in every request`` (verb: string) =
+        withConnectedConfiguration (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) (fun () ->
+            requestsSentBy verb nameOptions
+            |> should equal (expectedRequests verb expectedNames))
+
+    /// Verifies that explicit IDs take priority over the connected Repository.
+    [<TestCase("add")>]
+    [<TestCase("delete")>]
+    [<TestCase("undelete")>]
+    let ``workitem attachments send explicit IDs in every request`` (verb: string) =
+        withConnectedConfiguration (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) (fun () ->
+            requestsSentBy verb idOptions
+            |> should equal (expectedRequests verb expectedIds))
+
+    /// Verifies that a connected working copy supplies the IDs when the command names no scope.
+    [<TestCase("add")>]
+    [<TestCase("delete")>]
+    [<TestCase("undelete")>]
+    let ``workitem attachments send connected IDs in every request`` (verb: string) =
+        withConnectedConfiguration ownerId organizationId repositoryId (fun () ->
+            requestsSentBy verb [||]
+            |> should equal (expectedRequests verb expectedIds))
+
+    /// Runs attachments add with input it must reject, and checks the message and that no server call was made.
+    let private assertAddRejectedLocally (inputOptions: string array) (expectedMessage: string) =
+        let calls = ResizeArray<string>()
+
+        /// Records an unexpected server call and answers as an unreachable server would.
+        let unreachable route =
+            calls.Add route
+            Task.FromResult(Error(GraceError.Create "The server is unreachable." "test"))
+
+        let parseResult =
+            parse [| "add"
+                     "42"
+                     "--type"
+                     "summary"
+                     yield! inputOptions
+                     yield! idOptions |]
+
+        let result =
+            (WorkItemCommand.attachmentsAddHandlerWith
+                (fun _ -> unreachable "get")
+                (fun _ _ _ _ -> unreachable "upload")
+                (fun _ -> unreachable "link")
+                parseResult)
+                .GetAwaiter()
+                .GetResult()
+
+        match result with
+        | Ok _ -> Assert.Fail("attachments add accepted invalid input.")
+        | Error error -> error.Error |> should equal expectedMessage
+
+        List.ofSeq calls
+        |> should equal List.empty<string>
+
+    /// Verifies that attachments add reports a missing or repeated input source without contacting the server.
+    [<TestCase("")>]
+    [<TestCase("--text content --stdin")>]
+    let ``workitem attachments add checks its input source before any request`` (inputOptions: string) =
+        assertAddRejectedLocally (inputOptions.Split(' ', StringSplitOptions.RemoveEmptyEntries)) "Specify exactly one of --file, --text, or --stdin."
+
+    /// Verifies that attachments add reports a missing file without contacting the server.
+    [<Test>]
+    let ``workitem attachments add reports a missing file before any request`` () =
+        let missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.md")
+        assertAddRejectedLocally [| "--file"; missingFile |] $"File does not exist: {missingFile}"

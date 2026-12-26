@@ -26,12 +26,7 @@ module WorkItemNumberCounter =
         ) =
         inherit Grain()
 
-        static let actorName = ActorName.WorkItemNumberCounter
-
         let log = loggerFactory.CreateLogger("WorkItemNumberCounter.Actor")
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -45,8 +40,6 @@ module WorkItemNumberCounter =
             /// Allocates and persists the next repository-local work item number.
             member this.AllocateNext(correlationId: CorrelationId) =
                 task {
-                    this.correlationId <- correlationId
-
                     if not state.RecordExists
                        && state.State.NextWorkItemNumber <= 0L then
                         state.State <- { NextWorkItemNumber = 1L }
