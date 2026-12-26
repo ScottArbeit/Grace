@@ -1,7 +1,6 @@
 namespace Grace.Server.Unit.Tests
 
 open Grace.Server.Tests.Measurement
-open Grace.Types.Common
 open NUnit.Framework
 open System
 open System.Collections.Generic
@@ -373,6 +372,55 @@ grace_manifest_contribution_processing_duration_milliseconds_count{{otel_scope_n
             | Ready _ -> Assert.Fail("Missing preflight input unexpectedly reached runtime readiness.")
 
             Assert.That(sideEffects, Is.Zero)
+        }
+
+    /// Verifies the run record written by preflight reports a clean checkout as clean and otherwise counts the changed paths.
+    [<TestCase("", "clean")>]
+    [<TestCase("M src/a.fs", "pathEntryCount=1;")>]
+    [<TestCase("M src/a.fs\n?? b.txt\n?? c.txt", "pathEntryCount=3;")>]
+    member _.PreflightRunRecordsWorktreeStateFromRawGitStatus(status: string, expectedPrefix: string) =
+        task {
+            let directory = Path.Combine(Path.GetTempPath(), $"grace-mca-preflight-{Guid.NewGuid():N}")
+
+            let getEnvironment name =
+                match name with
+                | "GRACE_MCA_WORKTREE" -> directory
+                | "GRACE_MCA_HOSTED_COMMAND" -> "dotnet test repair"
+                | "GRACE_MCA_EVIDENCE_ROOT" -> directory
+                | _ -> String.Empty
+
+            let runGit _ (arguments: string array) = Task.FromResult(if arguments[0] = "status" then status else String('a', 40))
+
+            try
+                let! result =
+                    MeasurementPreflight.prepareAsync
+                        "run-worktree-state"
+                        "repair"
+                        repairRequiredAssertionIds
+                        65536
+                        getEnvironment
+                        runGit
+                        (fun path maximumBytes -> new EvidenceWriter(path, maximumBytes))
+
+                match result with
+                | Ready ready ->
+                    let path = ready.Writer.Path
+                    (ready.Writer :> IDisposable).Dispose()
+                    use record = JsonDocument.Parse(File.ReadAllText path)
+
+                    let recorded =
+                        record
+                            .RootElement
+                            .GetProperty("WorktreeState")
+                            .GetString()
+
+                    if expectedPrefix = "clean" then
+                        Assert.That(recorded, Is.EqualTo("clean"))
+                    else
+                        Assert.That(recorded, Does.StartWith(expectedPrefix))
+                | Terminal terminal -> Assert.Fail($"Preflight unexpectedly stopped: {terminal}")
+            finally
+                if Directory.Exists directory then Directory.Delete(directory, true)
         }
 
     /// Verifies a Git status failure after writer creation is retained in a Failed primary summary.

@@ -33,6 +33,18 @@ function Get-FileContent([string]$Path) {
     return (Get-Content -Path $Path -Raw)
 }
 
+# Makes the hook executable on Linux and macOS, where Git skips a hook that isn't.
+function Set-HookExecutable([string]$Path) {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Unix) {
+        return
+    }
+
+    & chmod +x $Path
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unable to make $Path executable, so Git would skip it."
+    }
+}
+
 function Write-Hook([string]$Path) {
     $hook = @'
 #!/bin/sh
@@ -59,6 +71,7 @@ git -C "$REPO_ROOT" diff --cached --check || {
 '@
 
     Set-Content -Path $Path -Value $hook -Encoding ASCII
+    Set-HookExecutable $Path
 }
 
 if ($Uninstall) {
@@ -82,6 +95,7 @@ if ($Uninstall) {
 
 $existing = Get-FileContent $hookPath
 if ($existing -match $marker) {
+    Set-HookExecutable $hookPath
     Write-Host "Grace pre-commit hook already installed."
     return
 }

@@ -1395,7 +1395,6 @@ module ProducerInventoryDrain =
 /// Writes bounded complete records to one retained UTF-8-without-BOM NDJSON evidence file.
 type EvidenceWriter(directory: string, maximumRecordBytes: int) =
     let syncRoot = obj ()
-    let utf8 = UTF8Encoding(false)
     let path = Path.Combine(directory, "evidence.ndjson")
     let serializerOptions = JsonSerializerOptions(PropertyNamingPolicy = null, WriteIndented = false)
 
@@ -1504,9 +1503,7 @@ module MeasurementPreflight =
                                     "--untracked-files=all"
                                 |]
 
-                        let worktreeState = if String.IsNullOrWhiteSpace status then "clean" else status
-
-                        writer.Append(MeasurementRun.Create(runId, commitSha, worktree, worktreeState, command, evidenceDirectory, [| scenarioId |]))
+                        writer.Append(MeasurementRun.Create(runId, commitSha, worktree, status, command, evidenceDirectory, [| scenarioId |]))
 
                         return Ready { Writer = writer; Worktree = worktree; Command = command; EvidenceDirectory = evidenceDirectory }
                     with

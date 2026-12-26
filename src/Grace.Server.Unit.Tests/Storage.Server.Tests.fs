@@ -15,7 +15,6 @@ open Microsoft.Extensions.DependencyInjection
 open NUnit.Framework
 open System
 open System.IO
-open Microsoft.AspNetCore.Http
 open System.Reflection
 open System.Text
 open System.Text.Json
@@ -74,11 +73,6 @@ type StorageContentBlockSdkContract() =
             context.Request.Body <- new MemoryStream(bytes json)
             return! StorageDownloadRequestBinding.bindGetDownloadUriParameters context "unit-test-correlation"
         }
-
-    /// Builds one valid immutable manifest for Library upload-completion tests.
-    let libraryManifest () =
-        let payload = bytes "Library upload payload"
-        buildManifest "fastcdc-v1" payload [| contentBlockPayload 0L payload |]
 
     /// Answers a scoped lookup the way the dedupe index does: a point read of the manifest record by its key, then of
     /// the block's metadata by its key. `records` and `metadata` stand in for the stored records.

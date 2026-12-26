@@ -1,12 +1,17 @@
 namespace Grace.Server.Tests
 
+open Grace.Actors.Interfaces
+open Grace.Types.ContentBlockMetadata
 open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.Common
 open NodaTime
 open NUnit.Framework
+open Orleans.Runtime
 open System
 open System.Collections.Generic
 open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
 
 module ManifestContributionWorkflowActor = Grace.Actors.ManifestContributionWorkflow
 
@@ -162,6 +167,162 @@ module ManifestContributionWorkflowLegacyRequest =
             return { Outcome = outcome; Logs = List.ofSeq logs; Document = document }
         }
 
+/// Sends one Start, again and again, to the real workflow grain and its real ContentBlock grains over stored documents.
+/// As in Orleans, a workflow activation answers every call until it retires; the next call then gets a new activation.
+type RetriedContribution(repositoryId: RepositoryId, storagePoolId: StoragePoolId, manifestAddress: ManifestAddress, direction, addresses) =
+
+    let workflowDocument =
+        StoredGrainDocument<ManifestContributionWorkflowDto>(
+            (fun state -> box (ActorTestHarness.toCosmosGrainDocument state)),
+            (fun stored -> ActorTestHarness.fromCosmosGrainDocument<ManifestContributionWorkflowDto> (unbox<string> stored)),
+            (fun () -> ManifestContributionWorkflowDto.Default),
+            EnforceEtag = true
+        )
+
+    let blocks = Dictionary<string, IContentBlockMetadataActor>()
+    let mutable activation: IManifestContributionWorkflowActor option = None
+    let mutable afterRead: (unit -> Task) option = None
+
+    let blockKey address = Grace.Actors.ContentBlockMetadataActorKey.Create storagePoolId address
+
+    /// The block grain as the workflow sees it. Every call reaches the real grain.
+    let observedBlock key =
+        ActorTestHarness.dispatchProxy<IContentBlockMetadataActor> (fun methodInfo arguments ->
+            if methodInfo.Name = "Get" then
+                task {
+                    let! current = blocks[ key ].Get(arguments[0] :?> CorrelationId)
+
+                    match afterRead with
+                    | Some change ->
+                        afterRead <- None
+                        do! change ()
+                    | None -> ()
+
+                    return current
+                }
+                |> box
+            else
+                methodInfo.Invoke(blocks[key], arguments))
+
+    let dedupe = ActorTestHarness.dispatchProxy<IDedupeBlockWindowsActor> (fun _ _ -> box Task.CompletedTask)
+
+    let factory =
+        ActorTestHarness.grainFactory (fun grainInterface key ->
+            if grainInterface = typeof<IContentBlockMetadataActor> then
+                box (observedBlock (string key))
+            elif grainInterface = typeof<IDedupeBlockWindowsActor> then
+                box dedupe
+            else
+                failwith $"Unexpected grain {grainInterface.Name}.")
+
+    /// The workflow's stored document, whose writes a test can fail.
+    member _.Stored = workflowDocument
+
+    /// The workflow as storage holds it.
+    member _.Saved = ActorTestHarness.fromCosmosGrainDocument<ManifestContributionWorkflowDto> (unbox<string> workflowDocument.Document.Value)
+
+    /// Ends the current workflow activation, as a server restart does.
+    member _.Restart() = activation <- None
+
+    /// Runs `change` once, after the workflow next reads a block's metadata and before it adjusts the count.
+    member _.AfterNextRead change = afterRead <- Some change
+
+    /// The real grain for one block.
+    member _.Block address = blocks[blockKey address]
+
+    /// Runs `body` with the block grains active and holding no metadata.
+    member _.Run(body: unit -> Task) =
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                for address in addresses do
+                    let events =
+                        StoredGrainDocument<List<ContentBlockMetadataEvent>>(
+                            (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+                            (fun stored -> ActorTestHarness.fromCosmosGrainDocument<List<ContentBlockMetadataEvent>> (unbox<string> stored)),
+                            (fun () -> List<ContentBlockMetadataEvent>())
+                        )
+
+                    let grain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(events.Activate())
+                    ActorTestHarness.attachGrain grain (GrainId.Create("contentblockmetadata", blockKey address)) factory ignore
+                    do! grain.OnActivateAsync(CancellationToken.None)
+                    blocks[blockKey address] <- grain
+
+                do! body ()
+            })
+
+    /// Adds one physical range to a block, as a finished upload does.
+    member this.Upload(address: ContentBlockAddress, ordinal) =
+        task {
+            let operationId = $"upload-{address}-{ordinal}"
+
+            let! merged =
+                (this.Block address).MergePhysicalRanges
+                    {
+                        OperationId = operationId
+                        StoragePoolId = storagePoolId
+                        ContentBlockAddress = address
+                        BlockFormatVersion = 1s
+                        StoragePlacement =
+                            {
+                                StorageAccountName = "cas-account"
+                                StorageContainerName = StorageContainerName "cas-container"
+                                ObjectKey = Grace.Shared.StorageKeys.contentBlockObjectKey address
+                                ETag = Some "etag-1"
+                            }
+                        Ranges =
+                            [|
+                                {
+                                    OrdinalStart = ordinal
+                                    OrdinalCount = 1
+                                    ActiveManifestCount = 0
+                                    PhysicalOffset = int64 ordinal * 128L
+                                    PhysicalLength = 128L
+                                }
+                            |]
+                        ExpectedMetadataVersion = None
+                        RequireMissingMetadata = false
+                        ExpectedRanges = Array.empty
+                        IsFinalizeContribution = true
+                    }
+                    (EventMetadata.New operationId "tester")
+
+            match merged with
+            | Ok _ -> ()
+            | Error error -> Assert.Fail($"The upload failed: {error.Error}")
+        }
+
+    /// Sends the Start and returns its error, the message of the exception it threw, or "none".
+    member _.StartError() =
+        task {
+            try
+                let! current =
+                    match activation with
+                    | Some current -> Task.FromResult current
+                    | None ->
+                        task {
+                            let grain = Grace.Actors.ManifestContributionWorkflow.ManifestContributionWorkflowActor(workflowDocument.Activate())
+                            let key = Grace.Actors.ManifestContributionWorkflow.primaryKey repositoryId storagePoolId manifestAddress
+
+                            ActorTestHarness.attachGrain grain (GrainId.Create("manifestcontributionworkflow", key)) factory (fun () -> activation <- None)
+
+                            do! grain.OnActivateAsync(CancellationToken.None)
+                            activation <- Some(grain :> IManifestContributionWorkflowActor)
+                            return activation.Value
+                        }
+
+                let ranges =
+                    addresses
+                    |> List.map (fun address -> { StoragePoolId = storagePoolId; ContentBlockAddress = address })
+                    |> List.toArray
+
+                match! current.Start "workflow-start" repositoryId storagePoolId manifestAddress direction ranges 1L (EventMetadata.New "corr-start" "tester")
+                    with
+                | Ok _ -> return "none"
+                | Error error -> return error.Error
+            with
+            | ex -> return ex.Message
+        }
+
 /// Covers manifest Contribution Workflow Actor behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
 type ManifestContributionWorkflowActorTests() =
@@ -189,10 +350,6 @@ type ManifestContributionWorkflowActorTests() =
     /// Builds start With Ranges test data for the server unit manifest Contribution Workflow Actor scenarios in this file.
     let startWithRanges direction ranges =
         ManifestContributionWorkflowCommand.Start("workflow-start", repositoryId, storagePoolId, manifestAddress, direction, ranges, 1L)
-
-    /// Builds start With Operation test data for the server unit manifest Contribution Workflow Actor scenarios in this file.
-    let startWithOperation operationId direction ranges =
-        ManifestContributionWorkflowCommand.Start(operationId, repositoryId, storagePoolId, manifestAddress, direction, ranges, 1L)
 
     /// Builds a start command carrying the counter revision that orders contribution cycles.
     let startWithOperationAtRevision operationId direction ranges counterRevision =
@@ -907,4 +1064,240 @@ type ManifestContributionWorkflowActorTests() =
             Assert.That(warnings.Head.Error, Is.EqualTo(priorRefusal.Error))
             Assert.That(warnings.Head.CorrelationId, Is.EqualTo(expectedCorrelationId))
             Assert.That(warnings.Head.Command, Is.EqualTo(nameof ManifestContributionWorkflowCommand))
+        }
+
+    /// A saved failure's operation id covers one Repository, storage pool, manifest and range. A new message doesn't let
+    /// it be used for another.
+    [<TestCase("Repository")>]
+    [<TestCase("StoragePool")>]
+    [<TestCase("Manifest")>]
+    [<TestCase("Range")>]
+    member _.FailedRangeOperationIdIsRejectedForAnotherScopeOrRangeWhenTheMessageDiffers(changed: string) =
+        let started =
+            ManifestContributionWorkflowActor.decideCommand
+                []
+                ManifestContributionWorkflowDto.Default
+                (start ManifestContributionDirection.Increment)
+                (metadata "corr-start")
+            |> expectOk
+
+        let failedRange =
+            ManifestContributionWorkflowActor.decideCommand [] started.Workflow (failed "range-0-failed" range0 "first") (metadata "corr-first")
+            |> expectOk
+
+        let reused =
+            let command repositoryId storagePoolId manifestAddress range =
+                ManifestContributionWorkflowCommand.RecordRangeFailed("range-0-failed", repositoryId, storagePoolId, manifestAddress, range, "second")
+
+            match changed with
+            | "Repository" -> command (Guid.Parse("24560efe-bb67-4be8-b0d1-1a11990e66b1")) storagePoolId manifestAddress range0
+            | "StoragePool" -> command repositoryId otherStoragePoolId manifestAddress range0
+            | "Manifest" -> command repositoryId storagePoolId "manifest:blake3:beta" range0
+            | "Range" -> command repositoryId storagePoolId manifestAddress range1
+            | other -> failwith $"Unknown change {other}."
+
+        match ManifestContributionWorkflowActor.decideCommand [] failedRange.Workflow reused (metadata "corr-reused") with
+        | Ok _ -> Assert.Fail($"Expected the operation id to be rejected for another {changed}.")
+        | Error error -> Assert.That(error.Error, Is.EqualTo("ManifestContributionWorkflow operation id was already used with a different payload."))
+
+    /// Retries one Start through the real workflow and ContentBlock grains. Each retry reports why it failed, the saved
+    /// failure keeps the newest reason, an identical failure writes nothing, and the retry that succeeds counts once.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetriedStartReportsAndSavesTheNewestFailureThenCountsOnce() =
+        task {
+            let addressA = ContentBlockAddress(String('a', 64))
+            let addressB = ContentBlockAddress(String('b', 64))
+
+            let contribution =
+                RetriedContribution(repositoryId, storagePoolId, manifestAddress, ManifestContributionDirection.Increment, [ addressA; addressB ])
+
+            let assertSavedFailure (expected: string) =
+                let failures = contribution.Saved.FailedRanges
+                Assert.That(failures, Has.Length.EqualTo(1))
+                Assert.That(failures[0].Range, Is.EqualTo({ StoragePoolId = storagePoolId; ContentBlockAddress = addressB }))
+                Assert.That(failures[0].Message, Is.EqualTo(expected))
+
+            do!
+                contribution.Run (fun () ->
+                    task {
+                        // Block B has no metadata yet, so its range fails after block A's range completes.
+                        do! contribution.Upload(addressA, 0)
+                        let missing = $"ContentBlockMetadata does not exist for workflow range {storagePoolId}/{addressB}."
+                        let! firstError = contribution.StartError()
+                        Assert.That(firstError, Is.EqualTo(missing))
+                        assertSavedFailure missing
+                        let writesAfterFirst = contribution.Stored.Writes
+                        let documentAfterFirst = string contribution.Stored.Document.Value
+
+                        // The same failure again changes nothing in storage.
+                        let! repeatedError = contribution.StartError()
+                        Assert.That(repeatedError, Is.EqualTo(missing))
+                        Assert.That(contribution.Stored.Writes, Is.EqualTo(writesAfterFirst), "An identical failure writes nothing.")
+                        Assert.That(string contribution.Stored.Document.Value, Is.EqualTo(documentAfterFirst))
+
+                        // Block B arrives, then another upload changes it between the workflow's read and its count.
+                        do! contribution.Upload(addressB, 0)
+                        contribution.AfterNextRead(fun () -> contribution.Upload(addressB, 1))
+                        let stale = "Stale ContentBlockMetadata active-count delta rejected. Expected MetadataVersion 1, current MetadataVersion 2."
+                        let! secondError = contribution.StartError()
+                        Assert.That(secondError, Is.EqualTo(stale), "The caller sees why this attempt failed.")
+                        assertSavedFailure stale
+                        Assert.That(contribution.Stored.Writes, Is.EqualTo(writesAfterFirst + 1), "A new message costs one write.")
+
+                        // A new activation finishes the range.
+                        contribution.Restart()
+                        let! successError = contribution.StartError()
+                        Assert.That(successError, Is.EqualTo("none"))
+                        Assert.That(contribution.Saved.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
+                        Assert.That(contribution.Saved.FailedRanges, Is.Empty)
+                        Assert.That(contribution.Stored.Writes, Is.EqualTo(writesAfterFirst + 2))
+
+                        // Repeating the finished Start writes nothing and leaves every count at one.
+                        let! replayError = contribution.StartError()
+                        Assert.That(replayError, Is.EqualTo("none"))
+                        Assert.That(contribution.Stored.Writes, Is.EqualTo(writesAfterFirst + 2))
+
+                        for address in [ addressA; addressB ] do
+                            let! current = (contribution.Block address).Get "corr-counts"
+
+                            for range in current.Value.Ranges do
+                                Assert.That(range.ActiveManifestCount, Is.EqualTo(1), $"Block {address} is counted once.")
+                    }
+                    :> Task)
+        }
+
+    /// Storage saves a new failure message, but the reply is lost. The next retry still returns and saves its own message,
+    /// whether that is the message before the lost one or another new one, and a later success counts once.
+    [<TestCase("count")>]
+    [<TestCase("stale")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetryAfterALostFailureWriteReplySavesItsOwnMessage(retryFailure: string) =
+        task {
+            let address = ContentBlockAddress(String('c', 64))
+            let contribution = RetriedContribution(repositoryId, storagePoolId, manifestAddress, ManifestContributionDirection.Decrement, [ address ])
+
+            // A removal of a block whose count is already zero fails one way. An upload that changes the block between the
+            // workflow's read and its count makes the same range fail another way.
+            let countError = "AdjustActiveManifestCount would move an active manifest count outside its valid range."
+
+            let staleError version =
+                $"Stale ContentBlockMetadata active-count delta rejected. Expected MetadataVersion {version}, current MetadataVersion {version + 1}."
+
+            let assertSavedFailure (expected: string) =
+                Assert.That(contribution.Saved.FailedRanges, Has.Length.EqualTo(1))
+                Assert.That(contribution.Saved.FailedRanges[0].Message, Is.EqualTo(expected))
+
+            do!
+                contribution.Run (fun () ->
+                    task {
+                        do! contribution.Upload(address, 0)
+                        let! firstError = contribution.StartError()
+                        Assert.That(firstError, Is.EqualTo(countError))
+                        assertSavedFailure countError
+
+                        // Storage saves the next message, but the grain never hears that it did.
+                        contribution.Stored.AfterCommit <- fun _ -> raise (TimeoutException "The reply was lost.")
+                        contribution.AfterNextRead(fun () -> contribution.Upload(address, 1))
+                        let! writeError = contribution.StartError()
+                        Assert.That(writeError, Is.EqualTo("The reply was lost."))
+                        contribution.Stored.AfterCommit <- ignore
+                        assertSavedFailure (staleError 1)
+
+                        let expected =
+                            if retryFailure = "stale" then
+                                contribution.AfterNextRead(fun () -> contribution.Upload(address, 2))
+                                staleError 2
+                            else
+                                countError
+
+                        let! retryError = contribution.StartError()
+                        Assert.That(retryError, Is.EqualTo(expected))
+                        assertSavedFailure expected
+
+                        // Once the block has a count to remove, the retry removes it once.
+                        let! metadataBefore = (contribution.Block address).Get "corr-before"
+
+                        let! added =
+                            (contribution.Block address)
+                                .AdjustActiveManifestCount
+                                {
+                                    OperationId = "earlier-add"
+                                    ExpectedMetadataVersion = metadataBefore.Value.MetadataVersion
+                                    StoragePoolId = storagePoolId
+                                    ContentBlockAddress = address
+                                    Delta = 1
+                                }
+                                (metadata "corr-earlier-add")
+
+                        Assert.That(Result.isOk added, Is.True)
+                        let! successError = contribution.StartError()
+                        Assert.That(successError, Is.EqualTo("none"))
+                        let! replayError = contribution.StartError()
+                        Assert.That(replayError, Is.EqualTo("none"))
+                        Assert.That(contribution.Saved.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
+                        Assert.That(contribution.Saved.FailedRanges, Is.Empty)
+                        let! metadataAfter = (contribution.Block address).Get "corr-after"
+
+                        for range in metadataAfter.Value.Ranges do
+                            Assert.That(range.ActiveManifestCount, Is.Zero)
+                    }
+                    :> Task)
+        }
+
+    /// One block is counted, the next is refused, and saving the progress between them fails, either before it reaches storage
+    /// or with its reply lost. The caller still gets the refusal, and nothing more is written from the uncertain state. The next
+    /// call reads what storage holds and saves the refusal, and a later success counts each block once.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RefusedRangeIsReportedWhenSavingTheProgressBeforeItFails(progressLands: bool) =
+        task {
+            let counted = ContentBlockAddress(String('d', 64))
+            let refused = ContentBlockAddress(String('e', 64))
+
+            let contribution = RetriedContribution(repositoryId, storagePoolId, manifestAddress, ManifestContributionDirection.Increment, [ counted; refused ])
+
+            let refusal = $"ContentBlockMetadata does not exist for workflow range {storagePoolId}/{refused}."
+
+            let failProgress (saved: ManifestContributionWorkflowDto) =
+                if saved.CompletedRanges.Length > 0 then
+                    raise (TimeoutException "The progress write failed.")
+
+            do!
+                contribution.Run (fun () ->
+                    task {
+                        do! contribution.Upload(counted, 0)
+
+                        if progressLands then
+                            contribution.Stored.AfterCommit <- failProgress
+                        else
+                            contribution.Stored.BeforeCommit <- failProgress
+
+                        let! firstError = contribution.StartError()
+                        contribution.Stored.AfterCommit <- ignore
+                        contribution.Stored.BeforeCommit <- ignore
+                        Assert.That(firstError, Is.EqualTo(refusal), "The caller sees why the block was refused.")
+                        Assert.That(contribution.Saved.CompletedRanges, Has.Length.EqualTo(if progressLands then 1 else 0))
+                        Assert.That(contribution.Saved.FailedRanges, Is.Empty, "Nothing is saved from state a failed write left uncertain.")
+                        Assert.That(contribution.Stored.RejectedWrites, Is.Zero)
+
+                        let! retryError = contribution.StartError()
+                        Assert.That(retryError, Is.EqualTo(refusal))
+                        Assert.That(contribution.Saved.CompletedRanges, Has.Length.EqualTo(1))
+                        Assert.That(contribution.Saved.FailedRanges, Has.Length.EqualTo(1))
+                        Assert.That(contribution.Saved.FailedRanges[0].Message, Is.EqualTo(refusal))
+
+                        do! contribution.Upload(refused, 0)
+                        let! successError = contribution.StartError()
+                        Assert.That(successError, Is.EqualTo("none"))
+                        Assert.That(contribution.Saved.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
+                        Assert.That(contribution.Saved.FailedRanges, Is.Empty)
+
+                        for address in [ counted; refused ] do
+                            let! current = (contribution.Block address).Get "corr-counts"
+
+                            for range in current.Value.Ranges do
+                                Assert.That(range.ActiveManifestCount, Is.EqualTo(1), $"Block {address} is counted once.")
+                    }
+                    :> Task)
         }

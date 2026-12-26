@@ -248,8 +248,9 @@ type EntityNotFoundWiringTests() =
             let definition = String.Join("\n", lines[start .. finish - 1])
             Assert.That(definition, Does.Contain "AuthorizationMiddleware.requires", definition)
 
-    /// ValidateIds checks every Id and Name's format before it resolves any entity, and answers an unresolved
-    /// Organization, Repository or Branch only through `unresolvedEntityRefusal` and `respondToRefusal`.
+    /// ValidateIds checks every Id and Name's format before it resolves any entity, decides each create from the selected
+    /// endpoint, and answers an unresolved Organization, Repository or Branch only through `unresolvedEntityRefusal` and
+    /// `respondToRefusal`.
     [<Test>]
     member _.``ValidateIds checks formats first and answers an unresolved entity through the shared refusal``() =
         let middleware = serverSource "Middleware/ValidateIds.Middleware.fs"
@@ -257,7 +258,8 @@ type EntityNotFoundWiringTests() =
         assertInOrder
             middleware
             [
-                "ValidateIdsDecisions.firstFormatError path entityProperties requestBody"
+                "let gatePath = ValidateIdsDecisions.endpointPath (context.GetEndpoint()) path"
+                "ValidateIdsDecisions.firstFormatError gatePath entityProperties requestBody"
                 "resolveOwnerId "
                 "resolveOrganizationId "
                 "resolveRepositoryId "
@@ -287,6 +289,12 @@ type EntityNotFoundWiringTests() =
                 compact,
                 Does.Contain $"refusal <- Some(ValidateIdsDecisions.unresolvedEntityRefusal ValidateIdsDecisions.EntityKind.{kind} ",
                 $"An unresolved {kind} must be refused through unresolvedEntityRefusal."
+            )
+
+            Assert.That(
+                compact,
+                Does.Contain $"ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.{kind} gatePath ",
+                $"Creating a {kind} must be decided from the selected endpoint, so a trailing slash can't change it (#1763)."
             )
 
         let decisions = serverSource "Middleware/ValidateIds.Decisions.fs"

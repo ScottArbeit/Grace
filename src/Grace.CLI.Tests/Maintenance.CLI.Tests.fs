@@ -12,6 +12,7 @@ open NodaTime
 open NUnit.Framework
 open Spectre.Console
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
@@ -422,11 +423,11 @@ module MaintenanceCliTests =
             rootElement.TryGetProperty("ReturnValue", &returnValue)
             |> should equal false)
 
-    /// Runs the real CLI's update-index against a loopback stand-in for Grace Server and its object storage, in a repository with three files.
+    /// Gives `action` a repository with three files, and a function that runs the real CLI there against a loopback stand-in for
+    /// Grace Server and its object storage and returns the exit code, stdout, and stderr.
     /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
-    let private runUpdateIndexAgainstLoopback outputMode (refuse: string -> (int * string) option) =
-        let mutable result = -1, String.Empty
-
+    /// Status 0 loses the connection partway through the answer.
+    let private withLoopbackServer (refuse: string -> (int * string) option) (action: string -> (string list -> int * string * string) -> unit) =
         withTempRepo (fun root ->
             File.WriteAllText(Path.Combine(root, "second.txt"), "second content")
             File.WriteAllText(Path.Combine(root, "third.txt"), "third content")
@@ -462,6 +463,7 @@ module MaintenanceCliTests =
 
                             let body =
                                 match refuse route with
+                                | Some (0, _) -> null
                                 | Some (status, error) ->
                                     response.StatusCode <- status
                                     serialize (GraceError.Create error "loopback")
@@ -488,52 +490,128 @@ module MaintenanceCliTests =
                                             }: Grace.Shared.Parameters.Storage.UploadMetadata)
 
                                     serialize (GraceReturnValue.Create (List<Grace.Shared.Parameters.Storage.UploadMetadata>(uploads)) "loopback")
+                                | None when route.EndsWith("/libraries/catalog/get", StringComparison.OrdinalIgnoreCase) ->
+                                    let catalog: Grace.Types.Library.LibraryCatalogDto =
+                                        {
+                                            RepositoryId = configuration.RepositoryId
+                                            Version = Guid.NewGuid()
+                                            Libraries = Array.empty
+                                            CreatedAt = getCurrentInstant ()
+                                            CreatedBy = "loopback"
+                                            PreviousVersion = None
+                                        }
+
+                                    serialize (GraceReturnValue.Create catalog "loopback")
+                                | None when route.EndsWith("/discoverContentBlocks", StringComparison.OrdinalIgnoreCase) ->
+                                    let discovery: Grace.Shared.Parameters.Storage.DiscoverContentBlocksResult =
+                                        {
+                                            RequestedKeyChunkCount = 0
+                                            AcceptedKeyChunkCount = 0
+                                            Policy =
+                                                {
+                                                    MaxKeyChunkAddresses = 256
+                                                    MaxCandidateWindowsPerKeyChunk = 4
+                                                    MaxWindowChunks = 256
+                                                    MaxResponseProtectedChunks = 16384
+                                                    ResponseTtlSeconds = 300
+                                                    MinimumAcceptedReuseRunLength = 8
+                                                    PositiveCandidatesEnabled = true
+                                                    EmptyResponseMeansAbsent = false
+                                                    IsAuthoritative = false
+                                                }
+                                            CandidateContentBlocks = Array.empty
+                                            IsPartial = false
+                                            Message = "none"
+                                        }
+
+                                    serialize (GraceReturnValue.Create discovery "loopback")
+                                | None when route.EndsWith("/getContentBlockUploadUri", StringComparison.OrdinalIgnoreCase) ->
+                                    $"{uri}/blobs/container/{Guid.NewGuid():N}"
+                                | None when
+                                    route.EndsWith("ManifestUploadSession", StringComparison.OrdinalIgnoreCase)
+                                    || route.EndsWith("ContentBlockUpload", StringComparison.OrdinalIgnoreCase)
+                                    || route.EndsWith("/finalizeManifestUpload", StringComparison.OrdinalIgnoreCase)
+                                    ->
+                                    let decision: Grace.Types.UploadSession.UploadSessionDecision =
+                                        {
+                                            Session = Grace.Types.UploadSession.UploadSessionDto.Default
+                                            OperationId = "loopback"
+                                            Events = []
+                                            WasIdempotentReplay = false
+                                            Message = "accepted"
+                                        }
+
+                                    serialize (GraceReturnValue.Create decision "loopback")
+                                | None when route.EndsWith("/getDirectoryVersionsRecursive", StringComparison.OrdinalIgnoreCase) ->
+                                    serialize (GraceReturnValue.Create Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto> "loopback")
                                 | None -> serialize (GraceReturnValue.Create "Saved." "loopback")
 
-                            response.ContentType <- "application/json"
-                            let bytes = Encoding.UTF8.GetBytes(body)
-                            response.ContentLength64 <- int64 bytes.Length
-                            do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
+                            if isNull body then
+                                // Aborting before anything is sent makes HttpListener on Linux send an empty 200 answer instead.
+                                response.ContentLength64 <- 2L
+                                do! response.OutputStream.WriteAsync(Array.zeroCreate<byte> 1, 0, 1)
+                                do! response.OutputStream.FlushAsync()
+                                response.Abort()
+                            else
+                                response.ContentType <- "application/json"
+                                let bytes = Encoding.UTF8.GetBytes(body)
+                                response.ContentLength64 <- int64 bytes.Length
+                                do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
                     with
                     | :? OperationCanceledException when stop.IsCancellationRequested -> ()
                 }
 
-            // A separate process gets its own console; the CLI's shared progress display keeps the first console it sees.
-            let startInfo = ProcessStartInfo("dotnet", WorkingDirectory = root, RedirectStandardOutput = true, RedirectStandardError = true)
+            /// Runs one CLI command. A separate process gets its own console; the CLI's shared progress display keeps the first console it sees.
+            let run (arguments: string list) =
+                let startInfo = ProcessStartInfo("dotnet", WorkingDirectory = root, RedirectStandardOutput = true, RedirectStandardError = true)
 
-            for argument in
-                [
+                for argument in
                     Path.Combine(AppContext.BaseDirectory, "grace.dll")
-                    "--output"
-                    outputMode
-                    "maintenance"
-                    "update-index"
-                ] do
-                startInfo.ArgumentList.Add(argument)
+                    :: arguments do
+                    startInfo.ArgumentList.Add(argument)
 
-            // A made-up token keeps real credentials out of the test.
-            startInfo.Environment[
-                Constants.EnvironmentVariables.GraceToken
-            ] <- Grace.Types.PersonalAccessToken.formatToken "update-index" (Guid.NewGuid()) (Array.zeroCreate 32)
+                // A made-up token keeps real credentials out of the test.
+                startInfo.Environment[
+                    Constants.EnvironmentVariables.GraceToken
+                ] <- Grace.Types.PersonalAccessToken.formatToken "loopback" (Guid.NewGuid()) (Array.zeroCreate 32)
 
-            startInfo.Environment[
-                Constants.EnvironmentVariables.GraceServerUri
-            ] <- uri
+                startInfo.Environment[
+                    Constants.EnvironmentVariables.GraceServerUri
+                ] <- uri
 
-            try
+                TestUserDirectory.addTo startInfo
+
                 use cli = Process.Start(startInfo)
                 let standardOut = cli.StandardOutput.ReadToEndAsync()
                 let standardError = cli.StandardError.ReadToEndAsync()
 
                 if not (cli.WaitForExit(TimeSpan.FromSeconds(60.0))) then
                     cli.Kill(true)
-                    Assert.Fail("maintenance update-index did not exit within 60 seconds.")
+                    let command = String.Join(' ', arguments)
+                    Assert.Fail($"grace {command} did not exit within 60 seconds.")
 
-                let output = $"{standardOut.GetAwaiter().GetResult()}{standardError.GetAwaiter().GetResult()}"
-                result <- cli.ExitCode, RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;?]*[A-Za-z]", String.Empty)
+                /// Removes terminal colour codes.
+                let plain (text: string) = RegularExpressions.Regex.Replace(text, @"\x1b\[[0-9;?]*[A-Za-z]", String.Empty)
+                cli.ExitCode, plain (standardOut.GetAwaiter().GetResult()), plain (standardError.GetAwaiter().GetResult())
+
+            try
+                action root run
             finally
                 stop.Cancel()
                 server.GetAwaiter().GetResult())
+
+    /// Runs the real CLI's update-index against the loopback server and returns its exit code and everything it printed.
+    let private runUpdateIndexAgainstLoopback outputMode refuse =
+        let mutable result = -1, String.Empty
+
+        withLoopbackServer refuse (fun _ run ->
+            let exitCode, output, error =
+                run [ "--output"
+                      outputMode
+                      "maintenance"
+                      "update-index" ]
+
+            result <- exitCode, output + error)
 
         result
 
@@ -591,12 +669,147 @@ module MaintenanceCliTests =
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Not.Contain("failed to upload"))
 
+    /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
+    /// one JSON document that names the problem, or nothing for Silent.
+    [<TestCase("Json", true)>]
+    [<TestCase("Silent", true)>]
+    [<TestCase("Json", false)>]
+    [<TestCase("Silent", false)>]
+    let ``branch save in quiet modes fails cleanly when a changed file can't be saved`` (outputMode: string) (heldByAnotherProcess: bool) =
+        let requests = ConcurrentQueue<string>()
+        let mutable refuseUploads = false
+
+        let refuse (route: string) =
+            requests.Enqueue(route)
+
+            if
+                refuseUploads
+                && route.StartsWith("/blobs/", StringComparison.Ordinal)
+            then
+                Some(403, "refused")
+            else
+                None
+
+        withLoopbackServer refuse (fun root run ->
+            // Records all three files in local status, so the save finds one changed file.
+            let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
+            Assert.That(indexed, Is.Zero, indexOutput)
+
+            let changedFile = Path.Combine(root, "second.txt")
+            File.WriteAllText(changedFile, "changed content")
+            refuseUploads <- not heldByAnotherProcess
+
+            use _held =
+                if heldByAnotherProcess then
+                    new FileStream(changedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                else
+                    null
+
+            let exitCode, output, error =
+                run [ "branch"
+                      "save"
+                      "--message"
+                      "quiet"
+                      "--output"
+                      outputMode ]
+
+            Assert.That(exitCode, Is.Not.Zero, output)
+
+            Assert.That(
+                requests
+                |> Seq.exists (fun route -> route.EndsWith("/branch/save", StringComparison.OrdinalIgnoreCase)),
+                Is.False,
+                "A save that leaves out a changed file must not create a Reference."
+            )
+
+            if outputMode = "Json" then
+                // Parsing the whole of stdout fails if anything but the JSON document was printed.
+                use document = JsonDocument.Parse(output)
+
+                Assert.That(
+                    document
+                        .RootElement
+                        .GetProperty("Error")
+                        .GetString(),
+                    Does.Contain("second.txt")
+                )
+            else
+                Assert.That(output, Is.Empty)
+
+            Assert.That(error, Is.Empty))
+
+    /// A connection lost while a large file uploads in ContentBlocks never prints outside the result. Without an upload
+    /// address the save fails and its error gives the cause. Without discovery the save uploads every block and succeeds.
+    [<TestCase("Json", "/storage/getContentBlockUploadUri", false)>]
+    [<TestCase("Silent", "/storage/getContentBlockUploadUri", false)>]
+    [<TestCase("Normal", "/storage/getContentBlockUploadUri", false)>]
+    [<TestCase("Json", "/storage/discoverContentBlocks", true)>]
+    [<TestCase("Silent", "/storage/discoverContentBlocks", true)>]
+    let ``branch save reports a dropped connection only in its result`` (outputMode: string) (droppedRoute: string) (succeeds: bool) =
+        let requests = ConcurrentQueue<string>()
+
+        let refuse (route: string) =
+            requests.Enqueue(route)
+
+            if route.Equals(droppedRoute, StringComparison.OrdinalIgnoreCase) then
+                Some(0, String.Empty)
+            else
+                None
+
+        withLoopbackServer refuse (fun root run ->
+            let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
+            Assert.That(indexed, Is.Zero, indexOutput)
+
+            let content = Array.zeroCreate<byte> (2 * 1024 * 1024)
+            Random(1639).NextBytes(content)
+            File.WriteAllBytes(Path.Combine(root, "second.txt"), content)
+
+            let exitCode, output, error =
+                run [ "branch"
+                      "save"
+                      "--message"
+                      "dropped"
+                      "--output"
+                      outputMode ]
+
+            let sent (route: string) =
+                requests
+                |> Seq.exists (fun request -> request.Equals(route, StringComparison.OrdinalIgnoreCase))
+
+            Assert.That(sent droppedRoute, Is.True, output)
+            Assert.That((exitCode = 0), Is.EqualTo(succeeds), output)
+            Assert.That(sent "/branch/save", Is.EqualTo(succeeds))
+            Assert.That(error, Is.Empty)
+
+            let cause = "Error while copying content to a stream."
+
+            match outputMode with
+            | "Json" ->
+                // Parsing the whole of stdout fails if anything but the JSON document was printed.
+                use document = JsonDocument.Parse(output)
+
+                if not succeeds then
+                    Assert.That(
+                        document
+                            .RootElement
+                            .GetProperty("Error")
+                            .GetString(),
+                        Does.Contain(cause)
+                    )
+            | "Silent" -> Assert.That(output, Is.Empty)
+            | _ -> Assert.That(output.ReplaceLineEndings(" "), Does.Contain(cause)))
+
     /// Verifies that maintenance scan json emits scan envelope with clean stdout.
     [<Test>]
     let ``maintenance scan json emits scan envelope with clean stdout`` () =
         withTempRepo (fun root ->
             createIndex ()
             File.WriteAllText(Path.Combine(root, "changed.txt"), "changed content")
+
+            Directory.CreateDirectory(Path.Combine(root, "added"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(root, "added", "new.txt"), "new content")
 
             /// Verifies that the CLI maintenance scenario exits with the expected process status.
             let exitCode, standardOut, standardError = runJsonMaintenance [| "scan" |]

@@ -659,7 +659,88 @@ module ReferenceCliTestHelpers =
 
         branchId, referenceIds
 
-/// Covers newest-first bounded Reference lists through the public Grace CLI, run as a separate process.
+    /// Runs one CLI command in a working copy, logs it, and requires it to succeed.
+    let requireGraceAsync (token: string) (workingDirectory: string) (label: string) (arguments: string array) =
+        task {
+            let! result = runGraceAsync token workingDirectory arguments
+            report token label result
+            Assert.That(result.ExitCode, Is.Zero, $"[{label}] failed; its output is in the test log.")
+            return result
+        }
+
+    /// Creates a personal access token for the CLI processes of one test.
+    let createTokenAsync () =
+        task {
+            let tokenParameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
+            tokenParameters.TokenName <- $"reference-cli-{Guid.NewGuid():N}"
+            tokenParameters.CorrelationId <- generateCorrelationId ()
+            use! tokenResponse = Client.PostAsync("/authenticate/token/create", createJsonContent tokenParameters)
+            Assert.That(tokenResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /authenticate/token/create")
+            let! tokenBody = tokenResponse.Content.ReadAsStringAsync()
+
+            return
+                (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> tokenBody)
+                    .ReturnValue
+                    .Token
+        }
+
+    /// Saves an empty root directory on the branch, so `grace connect` has a Reference to start a working copy from.
+    let saveEmptyRootAsync (repositoryId: string) (branch: Branch.BranchDto) =
+        task {
+            let initialRoot = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId (RelativePath ".") []
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ initialRoot ]
+            use! seeded = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch initialRoot.DirectoryVersionId initialRoot.Sha256Hash
+            let! seededBody = seeded.Content.ReadAsStringAsync()
+            Assert.That(seeded.IsSuccessStatusCode, Is.True, seededBody)
+            let! seededBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+            Assert.That(seededBranch.LatestSave.DirectoryId, Is.EqualTo(initialRoot.DirectoryVersionId))
+            return seededBranch.LatestSave.ReferenceId
+        }
+
+    /// Connects an empty working copy to one Reference of a branch with `grace connect`.
+    let connectAsync (token: string) (workingDirectory: string) (repositoryId: string) (branch: Branch.BranchDto) (referenceId: ReferenceId) =
+        task {
+            let! _ =
+                requireGraceAsync
+                    token
+                    workingDirectory
+                    "connect"
+                    [|
+                        "connect"
+                        "--owner-id"
+                        ownerId
+                        "--organization-id"
+                        organizationId
+                        "--repository-id"
+                        repositoryId
+                        "--branch-id"
+                        $"{branch.BranchId}"
+                        "--server-address"
+                        graceServerBaseAddress
+                        "--reference-id"
+                        $"{referenceId}"
+                    |]
+
+            ()
+        }
+
+    /// Creates a uniquely named temporary folder for one working copy.
+    let createWorkingCopy () =
+        Directory
+            .CreateDirectory(
+                Path.Combine(Path.GetTempPath(), $"grace-reference-cli-{Guid.NewGuid():N}")
+            )
+            .FullName
+
+    /// Deletes a working copy, leaving it only if something still holds a file in it.
+    let deleteWorkingCopy (path: string) =
+        try
+            Directory.Delete(path, true)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> ()
+
+/// Covers saves and bounded Reference lists through the public Grace CLI, run as a separate process.
 type ReferenceCliServer() =
 
     /// Verifies `grace branch get-references` and `grace branch get-saves` with --max-count return the newest References,
@@ -671,62 +752,15 @@ type ReferenceCliServer() =
             let! parentBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
             let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parentBranch
 
-            // `grace connect` starts a working copy from an existing Reference; this one holds an empty root directory.
-            let initialRoot = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId (RelativePath ".") []
-            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ initialRoot ]
-            use! seeded = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch initialRoot.DirectoryVersionId initialRoot.Sha256Hash
-            let! seededBody = seeded.Content.ReadAsStringAsync()
-            Assert.That(seeded.IsSuccessStatusCode, Is.True, seededBody)
-            let! seededBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
-            Assert.That(seededBranch.LatestSave.DirectoryId, Is.EqualTo(initialRoot.DirectoryVersionId))
-
-            let tokenParameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
-            tokenParameters.TokenName <- $"reference-cli-{Guid.NewGuid():N}"
-            tokenParameters.CorrelationId <- generateCorrelationId ()
-            use! tokenResponse = Client.PostAsync("/authenticate/token/create", createJsonContent tokenParameters)
-            Assert.That(tokenResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /authenticate/token/create")
-            let! tokenBody = tokenResponse.Content.ReadAsStringAsync()
-
-            let token =
-                (deserialize<GraceReturnValue<PersonalAccessToken.PersonalAccessTokenCreated>> tokenBody)
-                    .ReturnValue
-                    .Token
-
-            let copy = Path.Combine(Path.GetTempPath(), $"grace-reference-cli-{Guid.NewGuid():N}")
-            Directory.CreateDirectory(copy) |> ignore
+            let! seededReferenceId = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId branch
+            let! token = ReferenceCliTestHelpers.createTokenAsync ()
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
 
             try
-                /// Runs one CLI command, logs it, and requires it to succeed.
-                let run (label: string) (arguments: string array) =
-                    task {
-                        let! result = ReferenceCliTestHelpers.runGraceAsync token copy arguments
-                        ReferenceCliTestHelpers.report token label result
-                        Assert.That(result.ExitCode, Is.Zero, $"[{label}] failed; its output is in the test log.")
-                        return result
-                    }
-
-                let! _ =
-                    run
-                        "connect"
-                        [|
-                            "connect"
-                            "--owner-id"
-                            ownerId
-                            "--organization-id"
-                            organizationId
-                            "--repository-id"
-                            repositoryId
-                            "--branch-id"
-                            $"{branch.BranchId}"
-                            "--server-address"
-                            graceServerBaseAddress
-                            "--reference-id"
-                            $"{seededBranch.LatestSave.ReferenceId}"
-                        |]
+                let run = ReferenceCliTestHelpers.requireGraceAsync token copy
+                do! ReferenceCliTestHelpers.connectAsync token copy repositoryId branch seededReferenceId
 
                 /// Changes the working copy and creates one Reference with `grace branch save` or `grace branch checkpoint`.
-                /// Normal output, as in ProductionFirstBranchSaveInNewRepositorySucceedsWithoutRepositoryInit: quiet output
-                /// takes a separate save path that never copies new files into the local object cache, so its upload fails.
                 let create (kind: string) (index: int) =
                     task {
                         let referenceId = Guid.NewGuid()
@@ -742,8 +776,6 @@ type ReferenceCliServer() =
                                     $"{referenceId}"
                                     "--message"
                                     $"Issue 1237 CLI {kind} {index}"
-                                    "--output"
-                                    "Normal"
                                 |]
 
                         return referenceId
@@ -826,9 +858,104 @@ type ReferenceCliServer() =
                             Assert.That(actual, Is.EqualTo(expected), name))
                 )
             finally
-                try
-                    Directory.Delete(copy, true)
-                with
-                | :? IOException
-                | :? UnauthorizedAccessException -> ()
+                ReferenceCliTestHelpers.deleteWorkingCopy copy
+        }
+
+    /// Issue #1639: every quiet output mode saves a changed file, leaves nothing for the next save to send again, and
+    /// prints only what the mode promises. A second working copy then connects to the last Reference and must receive
+    /// every file, which it can only do if each save really uploaded its content.
+    [<Test>]
+    member _.CliQuietOutputModesSaveChangedFiles() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parentBranch = ReferenceServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = ReferenceServerTestHelpers.createBranchAsync repositoryId parentBranch
+            let! seededReferenceId = ReferenceCliTestHelpers.saveEmptyRootAsync repositoryId branch
+            let! token = ReferenceCliTestHelpers.createTokenAsync ()
+            let copy = ReferenceCliTestHelpers.createWorkingCopy ()
+            let received = ReferenceCliTestHelpers.createWorkingCopy ()
+
+            try
+                let run = ReferenceCliTestHelpers.requireGraceAsync token copy
+                do! ReferenceCliTestHelpers.connectAsync token copy repositoryId branch seededReferenceId
+
+                let saved = Dictionary<string, string>()
+                let mutable lastReferenceId = ReferenceId.Empty
+
+                for kind in [ "save"; "checkpoint"; "commit" ] do
+                    for outputMode in [ "Json"; "Minimal"; "Silent" ] do
+                        let label = $"{kind} --output {outputMode}"
+                        // Each file is in a new folder, because adding a folder takes its own path through the save.
+                        let relativePath = Path.Combine($"{kind}-{outputMode}", "file.txt")
+                        let content = $"Issue 1639 {label}"
+
+                        Directory.CreateDirectory(Path.Combine(copy, $"{kind}-{outputMode}"))
+                        |> ignore
+
+                        File.WriteAllText(Path.Combine(copy, relativePath), content)
+                        saved[relativePath] <- content
+                        lastReferenceId <- Guid.NewGuid()
+
+                        let! result =
+                            run
+                                label
+                                [|
+                                    "branch"
+                                    kind
+                                    "--reference-id"
+                                    $"{lastReferenceId}"
+                                    "--message"
+                                    content
+                                    "--output"
+                                    outputMode
+                                |]
+
+                        if outputMode = "Json" then
+                            // Parsing the whole of stdout fails if anything but the JSON document was printed.
+                            use document = JsonDocument.Parse(result.StandardOutput)
+
+                            Assert.That(
+                                document
+                                    .RootElement
+                                    .GetProperty(
+                                        "ReturnValue"
+                                    )
+                                    .ValueKind,
+                                Is.EqualTo(JsonValueKind.String),
+                                label
+                            )
+                        else
+                            Assert.That(result.StandardOutput.Trim(), Is.Empty, label)
+
+                        let! scan =
+                            run
+                                $"scan after {label}"
+                                [|
+                                    "maintenance"
+                                    "scan"
+                                    "--output"
+                                    "Json"
+                                |]
+
+                        use scanned = JsonDocument.Parse(scan.StandardOutput)
+
+                        Assert.That(
+                            scanned
+                                .RootElement
+                                .GetProperty("ReturnValue")
+                                .GetProperty("Differences")
+                                .GetArrayLength(),
+                            Is.Zero,
+                            $"{label} left changes that the next save would send again."
+                        )
+
+                do! ReferenceCliTestHelpers.connectAsync token received repositoryId branch lastReferenceId
+
+                for KeyValue (relativePath, content) in saved do
+                    Assert.That(File.ReadAllText(Path.Combine(received, relativePath)), Is.EqualTo(content), relativePath)
+
+                TestContext.Out.WriteLine($"[case] PASS a second working copy received all {saved.Count} files saved in quiet output modes")
+            finally
+                ReferenceCliTestHelpers.deleteWorkingCopy copy
+                ReferenceCliTestHelpers.deleteWorkingCopy received
         }

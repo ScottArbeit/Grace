@@ -1150,31 +1150,6 @@ module Storage =
                     else
                         Ok())
 
-    /// Advertises the conservative content-block discovery limits used while positive candidate reuse is disabled.
-    let private createDiscoveryPolicy () : StorageParameterContracts.ContentBlockDiscoveryPolicy =
-        {
-            MaxKeyChunkAddresses = StorageParameterContracts.MaxDiscoveryKeyChunkAddresses
-            MaxCandidateWindowsPerKeyChunk = StorageParameterContracts.MaxCandidateWindowsPerKeyChunk
-            MaxWindowChunks = StorageParameterContracts.MaxWindowChunks
-            MaxResponseProtectedChunks = StorageParameterContracts.MaxResponseProtectedChunks
-            ResponseTtlSeconds = StorageParameterContracts.ResponseTtlSeconds
-            MinimumAcceptedReuseRunLength = StorageParameterContracts.MinimumAcceptedReuseRunLength
-            PositiveCandidatesEnabled = false
-            EmptyResponseMeansAbsent = false
-            IsAuthoritative = false
-        }
-
-    /// Returns a partial, non-authoritative discovery response when the server has no reusable candidates to expose.
-    let private createEmptyDiscoveryResult requestedKeyChunkCount : StorageParameterContracts.DiscoverContentBlocksResult =
-        {
-            RequestedKeyChunkCount = requestedKeyChunkCount
-            AcceptedKeyChunkCount = requestedKeyChunkCount
-            Policy = createDiscoveryPolicy ()
-            CandidateContentBlocks = Array.empty
-            IsPartial = true
-            Message = "No positive ContentBlock candidates are returned yet. Empty discovery results are non-authoritative and do not prove absence."
-        }
-
     /// Gets the metadata stored in the object storage provider for the specified file.
     let getFileMetadata (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (context: HttpContext) =
         task {

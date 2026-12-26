@@ -152,12 +152,13 @@ module ManifestContributionWorkflow =
                   |> Array.tryFind (fun failure -> failure.Range = range)
                 with
             | Some failure when failure.OperationId = commandOperationId ->
-                Some(
+                let sameScope =
                     workflow.RepositoryId = repositoryId
                     && workflow.StoragePoolId = storagePoolId
                     && workflow.ManifestAddress = manifestAddress
-                    && failure.Message = message
-                )
+
+                // Every retry of a range fails under one operation id. A new message is a newer failure to save, not a replay.
+                if sameScope && failure.Message <> message then None else Some sameScope
             | _ when workflow.LastOperationId = Some commandOperationId -> Some false
             | _ -> None
         | _ -> None
@@ -410,11 +411,22 @@ module ManifestContributionWorkflow =
 
             Task.CompletedTask
 
-        /// Overwrites the bounded current workflow snapshot after one or more progress transitions.
+        /// Requests deactivation without exposing the inherited protected call to a closure.
+        member private this.RetireActivation() = this.DeactivateOnIdle()
+
+        /// Overwrites the bounded current workflow snapshot after one or more progress transitions. A failed or ambiguous
+        /// write retires the activation, so the next call decides from the snapshot storage holds, with its current ETag.
         member private this.ApplySnapshot(snapshot: ManifestContributionWorkflowDto) =
             task {
                 state.State <- snapshot
-                do! state.WriteStateAsync()
+
+                try
+                    do! state.WriteStateAsync()
+                with
+                | ex ->
+                    this.RetireActivation()
+                    raise ex
+
                 workflow <- snapshot
             }
 
@@ -476,6 +488,7 @@ module ManifestContributionWorkflow =
                 let mutable progress = workflow
                 let mutable rangeIndex = 0
                 let mutable failure: Choice<GraceError, ExceptionDispatchInfo> option = None
+                let mutable progressWriteFailed = false
 
                 while rangeIndex < ranges.Length && failure.IsNone do
                     let range = ranges[rangeIndex]
@@ -511,6 +524,8 @@ module ManifestContributionWorkflow =
                             do! this.ApplySnapshot progress
                         with
                         | ex when failure.IsSome ->
+                            progressWriteFailed <- true
+
                             // Report the range's own failure. The ranges left unwritten repeat safely on the retry.
                             log.LogWarning(
                                 ex,
@@ -529,21 +544,26 @@ module ManifestContributionWorkflow =
                 | Some (Choice2Of2 rangeException) ->
                     rangeException.Throw()
                     return Ok()
+                | Some (Choice1Of2 rangeError) when progressWriteFailed ->
+                    // Storage may or may not hold that progress, so write nothing more from here. The retry reloads it, and
+                    // records the failure if the range fails again.
+                    return Error rangeError
                 | Some (Choice1Of2 rangeError) ->
-                    match! (this :> IManifestContributionWorkflowActor)
-                               .Handle
-                               (ManifestContributionWorkflowCommand.RecordRangeFailed(
-                                   $"{startOperationId}:range:{rangeIndex}:failed",
-                                   workflow.RepositoryId,
-                                   workflow.StoragePoolId,
-                                   workflow.ManifestAddress,
-                                   ranges[rangeIndex],
-                                   rangeError.Error
-                               ))
-                               metadata
-                        with
-                    | Ok _ -> return Error rangeError
-                    | Error failureError -> return Error failureError
+                    // Handle logs a rejected record. The caller always gets the reason the range failed.
+                    let! _ =
+                        (this :> IManifestContributionWorkflowActor)
+                            .Handle
+                            (ManifestContributionWorkflowCommand.RecordRangeFailed(
+                                $"{startOperationId}:range:{rangeIndex}:failed",
+                                workflow.RepositoryId,
+                                workflow.StoragePoolId,
+                                workflow.ManifestAddress,
+                                ranges[rangeIndex],
+                                rangeError.Error
+                            ))
+                            metadata
+
+                    return Error rangeError
             }
 
         interface IHasRepositoryId with

@@ -758,6 +758,7 @@ module Review =
                 ]
                 reviewDiagnostics
 
+        // These describe a lookup Grace doesn't have, so nobody can act on them and they never become blockers.
         let workItemDiagnostics =
             [
                 "Work item reverse lookup is not available for candidate projections."
@@ -789,8 +790,7 @@ module Review =
 
         let diagnosticBlockers =
             (queueDiagnostics
-             @ validationDiagnostics
-               @ reviewDiagnostics @ workItemDiagnostics)
+             @ validationDiagnostics @ reviewDiagnostics)
             |> List.distinct
             |> List.sort
             |> List.map (fun diagnostic ->
@@ -1182,7 +1182,13 @@ module Review =
                                     GraceError.Create "Candidate retry requires queue initialization, but policy snapshot context is unavailable." correlationId
                                 )
                         else
-                            match! queueActorProxy.Handle (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId)) metadata
+                            // The queue handles each CorrelationId once, so Initialize can't share the one Enqueue uses.
+                            let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
+
+                            match!
+                                queueActorProxy.Handle
+                                    (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId))
+                                    initializeMetadata
                                 with
                             | Error error -> return Error error
                             | Ok _ ->

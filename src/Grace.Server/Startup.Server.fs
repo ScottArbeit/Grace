@@ -7,7 +7,6 @@ open Asp.Versioning.ApiExplorer
 open Azure.Core
 open Azure.Identity
 open Azure.Monitor.OpenTelemetry.Exporter
-open Azure.Storage.Blobs.Models
 open Giraffe
 open Giraffe.EndpointRouting
 open Grace.Actors
@@ -145,6 +144,14 @@ module Application =
                 configuration["Grace:ApplicationInsightsConnectionString"]
             else
                 connectionString
+
+    /// Describes Grace Server in every trace and metric it exports. The service name is the same as Grace Server's
+    /// resource name in the Aspire AppHost.
+    let describeTelemetryResource (attributes: IEnumerable<KeyValuePair<string, obj>>) (resourceBuilder: ResourceBuilder) =
+        resourceBuilder
+            .AddService("grace-server")
+            .AddTelemetrySdk()
+            .AddAttributes(attributes)
 
     /// Represents cosmos warmup used by Grace Server APIs and background services.
     type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
@@ -2153,17 +2160,13 @@ module Application =
             openApiInfo.Contact.Url <- Uri("https://gracevcs.com")
 
             // Telemetry configuration
-            let graceServerAppId = "grace-server-integration-test"
-
             let tracingOtlpEndpoint = Environment.GetEnvironmentVariable("OTLP_ENDPOINT_URL")
             let otel = services.AddOpenTelemetry()
 
             otel
                 .ConfigureResource(fun resourceBuilder ->
                     resourceBuilder
-                        .AddService(graceServerAppId)
-                        .AddTelemetrySdk()
-                        .AddAttributes(globalOpenTelemetryAttributes)
+                    |> describeTelemetryResource globalOpenTelemetryAttributes
                     |> ignore)
 
                 .WithMetrics(fun metricsBuilder ->
@@ -2187,7 +2190,6 @@ module Application =
                     traceBuilder
                         .AddAspNetCoreInstrumentation()
                         .AddHttpClientInstrumentation()
-                        .AddSource(graceServerAppId)
                         .AddSource(ManifestContributionTelemetry.InstrumentationName)
                     |> ignore
 
@@ -2538,12 +2540,6 @@ module Application =
 
         /// Builds the ASP.NET Core middleware and endpoint pipeline for Grace Server.
         member _.Configure(app: IApplicationBuilder, env: IWebHostEnvironment) =
-            let diffContainerName = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.DiffContainerName
-            let container = Context.blobServiceClient.GetBlobContainerClient(diffContainerName)
-
-            if not (isNull (container.CreateIfNotExists(PublicAccessType.None))) then
-                logToConsole $"Created blob container: {diffContainerName}."
-
             if env.IsDevelopment() then app.UseDeveloperExceptionPage() |> ignore
 
             app

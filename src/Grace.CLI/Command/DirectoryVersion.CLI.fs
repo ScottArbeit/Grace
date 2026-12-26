@@ -97,15 +97,6 @@ module DirectoryVersion =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let maxCount =
-            new Option<int>(
-                OptionName.MaxCount,
-                Required = false,
-                Description = "The maximum number of results to return.",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> 30)
-            )
-
         let sha256Hash =
             new Option<String>(
                 OptionName.Sha256Hash,
@@ -115,9 +106,6 @@ module DirectoryVersion =
                 Arity = ArgumentArity.ExactlyOne
             )
             |> HashOptions.addVersionHashValidator HashOptions.Sha256Compatibility OptionName.Sha256Hash
-
-        let includeDeleted =
-            new Option<bool>(OptionName.IncludeDeleted, [| "-d" |], Required = false, Description = "Include deleted branches in the result. [default: false]")
 
         let directoryVersionIdRequired =
             new Option<DirectoryVersionId>(
