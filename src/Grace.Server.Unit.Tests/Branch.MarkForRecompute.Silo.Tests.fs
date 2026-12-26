@@ -45,21 +45,30 @@ type IGatedQueueActor =
 /// `BeforeClear` and `AfterClear` do the same for a clear. Each write gives the document a new ETag. A write or clear with
 /// any other ETag fails with InconsistentStateException, as it does in Cosmos storage.
 type SiloGrainStorage() =
-    let documents = ConcurrentDictionary<GrainId, string * string>()
+    let documents = ConcurrentDictionary<struct (string * GrainId), struct (string * string)>()
 
-    /// The ETag of the grain's committed document, or null when there is none.
-    let storedETag grainId =
-        match documents.TryGetValue grainId with
-        | true, (etag, _) -> etag
+    /// The ETag of a committed document, or null when there is none.
+    let storedETag document =
+        match documents.TryGetValue document with
+        | true, struct (etag, _) -> etag
         | _ -> null
 
     /// Commits a document under a new ETag.
-    let commit grainId (json: string) = documents[grainId] <- ($"{Guid.NewGuid()}", json)
+    let commit document (json: string) = documents[document] <- struct ($"{Guid.NewGuid()}", json)
 
-    /// Fails unless the activation holds the ETag of the committed document.
-    let checkETag grainId (grainState: IGrainState<'T>) =
-        if grainState.ETag <> storedETag grainId then
-            raise (InconsistentStateException("The ETag is not the stored one.", storedETag grainId, grainState.ETag))
+    /// Fails unless the activation holds the ETag of the committed document in this partition.
+    let checkETag document (grainState: IGrainState<'T>) =
+        if grainState.ETag <> storedETag document then
+            raise (InconsistentStateException("The ETag is not the stored one.", storedETag document, grainState.ETag))
+
+    /// Chooses the partition of each read and write from the state name and grain. Every grain shares one partition by default.
+    member val PartitionOf: string -> GrainId -> string = (fun _ _ -> String.Empty) with get, set
+
+    /// Every committed document with its partition and grain.
+    member _.Documents =
+        documents
+        |> Seq.map (fun (KeyValue (struct (partition, grainId), struct (_, json))) -> partition, grainId, json)
+        |> Seq.toList
 
     /// Runs before each read, which for Grace's grains is the start of an activation.
     member val BeforeRead: GrainId -> unit = ignore with get, set
@@ -77,20 +86,20 @@ type SiloGrainStorage() =
     member val AfterClear: GrainId -> unit = ignore with get, set
 
     /// Stores `state` as the grain's committed document.
-    member _.Seed<'T>(grainId: GrainId, state: 'T) = commit grainId (serialize state)
+    member _.Seed<'T>(grainId: GrainId, state: 'T) = commit (struct (String.Empty, grainId)) (serialize state)
 
     /// The grain's committed document, if any.
     member _.Stored<'T>(grainId: GrainId) =
-        match documents.TryGetValue grainId with
-        | true, (_, json) -> Some(deserialize<'T> json)
+        match documents.TryGetValue(struct (String.Empty, grainId)) with
+        | true, struct (_, json) -> Some(deserialize<'T> json)
         | _ -> Option.None
 
     interface IGrainStorage with
-        member this.ReadStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
+        member this.ReadStateAsync<'T>(stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             this.BeforeRead grainId
 
-            match documents.TryGetValue grainId with
-            | true, (etag, json) ->
+            match documents.TryGetValue(struct (this.PartitionOf stateName grainId, grainId)) with
+            | true, struct (etag, json) ->
                 grainState.State <- deserialize<'T> json
                 grainState.RecordExists <- true
                 grainState.ETag <- etag
@@ -107,23 +116,25 @@ type SiloGrainStorage() =
 
             Task.CompletedTask
 
-        member this.WriteStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
+        member this.WriteStateAsync<'T>(stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             try
                 this.BeforeWrite grainId
-                checkETag grainId grainState
-                commit grainId (serialize grainState.State)
+                let document = struct (this.PartitionOf stateName grainId, grainId)
+                checkETag document grainState
+                commit document (serialize grainState.State)
                 this.AfterWrite grainId
                 grainState.RecordExists <- true
-                grainState.ETag <- storedETag grainId
+                grainState.ETag <- storedETag document
                 Task.CompletedTask
             with
             | ex -> Task.FromException ex
 
-        member this.ClearStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
+        member this.ClearStateAsync<'T>(stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             try
                 this.BeforeClear grainId
-                checkETag grainId grainState
-                documents.TryRemove grainId |> ignore
+                let document = struct (this.PartitionOf stateName grainId, grainId)
+                checkETag document grainState
+                documents.TryRemove document |> ignore
                 this.AfterClear grainId
                 grainState.RecordExists <- false
                 grainState.ETag <- null
@@ -186,9 +197,9 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
 
     /// Starts a localhost silo whose calls time out after `responseTimeout`. With `primary`, it joins that silo's cluster
-    /// and shares its grain storage. Otherwise it is a cluster of its own. `configure` runs last, so it can replace a
-    /// registration.
-    static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo, ?configure: ISiloBuilder -> unit) =
+    /// and shares its grain storage. Otherwise it is a cluster of its own, over `savedStorage` when given, as a restart is.
+    /// `configure` runs last, so it can replace a registration.
+    static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo, ?savedStorage: SiloGrainStorage, ?configure: ISiloBuilder -> unit) =
         task {
             let freePort () =
                 use slot = new TcpListener(IPAddress.Loopback, 0)
@@ -201,7 +212,7 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
             let clusterId, storage, primaryPort =
                 match primary with
                 | Some silo -> silo.ClusterId, silo.Storage, silo.Address.Endpoint.Port
-                | Option.None -> $"mark-interleave-{Guid.NewGuid():N}", SiloGrainStorage(), siloPort
+                | Option.None -> $"mark-interleave-{Guid.NewGuid():N}", defaultArg savedStorage (SiloGrainStorage()), siloPort
 
             let builder = Host.CreateEmptyApplicationBuilder(HostApplicationBuilderSettings())
 
