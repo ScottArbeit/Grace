@@ -579,6 +579,13 @@ module Services =
     queryRequestOptions.PopulateIndexMetrics <- true
 #endif
 
+    /// The first page's options for readers that want only the newest qualifying Reference, which is nearly always among
+    /// the first few rows.
+    let private latestReferenceFirstPageOptions =
+        let options = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
+        options.MaxItemCount <- Nullable 10
+        options
+
     /// Copy paging and diagnostics settings and route by the Repository and Reference prefix shared by these queries.
     let internal routeToRepositoryPartition (options: QueryRequestOptions) (repositoryId: RepositoryId) =
         let routed = options.ShallowCopy() :?> QueryRequestOptions
@@ -2975,6 +2982,49 @@ module Services =
 
         referencePageSource iterator (fun () -> readPage iterator)
 
+    /// Opens a newest-first Reference query for a reader that stops once it has its answer. The first page is small. If the
+    /// reader needs more, for example past a long run of deleted Saves, the query continues from the first page's
+    /// continuation token at the default page size, so a long run doesn't cost one request for every ten rows.
+    let internal openLatestReferenceQuery
+        (repositoryId: RepositoryId)
+        (readPage: FeedIterator<ReferenceEventValue> -> Task<FeedResponse<ReferenceEventValue>>)
+        (queryDefinition: QueryDefinition)
+        =
+        let iterator =
+            ref (
+                cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                    queryDefinition,
+                    requestOptions = routeToRepositoryPartition latestReferenceFirstPageOptions repositoryId
+                )
+            )
+
+        let isFirstPage = ref true
+        let firstPageToken = ref String.Empty
+
+        /// Reads the next page, reopening the query at the default page size before the second one.
+        let readNextPage () =
+            task {
+                if isFirstPage.Value then
+                    let! results = readPage iterator.Value
+                    isFirstPage.Value <- false
+                    firstPageToken.Value <- results.ContinuationToken
+                    return results
+                else
+                    if not (String.IsNullOrEmpty firstPageToken.Value) then
+                        iterator.Value <-
+                            cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                                queryDefinition,
+                                continuationToken = firstPageToken.Value,
+                                requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId
+                            )
+
+                        firstPageToken.Value <- String.Empty
+
+                    return! readPage iterator.Value
+            }
+
+        { referencePageSource iterator.Value readNextPage with HasMoreResults = fun () -> iterator.Value.HasMoreResults }
+
     /// Reads every page a source has, so a boundary second is never cut short by page size.
     let internal readAllReferencePagesAsync (source: ReferencePageSource) =
         task {
@@ -3584,7 +3634,8 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
+                    let! latestReference =
+                        findNewestQualifyingReferenceAsync isNotDeletedReference (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3656,7 +3707,7 @@ module Services =
                                             let! latestReference =
                                                 findNewestQualifyingReferenceAsync
                                                     isNotDeletedReference
-                                                    (openReferenceQuery repositoryId readPage queryDefinition)
+                                                    (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                                             match latestReference with
                                             | Some referenceDto ->
@@ -3812,7 +3863,8 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
+                    let! latestReference =
+                        findNewestQualifyingReferenceAsync isNotDeletedReference (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3875,7 +3927,7 @@ module Services =
                             (fun referenceDto ->
                                 isNotDeletedReference referenceDto
                                 && referenceIsVisible referenceDto)
-                            (openReferenceQuery repositoryId readPage queryDefinition)
+                            (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -4136,6 +4188,53 @@ module Services =
                 .WithParameter("@partitionKey", repositoryId)
 
         queryReferenceDtos repositoryId queryDefinition "getReferencesByDirectoryVersionId" correlationId
+
+    /// Gets a branch's References whose root hashes start with every prefix given, deleted ones included. At least one
+    /// prefix must be given; an empty one doesn't filter. A Reference records the hashes of its root DirectoryVersion, which
+    /// the Reference actor checks when it creates the Reference and which never change, so this finds every Reference whose
+    /// root matches without reading the branch's other References.
+    let getReferencesByRootHashPrefix
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
+        (correlationId: CorrelationId)
+        =
+        let hashFilters =
+            [|
+                "Sha256Hash", "@sha256Hash", string sha256Hash
+                "Blake3Hash", "@blake3Hash", string blake3Hash
+            |]
+            |> Array.filter (fun (_, _, prefix) -> not (String.IsNullOrEmpty prefix))
+
+        if hashFilters.Length = 0 then
+            invalidArg (nameof sha256Hash) "At least one hash prefix is required."
+
+        let hashFilter =
+            hashFilters
+            |> Array.map (fun (property, parameter, _) -> $"STARTSWITH(c.State[0].Event.created.{property}, {parameter}, true)")
+            |> String.concat " AND "
+
+        let scopedDefinition =
+            QueryDefinition(
+                $"""
+                SELECT c.State
+                FROM c
+                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                    AND {hashFilter}
+                    AND c.PartitionKey2 = @grainType
+                    AND c.PartitionKey = @partitionKey
+                """
+            )
+                .WithParameter("@branchId", branchId)
+                .WithParameter("@grainType", StateName.Reference)
+                .WithParameter("@partitionKey", repositoryId)
+
+        let queryDefinition =
+            hashFilters
+            |> Array.fold (fun (definition: QueryDefinition) (_, parameter, prefix) -> definition.WithParameter(parameter, prefix)) scopedDefinition
+
+        queryReferenceDtos repositoryId queryDefinition "getReferencesByRootHashPrefix" correlationId
 
     /// Counts the storage work one request's DirectoryVersion visibility check does, so the request can log it. The
     /// storage helpers below add their queries, pages, rows and request charge; the server adds its actor reads.
