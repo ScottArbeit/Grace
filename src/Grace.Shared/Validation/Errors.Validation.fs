@@ -952,6 +952,7 @@ module Errors =
 
     /// Represents reminder error.
     type ReminderError =
+        | InvalidReminderDueFilter of filterName: string * value: string
         | InvalidReminderDuration
         | InvalidReminderTime
         | InvalidReminderType
@@ -965,6 +966,7 @@ module Errors =
         /// Maps each validation error case to the localized or literal message shown to callers.
         static member getErrorMessage(reminderError: ReminderError) : string =
             match reminderError with
+            | InvalidReminderDueFilter (filterName, value) -> $"Invalid {filterName} time: '{value}'. Use ISO8601 format, like 2026-12-26T10:15:05Z."
             | InvalidReminderDuration -> "Invalid reminder duration. Use formats like '+15m', '+1h', '+1d'."
             | InvalidReminderTime -> "Invalid reminder time. Use ISO8601 format."
             | InvalidReminderType -> "Invalid reminder type. Valid types: Maintenance, PhysicalDeletion, DeleteCachedState, DeleteZipFile."
