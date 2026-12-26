@@ -135,11 +135,6 @@ module private ReviewIntegrationHelpers =
             return ()
         }
 
-    /// Gets notes from the running test server.
-    let getNotesAsync repositoryId promotionSetId =
-        let parameters = reviewScoped (GetReviewNotesParameters()) repositoryId promotionSetId
-        postOkReturnAsync<ReviewNotes option, GetReviewNotesParameters> "/review/notes" parameters
-
     /// Gets notes current no notes from the running test server.
     let getNotesCurrentNoNotesAsync repositoryId promotionSetId =
         let parameters = reviewScoped (GetReviewNotesParameters()) repositoryId promotionSetId
