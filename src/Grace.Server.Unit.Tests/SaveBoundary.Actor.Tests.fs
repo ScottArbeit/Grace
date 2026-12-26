@@ -1301,7 +1301,7 @@ type SaveBoundaryActorTests() =
 
         Assert.That(validationStart, Is.GreaterThan(traversalListStart), "Expected cache writes to be gated by traversal completeness.")
 
-        let cacheWriteStart = actorSource.IndexOf("OpenWriteAsync", validationStart, StringComparison.Ordinal)
+        let cacheWriteStart = actorSource.IndexOf("directoryVersionBlobClient.UploadAsync", validationStart, StringComparison.Ordinal)
 
         Assert.That(cacheWriteStart, Is.GreaterThan(validationStart), "Expected recursive cache write to remain present.")
 

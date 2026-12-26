@@ -1918,7 +1918,7 @@ module Branch =
                 let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId branchDto.RepositoryId correlationId
 
                 if includeOnlyReferenceRoots then
-                    // An empty recursive listing must not hide a matching root or resolve an ambiguous prefix.
+                    // Only roots can match, so read each root alone. A failed recursive read must not fail this lookup.
                     let! root = directoryActorProxy.Get correlationId
 
                     if isReferenceRootDirectoryVersion root.DirectoryVersion then

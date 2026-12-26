@@ -1593,7 +1593,9 @@ module DirectoryVersion =
                 directoryVersionDto.DirectoryVersion.Size
                 |> returnTask
 
-            /// Traverses child directory versions and returns the recursive directory tree.
+            /// Returns this DirectoryVersion and every one below it, and raises when any of them can't be read. A child that
+            /// doesn't exist isn't a failed read: the list leaves it out, and its parent still names it. Callers that need
+            /// the whole tree check that with `validateRecursiveDirectoryVersionsComplete`.
             member this.GetRecursiveDirectoryVersions (forceRegenerate: bool) correlationId =
                 this.correlationId <- correlationId
 
@@ -1696,8 +1698,13 @@ module DirectoryVersion =
                                                             serialize subdirectoryVersion
                                                         )
 
-                                                    // Get the full recursive contents of the subdirectory.
-                                                    let! subdirectoryResult = subdirectoryActor.GetRecursiveDirectoryVersions forceRegenerate correlationId
+                                                    // Get the full recursive contents of the subdirectory. One that doesn't exist has none.
+                                                    let! subdirectoryResult =
+                                                        if subdirectoryVersion.DirectoryVersion.DirectoryVersionId = DirectoryVersionId.Empty then
+                                                            Task.FromResult(Immutable Array.empty)
+                                                        else
+                                                            subdirectoryActor.GetRecursiveDirectoryVersions forceRegenerate correlationId
+
                                                     let subdirectoryContents = subdirectoryResult.Value
 
                                                     if traceEnabled then
@@ -1742,6 +1749,8 @@ module DirectoryVersion =
                                                         subdirectoryVersionId,
                                                         ExceptionResponse.Create ex
                                                     )
+
+                                                    raise ex
                                             }
                                         ))
                                 )
@@ -1778,17 +1787,16 @@ module DirectoryVersion =
                                 tags.Add(nameof Sha256Hash, $"{directoryVersionDto.DirectoryVersion.Sha256Hash}")
                                 tags.Add("RecursiveSize", $"{directoryVersionDto.RecursiveSize}")
 
-                                // Write the JSON using MessagePack serialization for efficiency.
-                                let blockBlobOpenWriteOptions =
-                                    BlockBlobOpenWriteOptions(Tags = tags, HttpHeaders = BlobHttpHeaders(ContentType = "application/msgpack"))
+                                // Write the listing using MessagePack serialization for efficiency.
+                                let uploadOptions = BlobUploadOptions(Tags = tags, HttpHeaders = BlobHttpHeaders(ContentType = "application/msgpack"))
 
                                 let conditionsSummary =
-                                    let conditionsProperty = typeof<BlockBlobOpenWriteOptions>.GetProperty ("Conditions")
+                                    let conditionsProperty = typeof<BlobUploadOptions>.GetProperty ("Conditions")
 
                                     if isNull conditionsProperty then
                                         "not supported"
                                     else
-                                        let conditionsValue = conditionsProperty.GetValue(blockBlobOpenWriteOptions)
+                                        let conditionsValue = conditionsProperty.GetValue(uploadOptions)
 
                                         if isNull conditionsValue then
                                             "null"
@@ -1807,9 +1815,11 @@ module DirectoryVersion =
                                     conditionsSummary
                                 )
 
-                                use! blobStream = directoryVersionBlobClient.OpenWriteAsync(overwrite = true, options = blockBlobOpenWriteOptions)
-                                do! MessagePackSerializer.SerializeAsync(blobStream, completeSubdirectoryVersionsList, messagePackSerializerOptions)
-                                do! blobStream.DisposeAsync()
+                                // Upload the listing whole. OpenWriteAsync stores an empty blob first, so a write that failed partway, or
+                                // one still running, would leave every later read of this listing nothing to deserialize.
+                                use listing = new MemoryStream(MessagePackSerializer.Serialize(completeSubdirectoryVersionsList, messagePackSerializerOptions))
+
+                                let! _ = directoryVersionBlobClient.UploadAsync(listing, uploadOptions)
 
                                 log.LogDebug(
                                     "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Saving cached list of directory versions. RelativePath: {relativePath}.",
@@ -1848,7 +1858,8 @@ module DirectoryVersion =
                             ExceptionResponse.Create ex
                         )
 
-                        return Immutable(Array.Empty<DirectoryVersionDto>())
+                        // The log has the cause. Raise a plain exception because Orleans can't serialize every library's exceptions.
+                        return invalidOp $"DirectoryVersion {this.GetPrimaryKey()} could not be read completely."
                 }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
@@ -2182,7 +2193,8 @@ module DirectoryVersion =
                         return Error(GraceError.CreateWithException ex "Exception in DirectoryVersionActor.Handle()" metadata.CorrelationId)
                 }
 
-            /// Calculates recursive byte size from this directory version and its children.
+            /// Calculates recursive byte size from this directory version and its children. It raises, and stores no size, unless
+            /// it reads the whole tree.
             member this.GetRecursiveSize correlationId =
                 this.correlationId <- correlationId
 
@@ -2193,6 +2205,10 @@ module DirectoryVersion =
                                 .GetRecursiveDirectoryVersions
                                 false
                                 correlationId
+
+                        match validateRecursiveDirectoryVersionsComplete (this.GetPrimaryKey()) directoryVersions.Value correlationId with
+                        | Error error -> invalidOp error.Error
+                        | Ok _ -> ()
 
                         let recursiveSize =
                             directoryVersions.Value
