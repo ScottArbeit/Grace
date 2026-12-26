@@ -1646,6 +1646,15 @@ module Doctor =
             then
                 invalidOp "Working-tree bytes changed before local-state repair could commit."
 
+            // Both scans above read every file, because the server's DirectoryVersions carry no local write times. Record the times only now.
+            let writeTimes = Dictionary<RelativePath, DateTime>()
+
+            for directoryVersion in retained.Index.Values do
+                for file in directoryVersion.Files do
+                    writeTimes[file.RelativePath] <- file.LastWriteTimeUtc
+
+            Grace.CLI.Services.recordVerifiedWriteTimes writeTimes exactStatus
+
             let! finalWatchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
 
             if finalWatchInspection.IsFresh

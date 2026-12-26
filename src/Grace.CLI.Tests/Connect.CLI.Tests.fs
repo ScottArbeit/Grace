@@ -1293,6 +1293,87 @@ module ConnectTests =
                         Assert.That(File.Exists path, Is.EqualTo retrieve)
                         if retrieve then Assert.That(File.ReadAllBytes path, Is.EqualTo server.Bytes)))
 
+    /// After Connect, a scan doesn't open the file Connect wrote, and still finds an edit made later that keeps the size. The test sets the write
+    /// times itself, because a time that falls on a 10 ms step makes the scan hash the file.
+    [<Test>]
+    let ``scan after Connect reads no unchanged file and finds a later edit`` () =
+        withConfiguredTempDir (fun configuration ->
+            task {
+                let path = Path.Combine(configuration.RootDirectory, "selected.txt")
+                let selected = Encoding.UTF8.GetBytes "selected"
+
+                let writtenAt =
+                    DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                        .AddTicks 1_234_567L
+
+                let! status, _, target, prepared = createConnectInput configuration "selected.txt" selected
+                let! previous = readFreshConnectStatus configuration
+
+                let setWriteTime point =
+                    if point = WorkingDirectoryUpdate.LocalApplication.BeforeTargetVerification then
+                        File.SetLastWriteTimeUtc(path, writtenAt)
+
+                let! outcome =
+                    WorkingDirectoryUpdate.Connect.run
+                        target
+                        previous
+                        status
+                        prepared
+                        "branch-event-v1:1201"
+                        false
+                        "scan"
+                        CancellationToken.None
+                        { WorkingDirectoryUpdate.Connect.none with ThrowAt = setWriteTime }
+
+                match outcome with
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | other -> Assert.Fail $"Connect returned {other}."
+
+                let scan () =
+                    task {
+                        let! saved = Services.readGraceStatusFile ()
+
+                        let scanInput: Services.WorkingTreeScanInput =
+                            {
+                                RootDirectory = configuration.RootDirectory
+                                GraceDirectory = configuration.GraceDirectory
+                                GraceStatusFile = configuration.GraceStatusFile
+                                DirectoryIgnoreEntries = Array.empty
+                                FileIgnoreEntries = Array.empty
+                                Libraries = Array.empty
+                            }
+
+                        match! Services.scanWorkingTreeForDifferencesReadOnly scanInput saved with
+                        | Ok differences ->
+                            return
+                                differences
+                                |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
+                                |> Seq.toArray
+                        | Error error -> return failwith $"The scan read a file: {error}"
+                    }
+
+                let locked = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+                try
+                    let! whileLocked = scan ()
+                    Assert.That(whileLocked, Is.Empty)
+                finally
+                    locked.Dispose()
+
+                File.WriteAllBytes(path, Array.rev selected)
+                File.SetLastWriteTimeUtc(path, writtenAt.AddSeconds 3.)
+                let! afterEdit = scan ()
+
+                Assert.That(
+                    afterEdit,
+                    Is.EqualTo<_ array>(
+                        [|
+                            DifferenceType.Change, RelativePath "selected.txt"
+                        |]
+                    )
+                )
+            })
+
     /// A filtered Connect that fails before its second selection check writes nothing, and the same command then succeeds.
     /// An untracked file that blocks the update is found after that check, so only the user's file is compared.
     [<TestCase("permission outage", false)>]
