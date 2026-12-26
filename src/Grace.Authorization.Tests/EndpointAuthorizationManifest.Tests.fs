@@ -709,7 +709,7 @@ type EndpointAuthorizationManifestTests() =
         | Some [ Error handler ] -> Error $"POST {path} is registered with a handler this check does not read: {handler}"
         | Some handlers -> Error $"Startup.Server.fs registers POST {path} {handlers.Length} times; it must register it once."
 
-    /// The eleven Branch command routes #1242 guards.
+    /// Branch commands whose registered guards must match the manifest.
     let branchCommandRoutes =
         [
             "/branch/delete"
@@ -720,6 +720,7 @@ type EndpointAuthorizationManifestTests() =
             "/branch/enablePromotion"
             "/branch/enableSave"
             "/branch/enableTag"
+            "/branch/setName"
             "/branch/setPromotionMode"
             "/branch/updateParentBranch"
             "/branch/rebase"
@@ -996,6 +997,7 @@ type EndpointAuthorizationManifestTests() =
                     "POST", "/branch/enablePromotion"
                     "POST", "/branch/enableSave"
                     "POST", "/branch/enableTag"
+                    "POST", "/branch/setName"
                     "POST", "/branch/setPromotionMode"
                     "POST", "/branch/updateParentBranch"
                 ]

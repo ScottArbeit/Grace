@@ -463,6 +463,31 @@
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
+  /branch/setName:
+    post:
+      tags:
+        - Branches
+      summary: Rename a Branch.
+      description: Requires BranchAdmin on the Branch. Changing only the letter case is allowed. Another Branch in the Repository cannot hold the new name.
+      operationId: SetBranchName
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './Branch.Components.OpenAPI.yaml#/SetBranchNameParameters'
+      responses:
+        '200':
+          $ref: './Branch.Components.OpenAPI.yaml#/BranchCommandResponse'
+        '400':
+          $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
+        '404':
+          $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
+        '500':
+          $ref: './Responses.OpenAPI.yaml#/500'
+
   /branch/delete:
     post:
       tags:

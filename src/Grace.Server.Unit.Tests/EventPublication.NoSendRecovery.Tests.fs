@@ -81,8 +81,8 @@ type EventPublicationNoSendRecoveryTests() =
         document["GrainType"] <- JsonValue.Create StateName.Branch
         document.ToJsonString()
 
-    /// Commits each write and then never answers, as when the process stops right after the save.
-    let stopAfterSave (stored: IPersistentState<List<BranchEvent>>) =
+    /// Hold the reply after commit until the test cancels the simulated process to release its name locks.
+    let stopAfterSave (stop: CancellationToken) (stored: IPersistentState<List<BranchEvent>>) =
         { new IPersistentState<List<BranchEvent>> with
             member _.State
                 with get () = stored.State
@@ -96,7 +96,7 @@ type EventPublicationNoSendRecoveryTests() =
             member _.WriteStateAsync() =
                 task {
                     do! stored.WriteStateAsync()
-                    do! Task.Delay Timeout.Infinite
+                    do! Task.Delay(Timeout.Infinite, stop)
                 }
         }
 
@@ -133,7 +133,13 @@ type EventPublicationNoSendRecoveryTests() =
                 document.AfterCommit <- fun _ -> raise (TimeoutException "The save's reply was lost.")
 
             let versions = ResizeArray<string>()
-            let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+
+            let factory =
+                ActorTestHarness.grainFactory (fun grainInterface _ ->
+                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchNameActor> then
+                        box (Grace.Actors.BranchName.BranchNameActor())
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
 
             /// Sends one command to a new activation, which saves its event and never reaches its send. Returns the body
             /// that send would have carried.
@@ -141,7 +147,8 @@ type EventPublicationNoSendRecoveryTests() =
                 task {
                     let stored = document.Activate()
 
-                    let grain = Grace.Actors.Branch.BranchActor(if processStops then stopAfterSave stored else stored)
+                    use stop = new CancellationTokenSource()
+                    let grain = Grace.Actors.Branch.BranchActor(if processStops then stopAfterSave stop.Token stored else stored)
 
                     let grainId = GrainId.Create(GrainType.Create "branch", GrainIdKeyExtensions.CreateGuidKey branchId)
                     ActorTestHarness.attachGrain grain grainId factory ignore
@@ -158,6 +165,9 @@ type EventPublicationNoSendRecoveryTests() =
 
                     if processStops then
                         Assert.That(handled.IsCompleted, Is.False, "The grain is still waiting for its save.")
+                        stop.Cancel()
+                        let! _ = handled
+                        ()
                     else
                         let! answer = handled
                         Assert.That(Result.isError answer, Is.True, "The caller is told the command failed.")
@@ -182,8 +192,14 @@ type EventPublicationNoSendRecoveryTests() =
                         let! undeleted = saveWithoutSending BranchCommand.Undelete BranchEventType.Undeleted "undelete"
                         unsent.Add undeleted
                         let name = BranchName "renamed"
-                        let! renamed = saveWithoutSending (BranchCommand.SetName name) (BranchEventType.NameSet name) "rename"
-                        unsent.Add renamed
+                        let previous = Grace.Actors.Context.cosmosContainer
+
+                        try
+                            Grace.Actors.Context.setCosmosContainer (Grace.Server.Unit.Tests.RecordingCosmosContainer(fun _ -> [ Ok [||] ]))
+                            let! renamed = saveWithoutSending (BranchCommand.SetName name) (BranchEventType.NameSet name) "rename"
+                            unsent.Add renamed
+                        finally
+                            Grace.Actors.Context.setCosmosContainer previous
                     })
 
             let sent = ResizeArray<ServiceBusMessage>()

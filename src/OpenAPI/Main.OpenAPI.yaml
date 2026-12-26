@@ -131,6 +131,8 @@ paths:
     $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1enableSave'
   /branch/enableTag:
     $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1enableTag'
+  /branch/setName:
+    $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1setName'
   /branch/delete:
     $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1delete'
   /branch/annotate:

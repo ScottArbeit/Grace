@@ -1261,6 +1261,31 @@ module Branch =
                     return Error graceError
             }
 
+        /// Serialize local renames and lookups for both spellings. Clear the old mapping before saving so a lost
+        /// write reply also leaves the next lookup to read what storage committed. Creation aliases aren't cached.
+        member private this.Rename(newName, metadata: EventMetadata) =
+            task {
+                let repo, id, oldName = branchDto.RepositoryId, branchDto.BranchId, branchDto.BranchName
+                let key = branchNameKey (string repo)
+
+                use! held =
+                    nameLookupGate.AcquireAsync [ key oldName
+                                                  key newName ]
+
+                let! current, _ = lookupBranchName branchDto.OwnerId branchDto.OrganizationId repo newName
+
+                match current with
+                | Some other when other <> id -> return Error(GraceError.Create (getErrorMessage BranchError.BranchNameAlreadyExists) metadata.CorrelationId)
+                | _ ->
+                    if key oldName <> key newName then
+                        memoryCache.RemoveBranchNameEntry(repo, oldName)
+                        memoryCache.RemoveBranchNameEntry(repo, newName)
+                        let oldMapping = BranchName.CreateActorProxy repo oldName metadata.CorrelationId
+                        do! oldMapping.ClearBranchId id metadata.CorrelationId
+
+                    return! this.ApplyEvent { Event = NameSet newName; Metadata = metadata }
+            }
+
         interface IGraceReminderWithGuidKey with
             /// Schedules a Grace reminder.
             member this.ScheduleReminderAsync reminderType delay state correlationId =
@@ -2255,6 +2280,7 @@ module Branch =
                                 }
 
                             match event, referenceDisposition with
+                            | Ok (NameSet newName), _ -> return! this.Rename(newName, metadata)
                             | Ok (BranchEventType.Revealed _ as event), _ ->
                                 // A repeat, with the same operationId or a new one, finishes the saved Reveal.
                                 match tryFindSavedReveal state.State with
