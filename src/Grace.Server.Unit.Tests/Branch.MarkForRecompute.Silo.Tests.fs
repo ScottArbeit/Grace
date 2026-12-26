@@ -448,6 +448,12 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             .GetGrain<IPromotionSetActor>(appliedSetId)
             .GetGrainId()
 
+    member _.BranchGrainId =
+        silo
+            .GrainFactory
+            .GetGrain<IBranchActor>(branchId)
+            .GetGrainId()
+
     member _.Locations = locations
     member _.BranchId = branchId
     member _.AppliedSetId = appliedSetId
@@ -1668,14 +1674,7 @@ type BranchMarkForRecomputeSiloTests() =
                     Assert.That(value result, Does.Contain("already applied"))
                     let! after = actor.GetEvents "after"
                     Assert.That(serialize after, Is.EqualTo(serialize before))
-
-                    Assert.That(
-                        fixture.Locations.Values
-                        |> Seq.distinct
-                        |> Seq.length,
-                        Is.EqualTo(2)
-                    )
-
+                    Assert.That(fixture.Locations[fixture.BranchGrainId], Is.Not.EqualTo(fixture.Locations[fixture.AppliedGrainId]))
                     fixture.AssertDequeued()
                 }),
             twoSilos = true
