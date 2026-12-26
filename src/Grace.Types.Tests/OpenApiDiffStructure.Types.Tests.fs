@@ -517,7 +517,7 @@ type OpenApiEnumWireTests() =
             |> Array.ofList
 
         Grace.Types.Annotation.BranchAnnotationDto.Create(
-            Grace.Types.Annotation.AnnotationLineRange.Default,
+            { StartLine = 1; EndLine = 1 },
             Guid.Parse("c8f9bac8-d489-46c7-917f-b36b7d9efa9a"),
             "src/App.fs",
             referenceTypes,

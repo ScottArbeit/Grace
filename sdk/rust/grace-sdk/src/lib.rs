@@ -4,6 +4,8 @@ mod generated;
 mod openapi;
 #[cfg(test)]
 mod openapi_branch_wire_tests;
+#[cfg(test)]
+mod openapi_diff_decode_tests;
 
 pub struct GraceClient;
 
