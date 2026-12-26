@@ -8,10 +8,14 @@ program named dotnet.exe first on PATH. That program records what it was given a
 UserDirectoryIsolation.targets run the real MSBuild on a project whose VSTest target only prints the selected directory. The
 checks of validate-windows-hosted.ps1 have only stand-ins on PATH, for git, gh, docker and dotnet, so nothing real can start.
 
+The cleanup checks run the real launcher, UserDirectoryIsolation.targets and ProfileCleanup.fs. An F# script stands in for the test
+process and uses a made-up profile, so no Grace assembly is loaded.
+
 One check gives an unused drive letter to a made-up directory for a moment, with subst, and takes it back.
 
 Everything it creates is in TestResults, in one directory that it removes. It never looks for a real .grace directory.
--ScriptsUnderTest and -TargetsUnderTest run the same checks against another revision's files.
+-ScriptsUnderTest and -TargetsUnderTest run the same checks against another revision's files. ProfileCleanup.fs comes from the
+directory that has the targets file.
 
 .EXAMPLE
 pwsh -NoProfile -File ./scripts/tests/dotnet-test.Tests.ps1
@@ -41,7 +45,8 @@ $failures = [Collections.Generic.List[string]]::new()
 
 # As dotnet, it records its arguments and settings, one per line. STANDIN_PROFILE makes it leave a profile behind, as a failed test
 # run does, and "unreadable" also stops anyone from listing the directory that holds it. As git, gh and docker, it answers what
-# validate-windows-hosted.ps1 asks. It never removes a worktree, and only records that it was told to.
+# validate-windows-hosted.ps1 asks. It never removes a worktree, and only records that it was told to. STANDIN_CLEANUP makes it run
+# the real MSBuild on cleanup.proj, which starts the stand-in for a test process.
 $standInSource = @"
 using System;
 using System.IO;
@@ -77,6 +82,11 @@ public static class StandIn {
         var record = Environment.GetEnvironmentVariable("STANDIN_RECORD");
         if (File.Exists(record)) File.Move(record, record + ".first");
         File.WriteAllLines(record, lines);
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("STANDIN_CLEANUP"))) {
+            var info = new System.Diagnostics.ProcessStartInfo(Environment.GetEnvironmentVariable("STANDIN_DOTNET"),
+                "msbuild \"" + args[1] + "\" -t:VSTest -nologo -v:minimal -nodeReuse:false") { UseShellExecute = false };
+            using (var process = System.Diagnostics.Process.Start(info)) { process.WaitForExit(); return process.ExitCode; }
+        }
         var profile = Environment.GetEnvironmentVariable("STANDIN_PROFILE");
         if (!string.IsNullOrEmpty(profile)) {
             Directory.CreateDirectory(Path.Combine(temporary, "grace-tests-user-" + Guid.NewGuid().ToString("N")));
@@ -154,6 +164,19 @@ function Assert-KeptProfile([string]$Directory) {
     Assert-Equal $kept 1 'The number of kept profiles'
 }
 
+# Runs the launcher with a stand-in test process that ends as $Scenario says. Checks the exit code and the launcher's one cleanup
+# line, and returns the temporary directory. $Expected is a pattern for what follows "Test user directory cleanup: ".
+function Assert-Cleanup([string]$Script, [string]$Scenario, [int]$Exit, [string]$Expected) {
+    $run = Invoke-Script $Script @((Join-Path $work 'cleanup.proj')) @{
+        STANDIN_CLEANUP = $Scenario; STANDIN_DOTNET = $realDotnet; DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE = 'true'
+    }
+    $lines = @($run.Output -split '\r?\n' | Where-Object { $_ -match '^Test user directory cleanup: ' })
+    if ($lines.Count -ne 1 -or $lines[0] -cnotmatch "^Test user directory cleanup: $Expected") { throw "It reported: $($run.Output)" }
+    Write-Host "      $($lines[0])"
+    Assert-Equal $run.Exit $Exit 'The exit code'
+    (Read-Record).TMP
+}
+
 # Runs the VSTest target of the synthetic project with the real MSBuild.
 function Invoke-Target([hashtable]$Settings) {
     $info = [Diagnostics.ProcessStartInfo]::new($realDotnet)
@@ -184,6 +207,40 @@ try {
   <Target Name="VSTest"><Message Importance="high" Text="SELECTED=`$(VSTestCLIRunSettings)" /></Target>
 </Project>
 "@
+
+    Set-Content -LiteralPath (Join-Path $work 'cleanup.proj') -Value @"
+<Project>
+  <Import Project="$targets" />
+  <Target Name="VSTest">
+    <Exec Command="&quot;$realDotnet&quot; fsi --nologo --load:&quot;$(Join-Path (Split-Path $targets) 'ProfileCleanup.fs')&quot; --exec &quot;$(Join-Path $work 'TestProcess.fsx')&quot; &quot;`$(TestUserDirectory)&quot;" />
+  </Target>
+</Project>
+"@
+
+    # Does what UserDirectorySetUp does with a profile, and ends in the way that STANDIN_CLEANUP names.
+    Set-Content -LiteralPath (Join-Path $work 'TestProcess.fsx') -Value @'
+open System
+open System.IO
+open Grace.CLI.Tests
+
+let directory = fsi.CommandLineArgs[1]
+let profile = Path.GetDirectoryName directory
+let aspireRuns = Path.Combine(directory, "aspire", "test-runs")
+let scenario = Environment.GetEnvironmentVariable "STANDIN_CLEANUP"
+let failedTests = if scenario = "failed test" then 1 else 0
+let remove (path: string) = if scenario <> "false claim" then Directory.Delete(path, true)
+
+if scenario <> "never created" then
+    Directory.CreateDirectory directory |> ignore
+    ProfileCleanup.record profile "created"
+    if scenario = "stopped" then Diagnostics.Process.GetCurrentProcess().Kill()
+    if scenario = "Aspire state" then Directory.CreateDirectory(Path.Combine(aspireRuns, "run")) |> ignore
+    let openFile = if scenario = "locked file" then File.Create(Path.Combine(directory, "locked.txt")) else null
+    ProfileCleanup.finish remove failedTests aspireRuns profile |> ignore
+    if not (isNull openFile) then openFile.Dispose()
+
+exit failedTests
+'@
 
     $launcher = Join-Path $scripts 'dotnet-test.ps1'
     $awkward = @('src/A B.fsproj', '-c', 'Release', '--no-build', '-p:Name=Value', '--filter', 'A~B|C!=D&E', '--logger', 'trx;LogFileName=x.trx', '--', 'RunConfiguration.TreatNoTestsAsError=true')
@@ -255,6 +312,52 @@ exit `$LASTEXITCODE
         Assert-KeptProfile (Read-Record).TMP
         Assert-Equal $run.Exit 1 'The exit code'
         if ($run.Output -notmatch "Kept this test run's temporary directory") { throw "It did not say so: $($run.Output)" }
+    }
+
+    $said = 'grace-tests-user-[0-9a-f]{32}, because the test process'
+    Test-Case 'the launcher reports a removed profile and removes its own directory' {
+        $directory = Assert-Cleanup $launcher 'success' 0 "removed $said said that it removed it\. It is not on disk\."
+        if (Test-Path -LiteralPath $directory) { throw "The run left $directory behind." }
+    }
+
+    Test-Case 'the launcher reports a profile that was never created' {
+        $directory = Assert-Cleanup $launcher 'never created' 0 "missing $said did not say that it created it"
+        if (Test-Path -LiteralPath $directory) { throw "The run left $directory behind." }
+    }
+
+    foreach ($case in @(
+            @{ Scenario = 'failed test'; Exit = 1; Why = 'kept it \(failed tests: 1\)' }
+            @{ Scenario = 'Aspire state'; Exit = 0; Why = "kept it \(Aspire left state for a run it didn't clean up\)" }
+            @{ Scenario = 'locked file'; Exit = 0; Why = 'could not remove all of it \(.*locked\.txt.*\)' }
+            @{ Scenario = 'stopped'; Exit = 1; Why = 'created it and stopped before cleanup' }
+            @{ Scenario = 'false claim'; Exit = 0; Why = 'said that it removed it' })) {
+        Test-Case "the launcher reports why a profile stays: $($case.Scenario)" {
+            Assert-KeptProfile (Assert-Cleanup $launcher $case.Scenario $case.Exit "kept $said $($case.Why)\. It is still on disk\.")
+        }
+    }
+
+    Test-Case 'the launcher reports a kept profile that has no record' {
+        $run = Invoke-Script $launcher @('x.fsproj') @{ STANDIN_PROFILE = '1' }
+        Assert-KeptProfile (Read-Record).TMP
+        if ($run.Output -notmatch 'cleanup: kept grace-tests-user-[0-9a-f]{32}, because it has no readable record') { throw "It reported: $($run.Output)" }
+    }
+
+    Test-Case 'outside Windows the launcher reports only its own profile and leaves the rest of /tmp' {
+        $checkout = Join-Path $work 'shared'
+        $temporary = Join-Path $checkout 'tmp'
+        $other = Join-Path $temporary "grace-tests-user-$('0' * 32)"
+        New-Checkout $checkout
+        New-Item -ItemType Directory -Path $other | Out-Null
+        foreach ($script in 'dotnet-test.ps1', 'test-directory.ps1') {
+            $copy = Join-Path $checkout "scripts/$script"
+            Set-Content -LiteralPath $copy -Value (Get-Content -LiteralPath $copy -Raw).Replace('$IsWindows', '$false').Replace("'/tmp'", "'$($temporary.Substring(2).Replace('\', '/'))'")
+        }
+        $null = Assert-Cleanup (Join-Path $checkout 'scripts/dotnet-test.ps1') 'success' 0 "removed $said"
+        if (-not (Test-Path -LiteralPath $other)) { throw "It removed another run's profile." }
+        Assert-Equal @(Get-ChildItem -LiteralPath $temporary -Filter 'grace-tests-*').Count 1 'The number of Grace entries in /tmp'
+        $null = Assert-Cleanup (Join-Path $checkout 'scripts/dotnet-test.ps1') 'failed test' 1 "kept $said kept it"
+        Assert-Equal @(Get-ChildItem -LiteralPath $temporary -Filter 'grace-tests-user-*').Count 2 'The number of profiles in /tmp'
+        Assert-Equal @(Get-ChildItem -LiteralPath $temporary -Filter 'grace-tests-cleanup-*').Count 0 'The number of records left in /tmp'
     }
 
     foreach ($left in '', '1', 'unreadable') {

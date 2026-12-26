@@ -16,6 +16,10 @@ without this script. The real HOME and USERPROFILE stay, so dotnet, NuGet and us
 
 On Windows the directory is removed when dotnet returns, unless a test run kept its user directory there or this script can't tell.
 
+When dotnet returns, this script also prints one "Test user directory cleanup" line for each of those user directories: removed,
+kept, missing or unknown, and why. It compares what the test process recorded with what is on disk. The lines never change the
+exit code. If this script itself is stopped, it prints none, and the records stay in the temporary directory.
+
 .EXAMPLE
 pwsh ./scripts/dotnet-test.ps1 src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj -c Release --no-build --filter "Name~Watch"
 #>
@@ -46,6 +50,49 @@ function Get-WrittenArguments([object[]]$Received, [bool]$StartedByProcess) {
     }
 }
 
+# Says whether anything has this path: yes, no, or unknown when the system doesn't answer. It doesn't follow a link.
+function Get-Presence([string]$Path) {
+    try {
+        $null = [IO.File]::GetAttributes($Path)
+        'yes'
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        'no'
+    } catch {
+        'unknown'
+    }
+}
+
+# Prints what happened to each user directory of this run. $Records has one file for each, named after its profile. The last line
+# of the file is the last thing that MSBuild or the test process said about it. Only the names in $Records and $Found are looked at,
+# because other runs use the same /tmp.
+function Write-CleanupReport([string]$Directory, [string]$Records, [string[]]$Found) {
+    $recorded = if ([IO.Directory]::Exists($Records)) { [IO.Directory]::GetFiles($Records) | ForEach-Object { [IO.Path]::GetFileName($_) } }
+    $profiles = @(@($recorded) + @($Found) | Where-Object { $_ -cmatch '^grace-tests-user-[0-9a-f]{32}\z' } | Sort-Object -Unique)
+    if ($profiles.Count -eq 0) {
+        Write-Host 'Test user directory cleanup: no user directory was recorded, so none was checked.'
+    }
+
+    foreach ($name in $profiles) {
+        $line = if ($recorded -ccontains $name) { [IO.File]::ReadAllLines([IO.Path]::Combine($Records, $name)) | Select-Object -Last 1 }
+        $state, $detail = "$line" -split ' ', 2
+        $said = switch -CaseSensitive ($state) {
+            'selected' { 'the test process did not say that it created it' }
+            'created' { 'the test process created it and stopped before cleanup' }
+            'removed' { 'the test process said that it removed it' }
+            'kept' { "the test process kept it ($detail)" }
+            'failed' { "the test process could not remove all of it ($detail)" }
+            default { 'it has no readable record' }
+        }
+        $outcome = switch (Get-Presence ([IO.Path]::Combine($Directory, $name))) {
+            'yes' { 'kept' }
+            'no' { $state -ceq 'removed' ? 'removed' : 'missing' }
+            default { 'unknown' }
+        }
+        $disk = @{ kept = 'It is still on disk.'; unknown = 'This script could not check the disk.' }[$outcome] ?? 'It is not on disk.'
+        Write-Host "Test user directory cleanup: $outcome $name, because $said. $disk"
+    }
+}
+
 # This comes first because reading the arguments can look up short names in this script's path on disk.
 if ($IsWindows) {
     $results = & (Join-Path $PSScriptRoot 'test-directory.ps1') -Path ([IO.Path]::Combine((Split-Path $PSScriptRoot), 'TestResults'))
@@ -64,12 +111,18 @@ if ($IsWindows) {
     if (-not [IO.Directory]::Exists($directory)) { throw "Refusing to run Grace tests: '$directory' isn't a directory." }
 }
 
+# UserDirectoryIsolation.targets creates this directory when it selects the first user directory.
+$cleanupId = [guid]::NewGuid().ToString('N')
+$records = [IO.Path]::Combine($directory, "grace-tests-cleanup-$cleanupId")
+
 $settings = @{
     TMP = $directory
     TEMP = $directory
     TMPDIR = $directory
     # UserDirectoryIsolation.targets reads this one.
     GRACE_TEST_TEMPORARY_DIRECTORY = $directory
+    # UserDirectoryIsolation.targets and ProfileCleanup.fs read this one.
+    GRACE_TEST_CLEANUP_ID = $cleanupId
     # An MSBuild process left by an earlier command would still have that command's temporary directory.
     MSBUILDDISABLENODEREUSE = '1'
     DOTNET_CLI_USE_MSBUILD_SERVER = 'false'
@@ -92,6 +145,14 @@ try {
     }
 }
 
+# This comes before anything is removed. A problem here must not hide the tests' exit code.
+try {
+    $found = if ($IsWindows) { [IO.Directory]::GetFileSystemEntries($directory, 'grace-tests-user-*') | ForEach-Object { [IO.Path]::GetFileName($_) } }
+    Write-CleanupReport $directory $records $found
+} catch {
+    Write-Warning "Could not report the cleanup of this run's user directories: $($_.Exception.Message)"
+}
+
 if ($IsWindows) {
     # .NET reads the directory's path literally, even with a [ in it. It also fails when it can't list the directory, which
     # Get-ChildItem -Filter doesn't.
@@ -107,9 +168,17 @@ if ($IsWindows) {
     } else {
         try {
             Remove-Item -LiteralPath $directory -Recurse -Force
+            Write-Host "Removed this test run's temporary directory: $directory (on disk now: $(Get-Presence $directory))"
         } catch {
             Write-Warning "Could not remove this test run's temporary directory, ${directory}: $($_.Exception.Message)"
         }
+    }
+} elseif ([IO.Directory]::Exists($records)) {
+    # The directory is /tmp itself, so only this run's records go.
+    try {
+        Remove-Item -LiteralPath $records -Recurse -Force
+    } catch {
+        Write-Warning "Could not remove this test run's cleanup records, ${records}: $($_.Exception.Message)"
     }
 }
 

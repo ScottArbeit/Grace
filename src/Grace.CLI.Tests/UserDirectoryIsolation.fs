@@ -514,17 +514,6 @@ type UserDirectorySetUp() =
     /// Restores the temporary directory. It does nothing until Redirect has moved it.
     let mutable restoreTemporaryDirectory = ignore
 
-    /// Says whether a profile may still be needed. After a failed test, a process the test started could still be using it, or
-    /// it could hold logs. Aspire's state for a run it couldn't clean up may be needed to remove containers.
-    let mayBeNeeded (profile: string) =
-        let runs = Path.Combine(profile, Constants.GraceConfigDirectory, "aspire", "test-runs")
-
-        TestContext.CurrentContext.Result.FailCount > 0
-        || (Directory.Exists runs
-            && Directory.EnumerateFileSystemEntries runs
-               |> Seq.isEmpty
-               |> not)
-
     /// Redirects this process before the first test. A missing or unsafe selection is refused before anything is created.
     [<OneTimeSetUp>]
     member _.Redirect() =
@@ -536,6 +525,7 @@ type UserDirectorySetUp() =
             |> TestUserDirectory.claimSelected
 
         claimed <- Some profile
+        ProfileCleanup.record profile "created"
         restoreTemporaryDirectory <- TestUserDirectory.redirectRun profile
 
     /// Removes this run's profile after the last test, unless it may still be needed. Profiles of interrupted runs stay until
@@ -548,12 +538,9 @@ type UserDirectorySetUp() =
 
         match claimed with
         | None -> ()
-        | Some profile when mayBeNeeded profile -> TestContext.Progress.WriteLine($"Kept this test run's user directory: {profile}")
         | Some profile ->
-            try
-                profile
-                |> TestUserDirectory.removeProfile (fun path -> Directory.Delete(path, true))
-            with
-            | :? IOException
-            | :? UnauthorizedAccessException as problem ->
-                TestContext.Progress.WriteLine($"Couldn't remove all of this test run's user directory, {profile}: {problem.Message}")
+            let remove = TestUserDirectory.removeProfile (fun path -> Directory.Delete(path, true))
+            let aspireRuns = Path.Combine(profile, Constants.GraceConfigDirectory, "aspire", "test-runs")
+
+            ProfileCleanup.finish remove TestContext.CurrentContext.Result.FailCount aspireRuns profile
+            |> Option.iter TestContext.Progress.WriteLine

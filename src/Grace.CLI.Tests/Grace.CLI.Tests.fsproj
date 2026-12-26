@@ -11,6 +11,7 @@
 	</PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="ProfileCleanup.fs" />
     <Compile Include="UserDirectoryIsolation.fs" />
     <Compile Include="UserDirectoryIsolation.Tests.fs" />
     <Compile Include="SyntheticWatchLock.Tests.fs" />

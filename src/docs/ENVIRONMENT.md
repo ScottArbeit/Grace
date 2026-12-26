@@ -44,6 +44,8 @@ pattern.
 - `GRACE_TEST_TEMPORARY_DIRECTORY`: the temporary directory that `scripts/dotnet-test.ps1` chose for a test run. Only
   that script sets it. `Grace.CLI.Tests` and `Grace.Server.Tests` don't start from `dotnet test` without it, or when
   `TMP`, `TEMP`, or `TMPDIR` differs from it.
+- `GRACE_TEST_CLEANUP_ID`: names the records that `scripts/dotnet-test.ps1` reads to report whether a test run removed its
+  user directories. Only that script sets it.
 - `GRACE_LISTEN_ADDRESS_FILE`: a file where `Grace.Server` or `Grace.Cache` writes the HTTP addresses it bound, one
   per line, once it starts. Hosted test runs start `Grace.Server`, and their own `Grace.Cache` processes, on port `0`
   and read the port back from this file, so no other process can take the port between choosing it and binding it.

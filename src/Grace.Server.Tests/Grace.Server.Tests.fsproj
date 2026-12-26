@@ -15,6 +15,7 @@
   <ItemGroup>
     <Compile Include="..\Grace.Server.Unit.Tests\ServiceBusReceiveBudget.fs" Link="ServiceBusReceiveBudget.fs" />
     <Compile Include="..\Grace.Server.Unit.Tests\ApplyFailure.fs" Link="ApplyFailure.fs" />
+    <Compile Include="..\Grace.CLI.Tests\ProfileCleanup.fs" Link="ProfileCleanup.fs" />
     <Compile Include="..\Grace.CLI.Tests\UserDirectoryIsolation.fs" Link="UserDirectoryIsolation.fs" />
     <Compile Include="AspireTestHost.fs" />
     <Compile Include="UserDirectoryIsolation.Diagnostics.Tests.fs" />
