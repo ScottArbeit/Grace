@@ -43,6 +43,21 @@ namespace Grace.Server.Unit.Tests
 //     delete as saved and answers Ok, so its Reminder is deleted. The Reference is live and nothing ever expires it.
 // 21. As 20, but the expiry erases the Reference before a read confirms what storage holds.
 // 22. Once a read confirms the other write, the kept Reminder doesn't expire the Reference.
+//
+// Ways it can go wrong when a logical delete times out, the server restarts and reads the Reference without it, and the
+// delayed write then reaches storage (#1401, 1401R1):
+//
+// 23. The write lands before the expiry is delivered. The expiry removes the root and hands the tree to reclaim, and only
+//     its final clear is refused. The Reference stays stored as deleted while its content goes.
+// 24. The write lands before the delete's own Reminder is delivered. That delivery sees no delete and answers Ok, so the
+//     Reminder is deleted and nothing ever finishes the delete.
+// 25. The write lands after a delivery began: as the Repository answers the hold check, or once the delete's Reminder was
+//     dismissed.
+// 26. The rewrite that guards against this fails or loses its reply, and the delivery erases the Reference anyway, loses
+//     its Reminder, or never recovers.
+// 27. The rewrite brings back a Reference that was already cleared.
+// 28. A delete loses to that rewrite, which adds no event. The activation that lost waits for a longer history forever, and
+//     no Reminder can finish.
 
 open Grace.Actors
 open Grace.Actors.Interfaces
@@ -440,6 +455,25 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
     member _.ExpiryReminderStorage = reminderDocument expiryReminderId
     member _.ReferenceStorage = referenceDocument
 
+    /// The stored Reminders that a logical delete of the Reference scheduled: neither the expiry nor the root's reclaim.
+    member _.DeletionReminders =
+        reminderDocuments
+        |> Seq.filter (fun pair ->
+            pair.Key <> expiryReminderId
+            && pair.Key <> reclaimReminderId
+            && pair.Value.Document.IsSome)
+        |> Seq.map (fun pair -> pair.Key)
+        |> Seq.toList
+
+    /// How many logical deletes of the Reference storage holds.
+    member _.StoredDeletes =
+        BranchDeleteCascadeStorage.storedEvents<ReferenceEvent> referenceDocument
+        |> List.filter (fun stored ->
+            match stored.Event with
+            | ReferenceEventType.LogicalDeleted _ -> true
+            | _ -> false)
+        |> List.length
+
     /// The Reference's current activation.
     member _.Reference = reference ()
 
@@ -638,6 +672,39 @@ type ReferenceExpiryInterruptionTests() =
                 :> Task)
 
         readableAtDelete
+
+    /// Sends the Reference the same logical delete each time, as the Branch cascade and its redelivery do.
+    let deleteReference (host: ExpiryInterruptionHost) =
+        host.Reference.Handle (ReferenceCommand.DeleteLogical(true, "test")) (EventMetadata.New "late-delete" "unit-test")
+
+    /// Sends a logical delete whose write times out before storage has it, then restarts and reads the Reference without it.
+    /// Returns the delayed write, which holds the ETag it was sent with.
+    let timeOutDeleteThenRestart (host: ExpiryInterruptionHost) =
+        task {
+            let storage = host.ReferenceStorage
+            storage.EnforceEtag <- true
+            let delayed = storage.Activate()
+
+            storage.BeforeCommit <-
+                fun events ->
+                    storage.BeforeCommit <- ignore
+                    delayed.State <- List<ReferenceEvent>(events)
+                    raise (TimeoutException "The delete timed out.")
+
+            let! timedOut = deleteReference host
+            Assert.That(Result.isError timedOut, Is.True, "The delete's caller saw a failure.")
+            Assert.That(delayed.State, Has.Count.EqualTo 2, "The delayed write holds the delete.")
+            host.Restart()
+            let! reread = host.Reference.Get "after-restart"
+            Assert.That(reread.DeletedAt.IsNone, Is.True, "The restarted server read the record without the delete.")
+            Assert.That(host.DeletionReminders, Has.Length.EqualTo 1, "The delete stored its Reminder before its write.")
+            return delayed
+        }
+
+    /// Asserts that storage refuses the delayed write because the ETag it was sent with is no longer current.
+    let assertRefused (delayed: IPersistentState<List<ReferenceEvent>>) =
+        Assert.ThrowsAsync<Orleans.Storage.InconsistentStateException>(fun () -> delayed.WriteStateAsync())
+        |> ignore
 
     /// 1219R4: whichever step follows the root's removal is interrupted, a replay after the Repository's deletion clears the
     /// Reference and its Reminder, hands the root to reclaim once, and leaves the deleted Repository's record alone.
@@ -913,6 +980,162 @@ type ReferenceExpiryInterruptionTests() =
                 Assert.That(Result.isOk expired, Is.True, $"The next delivery answered {expired}.")
                 assertFinished host
                 Assert.That(host.ReclaimReminder.IsSome, Is.True, "The root is handed to reclaim.")
+            })
+
+    /// Failures 23, 24 and 27: a logical delete times out, the server restarts and reads the record without it, and the
+    /// delayed write then lands under its original ETag. While storage holds the delete, the Reference keeps its root and
+    /// tree, and a Reminder remains to finish the delete. Delivering what is left erases the Reference and its tree once. A
+    /// write that lands after the Reference was erased restores nothing, and neither does a Reminder delivered after that.
+    [<TestCase("expiry"); TestCase("deletion reminder"); TestCase("delete retried"); TestCase("expiry before the write lands")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DeleteThatLandsAfterARestartKeepsItsRootAndReminder(next: string) =
+        withOverdueReference ReferenceType.Save (fun host ->
+            task {
+                let! delayed = timeOutDeleteThenRestart host
+                let expiryReminderId = host.ExpiryReminder.Value.ReminderId
+
+                if next = "expiry before the write lands" then
+                    let! expired = host.DeliverExpiry()
+                    Assert.That(Result.isOk expired, Is.True, $"The expiry answered {expired}.")
+                    assertRefused delayed
+                    Assert.That(host.ReferenceStored, Is.False, "The late write restores nothing.")
+                else
+                    do! delayed.WriteStateAsync()
+                    Assert.That(host.StoredDeletes, Is.EqualTo 1, "The late delete is saved.")
+
+                    if next = "deletion reminder" then
+                        for reminderId in host.DeletionReminders do
+                            let! refused = host.Deliver reminderId
+                            Assert.That(Result.isError refused, Is.True, "The delivery asks to be retried.")
+                    else
+                        if next = "delete retried" then
+                            let! _ = deleteReference host
+                            let! isDeleted = host.Reference.IsDeleted "retried"
+                            Assert.That(isDeleted, Is.True, "The retry finds the saved delete.")
+                            Assert.That(host.StoredDeletes, Is.EqualTo 1, "The retry saves no second delete.")
+                        else
+                            let! refused = host.DeliverExpiry()
+                            Assert.That(Result.isError refused, Is.True, "The first delivery asks to be retried.")
+                            Assert.That(host.ExpiryReminder.IsSome, Is.True, "The expiry keeps its Reminder.")
+
+                        let! skipped = host.Deliver expiryReminderId
+                        Assert.That(Result.isOk skipped, Is.True, $"The expiry leaves the Reference to its delete: {skipped}.")
+
+                    Assert.Multiple (fun () ->
+                        Assert.That(host.ReferenceStored, Is.True, "The Reference is stored until its delete's own Reminder.")
+                        Assert.That(host.RootPresent, Is.True, "A stored, logically deleted Reference keeps its root.")
+                        Assert.That(host.ReclaimReminder.IsNone, Is.True, "Its tree isn't handed to reclaim.")
+                        Assert.That(host.DeletionReminders, Is.Not.Empty, "A Reminder remains to finish the delete."))
+
+                for reminderId in host.DeletionReminders do
+                    let! finished = host.Deliver reminderId
+                    Assert.That(Result.isOk finished, Is.True, $"The deletion reminder answered {finished}.")
+
+                let! reclaimed = host.DeliverReclaim()
+                Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
+
+                Assert.That(
+                    host.ReferenceStored
+                    || host.RootPresent
+                    || host.DirectoryVersionStored,
+                    Is.False,
+                    "Everything is erased."
+                )
+
+                Assert.That(host.DeletionReminders, Is.Empty)
+            })
+
+    /// Failure 25: the delayed delete arrives after a Reminder's delivery has begun. For the expiry it arrives as the
+    /// Repository answers the hold check, before the root is removed. For the delete's own Reminder it arrives after that
+    /// Reminder was dismissed. Storage refuses it both times, and the live Reference expires.
+    [<TestCase("expiry"); TestCase("deletion reminder")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DeleteThatArrivesAfterAReminderBeganIsRefused(delivered: string) =
+        withOverdueReference ReferenceType.Save (fun host ->
+            task {
+                let! delayed = timeOutDeleteThenRestart host
+
+                if delivered = "expiry" then
+                    host.BeforeExpiryCheck.Value <-
+                        Some (fun () ->
+                            Assert.That(host.RootPresent, Is.True, "The root is still present at the hold check.")
+                            assertRefused delayed
+                            Task.CompletedTask)
+                else
+                    for reminderId in host.DeletionReminders do
+                        let! dismissed = host.Deliver reminderId
+                        Assert.That(Result.isOk dismissed, Is.True, $"The deletion reminder answered {dismissed}.")
+
+                    assertRefused delayed
+                    Assert.That(host.StoredDeletes, Is.Zero, "No delete is saved after its Reminder is gone.")
+                    Assert.That(host.RootPresent, Is.True, "The live Reference keeps its root.")
+
+                let! expired = host.DeliverExpiry()
+                Assert.That(host.BeforeExpiryCheck.Value.IsNone, Is.True, "The hold check ran.")
+                Assert.That(Result.isOk expired, Is.True, $"The expiry answered {expired}.")
+                assertFinished host
+            })
+
+    /// Failure 26: the rewrite itself never reaches storage, or is saved without a reply. The delivery removes nothing and
+    /// keeps its Reminder, and the next one finishes.
+    [<TestCase("not saved"); TestCase("reply lost")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.UncertainRewriteKeepsTheReferenceAndItsReminder(failure: string) =
+        withOverdueReference ReferenceType.Save (fun host ->
+            task {
+                let storage = host.ReferenceStorage
+                storage.EnforceEtag <- true
+
+                let fail (_: List<ReferenceEvent>) =
+                    storage.BeforeCommit <- ignore
+                    storage.AfterCommit <- ignore
+                    raise (TimeoutException "The rewrite timed out.")
+
+                if failure = "not saved" then
+                    storage.BeforeCommit <- fail
+                else
+                    storage.AfterCommit <- fail
+
+                let! uncertain = host.DeliverExpiry()
+
+                Assert.Multiple (fun () ->
+                    Assert.That(Result.isError uncertain, Is.True, "The delivery asks to be retried.")
+                    Assert.That(host.ExpiryReminder.IsSome, Is.True, "The expiry keeps its Reminder.")
+                    Assert.That(host.ReferenceStored && host.RootPresent, Is.True, "Nothing is erased.")
+                    Assert.That(host.ReclaimReminder.IsNone, Is.True, "The root isn't handed to reclaim."))
+
+                let! expired = host.DeliverExpiry()
+                Assert.That(Result.isOk expired, Is.True, $"The next delivery answered {expired}.")
+                assertFinished host
+            })
+
+    /// Failure 28: a logical delete loses to another activation's rewrite, which changes the ETag and adds no event. The
+    /// activation that lost is dropped at its next call instead of waiting for an event that never comes, so the delivery
+    /// after that one reads the live Reference and expires it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DeleteThatLosesToARewriteDoesNotBlockTheExpiry() =
+        withOverdueReference ReferenceType.Save (fun host ->
+            task {
+                host.ReferenceStorage.EnforceEtag <- true
+                let! before = host.Reference.Get "activate"
+                Assert.That(before.DeletedAt.IsNone, Is.True)
+
+                // Another activation dismisses the Reminder of a delete that was never saved, and rewrites the events first.
+                let! elsewhere = host.ActivateReferenceElsewhere()
+                let! dismissed = elsewhere.ReceiveReminderAsync { host.ExpiryReminder.Value with ReminderId = Guid.NewGuid() }
+                Assert.That(Result.isOk dismissed, Is.True, $"The other activation answered {dismissed}.")
+
+                let! deleted = deleteReference host
+                Assert.That(Result.isError deleted, Is.True, "The delete lost.")
+                Assert.That(host.StoredDeletes, Is.Zero, "The delete isn't saved.")
+
+                let! waiting = host.DeliverExpiry()
+                Assert.That(Result.isError waiting, Is.True, "The activation that lost erases nothing.")
+                Assert.That(host.ReferenceStored && host.RootPresent, Is.True, "The Reference is intact.")
+
+                let! expired = host.DeliverExpiry()
+                Assert.That(Result.isOk expired, Is.True, $"The next delivery answered {expired}.")
+                assertFinished host
             })
 
     /// Failures 12 and 13: an expiry delivered while the Repository's delete is being written neither waits for that write

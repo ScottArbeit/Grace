@@ -29,6 +29,7 @@ open Orleans.Runtime
 open System
 open System.Collections.Generic
 open System.Globalization
+open System.Runtime.ExceptionServices
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
@@ -599,6 +600,10 @@ module Reference =
                         // writes the delete. Unless that delete is the Reference's current one, this reminder outlived a
                         // delete that never committed, one that was undone, or one a later delete replaced (#1405), so
                         // the Reference is retained; a later delete's own reminder deletes it when its retention ends.
+                        // The rewrite comes first, because an Ok here deletes the only reminder that could finish a delete
+                        // whose write lands late (#1401, 1401R1).
+                        do! this.RewriteStoredEventsAsync()
+
                         log.LogInformation(
                             "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a reference whose logical delete isn't current; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
                             getCurrentInstantExtended (),
@@ -618,6 +623,10 @@ module Reference =
                                 this.GetPrimaryKey()
                             else
                                 referenceDto.ReferenceId
+
+                        // Nothing is removed until storage has accepted this activation's events under a new ETag, so a delete
+                        // or undelete still on its way from an earlier activation can no longer be saved (#1401, 1401R1).
+                        do! this.RewriteStoredEventsAsync()
 
                         // Every delivery checks here, immediately before it removes the ReferenceRoot, and the answer is the
                         // cutoff for this delivery (#1219, 1219R7). Do no other work between the check and the removal.
@@ -769,6 +778,10 @@ module Reference =
 
         /// Rebuilds the snapshot from the winning events so the reminder checks the saved logical delete.
         /// A lagging read leaves the tentative snapshot in place and blocks physical deletion.
+        ///
+        /// When this activation's event lost to another activation's `RewriteStoredEventsAsync`, storage has a new ETag and no
+        /// new event, and the longer history that `resolveAsync` waits for may never come. This activation is then dropped, so
+        /// the next call starts from storage.
         member private this.EnsureStateResolvedAsync() : Task =
             task {
                 if stateWrite <> StateWriteOutcome.Known then
@@ -779,6 +792,32 @@ module Reference =
                     referenceDto <-
                         state.State
                         |> Seq.fold (fun referenceDto event -> ReferenceDto.UpdateDto event referenceDto) ReferenceDto.Default
+
+                    match knowledge with
+                    | StateWriteOutcome.AwaitingRead originalEtag when state.RecordExists && state.Etag <> originalEtag -> this.DeactivateActorOnIdle()
+                    | _ -> ()
+            }
+
+        /// Saves this Reference's events unchanged under the ETag this activation holds, before a Reminder acts on them (#1401,
+        /// 1401R1). An earlier activation's write can time out and still reach storage after this one read the Reference. If
+        /// it arrived first, this write is refused. If it arrives later, it is refused, because the ETag has changed.
+        ///
+        /// A refused or unanswered write raises and drops this activation, so the Reminder is kept and its next delivery reads
+        /// the Reference again. A cleared Reference is never written: it can still have an ETag, and a write would bring it
+        /// back.
+        member private this.RewriteStoredEventsAsync() : Task =
+            task {
+                if state.RecordExists then
+                    stateWrite <- StateWriteOutcome.Unknown
+
+                    try
+                        do! state.WriteStateAsync()
+                        stateWrite <- StateWriteOutcome.Known
+                    with
+                    | ex ->
+                        this.DeactivateActorOnIdle()
+
+                        ExceptionDispatchInfo.Capture(ex).Throw()
             }
 
         /// Clears this Reference's state once storage is known to hold it under a current ETag.

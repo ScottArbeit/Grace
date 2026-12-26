@@ -3442,7 +3442,7 @@ type ManifestContributionAccountingServerTests() =
 
                         if losing then
                             Assert.That(storedReference.RejectedWrites, Is.EqualTo 2)
-                            Assert.That(storedReference.Writes, Is.EqualTo 1)
+                            Assert.That(storedReference.Writes, Is.EqualTo 2, "A's delete, then the rewrite before B's reminder is dismissed.")
                             Assert.That(storedReference.ClearAttempts, Is.Zero)
                     })
 
