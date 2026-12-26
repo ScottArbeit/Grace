@@ -113,14 +113,6 @@ module Organization =
 
         let force = new Option<bool>(OptionName.Force, Required = false, Description = "Delete even if there is data under this organization. [default: false]")
 
-        let includeDeleted =
-            new Option<bool>(
-                OptionName.IncludeDeleted,
-                [| "-d" |],
-                Required = false,
-                Description = "Include deleted organizations in the result. [default: false]"
-            )
-
         let deleteReason =
             new Option<String>(
                 OptionName.DeleteReason,
@@ -237,7 +229,6 @@ module Organization =
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,
                                 OrganizationName = graceIds.OrganizationName,
-                                IncludeDeleted = parseResult.GetValue(Options.includeDeleted),
                                 CorrelationId = getCorrelationId parseResult
                             )
 
@@ -628,7 +619,6 @@ module Organization =
 
         let getCommand =
             new Command("get", Description = "Gets details for the organization.")
-            |> addOption Options.includeDeleted
             |> addCommonOptions
 
         getCommand.Action <- new Get()

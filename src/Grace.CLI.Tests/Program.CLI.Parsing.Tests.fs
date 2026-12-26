@@ -353,6 +353,53 @@ module LazyCommandTreeTests =
 
         failures |> should be Empty
 
+/// Checks which commands accept a request to include deleted items without invoking any command.
+[<Parallelizable(ParallelScope.All)>]
+module IncludeDeletedParsingTests =
+    open System.CommandLine
+
+    /// An ordinary get accepts the same arguments until the caller adds the obsolete option.
+    [<TestCase("owner", "--include-deleted")>]
+    [<TestCase("owner", "-d")>]
+    [<TestCase("organization", "--include-deleted")>]
+    [<TestCase("organization", "-d")>]
+    [<TestCase("branch", "--include-deleted")>]
+    [<TestCase("branch", "-d")>]
+    let ``get rejects the deleted item filter`` command option =
+        let root = GraceCommand.buildRootCommand (Some command)
+        let ordinary = root.Parse([| command; "get" |])
+        Assert.That(ordinary.Errors, Is.Empty)
+        Assert.That(ordinary.CommandResult.Command.Name, Is.EqualTo("get"))
+
+        let filtered = root.Parse([| command; "get"; option |])
+        Assert.That(filtered.UnmatchedTokens, Does.Contain(option))
+        Assert.That(filtered.Errors, Is.Not.Empty)
+
+    /// Requesting events on a Branch is independent of filtering deleted items.
+    [<TestCase("--show-events")>]
+    [<TestCase("-e")>]
+    let ``branch get accepts a request for events`` option =
+        let root = GraceCommand.buildRootCommand (Some "branch")
+        let parsed = root.Parse([| "branch"; "get"; option |])
+        Assert.That(parsed.Errors, Is.Empty)
+        Assert.That(parsed.GetValue<bool>("--show-events"), Is.True)
+
+    /// Lists exclude deleted items by default and still accept their existing ways to include them.
+    [<TestCase("repository get-branches", "--include-deleted")>]
+    [<TestCase("repository get-branches", "-d")>]
+    [<TestCase("approval policy list", "--include-deleted")>]
+    [<TestCase("webhook list", "--include-deleted")>]
+    let ``lists include deleted items only on request`` (command: string) option =
+        let args = command.Split(' ')
+        let root = GraceCommand.buildRootCommand (Some args[0])
+        let ordinary = root.Parse(args)
+        Assert.That(ordinary.Errors, Is.Empty)
+        Assert.That(ordinary.GetValue<bool>("--include-deleted"), Is.False)
+
+        let filtered = root.Parse(Array.append args [| option |])
+        Assert.That(filtered.Errors, Is.Empty)
+        Assert.That(filtered.GetValue<bool>("--include-deleted"), Is.True)
+
 /// Covers reflection-free output format names and parsing used on every CLI invocation.
 [<Parallelizable(ParallelScope.All)>]
 module OutputFormatTests =
