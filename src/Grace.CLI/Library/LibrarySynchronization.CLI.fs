@@ -228,23 +228,20 @@ module internal LibrarySynchronization =
             |> Option.map (fun path -> path + "/" + tombstone.LastNamespace.Name))
 
     /// Captures the exact materialized item and parent chain used to choose an effect.
-    let private ancestry (items: LibraryItemDto array) (item: LibraryItemDto) =
+    let private ancestryWith (tryFind: Guid -> LibraryItemDto option) (item: LibraryItemDto) =
         /// Retains every materialized parent whose namespace determines the target path.
         let rec parents (parent: LibraryParentDto) =
             match parent.ItemId with
             | None -> []
             | Some id ->
                 let previous =
-                    items
-                    |> Array.find (fun value -> value.ItemId = id)
+                    tryFind id
+                    |> Option.defaultWith (fun () -> invalidOp "Materialized Library parent is missing.")
 
                 previous
                 :: parents previous.Namespace.Value.Parent
 
-        let prior =
-            items
-            |> Array.tryFind (fun value -> value.ItemId = item.ItemId)
-            |> Option.toList
+        let prior = tryFind item.ItemId |> Option.toList
 
         let ns =
             item.Namespace
@@ -258,6 +255,21 @@ module internal LibrarySynchronization =
              |> Option.map (fun value -> parents value.Parent)
              |> Option.defaultValue [])
         |> List.toArray
+
+    /// Captures the chain from the materialized snapshot.
+    let private ancestry (items: LibraryItemDto array) =
+        ancestryWith (fun id ->
+            items
+            |> Array.tryFind (fun item -> item.ItemId = id))
+
+    /// Captures the chain as it's saved now, reading only its own rows, on every call.
+    let private savedAncestry (configuration: GraceConfiguration) item =
+        use connection = openConnection configuration.GraceStatusFile
+
+        item
+        |> ancestryWith (fun id ->
+            tryReadItemWith connection configuration.RepositoryId id
+            |> Option.filter (fun saved -> saved.ItemId = id))
 
     /// Builds a complete-byte comparison key from an accepted content descriptor.
     let private contentFingerprint (content: LibraryContentVersionDto) = $"{content.Blake3Hash}:{content.Sha256Hash}:{content.Size}"
@@ -2046,15 +2058,16 @@ module internal LibrarySynchronization =
                        || expected.AppliedCursor <> operation.ExpectedCursor then
                         invalidOp "Library catalog or predecessor changed before filesystem effects."
 
-                    if ancestry (readItems configuration.GraceStatusFile configuration.RepositoryId) change.Item
+                    if savedAncestry configuration change.Item
                        <> operation.ExpectedAncestry then
                         invalidOp "Library materialized ancestry changed before filesystem effects."
 
-                    let persisted =
-                        readOperations configuration.GraceStatusFile configuration.RepositoryId
-                        |> Array.find (fun value -> value.OperationId = operation.OperationId)
+                    let persisted = tryReadOperation configuration.GraceStatusFile configuration.RepositoryId operation.OperationId
 
-                    if serialize persisted <> serialize operation then
+                    if
+                        persisted |> Option.map serialize
+                        <> Some(serialize operation)
+                    then
                         invalidOp "Library exact operation changed before filesystem effects."
 
                     requireTargetUnobstructed ()
