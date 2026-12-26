@@ -2554,8 +2554,65 @@ module private RevealAccess =
             return! VisibilityDelivery.applyAsync reviewer repositoryId setId
         }
 
+    /// Read the named Reference under the reviewer's identity.
+    let private readAppliedAsync reviewer repositoryId (main: Branch.BranchDto) expectedSet (id: Guid) =
+        task {
+            use! response = postBranchReferenceLookupAsync reviewer repositoryId (string main.BranchId) (string id)
+            let! dto = VisibilityBaseline.readAsync<Reference.ReferenceDto> "Reviewer reads applied Reference" response
+            Assert.That(dto.ReferenceId, Is.EqualTo(id))
+            Assert.That(dto.BranchId, Is.EqualTo(main.BranchId))
+
+            Assert.That(
+                dto.Links
+                |> Seq.contains (ReferenceLinkType.IncludedInPromotionSet expectedSet),
+                Is.True
+            )
+
+            return dto
+        }
+
+    /// Use independent operations so no request replays an earlier result.
+    let private revealRequest repositoryId branchId id =
+        Parameters.Branch.RevealReferenceParameters(
+            OwnerId = ownerId,
+            OrganizationId = organizationId,
+            RepositoryId = repositoryId,
+            BranchId = branchId,
+            ReferenceId = id,
+            OperationId = string (Guid.NewGuid()),
+            Reason = "Visibility test",
+            CorrelationId = generateCorrelationId ()
+        )
+
+    /// Reveal the first terminal Promotion before any later Apply can introduce a private base.
+    let verifyTerminalAsync contributor contributorId reviewer reviewerId _ _ repositoryId (main: Branch.BranchDto) =
+        task {
+            let branchId = string main.BranchId
+            let readAsync = readAppliedAsync reviewer repositoryId main
+
+            let! control, _ =
+                VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main (Guid.NewGuid().ToByteArray())
+
+            let! controlSet, controlId = VisibilityDelivery.applyAsync reviewer repositoryId control
+            let! original = readAsync controlSet controlId
+            Assert.That(original.Visibility, Is.EqualTo(ResourceVisibility.Private))
+            Assert.That(original.Links, Does.Contain(ReferenceLinkType.PromotionSetTerminal controlSet))
+            let! branchBefore = getBranchEventsWithClientAsync reviewer repositoryId branchId
+            let! count = eventCountAsync repositoryId controlId
+            let reveal = revealRequest repositoryId branchId controlId
+            do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
+            let! final = readAsync controlSet controlId
+            Assert.That(final.Visibility, Is.EqualTo(ResourceVisibility.Public))
+            Assert.That(final.LastRevealOperationId, Is.EqualTo(Some reveal.OperationId))
+            Assert.That(final.RevealedBy, Is.EqualTo(Some reviewerId))
+            let! published = eventCountAsync repositoryId controlId
+            Assert.That(published, Is.EqualTo(count + 1))
+            let! branchAfter = getBranchEventsWithClientAsync reviewer repositoryId branchId
+            Assert.That(branchAfter, Is.EqualTo(branchBefore), "Reveal writes only to the Reference.")
+        }
+
     /// Compare refusals with missing References and verify an authorized Reveal on the same Branch.
-    let verifyAsync contributor contributorId reviewer reviewerId _ _ repositoryId (main: Branch.BranchDto) =
+    let verifyAsync contributor contributorId reviewer reviewerId reader readerId repositoryId (main: Branch.BranchDto) =
         task {
             let writerId = string (Guid.NewGuid())
             do! VisibilityBaseline.grantAsync repositoryId writerId "RepositoryContributor"
@@ -2564,53 +2621,9 @@ module private RevealAccess =
             use! branch = getBranchResponseAsync writer repositoryId branchId
             let! visible = VisibilityBaseline.readAsync<Branch.BranchDto> "Writer reads main" branch
             Assert.That(visible.BranchId, Is.EqualTo(main.BranchId))
-
-
-            /// Read the named Reference under the reviewer's identity.
-            let readAsync expectedSet (id: Guid) =
-                task {
-                    use! response = postBranchReferenceLookupAsync reviewer repositoryId branchId (string id)
-                    let! dto = VisibilityBaseline.readAsync<Reference.ReferenceDto> "Reviewer reads applied Reference" response
-                    Assert.That(dto.ReferenceId, Is.EqualTo(id))
-                    Assert.That(dto.BranchId, Is.EqualTo(main.BranchId))
-
-                    Assert.That(
-                        dto.Links
-                        |> Seq.contains (ReferenceLinkType.IncludedInPromotionSet expectedSet),
-                        Is.True
-                    )
-
-                    return dto
-                }
-
-            /// Use independent operations so no request replays an earlier result.
-            let request id =
-                Parameters.Branch.RevealReferenceParameters(
-                    OwnerId = ownerId,
-                    OrganizationId = organizationId,
-                    RepositoryId = repositoryId,
-                    BranchId = branchId,
-                    ReferenceId = id,
-                    OperationId = string (Guid.NewGuid()),
-                    Reason = "Visibility test",
-                    CorrelationId = generateCorrelationId ()
-                )
-
-            // Reveal the first Apply while its base is still public. Later steps can have a private BasedOn.
-            let! control, _ =
-                VisibilityBaseline.contributorWorkAsync contributorId contributor reviewerId reviewer repositoryId main (Guid.NewGuid().ToByteArray())
-
-            let! controlSet, controlId = VisibilityDelivery.applyAsync reviewer repositoryId control
-            let! original = readAsync controlSet controlId
-            Assert.That(original.Visibility, Is.EqualTo(ResourceVisibility.Private))
-            let! count = eventCountAsync repositoryId controlId
-            let reveal = request controlId
-            do! VisibilityBaseline.postAsync reviewer "/branch/revealReference" reveal
-            let! final = readAsync controlSet controlId
-            Assert.That(final.Visibility, Is.EqualTo(ResourceVisibility.Public))
-            Assert.That(final.LastRevealOperationId, Is.EqualTo(Some reveal.OperationId))
-            let! published = eventCountAsync repositoryId controlId
-            Assert.That(published, Is.EqualTo(count + 1))
+            do! verifyTerminalAsync contributor contributorId reviewer reviewerId reader readerId repositoryId main
+            let readAsync = readAppliedAsync reviewer repositoryId main
+            let request = revealRequest repositoryId branchId
 
             use! refreshed = getBranchResponseAsync reviewer repositoryId branchId
             let! currentMain = VisibilityBaseline.readAsync<Branch.BranchDto> "Read main after Reveal" refreshed
@@ -2858,6 +2871,83 @@ type VisibilityServer() =
     [<Test; Explicit("Select separately for Issue #1249 after-Reveal coverage.")>]
     member _.ThreeUserRevealSnapshots() =
         VisibilityBaseline.protectAsync "Reveal snapshots" (fun () -> withSeatsAsync (VisibilityApplyCheckpoint.recordAsync true))
+
+    /// Issue #1251. A RepositoryOwned Branch in a private Repository is observable to both callers.
+    /// Its ordinary Save inherits private visibility without PromotionSet links or a private BasedOn.
+    [<TestCase("creator")>]
+    [<TestCase("branch admin")>]
+    member _.AuthorizedCallerRevealsRepositoryOwnedSave(caller: string) =
+        VisibilityBaseline.protectAsync "Reveal ordinary Save" (fun () ->
+            task {
+                let! repositoryId = createRepositoryAsync "RevealSave"
+                do! VisibilityBaseline.grantAsync repositoryId testUserId "RepositoryAdmin"
+                let creatorId = string (Guid.NewGuid())
+                do! VisibilityBaseline.grantAsync repositoryId creatorId "RepositoryContributor"
+                use creator = createClientWithUserId creatorId
+                let! main = getBranchByNameResponseAsync creator repositoryId "main"
+                let! parent = VisibilityBaseline.readAsync<Branch.BranchDto> "Read main" main
+                let! branchId = createBranchWithVisibilityAsync creator repositoryId parent $"Reveal{Guid.NewGuid():N}" "Private" "RepositoryOwned"
+                let! branch = getBranchAsync repositoryId branchId
+                Assert.That(branch.UserId, Is.EqualTo(creatorId))
+                Assert.That(branch.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
+                Assert.That(branch.Visibility, Is.EqualTo(ResourceVisibility.Private))
+                do! enableBranchFeatureAsync repositoryId branch "/branch/enableSave" (generateCorrelationId ())
+
+                let! save, root =
+                    VisibilityBaseline.prepareSaveAsync creator repositoryId branchId "ordinary.bin" "Ordinary Save" (Guid.NewGuid().ToByteArray())
+
+                do! VisibilityBaseline.postAsync creator "/branch/save" save
+
+                let callerId = if caller = "creator" then creatorId else string (Guid.NewGuid())
+
+                if caller = "branch admin" then
+                    do! VisibilityBaseline.grantAsync repositoryId callerId "RepositoryReader"
+                    do! grantBranchRoleAsync repositoryId branchId callerId "BranchAdmin"
+
+                use client = createClientWithUserId callerId
+                let! lookup = postBranchReferenceLookupAsync client repositoryId branchId (string save.ReferenceId)
+                let! original = VisibilityBaseline.readAsync<Reference.ReferenceDto> "Read private Save" lookup
+                Assert.That(original.ReferenceId, Is.EqualTo(save.ReferenceId))
+                Assert.That(original.ReferenceType, Is.EqualTo(ReferenceType.Save))
+                Assert.That(original.CreatorUserId, Is.EqualTo(Some creatorId))
+                Assert.That(original.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
+                Assert.That(original.Visibility, Is.EqualTo(ResourceVisibility.Private))
+                Assert.That(original.Links, Is.Empty)
+                let! before = getBranchEventsAsync repositoryId branch.BranchId
+                let! count = RevealAccess.eventCountAsync repositoryId save.ReferenceId
+
+                let reveal =
+                    Parameters.Branch.RevealReferenceParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchId = branchId,
+                        ReferenceId = save.ReferenceId,
+                        OperationId = string (Guid.NewGuid()),
+                        Reason = $"Reveal by {caller}",
+                        CorrelationId = generateCorrelationId ()
+                    )
+
+                do! VisibilityBaseline.postAsync client "/branch/revealReference" reveal
+
+                let! stored = getReferenceAsync repositoryId branch.BranchId save.ReferenceId
+                Assert.That(stored.ReferenceId, Is.EqualTo(save.ReferenceId))
+                Assert.That(stored.BranchId, Is.EqualTo(branch.BranchId))
+                Assert.That(stored.DirectoryId, Is.EqualTo(root.DirectoryVersionId))
+                Assert.That(stored.Visibility, Is.EqualTo(ResourceVisibility.Public))
+                Assert.That(stored.LastRevealOperationId, Is.EqualTo(Some reveal.OperationId))
+                Assert.That(stored.RevealedBy, Is.EqualTo(Some callerId))
+                Assert.That(stored.RevealReason, Is.EqualTo(Some reveal.Reason))
+                let! published = RevealAccess.eventCountAsync repositoryId save.ReferenceId
+                Assert.That(published, Is.EqualTo(count + 1))
+                let! after = getBranchEventsAsync repositoryId branch.BranchId
+                Assert.That(after, Is.EqualTo(before))
+            })
+
+    /// Issue #1251. The RepositoryAdmin publishes the terminal Promotion under the reviewer's identity.
+    [<Test; Explicit("Select separately for Issue #1251 terminal Reveal coverage.")>]
+    member _.RepositoryAdminRevealsTerminalPromotion() =
+        VisibilityBaseline.protectAsync "Terminal Reveal" (fun () -> withSeatsAsync RevealAccess.verifyTerminalAsync)
 
     /// A second contributor receives the missing answer without changing either applied Reference.
     [<Test; Explicit("Select separately for Issue #1251 authenticated Reveal coverage.")>]
