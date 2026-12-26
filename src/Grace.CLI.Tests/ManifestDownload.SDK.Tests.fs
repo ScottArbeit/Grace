@@ -544,6 +544,66 @@ type ManifestDownloadSdkTests() =
                     Assert.That(Directory.GetFiles(Path.GetDirectoryName cachedPath), Is.EqualTo [| cachedPath |])
             })
 
+    /// A FileManifest can describe its own blocks correctly and still belong to other content than its FileVersion. The manifest download
+    /// succeeds then, so Grace must compare the two hashes before the file enters the object cache.
+    [<Test>]
+    member _.CliManifestDownloadRejectsManifestForOtherContent() =
+        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+            task {
+                let expected = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+                let other = Array.copy expected
+                other[other.Length / 2] <- other[other.Length / 2] ^^^ 1uy
+                let correlationId = "corr-cli-manifest-other-content"
+
+                /// Downloads the expected FileVersion through the real manifest download, with a manifest and blocks made from the given content.
+                let download content =
+                    let plan =
+                        LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } content
+
+                    let blocks = ManifestDownloadSdkTests.EncodeBlocks plan
+
+                    let fileVersion =
+                        ManifestDownloadSdkTests.CreateManifestFileVersion "cli-other-content.bin" expected (ManifestDownloadSdkTests.ManifestFor plan)
+
+                    let client: ManifestDownload.ManifestDownloadClient =
+                        {
+                            GetContentBlockDownloadUri =
+                                fun parameters ->
+                                    Task.FromResult(Ok(GraceReturnValue.Create $"https://example.test/{parameters.ContentBlockAddress}" correlationId))
+                            DownloadContentBlock = fun address _ -> Task.FromResult(Ok(GraceReturnValue.Create blocks[address] correlationId))
+                        }
+
+                    /// Stands in for a whole-file download that must not happen.
+                    let wholeFileDownload _ _ _ = Task.FromResult(Error(GraceError.Create "unexpected whole-file download" correlationId))
+
+                    Services.downloadFilesFromObjectStorageWithClients
+                        (ManifestDownload.downloadFileWithClient client)
+                        wholeFileDownload
+                        (GetDownloadUriParameters(CorrelationId = correlationId))
+                        [|
+                            Services.objectStorageDownloadFileFromFileVersion fileVersion
+                        |]
+                        correlationId
+
+                /// Lists everything in the object cache, including temporary files.
+                let cachedFiles () = Directory.GetFiles(Current().ObjectDirectory, "*", SearchOption.AllDirectories)
+
+                match! download other with
+                | Ok () -> Assert.Fail "Grace accepted a manifest for other content."
+                | Error error -> Assert.That(error, Does.Contain "The downloaded content of cli-other-content.bin does not match its hash.")
+
+                Assert.That(cachedFiles (), Is.Empty)
+
+                match! download expected with
+                | Ok () -> ()
+                | Error error -> Assert.Fail error
+
+                let cached = cachedFiles ()
+                Assert.That(cached.Length, Is.EqualTo 1)
+                Assert.That((File.ReadAllBytes cached[0] = expected), Is.True)
+                Assert.That(Path.GetExtension cached[0], Is.EqualTo ".bin")
+            })
+
     /// Verifies that manifest download rejects out of order manifest ranges.
     [<Test>]
     member _.ManifestDownloadRejectsOutOfOrderManifestRanges() =

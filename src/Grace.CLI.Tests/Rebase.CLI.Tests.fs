@@ -429,6 +429,60 @@ module RebaseTests =
                 let cached = Directory.GetFiles(fixture.Configuration.ObjectDirectory, "*", SearchOption.AllDirectories)
                 Assert.That(cached.Length, Is.EqualTo fileNames.Length, String.Join(Environment.NewLine, cached))))
 
+    /// A download can finish without an error and still hold the wrong bytes. Later commands trust whatever is in the object cache, so
+    /// Grace must refuse that file, leave nothing behind and accept the right content afterwards. The wrong content has the right length,
+    /// and a text file arrives as a valid gzip blob, so only the content hash can tell them apart.
+    [<TestCase(true, true)>]
+    [<TestCase(true, false)>]
+    [<TestCase(false, true)>]
+    [<TestCase(false, false)>]
+    let ``a complete download with the wrong content never enters the object cache`` (isBinary: bool) (hasBlake3Hash: bool) =
+        let expected = createText 1
+        let wrong = Array.copy expected
+        wrong[wrong.Length / 2] <- wrong[wrong.Length / 2] ^^^ 1uy
+        let content = ref wrong
+
+        /// Sends the current content the way Grace stores it.
+        let answerBlob _ _ = HttpStatusCode.OK, (if isBinary then content.Value else gzip content.Value)
+
+        withRebase answerBlob (fun fixture ->
+            // With a BLAKE3 hash, the SHA-256 hash is that of the wrong content. That shows which of the two Grace checks.
+            let sha256Source = if hasBlake3Hash then wrong else expected
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath "one.txt")
+                    (Sha256Hash(Convert.ToHexStringLower(SHA256.HashData sha256Source)))
+                    (Blake3Hash(if hasBlake3Hash then ContentAddress.computeBlake3Hex expected else String.Empty))
+                    String.Empty
+                    isBinary
+                    (int64 expected.Length)
+
+            /// Downloads the file into the object cache with the real SDK download.
+            let download () =
+                (Services.downloadFileVersionsFromObjectStorage (GetDownloadUriParameters(CorrelationId = "wrong-content")) [| fileVersion |] "wrong-content")
+                    .GetAwaiter()
+                    .GetResult()
+
+            /// Lists everything in the object cache, including temporary files.
+            let cachedFiles () = Directory.GetFiles(fixture.Configuration.ObjectDirectory, "*", SearchOption.AllDirectories)
+
+            match download () with
+            | Ok () -> Assert.Fail "Grace accepted a download with the wrong content."
+            | Error error -> Assert.That(error, Does.Contain "The downloaded content of one.txt does not match its hash.")
+
+            Assert.That(cachedFiles (), Is.Empty)
+
+            content.Value <- expected
+
+            match download () with
+            | Ok () -> ()
+            | Error error -> Assert.Fail error
+
+            let cachedPath = Services.getLocalObjectCachePathForFileVersion fileVersion
+            Assert.That(cachedFiles (), Is.EqualTo [| cachedPath |])
+            Assert.That((File.ReadAllBytes cachedPath = expected), Is.True))
+
     /// After one download fails, the running ones finish and no more start. A long list would otherwise keep the user waiting for an error.
     [<Test>]
     let ``downloads stop starting after one fails and the running ones finish`` () =
