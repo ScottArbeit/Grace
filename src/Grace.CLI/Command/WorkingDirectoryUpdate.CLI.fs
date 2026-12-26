@@ -1,6 +1,7 @@
 namespace Grace.CLI.Command
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
 open System.Text.RegularExpressions
@@ -1061,78 +1062,104 @@ module internal WorkingDirectoryUpdate =
             /// Gets whether application changed bytes or adopted a retained exact operation.
             let bytesChanged (VerifiedLocalRoot (_, _, bytesChanged)) = bytesChanged
 
-        /// Verifies one object-cache file against its prepared BLAKE3 bytes.
+        /// Verifies one object-cache file against its prepared BLAKE3 bytes. It reads through a small buffer, so several large files can be checked at once.
         let private verifyPublishedObject path blake3Hash =
-            if not (File.Exists(path)) || Directory.Exists(path) then
-                Error $"Published object '{path}' is missing or is not a file."
-            else
-                let bytes = File.ReadAllBytes(path)
-
-                let actualBlake3 = Blake3Hash(ContentAddress.computeBlake3Hex bytes)
-
-                if actualBlake3 = blake3Hash then
-                    Ok()
+            task {
+                if not (File.Exists(path)) || Directory.Exists(path) then
+                    return Error $"Published object '{path}' is missing or is not a file."
                 else
-                    Error $"Published object '{path}' failed BLAKE3 verification."
+                    use publishedObject = File.OpenRead(path)
+                    let! actualBlake3 = Grace.Shared.Services.computeBlake3ForFile publishedObject
+
+                    if Blake3Hash actualBlake3 = blake3Hash then
+                        return Ok()
+                    else
+                        return Error $"Published object '{path}' failed BLAKE3 verification."
+            }
 
         /// Keeps a cached object that already holds the right bytes and flushes it, because Save copies objects into the cache without a flush.
         /// Returns false when the object must be published instead, including when it cannot be read or flushed.
         let private tryKeepCachedObject path blake3Hash =
-            try
-                match verifyPublishedObject path blake3Hash with
-                | Error _ -> false
-                | Ok () ->
-                    // Flush(true) does nothing on a handle opened only for reading.
-                    use cachedObject = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
-                    cachedObject.Flush(true)
-                    true
-            with
-            | :? IOException
-            | :? UnauthorizedAccessException -> false
+            task {
+                try
+                    match! verifyPublishedObject path blake3Hash with
+                    | Error _ -> return false
+                    | Ok () ->
+                        // Flush(true) does nothing on a handle opened only for reading.
+                        use cachedObject = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
+                        cachedObject.Flush(true)
+                        return true
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException -> return false
+            }
+
+        /// Makes sure one required object is in the cache with the right bytes. Returns the reason when it is not.
+        let private publishObject preparedContent objectDirectory (failureInjection: FailureInjection) (file: LocalFileVersion) =
+            task {
+                let objectPath =
+                    Path.Combine(
+                        objectDirectory,
+                        string file.RelativePath,
+                        Services.getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
+                    )
+
+                try
+                    let! kept = tryKeepCachedObject objectPath file.Blake3Hash
+
+                    if kept then
+                        return None
+                    else
+                        // Object names are already long, so the temporary name must stay short.
+                        do! publishPreparedFile preparedContent file.RelativePath $"{objectPath}.wdu-{Guid.NewGuid():N}.tmp" objectPath
+                        failureInjection.ThrowAt AfterObjectPublication
+
+                        match! verifyPublishedObject objectPath file.Blake3Hash with
+                        | Ok () -> return None
+                        | Error publishError -> return Some publishError
+                with
+                | ex -> return Some ex.Message
+            }
+
+        /// Limits how many objects are published at once. Each one waits for its own flush, so more than one keeps the disk busy.
+        let private publishObjectsOptions = ParallelOptions(MaxDegreeOfParallelism = 8)
 
         /// Makes sure every required object is in the cache with the right bytes before any mutable local admission fact can authorize application.
+        /// Two objects never share a path, because an object's path contains its file's path and the prepared manifest refuses duplicate paths.
+        /// Workers skip an object once they see a recorded failure. One that checked just before the failure was recorded can still be published.
+        /// Every started worker ends before this returns, because the caller then clears the prepared bytes.
+        /// Returns the recorded failure with the lowest file number. A skipped earlier file might have failed too.
         let private publishObjects
             (preparedContent: WorkingDirectoryUpdateContracts.PreparedContent)
             (objectMetadata: LocalDirectoryVersion array)
             (failureInjection: FailureInjection)
             =
             task {
-                let mutable error = None
-                let mutable directoryIndex = 0
+                let objectDirectory = Current().ObjectDirectory
 
-                while directoryIndex < objectMetadata.Length
-                      && Option.isNone error do
-                    let directory = objectMetadata[directoryIndex]
-                    let files = directory.Files |> Seq.toArray
-                    let mutable fileIndex = 0
+                let files =
+                    objectMetadata
+                    |> Seq.collect (fun directory -> directory.Files)
+                    |> Seq.indexed
 
-                    while fileIndex < files.Length && Option.isNone error do
-                        let file = files[fileIndex]
+                let errors = ConcurrentDictionary<int, string>()
 
-                        let objectPath =
-                            Path.Combine(
-                                Current().ObjectDirectory,
-                                string file.RelativePath,
-                                Services.getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
-                            )
+                do!
+                    Parallel.ForEachAsync(
+                        files,
+                        publishObjectsOptions,
+                        (fun (index, file) _ ->
+                            ValueTask(
+                                task {
+                                    if errors.IsEmpty then
+                                        match! publishObject preparedContent objectDirectory failureInjection file with
+                                        | Some error -> errors[index] <- error
+                                        | None -> ()
+                                }
+                            ))
+                    )
 
-                        try
-                            if not (tryKeepCachedObject objectPath file.Blake3Hash) then
-                                // Object names are already long, so the temporary name must stay short.
-                                do! publishPreparedFile preparedContent file.RelativePath $"{objectPath}.wdu-{Guid.NewGuid():N}.tmp" objectPath
-                                failureInjection.ThrowAt AfterObjectPublication
-
-                                match verifyPublishedObject objectPath file.Blake3Hash with
-                                | Ok () -> ()
-                                | Error publishError -> error <- Some publishError
-                        with
-                        | ex -> error <- Some ex.Message
-
-                        fileIndex <- fileIndex + 1
-
-                    directoryIndex <- directoryIndex + 1
-
-                return error
+                return if errors.IsEmpty then None else Some errors[Seq.min errors.Keys]
             }
 
         /// Compares the full rooted status identity used to reject stale post-publication planning facts.
