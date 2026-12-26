@@ -7,7 +7,10 @@ open Grace.Shared.Utilities
 open Grace.Types.Common
 open Grace.Types.Library
 open NUnit.Framework
+open Spectre.Console
 open System
+open System.IO
+open System.Text.Json
 open System.Threading.Tasks
 
 /// Tests catalog command request construction without changing global SDK clients or invoking a server.
@@ -314,3 +317,103 @@ module LibraryCommandTests =
             | Error actual -> Assert.That(actual, Is.SameAs(error))
             | Ok _ -> Assert.Fail("Server rejection must remain visible.")
         }
+
+    /// Renders one synthetic reply and returns the exit code and everything printed, without calling a server.
+    let private capture (render: unit -> int) =
+        let savedOut, savedConsole = Console.Out, AnsiConsole.Console
+        use output = new StringWriter()
+
+        try
+            Console.SetOut output
+
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
+            let exitCode = render ()
+            exitCode, output.ToString()
+        finally
+            Console.SetOut savedOut
+            AnsiConsole.Console <- savedConsole
+
+    /// Renders an add or remove reply through the renderer its command uses.
+    let private captureChange verb options outcome reason =
+        let parsed = parse verb options
+        capture (fun () -> LibraryCommand.renderCatalogChange (verb = "add") parsed (response (catalog ()) (Guid.NewGuid()) outcome reason))
+
+    /// Issue #2043: the server sends a refusal as a successful reply, so the command must explain it and fail.
+    [<Test>]
+    let ``refused catalog change prints the reason and fails``
+        ([<Values("add", "remove")>] verb: string)
+        ([<Values("Normal", "Minimal", "Verbose")>] format: string)
+        =
+        let exitCode, output = captureChange verb [| "--output"; format |] OutcomeKind.Rejected (Some CatalogRejectionReason.LibraryOverlap)
+        Assert.That(output, Does.Contain(CatalogRejectionReason.LibraryOverlap))
+        Assert.That(output, Does.Contain("shared/docs"))
+        Assert.That(exitCode, Is.Not.Zero)
+
+    /// Scripts keep the complete reply on stdout and can see the refusal in the exit code.
+    [<TestCase("add")>]
+    [<TestCase("remove")>]
+    let ``refused catalog change keeps its JSON reply and fails`` verb =
+        let exitCode, output = captureChange verb [| "--output"; "Json" |] OutcomeKind.Rejected (Some CatalogRejectionReason.SlotOccupied)
+        use json = JsonDocument.Parse output
+        let reply = json.RootElement.GetProperty "ReturnValue"
+        Assert.That(reply.GetProperty("Outcome").GetString(), Is.EqualTo(OutcomeKind.Rejected))
+        Assert.That(reply.GetProperty("ReasonCode").GetString(), Is.EqualTo(CatalogRejectionReason.SlotOccupied))
+        Assert.That(exitCode, Is.Not.Zero)
+
+    /// An accepted change must not be reported as a failure in any output format.
+    [<Test>]
+    let ``accepted catalog change succeeds`` ([<Values("Normal", "Minimal", "Verbose", "Json")>] format: string) =
+        let exitCode, output = captureChange "add" [| "--output"; format |] OutcomeKind.Accepted None
+        Assert.That(exitCode, Is.Zero)
+        Assert.That(output, Does.Not.Contain("was not added"))
+
+    /// Issue #2043: list and get print each Library path on its own line outside JSON output.
+    [<Test>]
+    let ``catalog reads print every Library path`` ([<Values("list", "get")>] verb: string) ([<Values("Normal", "Minimal", "Verbose")>] format: string) =
+        let paths =
+            if verb = "list" then
+                [| "assets/[raw]"; "shared/docs" |]
+            else
+                [| "shared/docs" |]
+
+        let arguments =
+            Array.concat [ [| "library"; verb |]
+                           (if verb = "get" then paths else [||])
+                           [| "--output"; format |] ]
+
+        let parsed = GraceCommand.fullRootCommand.Value.Parse arguments
+        Assert.That(parsed.Errors.Count, Is.Zero)
+        let reply = Ok(GraceReturnValue.Create { catalog () with Libraries = paths } correlationId)
+        let exitCode, output = capture (fun () -> LibraryCommand.renderCatalog parsed reply)
+        Assert.That(output.Split(Environment.NewLine), Is.SupersetOf(paths))
+        Assert.That(exitCode, Is.Zero)
+
+    /// The path lines must not break the single JSON document that scripts read.
+    [<Test>]
+    let ``catalog read keeps one JSON document`` () =
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "library"
+                    "list"
+                    "--output"
+                    "Json"
+                |]
+            )
+
+        let exitCode, output = capture (fun () -> LibraryCommand.renderCatalog parsed (Ok(GraceReturnValue.Create (catalog ()) correlationId)))
+        use json = JsonDocument.Parse output
+
+        Assert.That(
+            json
+                .RootElement
+                .GetProperty("ReturnValue")
+                .GetProperty("Libraries")
+                .GetArrayLength(),
+            Is.EqualTo(1)
+        )
+
+        Assert.That(exitCode, Is.Zero)

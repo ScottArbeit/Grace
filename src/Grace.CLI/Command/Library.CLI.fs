@@ -179,7 +179,36 @@ module LibraryCommand =
     let private changeLibraryHandler addLibrary parseResult =
         changeLibraryHandlerWith Guid.NewGuid Libraries.GetCatalog Libraries.AddLibrary Libraries.RemoveLibrary addLibrary parseResult
 
-    /// Dispatches `grace library get <path>` and renders the standard Grace result envelope.
+    /// Prints each Library path on its own line in Normal, Minimal and Verbose output, then renders the reply.
+    let internal renderCatalog (parseResult: ParseResult) (result: GraceResult<LibraryCatalogDto>) =
+        match result with
+        | Ok value when not (json parseResult) && not (silent parseResult) ->
+            value.ReturnValue.Libraries
+            |> Array.iter Console.Out.WriteLine
+        | _ -> ()
+
+        renderOutput parseResult result
+
+    /// Renders an add or remove reply. The server sends a refusal as a successful reply with a Rejected outcome, so this
+    /// returns an error exit code for it. JSON and selected output keep the complete reply. Other formats print the reason.
+    let internal renderCatalogChange addLibrary (parseResult: ParseResult) (result: GraceResult<LibraryCatalogChangeResultDto>) =
+        match result with
+        | Ok value when value.ReturnValue.Outcome = OutcomeKind.Rejected ->
+            if json parseResult then
+                renderOutput parseResult result |> ignore
+                -1
+            else
+                let action = if addLibrary then "added" else "removed"
+
+                let reason =
+                    value.ReturnValue.ReasonCode
+                    |> Option.defaultValue "The server gave no reason."
+
+                let error = GraceError.Create $"Library '{parseResult.GetValue Options.libraryPath}' was not {action}: {reason}" value.CorrelationId
+                renderOutput parseResult (Error { error with Properties = value.Properties }: GraceResult<LibraryCatalogChangeResultDto>)
+        | _ -> renderOutput parseResult result
+
+    /// Dispatches `grace library get <path>` and prints the matching Library path.
     type GetLibrary() =
         inherit AsynchronousCommandLineAction()
 
@@ -187,10 +216,10 @@ module LibraryCommand =
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) =
             task {
                 let! result = getLibraryHandler parseResult
-                return renderOutput parseResult result
+                return renderCatalog parseResult result
             }
 
-    /// Dispatches `grace library list` and renders the standard Grace result envelope.
+    /// Dispatches `grace library list` and prints every Library path.
     type ListLibraries() =
         inherit AsynchronousCommandLineAction()
 
@@ -198,7 +227,7 @@ module LibraryCommand =
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) =
             task {
                 let! result = listLibrariesHandler parseResult
-                return renderOutput parseResult result
+                return renderCatalog parseResult result
             }
 
     /// Dispatches `grace library add <path>` and renders its typed accepted, stale, unchanged, or rejected result.
@@ -209,7 +238,7 @@ module LibraryCommand =
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) =
             task {
                 let! result = changeLibraryHandler true parseResult
-                return renderOutput parseResult result
+                return renderCatalogChange true parseResult result
             }
 
     /// Dispatches `grace library remove <path>` and renders its typed accepted, stale, unchanged, or rejected result.
@@ -220,7 +249,7 @@ module LibraryCommand =
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) =
             task {
                 let! result = changeLibraryHandler false parseResult
-                return renderOutput parseResult result
+                return renderCatalogChange false parseResult result
             }
 
     /// Runs synchronization against the repository configured for this working copy.
