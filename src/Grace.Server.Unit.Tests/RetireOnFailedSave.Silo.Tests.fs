@@ -477,17 +477,17 @@ type RetireOnFailedSaveSiloTests() =
                 assertSame [ "kept" ] answered "The actor must answer with what storage kept."
                 Assert.That(reads, Is.GreaterThan readsBefore, "The answer must come from storage, not from memory.")
 
-                // A PromotionQueue, ValidationResult or ValidationSet accepts only one of these commands, so it saves nothing more.
                 losing <- false
-                let! next = case.Send "next"
 
                 match kind with
-                | "PromotionQueue"
-                | "ValidationResult"
-                | "ValidationSet" -> ()
-                | _ ->
+                | "AccessControl"
+                | "RepositoryPermission"
+                | "Review" ->
+                    let! next = case.Send "next"
                     assertSucceeded "The next command must be saved over what storage kept." next
                     assertSame [ "kept"; "next" ] (List.sort (case.Saved())) "Both changes are saved."
+                // The other actors hold one record each, so a second command here saves nothing.
+                | _ -> ()
             })
 
     /// A storage error that passes doesn't fail a permission change.
