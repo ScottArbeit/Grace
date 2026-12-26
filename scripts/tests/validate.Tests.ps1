@@ -10,8 +10,8 @@ $ErrorActionPreference = 'Stop'
 # the run it can leave a hidden file, or a folder holding a file that no one may read, in the results folder. The
 # fixture is not in Grace.slnx, so no suite runs it. Nothing here needs credentials, Aspire, or hosted resources.
 #
-# Everything lives under one work folder this script creates, and every child process gets its temp folder there, so
-# the work folder is all there is to clean up. Each case runs in its own folder, removed when the case ends; a cleanup
+# Everything lives under one work folder this script creates, except the temp folder of each dotnet test, which
+# dotnet-test.ps1 creates in the repository's TestResults and removes. So the work folder is all there is to clean up. Each case runs in its own folder, removed when the case ends; a cleanup
 # that fails, or finds a reparse point, fails the case and leaves the folder alone.
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path

@@ -43,7 +43,7 @@ module MaintenanceCliTests =
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
             setAnsiConsoleOutput standardOutWriter
-            let exitCode = GraceCommand.main args
+            let exitCode = TestUserDirectory.runMain args
             exitCode, standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
             Console.SetOut(originalOut)

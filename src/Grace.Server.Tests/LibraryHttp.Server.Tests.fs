@@ -613,6 +613,7 @@ module LibraryContentReuseServerTests =
                 Constants.EnvironmentVariables.GraceServerUri
             ] <- serverUri
 
+            Grace.CLI.Tests.TestUserDirectory.addTo startInfo
             startInfo.ArgumentList.Add(cliAssembly)
             startInfo.ArgumentList.Add("library")
             startInfo.ArgumentList.Add("sync")

@@ -133,11 +133,6 @@ type NameResolutionAspireTests() =
     [<Test>]
     member _.``grace connect by name connects to the named owner's repository after another owner's names resolved``() =
         task {
-            // Windows resolves the user profile through its known-folder API rather than HOME or USERPROFILE, so the
-            // child CLI's user configuration and history can't be kept inside the test's directory there.
-            if OperatingSystem.IsWindows() then
-                Assert.Ignore("The child CLI's user profile can't be isolated on Windows.")
-
             let! first = createNamedScopeAsync ()
             let! second = createNamedScopeAsync ()
 
@@ -149,13 +144,10 @@ type NameResolutionAspireTests() =
             // can't change this test process's console or configuration. The token reaches only the child's environment.
             let testRoot = Path.Combine(Path.GetTempPath(), $"grace-1176-connect-{Guid.NewGuid():N}")
             let workingCopy = Path.Combine(testRoot, "work")
-            let home = Path.Combine(testRoot, "home")
             let mutable cliProcess: Process = null
             let mutable bodyFailure: ExceptionDispatchInfo option = None
 
             try
-                Directory.CreateDirectory(home) |> ignore
-
                 // Seed the child's configuration in its own working copy, as withExplicitSdkConfigurationForServerAsync
                 // does, so the CLI finds it there instead of searching parent directories for another one.
                 let configurationDirectory = Path.Combine(workingCopy, Constants.GraceConfigDirectory)
@@ -184,12 +176,7 @@ type NameResolutionAspireTests() =
                     Constants.EnvironmentVariables.GraceServerUri
                 ] <- graceServerBaseAddress
 
-                // The CLI keeps its user configuration and command history under the user profile's .grace directory
-                // (UserConfiguration.getUserGraceDirectory). On Linux and macOS, .NET resolves the profile from HOME, so
-                // this gives the child a profile of its own inside the test's directory. USERPROFILE is set too, as in
-                // Doctor.CLI.Tests' withIsolatedHome.
-                startInfo.Environment[ "HOME" ] <- home
-                startInfo.Environment[ "USERPROFILE" ] <- home
+                Grace.CLI.Tests.TestUserDirectory.addTo startInfo
 
                 for argument in
                     [

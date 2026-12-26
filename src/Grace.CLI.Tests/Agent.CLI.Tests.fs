@@ -50,7 +50,7 @@ module AgentCommandTests =
         try
             Console.SetOut(writer)
             AnsiConsole.Console <- AnsiConsole.Create(settings)
-            let exitCode = GraceCommand.main args
+            let exitCode = TestUserDirectory.runMain args
             exitCode, writer.ToString()
         finally
             Console.SetOut(originalOut)

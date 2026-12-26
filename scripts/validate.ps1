@@ -294,10 +294,10 @@ function Invoke-FullSolutionTests([string]$Configuration) {
         if ($testPart.Filter) { $hangArguments += @("--filter", $testPart.Filter, "--", "RunConfiguration.TreatNoTestsAsError=true") }
     }
 
-    Write-Host ("Running: dotnet test `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
+    Write-Host ("Running: ./scripts/dotnet-test.ps1 `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
     # The exit code is read here, never through an exception, whatever the caller's preference.
     $PSNativeCommandUseErrorActionPreference = $false
-    dotnet test $target -c $Configuration --no-build --no-restore @hangArguments
+    & (Join-Path $PSScriptRoot "dotnet-test.ps1") $target -c $Configuration --no-build --no-restore @hangArguments
     $testExitCode = $LASTEXITCODE
     if ($ReportHostedTestNames) {
         try {
@@ -346,9 +346,9 @@ function Invoke-SolutionTests([string]$Configuration, [bool]$RunFast) {
 
     try {
         if ($RunFast) {
-            Write-Host ("Running: dotnet test `"{0}`" -c {1} --no-build --no-restore" -f $fastTarget, $Configuration)
+            Write-Host ("Running: ./scripts/dotnet-test.ps1 `"{0}`" -c {1} --no-build --no-restore" -f $fastTarget, $Configuration)
             Invoke-External "Grace unit tests" {
-                dotnet test $fastTarget -c $Configuration --no-build --no-restore
+                & (Join-Path $PSScriptRoot "dotnet-test.ps1") $fastTarget -c $Configuration --no-build --no-restore
             }
         } else {
             Invoke-FullSolutionTests $Configuration

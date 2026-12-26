@@ -39,8 +39,9 @@
         <Compile Include="AnnotationLineCore.Shared.fs" />
         <Compile Include="BaselineDrift.Shared.fs" />
         <Compile Include="Client\Theme.Shared.fs" />
-        <Compile Include="Client\Configuration.Shared.fs" />
+        <Compile Include="Client\RepositorySearch.Shared.fs" />
         <Compile Include="Client\UserConfiguration.Shared.fs" />
+        <Compile Include="Client\Configuration.Shared.fs" />
         <Compile Include="Parameters\Common.Parameters.fs" />
         <Compile Include="Parameters\Cache.Parameters.fs" />
         <Compile Include="Parameters\Auth.Parameters.fs" />
@@ -115,6 +116,7 @@
 
     <ItemGroup>
         <InternalsVisibleTo Include="Grace.CLI.Tests" />
+        <InternalsVisibleTo Include="Grace.Server.Tests" />
     </ItemGroup>
 
     <ItemGroup>

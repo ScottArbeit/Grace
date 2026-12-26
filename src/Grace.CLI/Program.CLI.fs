@@ -358,7 +358,11 @@ module GraceCommand =
             else
                 let candidate = Path.Combine(directory.FullName, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
 
-                if File.Exists candidate then Some candidate else loop directory.Parent
+                if Grace.Shared.Client.RepositorySearch.mayLookFor candidate
+                   && File.Exists candidate then
+                    Some candidate
+                else
+                    loop directory.Parent
 
         loop (DirectoryInfo(Environment.CurrentDirectory))
 

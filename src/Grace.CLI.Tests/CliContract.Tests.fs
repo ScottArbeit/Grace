@@ -333,7 +333,7 @@ type CliContractTests() =
 
         let forbiddenPattern =
             Regex(
-                @"\b(?:GraceCommand\.main|Environment\.CurrentDirectory|Environment\.SetEnvironmentVariable|Console\.SetOut|Console\.SetError|AnsiConsole\.Console|Configuration\.Current|UserConfiguration|HistoryStorage|ClientIdentity)\b"
+                @"\b(?:GraceCommand\.main|TestUserDirectory|Environment\.CurrentDirectory|Environment\.SetEnvironmentVariable|Console\.SetOut|Console\.SetError|AnsiConsole\.Console|Configuration\.Current|UserConfiguration|HistoryStorage|ClientIdentity)\b"
             )
 
         let violations = ResizeArray<string>()

@@ -547,7 +547,7 @@ module WorkItemCommandTests =
                     assertDescriptionSetDoesNotDispatch (fun serverUri ->
                         withTemporaryGraceConfiguration serverUri (fun _ ->
                             exitCode <-
-                                GraceCommand.main (
+                                TestUserDirectory.runMain (
                                     withIds [| "workitem"
                                                "description"
                                                "set"

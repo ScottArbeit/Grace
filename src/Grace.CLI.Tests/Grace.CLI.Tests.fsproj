@@ -11,6 +11,7 @@
 	</PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="UserDirectoryIsolation.fs" />
     <Compile Include="UserDirectoryIsolation.Tests.fs" />
     <Compile Include="SyntheticWatchLock.Tests.fs" />
     <Compile Include="WatchSession.CLI.Tests.fs" />
@@ -103,4 +104,6 @@
 	<ItemGroup>
 		<PackageReference Update="FSharp.Core" Version="11.0.102" />
 	</ItemGroup>
+
+	<Import Project="UserDirectoryIsolation.targets" />
 </Project>

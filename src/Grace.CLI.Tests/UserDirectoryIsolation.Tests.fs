@@ -4,33 +4,10 @@ open Grace.Shared
 open Grace.Shared.Client
 open NUnit.Framework
 open System
+open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
-open System.Reflection
-
-/// Keeps the tests, and the CLI processes they start, away from the real per-user .grace directory. Setting USERPROFILE
-/// isn't enough: on Windows, .NET finds the user profile through the known-folder API and ignores that variable.
-module internal TestUserDirectory =
-
-    /// Tells the startup hook in a child process which directory to use. Only this test project reads it.
-    [<Literal>]
-    let VariableName = "GRACE_CLI_TESTS_USER_DIRECTORY"
-
-    /// Uses a directory as the user's .grace directory while the action runs, then goes back to the previous one.
-    let using (directory: string) (action: unit -> unit) =
-        let previous = UserConfiguration.userGraceDirectoryOverride
-        UserConfiguration.userGraceDirectoryOverride <- Some directory
-
-        try
-            action ()
-        finally
-            UserConfiguration.userGraceDirectoryOverride <- previous
-
-    /// Gives a grace.dll process the test's user directory. Every test that starts grace.dll must call this. Other
-    /// programs must not get the hook, because they may be unable to load this assembly.
-    let addTo (startInfo: ProcessStartInfo) =
-        startInfo.Environment[ VariableName ] <- UserConfiguration.getUserGraceDirectory ()
-        startInfo.Environment[ "DOTNET_STARTUP_HOOKS" ] <- Assembly.GetExecutingAssembly().Location
+open System.Threading
 
 /// Verifies that neither the test process nor a CLI process it starts uses the real per-user .grace directory.
 [<NonParallelizable>]
@@ -42,11 +19,741 @@ module UserDirectoryIsolationTests =
         let realDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Constants.GraceConfigDirectory)
         Assert.That(UserConfiguration.getUserGraceDirectory (), Is.Not.EqualTo(realDirectory).IgnoreCase)
 
+    /// Verifies the run uses the exact directory its launcher put in this process's environment before the process started.
+    /// Visual Studio can't choose a new one for each run, so there it only checks for a throwaway profile.
+    [<Test>]
+    let ``test run uses the directory its launcher selected`` () =
+        match Environment.GetEnvironmentVariable TestUserDirectory.VariableName with
+        | TestUserDirectory.SelectInTestProcess ->
+            let profile = Path.GetDirectoryName(UserConfiguration.getUserGraceDirectory ())
+            Assert.That(Path.GetFileName profile, Does.StartWith(TestUserDirectory.ProfilePrefix))
+        | selected -> Assert.That(UserConfiguration.getUserGraceDirectory (), Is.EqualTo(selected))
+
+    /// A made-up location that no test creates.
+    let private fictional = Path.Combine(Path.GetPathRoot(Path.GetTempPath()), "grace-fictional")
+
+    /// Asserts that an action is refused by the user directory check, not by some other failure.
+    let private assertRefused (action: unit -> unit) =
+        let refusal = Assert.Throws<InvalidOperationException>(Action action)
+        Assert.That(refusal.Message, Does.StartWith("Refusing to run Grace from a test"))
+
+    /// Verifies which directories count as throwaway, using a made-up real directory.
+    [<Test>]
+    let ``only directories apart from the real one are accepted`` () =
+        let real = Path.Combine(fictional, "home", ".grace")
+
+        for refused in
+            [
+                None
+                Some ""
+                Some(Path.Combine("relative", ".grace"))
+                Some real
+                Some(real + string Path.DirectorySeparatorChar)
+                Some(real.ToUpperInvariant())
+                Some(Path.Combine(real, "aspire", "test-runs"))
+                Some(Path.Combine(fictional, "other", "..", "home", ".grace"))
+                Some(Path.Combine(fictional, "home"))
+                Some(Path.GetPathRoot fictional)
+            ] do
+            assertRefused (fun () ->
+                TestUserDirectory.verifyOutside real refused
+                |> ignore)
+
+        for accepted in
+            [
+                Path.Combine(fictional, "run", ".grace")
+                real + "-tests"
+                Path.Combine(real, "..", "sibling")
+            ] do
+            Assert.That(TestUserDirectory.verifyOutside real (Some accepted), Is.EqualTo(accepted))
+
+    /// Verifies the check is applied to the actual real directory. It passes the path as text and opens nothing.
+    [<Test>]
+    let ``the developer's own directory is refused`` () =
+        let realDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Constants.GraceConfigDirectory)
+
+        assertRefused (fun () ->
+            TestUserDirectory.verify (Some realDirectory)
+            |> ignore)
+
+    /// Runs an action with HOME and USERPROFILE set to a made-up profile, then restores both.
+    let private withProfileVariables (profile: string) (action: unit -> unit) =
+        let previous =
+            [ "HOME"; "USERPROFILE" ]
+            |> List.map (fun name -> name, Environment.GetEnvironmentVariable name)
+
+        try
+            for name, _ in previous do
+                Environment.SetEnvironmentVariable(name, profile)
+
+            action ()
+        finally
+            for name, value in previous do
+                Environment.SetEnvironmentVariable(name, value)
+
+    /// Verifies that switching HOME after the check is created doesn't change which directory it treats as real. Windows
+    /// ignores HOME when .NET looks up the profile, so this reads HOME itself to act like Linux on every platform.
+    [<Test>]
+    let ``switching HOME does not change which directory is real`` () =
+        let originalProfile = Path.Combine(fictional, "original")
+        let throwawayProfile = Path.Combine(fictional, "throwaway")
+        let original = Path.Combine(originalProfile, Constants.GraceConfigDirectory)
+        let throwaway = Path.Combine(throwawayProfile, Constants.GraceConfigDirectory)
+
+        withProfileVariables originalProfile (fun () ->
+            let verify = TestUserDirectory.createVerify (fun () -> Environment.GetEnvironmentVariable "HOME")
+
+            withProfileVariables throwawayProfile (fun () ->
+                Assert.That(verify (Some throwaway), Is.EqualTo(throwaway))
+                assertRefused (fun () -> verify (Some original) |> ignore)))
+
+    /// Verifies the same for the check the tests really use. On Linux, .NET follows HOME, so this fails there if the check
+    /// looks up the profile again. It passes the real path as text and opens nothing.
+    [<Test>]
+    let ``the developer's own directory is refused after HOME is switched`` () =
+        let realDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Constants.GraceConfigDirectory)
+        let throwawayProfile = Path.Combine(fictional, "throwaway")
+        let throwaway = Path.Combine(throwawayProfile, Constants.GraceConfigDirectory)
+
+        withProfileVariables throwawayProfile (fun () ->
+            Assert.That(TestUserDirectory.verify (Some throwaway), Is.EqualTo(throwaway))
+
+            assertRefused (fun () ->
+                TestUserDirectory.verify (Some realDirectory)
+                |> ignore))
+
+    /// Verifies that nothing is accepted when the real profile's location is unknown.
+    [<Test>]
+    let ``every directory is refused when the real profile is unknown`` () =
+        for unknown in [ ""; "relative" ] do
+            assertRefused (fun () ->
+                TestUserDirectory.createVerify (fun () -> unknown) (Some(Path.Combine(fictional, "run", ".grace")))
+                |> ignore)
+
+    /// Verifies that a refused directory reaches no create, cleanup, action or CLI callback, and leaves the redirect alone.
+    /// The callbacks only record, so a broken check fails this test without touching any files.
+    [<Test>]
+    let ``refused directory causes no side effects`` () =
+        let refused = Path.Combine("grace-fictional", "relative")
+        let calls = ResizeArray<string>()
+        let previous = UserConfiguration.userGraceDirectoryOverride
+
+        assertRefused (fun () ->
+            TestUserDirectory.createProfile calls.Add refused
+            |> ignore)
+
+        assertRefused (fun () -> TestUserDirectory.removeProfile calls.Add refused)
+        assertRefused (fun () -> TestUserDirectory.using refused (fun () -> calls.Add "action"))
+
+        for directory in [ None; Some refused ] do
+            assertRefused (fun () ->
+                TestUserDirectory.runGuarded
+                    directory
+                    (fun _ ->
+                        calls.Add "main"
+                        0)
+                    [| "--version" |]
+                |> ignore)
+
+        Assert.That(calls, Is.Empty)
+        Assert.That(UserConfiguration.userGraceDirectoryOverride, Is.EqualTo(previous))
+
+    /// Verifies that an accepted directory reaches each callback unchanged. The callbacks only record.
+    [<Test>]
+    let ``accepted directory reaches the callbacks`` () =
+        let profile = Path.Combine(Path.GetTempPath(), "never-created")
+        let directory = Path.Combine(profile, Constants.GraceConfigDirectory)
+        let calls = ResizeArray<string>()
+
+        Assert.That(TestUserDirectory.createProfile calls.Add profile, Is.EqualTo(directory))
+        TestUserDirectory.using directory (fun () -> calls.Add(UserConfiguration.getUserGraceDirectory ()))
+        Assert.That(TestUserDirectory.runGuarded (Some directory) (fun args -> args.Length) [| "one"; "two" |], Is.EqualTo(2))
+        TestUserDirectory.removeProfile calls.Add profile
+
+        Assert.That(calls, Is.EqualTo([ directory; directory; profile ]))
+
+    /// Verifies that only a GUID-named profile directly in the temporary directory is selected, written exactly as the launcher
+    /// writes it. Everything else is refused, including other spellings of the same place.
+    [<Test>]
+    let ``only a throwaway profile chosen by the launcher is selected`` () =
+        let id = Guid.NewGuid().ToString("N")
+        let name = TestUserDirectory.ProfilePrefix + id
+        let profile = Path.Combine(fictional, name)
+        let separator = string Path.DirectorySeparatorChar
+
+        for refused in
+            [
+                None
+                Some ""
+                Some(Path.Combine(name, ".grace"))
+                Some profile
+                Some(Path.Combine(profile, "other"))
+                Some(Path.Combine(profile, ".GRACE"))
+                Some(Path.Combine(profile, ".grace") + separator)
+                Some(Path.Combine(profile, ".", ".grace"))
+                Some(Path.Combine(fictional, "other", "..", name, ".grace"))
+                Some(
+                    fictional
+                    + separator
+                    + separator
+                    + name
+                    + separator
+                    + ".grace"
+                )
+                Some(Path.Combine(fictional, "nested", name, ".grace"))
+                Some(Path.Combine(fictional, "run", ".grace"))
+                Some(Path.Combine(fictional, TestUserDirectory.ProfilePrefix + "synthetic", ".grace"))
+                Some(Path.Combine(fictional, name + "0", ".grace"))
+                Some(Path.Combine(Path.GetPathRoot fictional, name, ".grace"))
+                Some(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace"))
+            ] do
+            assertRefused (fun () ->
+                TestUserDirectory.selectProfile fictional refused
+                |> ignore)
+
+        Assert.That(TestUserDirectory.selectProfile fictional (Some(Path.Combine(profile, ".grace"))), Is.EqualTo(profile))
+
+        /// Selects a profile the way a Visual Studio run does.
+        let selectInTestProcess () = TestUserDirectory.selectProfile fictional (Some TestUserDirectory.SelectInTestProcess)
+        Assert.That(selectInTestProcess (), Is.Not.EqualTo(selectInTestProcess ()))
+
+    /// Verifies that a child grace.dll process is given this run's directory. It builds the start information and starts nothing.
+    [<Test>]
+    let ``child process is given the test run's directory`` () =
+        let startInfo = ProcessStartInfo("not-started")
+        TestUserDirectory.addTo startInfo
+        Assert.That(startInfo.Environment[TestUserDirectory.VariableName], Is.EqualTo(UserConfiguration.getUserGraceDirectory ()))
+
+        Assert.That(
+            startInfo.Environment[TestUserDirectory.RealProfileVariableName],
+            Is.EqualTo(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
+        )
+
+        Assert.That(startInfo.Environment["DOTNET_STARTUP_HOOKS"], Is.EqualTo(typeof<UserDirectorySetUp>.Assembly.Location))
+
+    /// Runs an action with a new directory that only this test uses, then deletes it.
+    let private withOwnedRoot (action: string -> unit) =
+        let root = Path.Combine(Path.GetTempPath(), $"grace-profile-cleanup-{Guid.NewGuid():N}")
+        Directory.CreateDirectory(root) |> ignore
+
+        try
+            action root
+        finally
+            Directory.Delete(root, true)
+
+    /// Creates a link to a directory. Windows needs no special permission for a junction, unlike a symbolic link.
+    let private createLink (path: string) (destination: string) =
+        if OperatingSystem.IsWindows() then
+            use mklink = Process.Start("cmd.exe", $"/c mklink /J \"{path}\" \"{destination}\"")
+            mklink.WaitForExit()
+            Assert.That(mklink.ExitCode, Is.Zero)
+        else
+            Directory.CreateSymbolicLink(path, destination)
+            |> ignore
+
+    /// Verifies that a run never takes over a directory that already exists, because it would later delete its files.
+    [<Test>]
+    let ``existing profile is refused and left alone`` () =
+        withOwnedRoot (fun root ->
+            let profile =
+                Path.Combine(
+                    root,
+                    TestUserDirectory.ProfilePrefix
+                    + Guid.NewGuid().ToString("N")
+                )
+
+            let file = Path.Combine(profile, "keep.txt")
+            Directory.CreateDirectory(profile) |> ignore
+            File.WriteAllText(file, "keep")
+
+            assertRefused (fun () -> TestUserDirectory.claimProfile profile)
+
+            Assert.That(Directory.GetFileSystemEntries profile, Is.EqualTo([| file |])))
+
+    /// Verifies that when several runs claim the same new profile at once, one gets it and the others leave its files alone.
+    /// Each round releases every claim together, so a check that is separate from creation lets two runs through.
+    [<Test>]
+    let ``only one of several competing runs gets a profile`` () =
+        withOwnedRoot (fun root ->
+            let competitors = 4
+
+            for _ in 1..200 do
+                let profile =
+                    Path.Combine(
+                        root,
+                        TestUserDirectory.ProfilePrefix
+                        + Guid.NewGuid().ToString("N")
+                    )
+
+                use start = new Barrier(competitors)
+                let winners = ConcurrentQueue<string>()
+                let refusals = ConcurrentQueue<string>()
+
+                /// Claims the profile and, only when that succeeds, writes a file there as a run would.
+                let compete (id: int) =
+                    start.SignalAndWait()
+
+                    try
+                        TestUserDirectory.claimProfile profile
+                        let file = Path.Combine(profile, $"run-{id}.txt")
+                        File.WriteAllText(file, string id)
+                        winners.Enqueue file
+                    with
+                    | :? InvalidOperationException as refusal -> refusals.Enqueue refusal.Message
+
+                let threads =
+                    [
+                        for id in 1..competitors -> Thread((fun () -> compete id), IsBackground = true)
+                    ]
+
+                threads
+                |> List.iter (fun thread -> thread.Start())
+
+                threads |> List.iter (fun thread -> thread.Join())
+
+                Assert.That(winners, Has.Count.EqualTo(1))
+                Assert.That(refusals, Has.Count.EqualTo(competitors - 1))
+                Assert.That(refusals, Has.All.StartsWith("Refusing to run Grace from a test"))
+
+                Assert.That(
+                    Directory.GetFileSystemEntries profile,
+                    Is.EquivalentTo(
+                        [
+                            Path.Combine(profile, Constants.GraceConfigDirectory)
+                            TestUserDirectory.temporaryDirectory profile
+                            Seq.head winners
+                        ]
+                    )
+                ))
+
+    /// A made-up user's profile. Nothing creates it, and the tests that use it never touch the disk.
+    let private fictionalHome = Path.Combine(fictional, "fictional-user")
+
+    /// Checks a temporary directory against the made-up profile, on a made-up disk where every path exists. A path in `links` is
+    /// a link, and each short name in `shortNames` stands for a long one. Returns whether it was accepted and the paths it looked at.
+    let private checkOnFictionalDisk (links: string list) (shortNames: (string * string) list) (device: string -> string) (root: string) =
+        let attempted = ResizeArray<string>()
+
+        /// Records the path, then answers as a disk would.
+        let locate (path: string) =
+            attempted.Add path
+
+            if List.contains path links then
+                None
+            else
+                shortNames
+                |> List.fold (fun (path: string) (short, long) -> path.Replace(short, long)) path
+                |> Some
+
+        let accepted =
+            try
+                TestUserDirectory.checkRootWith { Device = device; Locate = locate } fictionalHome root
+                true
+            with
+            | :? InvalidOperationException as refusal ->
+                Assert.That(refusal.Message, Does.StartWith("Refusing to run Grace from a test"))
+                false
+
+        accepted, List.ofSeq attempted
+
+    /// What Windows reports for an ordinary drive.
+    let private ordinaryDrive (_: string) = @"\Device\HarddiskVolume1"
+
+    /// The made-up profile and the directories above it, in the order the check should look at them.
+    let private aboveFictionalHome =
+        [
+            Path.GetPathRoot fictional
+            fictional
+            fictionalHome
+        ]
+
+    /// Verifies that a temporary directory whose text already shows it is, or may be, in a .grace directory is refused before
+    /// the check looks at anything on disk.
+    [<Test>]
+    let ``temporary directory that names .grace is refused before any lookup`` () =
+        let real = Path.Combine(fictionalHome, Constants.GraceConfigDirectory)
+
+        for refused in
+            [
+                real
+                Path.Combine(real, "temp")
+                Path.Combine(fictionalHome, ".GRACE", "temp")
+                Path.Combine(fictionalHome, "other", "..", ".grace", "temp")
+                Path.Combine("relative", "temp")
+                ""
+
+                if OperatingSystem.IsWindows() then
+                    @"\\?\" + Path.Combine(real, "temp")
+                    @"\\.\" + Path.Combine(real, "temp")
+                    Path.Combine(real, "temp").Replace('\\', '/')
+                    Path.Combine(fictionalHome, ".grace.", "temp")
+                    Path.Combine(fictionalHome, ".grace ", "temp")
+                    Path.Combine(fictionalHome, ".grace::$INDEX_ALLOCATION", "temp")
+                    Path.Combine(fictional, "FICTIO~1", ".grace", "temp")
+                    @"\\fictional-server\share\temp"
+                    @"\\?\UNC\fictional-server\share\temp"
+            ] do
+            Assert.That(checkOnFictionalDisk [] [] ordinaryDrive refused, Is.EqualTo((false, List.empty<string>)), refused)
+
+    /// Verifies that a link stops the check, so it never looks at anything through the link.
+    [<Test>]
+    let ``temporary directory check stops at a link`` () =
+        let link = Path.Combine(fictional, "link")
+
+        let expected =
+            aboveFictionalHome
+            @ [
+                Path.GetPathRoot fictional
+                fictional
+                link
+            ]
+
+        Assert.That(checkOnFictionalDisk [ link ] [] ordinaryDrive (Path.Combine(link, "temp")), Is.EqualTo((false, expected)))
+
+    /// Verifies that an ordinary temporary directory in the profile is accepted, and that the check looks only at it, the
+    /// profile and the directories above them.
+    [<Test>]
+    let ``temporary directory check looks only at its parents`` () =
+        let temporary = Path.Combine(fictionalHome, "temp")
+
+        let expected =
+            aboveFictionalHome
+            @ aboveFictionalHome @ [ temporary ]
+
+        Assert.That(checkOnFictionalDisk [] [] ordinaryDrive temporary, Is.EqualTo((true, expected)))
+
+    /// Verifies that a Windows short name directly in the profile is refused before the check looks at it, because it may stand
+    /// for .grace. A short name anywhere else is safe to look up, and GitHub's Windows runners have one in TEMP.
+    [<Test>]
+    [<Platform("Win")>]
+    let ``short name that may be .grace is refused before it is looked up`` () =
+        let root = Path.GetPathRoot fictional
+        let shortHome = Path.Combine(fictional, "FICTIO~1")
+
+        let shortNames =
+            [
+                "FICTIO~1", "fictional-user"
+                "GRACE~1", ".grace"
+            ]
+
+        let check = checkOnFictionalDisk [] shortNames ordinaryDrive
+
+        Assert.That(check (Path.Combine(fictionalHome, "GRACE~1", "temp")), Is.EqualTo((false, aboveFictionalHome @ aboveFictionalHome)))
+
+        Assert.That(
+            check (Path.Combine(shortHome, "GRACE~1", "temp")),
+            Is.EqualTo(
+                (false,
+                 aboveFictionalHome
+                 @ [ root; fictional; shortHome ])
+            )
+        )
+
+        // The check goes on from the long name it was told, so it can compare the next parent with the profile.
+        Assert.That(
+            check (Path.Combine(shortHome, "temp")),
+            Is.EqualTo(
+                (true,
+                 aboveFictionalHome
+                 @ [
+                     root
+                     fictional
+                     shortHome
+                     Path.Combine(fictionalHome, "temp")
+                 ])
+            )
+        )
+
+    /// Verifies that a drive that stands for another directory or a network share is refused before the check looks at it.
+    /// Looking at the top of such a drive could already open .grace.
+    [<Test>]
+    [<Platform("Win")>]
+    let ``temporary directory on a substituted drive is refused before any lookup`` () =
+        let real = Path.Combine(fictionalHome, Constants.GraceConfigDirectory)
+
+        for device in
+            [
+                @"\??\" + real
+                @"\Device\HarddiskVolume1" + real.Substring 2
+                @"\Device\LanmanRedirector\;Q:0000000000000001\fictional-server\share"
+                ""
+            ] do
+            /// Answers for the made-up drive Q: and treats every other drive as ordinary.
+            let deviceFor drive = if drive = "Q:" then device else ordinaryDrive drive
+            Assert.That(checkOnFictionalDisk [] [] deviceFor @"Q:\temp", Is.EqualTo((false, List.empty<string>)), device)
+
+    /// Verifies that a temporary directory is refused when a link in its path, or in the real profile's, could hide that they
+    /// meet. The links and the made-up real profile are in this test's own directory, and the profile never gets a .grace.
+    [<Test>]
+    let ``temporary directory reached through a link is refused`` () =
+        withOwnedRoot (fun root ->
+            /// Creates a directory in this test's directory.
+            let create (name: string) =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, name)
+                    )
+                    .FullName
+
+            /// Creates a link in this test's directory.
+            let link (name: string) (destination: string) =
+                let path = Path.Combine(root, name)
+                createLink path destination
+                path
+
+            let realProfile = create "home"
+            let temporary = create (Path.Combine("home", "temp"))
+            let linkedTemporary = link "linked-temp" temporary
+            let linkedProfile = link "linked-home" realProfile
+
+            Assert.DoesNotThrow(Action(fun () -> TestUserDirectory.checkRoot realProfile temporary))
+
+            for profile, refused in
+                [
+                    realProfile, linkedTemporary
+                    realProfile, Path.Combine(linkedProfile, "temp")
+                    linkedProfile, temporary
+                    realProfile, Path.Combine(root, "missing")
+                ] do
+                assertRefused (fun () -> TestUserDirectory.checkRoot profile refused)
+
+            Assert.That(Directory.GetFileSystemEntries temporary, Is.Empty))
+
+    /// Verifies that Windows' own answer is used for where a temporary directory is. A \\?\ path looks unrelated to the same path
+    /// without that prefix. The made-up real profile and its .grace are in this test's own directory.
+    [<Test>]
+    [<Platform("Win")>]
+    let ``temporary directory inside the real one is refused under another spelling`` () =
+        withOwnedRoot (fun root ->
+            let outside =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, "temp")
+                    )
+                    .FullName
+
+            let inside =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, ".grace", "temp")
+                    )
+                    .FullName
+
+            Assert.DoesNotThrow(Action(fun () -> TestUserDirectory.checkRoot root (@"\\?\" + outside)))
+            assertRefused (fun () -> TestUserDirectory.checkRoot root (@"\\?\" + inside)))
+
+    /// Creates a made-up repository, so that a search that looks here finds something.
+    let private createRepository (directory: string) =
+        let configDirectory = Path.Combine(directory, Constants.GraceConfigDirectory)
+
+        Directory.CreateDirectory configDirectory
+        |> ignore
+
+        Configuration.saveConfigFile (Path.Combine(configDirectory, Constants.GraceConfigFileName)) (Configuration.GraceConfiguration())
+
+    /// Runs both repository searches from a directory with a given limit, then restores everything. Returns what each found.
+    let private searchFrom (directory: string) (limit: string) =
+        let previousDirectory = Environment.CurrentDirectory
+        let previousLimit = AppContext.GetData RepositorySearch.RootSetting
+
+        try
+            Environment.CurrentDirectory <- directory
+            AppContext.SetData(RepositorySearch.RootSetting, limit)
+            Configuration.resetConfiguration ()
+
+            let shared =
+                match Configuration.tryInspectCurrentDirectoryConfiguration () with
+                | Ok inspection -> Some inspection.RootDirectory
+                | Error _ -> None
+
+            shared, Grace.CLI.HistoryStorage.tryFindRepoRoot directory
+        finally
+            AppContext.SetData(RepositorySearch.RootSetting, previousLimit)
+            Environment.CurrentDirectory <- previousDirectory
+            Configuration.resetConfiguration ()
+
+    /// Verifies that searches find a repository inside the allowed directory and nothing outside it, however the path to the
+    /// outside is spelled. A made-up profile with its own repository stands in for the real one. The repository at the top
+    /// stops an unlimited search before it can leave this test's directory.
+    [<Test>]
+    let ``repository searches stay inside the allowed directory`` () =
+        withOwnedRoot (fun root ->
+            let home = Path.Combine(root, "home")
+            let allowed = Path.Combine(home, "allowed")
+            let work = Path.Combine(allowed, "work")
+            let repository = Path.Combine(allowed, "repository")
+            let nested = Path.Combine(repository, "nested")
+            let linkOutside = Path.Combine(root, "home-link")
+            let linkInside = Path.Combine(allowed, "home-link")
+
+            for directory in [ work; nested ] do
+                Directory.CreateDirectory directory |> ignore
+
+            for directory in [ root; home; repository ] do
+                createRepository directory
+
+            createLink linkOutside home
+            createLink linkInside home
+
+            try
+                /// Checks that both searches found the same repository, or that neither found one.
+                let check directory limit (expected: string option) =
+                    let shared, history = searchFrom directory limit
+                    Assert.That(shared, Is.EqualTo expected, $"Configuration searched from {directory} with limit {limit}")
+                    Assert.That(history, Is.EqualTo expected, $"History searched from {directory} with limit {limit}")
+
+                // The control: without a limit, the search reaches the made-up profile.
+                check work null (Some home)
+                check nested allowed (Some repository)
+                check work allowed None
+                check home allowed None
+                check root allowed None
+                check (Path.Combine(linkInside, "allowed", "work")) allowed None
+                check linkInside allowed None
+
+                // Windows keeps the spelling of a current directory. Linux and macOS replace a link with the place it leads to.
+                if OperatingSystem.IsWindows() then
+                    check (Path.Combine(linkOutside, "allowed", "repository")) allowed None
+                    check (repository.ToUpperInvariant()) allowed None
+                    check (@"\\?\" + repository) allowed None
+
+                // What runtimeconfig.json sets, and other values that aren't full paths.
+                for limit in [ TestUserDirectory.NoSearch; ""; "." ] do
+                    check nested limit None
+            finally
+                // Deletes the links first, so that deleting this test's directory can't follow one.
+                for link in [ linkOutside; linkInside ] do
+                    if Directory.Exists link then Directory.Delete link)
+
+    /// Verifies that a linked .grace directory or configuration file isn't followed out of the allowed directory.
+    [<Test>]
+    let ``repository searches do not follow a linked configuration`` () =
+        withOwnedRoot (fun root ->
+            let allowed = Path.Combine(root, "allowed")
+            let outside = Path.Combine(root, "outside")
+            let link = Path.Combine(allowed, Constants.GraceConfigDirectory)
+            Directory.CreateDirectory allowed |> ignore
+            createRepository outside
+            createLink link (Path.Combine(outside, Constants.GraceConfigDirectory))
+
+            try
+                Assert.That(searchFrom allowed null, Is.EqualTo((Some allowed, Some allowed)))
+                Assert.That(searchFrom allowed root, Is.EqualTo((None, None)))
+            finally
+                Directory.Delete link)
+
+    /// Verifies that code running before the redirect, such as while NUnit finds the tests, can't learn the real user
+    /// directory. It asks only for the path and opens nothing.
+    [<Test>]
+    let ``user directory is refused before the redirect`` () =
+        let previous = UserConfiguration.userGraceDirectoryOverride
+
+        try
+            UserConfiguration.userGraceDirectoryOverride <- None
+
+            let refusal =
+                Assert.Throws<InvalidOperationException>(
+                    Action (fun () ->
+                        UserConfiguration.getUserGraceDirectory ()
+                        |> ignore)
+                )
+
+            Assert.That(refusal.Message, Does.StartWith("Refusing to use the real user directory"))
+        finally
+            UserConfiguration.userGraceDirectoryOverride <- previous
+
+    /// Verifies that a run refuses to start when searches weren't refused from the start of its process. This run's own limit
+    /// has moved on to its temporary directory, so it is an example of one that is refused.
+    [<Test>]
+    let ``run must start with searches refused`` () =
+        let previous = AppContext.GetData RepositorySearch.RootSetting
+
+        try
+            assertRefused TestUserDirectory.requireNoSearchYet
+            AppContext.SetData(RepositorySearch.RootSetting, null)
+            assertRefused TestUserDirectory.requireNoSearchYet
+            AppContext.SetData(RepositorySearch.RootSetting, TestUserDirectory.NoSearch)
+            Assert.DoesNotThrow(Action TestUserDirectory.requireNoSearchYet)
+        finally
+            AppContext.SetData(RepositorySearch.RootSetting, previous)
+
+    /// Verifies what a child process accepts from the test run, using a made-up real profile and run profile. A changed HOME, a
+    /// directory outside the run's profile and one reached through a link are all refused.
+    [<Test>]
+    let ``child process keeps the test run's profile and refuses a changed HOME`` () =
+        withOwnedRoot (fun root ->
+            let real = Path.Combine(root, "home")
+
+            let profile =
+                Path.Combine(
+                    root,
+                    TestUserDirectory.ProfilePrefix
+                    + Guid.NewGuid().ToString("N")
+                )
+
+            let directory = Path.Combine(profile, Constants.GraceConfigDirectory)
+            let link = Path.Combine(profile, "link")
+
+            for path in [ real; directory ] do
+                Directory.CreateDirectory path |> ignore
+
+            createLink link real
+
+            /// Acts like a child whose real profile is `current` and which was given these three values.
+            let accept current originalReal owned selected =
+                TestUserDirectory.acceptFromParent current (fun name ->
+                    if name = TestUserDirectory.RealProfileVariableName then originalReal
+                    elif name = TestUserDirectory.OwnedProfileVariableName then owned
+                    else selected)
+
+            try
+                Assert.That(accept real (Some real) (Some profile) (Some directory), Is.EqualTo((profile, directory)))
+
+                for current, originalReal, owned, selected in
+                    [
+                        // HOME changed, so the child would protect the wrong directory.
+                        profile, Some real, Some profile, Some directory
+                        "", Some real, Some profile, Some directory
+                        real, None, Some profile, Some directory
+                        real, Some real, None, Some directory
+                        real, Some real, Some root, Some directory
+                        real, Some real, Some real, Some(Path.Combine(real, Constants.GraceConfigDirectory))
+                        real, Some real, Some profile, None
+                        real, Some real, Some profile, Some profile
+                        real, Some real, Some profile, Some(Path.Combine(real, Constants.GraceConfigDirectory))
+                        real, Some real, Some profile, Some(Path.Combine(link, Constants.GraceConfigDirectory))
+                        real, Some real, Some profile, Some(Path.Combine(profile, "..", "home", Constants.GraceConfigDirectory))
+                    ] do
+                    assertRefused (fun () ->
+                        accept current originalReal owned selected
+                        |> ignore)
+            finally
+                Directory.Delete link)
+
+    /// Verifies that a user directory outside this run's profile is refused even though it is also outside the real one.
+    [<Test>]
+    let ``only directories in this run's profile can be used`` () =
+        let calls = ResizeArray<string>()
+        let outside = Path.Combine(fictional, "run", Constants.GraceConfigDirectory)
+        assertRefused (fun () -> TestUserDirectory.using outside (fun () -> calls.Add "action"))
+
+        assertRefused (fun () ->
+            TestUserDirectory.runGuarded
+                (Some outside)
+                (fun _ ->
+                    calls.Add "main"
+                    0)
+                [||]
+            |> ignore)
+
+        Assert.That(calls, Is.Empty)
+
     /// Verifies a separate CLI process reads the test's user configuration. The command is read-only, so if isolation
     /// ever breaks, this test fails without changing the developer's files.
     [<Test>]
     let ``CLI process started by a test uses the test user directory`` () =
         let root = Path.Combine(Path.GetTempPath(), $"grace-user-directory-{Guid.NewGuid():N}")
+        TestUserDirectory.verify (Some root) |> ignore
         Directory.CreateDirectory(root) |> ignore
 
         try
@@ -79,35 +786,3 @@ module UserDirectoryIsolationTests =
                 Assert.That(output.Result, Does.Contain("Could not parse"), error.Result))
         finally
             Directory.Delete(root, true)
-
-namespace global
-
-open Grace.CLI.Tests
-open Grace.Shared.Client
-open NUnit.Framework
-open System
-open System.IO
-
-/// Runs before Main in each grace.dll process the tests start, and points that process at the test's user directory. .NET
-/// requires this exact type name outside any namespace. See DOTNET_STARTUP_HOOKS.
-type internal StartupHook =
-    /// Applies the user directory chosen by the test process.
-    static member Initialize() : unit =
-        UserConfiguration.userGraceDirectoryOverride <-
-            Environment.GetEnvironmentVariable(TestUserDirectory.VariableName)
-            |> Option.ofObj
-
-/// Gives the whole test run a temporary user directory. NUnit applies a fixture outside any namespace to every test.
-[<SetUpFixture>]
-type UserDirectorySetUp() =
-    let directory = Path.Combine(Path.GetTempPath(), $"grace-cli-tests-user-{Guid.NewGuid():N}")
-
-    /// Redirects this process before the first test.
-    [<OneTimeSetUp>]
-    member _.Redirect() =
-        Directory.CreateDirectory(directory) |> ignore
-        UserConfiguration.userGraceDirectoryOverride <- Some directory
-
-    /// Removes the temporary user directory after the last test. The redirect stays until the process exits.
-    [<OneTimeTearDown>]
-    member _.Remove() = Directory.Delete(directory, true)

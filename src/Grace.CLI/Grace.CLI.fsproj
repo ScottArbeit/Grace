@@ -19,6 +19,7 @@
 		<AssemblyName>grace</AssemblyName>
 	</PropertyGroup>
 	<ItemGroup>
+		<Compile Include="..\Grace.Shared\Client\RepositorySearch.Shared.fs" Link="RepositorySearch.Shared.fs" />
 		<Compile Include="Log.CLI.fs" />
 		<Compile Include="Text.CLI.fs" />
 		<Compile Include="ArgumentText.CLI.fs" />

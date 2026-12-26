@@ -122,7 +122,10 @@ module Configuration =
                   && not (isNull currentDirectory) do
                 let fullPath = Path.Combine(currentDirectory.FullName, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
                 //printfn $"Searching for configuration in {currentDirectory}..."
-                if File.Exists(fullPath) then
+                if
+                    RepositorySearch.mayLookFor fullPath
+                    && File.Exists(fullPath)
+                then
                     graceConfigPath <- fullPath
                 //printfn $"Found Grace configuration file at {fullPath}.{Environment.NewLine}{Constants.OutputDelimiter}"
                 else

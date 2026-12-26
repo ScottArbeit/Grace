@@ -1997,6 +1997,7 @@ module AspireTestHost =
     /// Starts one new test host, and cleans up everything it created if it fails to start. Each call owns a new run, with
     /// its own cleanup choice, application and topic.
     let private startHostOnceAsync (operations: RunOperations) withPeer (bootstrapUserId: string) =
+        Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
         let run = TestRunResources.startRun ()
         let runId = run.Id
         let mutable appToCleanup: DistributedApplication option = None

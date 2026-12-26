@@ -41,7 +41,7 @@ module DoctorCliTests =
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
             setAnsiConsoleOutput standardOutWriter
-            let exitCode = GraceCommand.main args
+            let exitCode = TestUserDirectory.runMain args
             exitCode, standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
             Console.SetOut(originalOut)
@@ -121,12 +121,16 @@ module DoctorCliTests =
     /// Runs the supplied action with a new home directory whose .grace directory is the user's Grace directory.
     let private withIsolatedHome (root: string) (action: string -> unit) =
         let home = Path.Combine(root, "home")
+        let userDirectory = Path.Combine(home, Constants.GraceConfigDirectory)
+
+        TestUserDirectory.verify (Some userDirectory)
+        |> ignore
+
         Directory.CreateDirectory(home) |> ignore
 
         withEnv "USERPROFILE" (Some home) (fun () ->
             withEnv "HOME" (Some home) (fun () ->
-                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
-                    TestUserDirectory.using (Path.Combine(home, Constants.GraceConfigDirectory)) (fun () -> action home))))
+                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () -> TestUserDirectory.using userDirectory (fun () -> action home))))
 
     /// Writes grace config needed by the test scenario.
     let private writeGraceConfig root serverUri =

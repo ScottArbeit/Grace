@@ -148,7 +148,10 @@ module HistoryStorage =
             while (not <| isNull current) && found.IsNone do
                 let configPath = Path.Combine(current.FullName, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
 
-                if File.Exists(configPath) then
+                if
+                    RepositorySearch.mayLookFor configPath
+                    && File.Exists(configPath)
+                then
                     found <- Some current.FullName
                 else
                     current <- current.Parent

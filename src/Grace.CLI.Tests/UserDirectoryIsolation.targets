@@ -1,0 +1,29 @@
+<!-- Imported by Grace.CLI.Tests and Grace.Server.Tests. UserDirectoryIsolation.fs reads what this selects. -->
+<Project>
+  <!-- Visual Studio starts test processes without the VSTest target below, and reads a fixed settings file instead. -->
+  <PropertyGroup Condition="'$(BuildingInsideVisualStudio)' == 'true' and '$(RunSettingsFilePath)' == ''">
+    <RunSettingsFilePath>$(MSBuildThisFileDirectory)UserDirectoryIsolation.runsettings</RunSettingsFilePath>
+  </PropertyGroup>
+
+  <!-- Goes into the test project's runtimeconfig.json, which .NET reads before any code runs. Until UserDirectorySetUp allows a
+       directory, Grace can't search for a repository or use the real user directory, even while NUnit finds the tests.
+       RepositorySearch.Shared.fs reads it. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Grace.Tests.RepositorySearchRoot" Value="none" />
+  </ItemGroup>
+
+  <!-- Selects a new throwaway .grace directory for each project that dotnet test runs, before its test process starts. It is in the
+       temporary directory that scripts/dotnet-test.ps1 chose before MSBuild started. Without that script MSBuild could already have
+       used an unsafe one, so the tests don't start. They also don't start when the script's setting was inherited and the
+       temporary directory has changed since. The script sets all four variables to the same text. A RunConfiguration setting for
+       this variable on the command line replaces the selection. The tests refuse any path that isn't built exactly like this
+       one. It creates no files. -->
+  <Target Name="SelectTestUserDirectory" BeforeTargets="VSTest">
+    <Error Condition="'$(GRACE_TEST_TEMPORARY_DIRECTORY)' == ''" Text="Refusing to run Grace tests: dotnet test was started directly, so it could use the developer's real .grace directory. Run pwsh ./scripts/dotnet-test.ps1 with the same arguments." />
+    <Error Condition="'$([System.Environment]::GetEnvironmentVariable(TMP))' != '$(GRACE_TEST_TEMPORARY_DIRECTORY)' or '$([System.Environment]::GetEnvironmentVariable(TEMP))' != '$(GRACE_TEST_TEMPORARY_DIRECTORY)' or '$([System.Environment]::GetEnvironmentVariable(TMPDIR))' != '$(GRACE_TEST_TEMPORARY_DIRECTORY)'" Text="Refusing to run Grace tests: TMP, TEMP and TMPDIR don't all match GRACE_TEST_TEMPORARY_DIRECTORY, so the tests could use the developer's real .grace directory. Remove GRACE_TEST_TEMPORARY_DIRECTORY and run pwsh ./scripts/dotnet-test.ps1 with the same arguments." />
+    <PropertyGroup Condition="!$(VSTestCLIRunSettings.Contains('GRACE_CLI_TESTS_USER_DIRECTORY'))">
+      <TestUserDirectory>$([System.IO.Path]::Combine($(GRACE_TEST_TEMPORARY_DIRECTORY), 'grace-tests-user-$([System.Guid]::NewGuid().ToString("N"))', '.grace'))</TestUserDirectory>
+      <VSTestCLIRunSettings>$(VSTestCLIRunSettings);RunConfiguration.EnvironmentVariables.GRACE_CLI_TESTS_USER_DIRECTORY=$([MSBuild]::Escape('$(TestUserDirectory)'))</VSTestCLIRunSettings>
+    </PropertyGroup>
+  </Target>
+</Project>

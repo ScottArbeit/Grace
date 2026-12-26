@@ -433,6 +433,7 @@ type CacheServerIntegrationTests() =
                 info.Environment.Remove("GRACE_CACHE_URI")
                 |> ignore
 
+            Grace.CLI.Tests.TestUserDirectory.addTo info
             info.ArgumentList.Add(graceCliAssembly ())
             arguments |> Array.iter info.ArgumentList.Add
             use cli = new Process(StartInfo = info)

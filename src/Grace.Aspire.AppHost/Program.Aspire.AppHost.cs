@@ -47,9 +47,10 @@ public partial class Program
 
     internal sealed record AuthorizationBootstrapSettings(string? Users, string? Groups);
 
-    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs.</summary>
+    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs, in the per-user .grace
+    /// directory. Hosted tests replace that directory with a temporary one.</summary>
     internal static string LocalStateRoot =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire");
+        Path.Combine(Shared::Grace.Shared.Client.UserConfiguration.getUserGraceDirectory(), "aspire");
 
     /// <summary>Holds a folder of disposable state for each test run.</summary>
     internal static string TestRunsRoot => Path.Combine(LocalStateRoot, "test-runs");
