@@ -497,7 +497,7 @@ type WebhookApiIntegrationTests() =
 /// Owns Webhook state carried across the shared Grace.Server restart fixture.
 module internal WebhookRestartScenario =
 
-    /// Identifies the process-local rule and HTTP-observable delivery prepared before restart.
+    /// Identifies the saved rule and process-local delivery prepared before restart.
     type Context = { RepositoryId: string; BranchId: string; AdminUser: string; WebhookRuleId: Guid; WebhookDeliveryId: Guid }
 
     /// Creates and observes a Webhook rule and delivery before the shared Grace.Server restart.
@@ -558,14 +558,13 @@ module internal WebhookRestartScenario =
             | ex -> return raise (InvalidOperationException("Shared Grace.Server restart Webhook preparation failed.", ex))
         }
 
-    /// Confirms the prepared Webhook rule and delivery are absent after the shared Grace.Server restart.
+    /// Confirms the prepared Webhook rule is still enabled, and its delivery is gone, after the shared Grace.Server restart.
     let verifyAfterRestartAsync context =
         task {
             use adminClient = WebhookTestHelpers.createAuthenticatedClient context.AdminUser
 
-            // Contract: webhook rules are process-local. HTTP-observable pending deliveries are intentionally
-            // unavailable after restart; retry-scheduled deliveries share the same process-local store by
-            // implementation contract, but this public route remains rule-dependent.
+            // Webhook rules are saved for each Repository. Deliveries, including those waiting for a retry, are still only
+            // in this server's memory.
             let! rulesAfterRestart =
                 adminClient.PostAsync("/webhook/rule/list", createJsonContent (WebhookTestHelpers.listRuleParameters context.RepositoryId context.BranchId))
 
@@ -575,8 +574,10 @@ module internal WebhookRestartScenario =
 
             Assert.That(
                 listedRulesAfterRestart
-                |> Array.exists (fun rule -> rule.WebhookRuleId = context.WebhookRuleId),
-                Is.False
+                |> Array.exists (fun rule ->
+                    rule.WebhookRuleId = context.WebhookRuleId
+                    && rule.Status = WebhookRuleStatus.Enabled),
+                Is.True
             )
 
             let! deliveriesAfterRestart =
@@ -594,4 +595,14 @@ module internal WebhookRestartScenario =
                 |> Array.exists (fun delivery -> delivery.WebhookDeliveryId = context.WebhookDeliveryId),
                 Is.False
             )
+
+            // The rule is saved, so delete it. Otherwise it stays enabled for events from later tests.
+            let deleteParameters =
+                WebhookTestHelpers.ruleIdParameters<Parameters.Webhook.DeleteWebhookRuleParameters>
+                    context.RepositoryId
+                    context.BranchId
+                    (context.WebhookRuleId.ToString())
+
+            let! deleteResponse = adminClient.PostAsync("/webhook/rule/delete", createJsonContent deleteParameters)
+            Assert.That(deleteResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
         }

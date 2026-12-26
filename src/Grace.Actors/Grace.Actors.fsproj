@@ -59,6 +59,7 @@
         <Compile Include="ValidationResult.Actor.fs" />
         <Compile Include="Artifact.Actor.fs" />
         <Compile Include="ApprovalRequest.Actor.fs" />
+        <Compile Include="WebhookRules.Actor.fs" />
         <Compile Include="ContentBlockMetadata.Actor.fs" />
         <Compile Include="UploadSession.Actor.fs" />
         <Compile Include="RepositoryContentCounter.Actor.fs" />

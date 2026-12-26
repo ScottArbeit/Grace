@@ -3300,10 +3300,9 @@ type SharedGraceServerRestartScenarios() =
     member _.ApprovalPolicyStoreIsProcessLocalWhileGeneratedRequestsRemainActorBackedAcrossRestart() =
         ApprovalRestartScenario.verifyAfterRestartAsync (requireContext "Approval" approvalContext)
 
-    /// Verifies Webhook rules and HTTP-observable deliveries remain process-local across the shared restart.
+    /// Verifies Webhook rules survive the shared restart and deliveries remain process-local.
     [<Test>]
-    member _.WebhookRuleAndHttpObservableDeliveriesAreProcessLocalAcrossRestart() =
-        WebhookRestartScenario.verifyAfterRestartAsync (requireContext "Webhook" webhookContext)
+    member _.WebhookRuleSurvivesRestartAndDeliveriesAreProcessLocal() = WebhookRestartScenario.verifyAfterRestartAsync (requireContext "Webhook" webhookContext)
 
     /// Verifies durable actor state rehydrates and continues across the shared restart.
     [<Test>]
