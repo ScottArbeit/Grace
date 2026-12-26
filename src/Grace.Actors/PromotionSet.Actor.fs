@@ -93,6 +93,58 @@ module PromotionSet =
 
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
 
+    /// Indexes one tree's DirectoryVersions and their files by RelativePath. A later DirectoryVersion replaces an earlier one
+    /// at the same path.
+    let private snapshotOf (directoryVersions: seq<DirectoryVersion>) =
+        let directoriesByPath = Dictionary<RelativePath, DirectoryVersion>(StringComparer.OrdinalIgnoreCase)
+        let filesByPath = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
+
+        for directoryVersion in directoryVersions do
+            directoriesByPath[directoryVersion.RelativePath] <- directoryVersion
+
+            for fileVersion in directoryVersion.Files do
+                filesByPath[fileVersion.RelativePath] <- fileVersion
+
+        { DirectoriesByPath = directoriesByPath; FilesByPath = filesByPath }
+
+    /// Builds the snapshot that loading `rootDirectoryVersionId` would return, following child IDs through DirectoryVersions
+    /// already in memory. Returns None when any of them is missing, so an incomplete tree is loaded again instead of reused.
+    let private tryBuildSnapshot (known: Dictionary<DirectoryVersionId, DirectoryVersion>) (rootDirectoryVersionId: DirectoryVersionId) =
+        let tree = ResizeArray<DirectoryVersion>()
+        let pending = Stack<DirectoryVersionId>([ rootDirectoryVersionId ])
+        let mutable complete = true
+
+        while complete && pending.Count > 0 do
+            match known.TryGetValue(pending.Pop()) with
+            | true, directoryVersion ->
+                tree.Add directoryVersion
+
+                for childDirectoryVersionId in directoryVersion.Directories do
+                    pending.Push childDirectoryVersionId
+            | _ -> complete <- false
+
+        if complete then
+            // GetRecursiveDirectoryVersions answers in this order, which decides between paths that differ only in case.
+            tree
+            |> Seq.sortWith (fun left right -> Comparer<RelativePath>.Default.Compare (left.RelativePath, right.RelativePath))
+            |> snapshotOf
+            |> Some
+        else
+            Option.None
+
+    /// Replaces everything in `treesInMemory` with the trees under `roots`, built from the `known` DirectoryVersions.
+    let private keepTrees (treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>) (known: seq<DirectoryVersion>) roots =
+        let knownById = Dictionary<DirectoryVersionId, DirectoryVersion>()
+
+        for directoryVersion in known do
+            knownById[directoryVersion.DirectoryVersionId] <- directoryVersion
+
+        treesInMemory.Clear()
+
+        for root in roots do
+            tryBuildSnapshot knownById root
+            |> Option.iter (fun snapshot -> treesInMemory[root] <- snapshot)
+
     /// Defines the contract for internal.
     type internal ComputedDirectoryMetadata = { DirectoryVersionId: DirectoryVersionId; Sha256Hash: Sha256Hash; Blake3Hash: Blake3Hash; Size: int64 }
 
@@ -1064,15 +1116,14 @@ module PromotionSet =
         /// Coordinates file version equivalent logic for the PromotionSet actor.
         member private this.FileVersionEquivalent(left: FileVersion option, right: FileVersion option) = fileVersionEquivalent left right
 
-        /// Loads load directory snapshot data required by the PromotionSet actor workflow.
-        member private this.LoadDirectorySnapshot(directoryVersionId: DirectoryVersionId) =
+        /// Returns the tree under a root DirectoryVersion: the one in `treesInMemory` with exactly that DirectoryVersionId, or
+        /// else the one the DirectoryVersion actors return.
+        member private this.LoadDirectorySnapshot(treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>, directoryVersionId: DirectoryVersionId) =
             task {
-                let directoriesByPath = Dictionary<RelativePath, DirectoryVersion>(StringComparer.OrdinalIgnoreCase)
-                let filesByPath = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
-
-                if directoryVersionId = DirectoryVersionId.Empty then
-                    return Ok { DirectoriesByPath = directoriesByPath; FilesByPath = filesByPath }
-                else
+                match treesInMemory.TryGetValue directoryVersionId with
+                | true, snapshot -> return Ok snapshot
+                | _ when directoryVersionId = DirectoryVersionId.Empty -> return Ok(snapshotOf Seq.empty)
+                | _ ->
                     let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryVersionId promotionSetDto.RepositoryId this.correlationId
                     let! rootDirectoryVersion = directoryVersionActorProxy.Get this.correlationId
 
@@ -1088,26 +1139,12 @@ module PromotionSet =
                         return Error graceError
                     else
                         let! recursiveResult = directoryVersionActorProxy.GetRecursiveDirectoryVersions false this.correlationId
-                        let recursiveDirectoryVersions = recursiveResult.Value
-                        let mutable directoryIndex = 0
 
-                        while directoryIndex < recursiveDirectoryVersions.Length do
-                            let directoryVersion =
-                                recursiveDirectoryVersions[directoryIndex]
-                                    .DirectoryVersion
-
-                            directoriesByPath[directoryVersion.RelativePath] <- directoryVersion
-                            let filesInDirectory = directoryVersion.Files
-                            let mutable fileIndex = 0
-
-                            while fileIndex < filesInDirectory.Count do
-                                let fileVersion = filesInDirectory[fileIndex]
-                                filesByPath[fileVersion.RelativePath] <- fileVersion
-                                fileIndex <- fileIndex + 1
-
-                            directoryIndex <- directoryIndex + 1
-
-                        return Ok { DirectoriesByPath = directoriesByPath; FilesByPath = filesByPath }
+                        return
+                            recursiveResult.Value
+                            |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion)
+                            |> snapshotOf
+                            |> Ok
             }
 
         /// Reads read text file version content required by the PromotionSet actor workflow.
@@ -1343,10 +1380,14 @@ module PromotionSet =
                     return Ok(conflictAnalyses |> Seq.toList)
             }
 
-        /// Coordinates materialize merged directory version logic for the PromotionSet actor.
+        /// Saves the DirectoryVersions the merged files need, reusing any with the same content, and returns the root's ID.
+        /// Then leaves only this step's Promotion tree and result tree in `treesInMemory`, because the next step usually starts
+        /// from both.
         member private this.MaterializeMergedDirectoryVersion
             (
                 repositoryDto,
+                step: PromotionSetStep,
+                treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>,
                 baseSnapshot: DirectorySnapshot,
                 oursSnapshot: DirectorySnapshot,
                 theirsSnapshot: DirectorySnapshot,
@@ -1556,6 +1597,17 @@ module PromotionSet =
                     let mutable rootDirectory = Unchecked.defaultof<ComputedDirectoryMetadata>
 
                     if computedDirectoryMetadata.TryGetValue(RootDirectoryPath, &rootDirectory) then
+                        keepTrees
+                            treesInMemory
+                            (Seq.concat [ baseSnapshot.DirectoriesByPath.Values :> seq<DirectoryVersion>
+                                          oursSnapshot.DirectoriesByPath.Values
+                                          theirsSnapshot.DirectoriesByPath.Values
+                                          directoryVersionsToCreate ])
+                            [
+                                step.OriginalPromotion.DirectoryVersionId
+                                rootDirectory.DirectoryVersionId
+                            ]
+
                         return Ok rootDirectory.DirectoryVersionId
                     else
                         return
@@ -1565,10 +1617,12 @@ module PromotionSet =
                             )
             }
 
-        /// Computes the directory version produced by applying one promotion step.
+        /// Computes the directory version produced by applying one promotion step. `treesInMemory` holds trees the step before
+        /// left, and a successful step replaces them with its own.
         member private this.ComputeAppliedDirectoryVersionForStep
             (
                 step: PromotionSetStep,
+                treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>,
                 computedAgainstBaseDirectoryVersionId: DirectoryVersionId,
                 conflictResolutionPolicy: ConflictResolutionPolicy,
                 manualDecisionsForStep: ConflictResolutionDecision list option,
@@ -1576,17 +1630,17 @@ module PromotionSet =
                 metadata: EventMetadata
             ) =
             task {
-                let! baseSnapshotResult = this.LoadDirectorySnapshot step.OriginalBaseDirectoryVersionId
+                let! baseSnapshotResult = this.LoadDirectorySnapshot(treesInMemory, step.OriginalBaseDirectoryVersionId)
 
                 match baseSnapshotResult with
                 | Error graceError -> return Error(Failed graceError.Error)
                 | Ok baseSnapshot ->
-                    let! oursSnapshotResult = this.LoadDirectorySnapshot computedAgainstBaseDirectoryVersionId
+                    let! oursSnapshotResult = this.LoadDirectorySnapshot(treesInMemory, computedAgainstBaseDirectoryVersionId)
 
                     match oursSnapshotResult with
                     | Error graceError -> return Error(Failed graceError.Error)
                     | Ok oursSnapshot ->
-                        let! theirsSnapshotResult = this.LoadDirectorySnapshot step.OriginalPromotion.DirectoryVersionId
+                        let! theirsSnapshotResult = this.LoadDirectorySnapshot(treesInMemory, step.OriginalPromotion.DirectoryVersionId)
 
                         match theirsSnapshotResult with
                         | Error graceError -> return Error(Failed graceError.Error)
@@ -1660,6 +1714,8 @@ module PromotionSet =
                                     this.MaterializeMergedDirectoryVersion
                                         (
                                             repositoryDto,
+                                            step,
+                                            treesInMemory,
                                             baseSnapshot,
                                             oursSnapshot,
                                             theirsSnapshot,
@@ -1907,6 +1963,8 @@ module PromotionSet =
                                                 this.MaterializeMergedDirectoryVersion
                                                     (
                                                         repositoryDto,
+                                                        step,
+                                                        treesInMemory,
                                                         baseSnapshot,
                                                         oursSnapshot,
                                                         theirsSnapshot,
@@ -2233,6 +2291,8 @@ module PromotionSet =
                                 |> List.sortBy (fun step -> step.Order)
 
                             let computedSteps = ResizeArray<PromotionSetStep>()
+                            // Lives only for this computation, so a retry or a restart loads everything again.
+                            let treesInMemory = Dictionary<DirectoryVersionId, DirectorySnapshot>()
                             // A successful recomputation can still have discarded the caller's decisions.
                             let mutable staleDecisions = manualResolution.IsSome && inspectedInputs.IsNone
                             let staleMessage = "The receiving Branch or conflict inputs changed. Your decisions were not applied."
@@ -2293,6 +2353,7 @@ module PromotionSet =
                                         let! stepComputationResult =
                                             this.ComputeAppliedDirectoryVersionForStep(
                                                 hydratedStep,
+                                                treesInMemory,
                                                 computedAgainstBaseDirectoryVersionId,
                                                 conflictResolutionPolicy,
                                                 manualDecisionsForStep,
