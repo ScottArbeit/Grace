@@ -42,6 +42,15 @@ module Orleans =
                         /// Implements first grain key segment for the server request pipeline.
                         let firstGrainKeySegment () = $"{grainId.Key}".Split('|')[0]
 
+                        /// Reads the parent's ID from the grain's own key, so no request can choose where the record is read or written.
+                        let parentKey () =
+                            let mutable parentId: string = null
+                            grainId.GetGuidKey(&parentId) |> ignore
+
+                            match Guid.TryParse parentId with
+                            | true, id when id <> Guid.Empty -> $"{id}"
+                            | _ -> invalidOp $"Grain {grainId} has no parent ID in its key. Create its proxy with ActorProxy."
+
                         let partitionKey =
                             match grainType with
                             | StateName.AccessControl -> Grace.Actors.AccessControl.getPartitionScope (grainId.Key.ToString())
@@ -78,7 +87,7 @@ module Orleans =
                             | StateName.Review -> repositoryId ()
                             | StateName.User -> StateName.User
                             | StateName.UploadSession -> repositoryId ()
-                            | StateName.WorkItem -> repositoryId ()
+                            | StateName.WorkItem -> parentKey ()
                             | StateName.WorkItemNumberCounter -> repositoryId ()
                             | _ ->
                                 raise (

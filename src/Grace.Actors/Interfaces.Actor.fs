@@ -788,10 +788,10 @@ module Interfaces =
         /// Allocates and persists the next WorkItemNumber for a repository.
         abstract member AllocateNext: correlationId: CorrelationId -> Task<WorkItemNumber>
 
-    /// Defines the operations for the WorkItem actor.
+    /// Defines the operations for the WorkItem actor. Its key is the WorkItemId plus the RepositoryId that owns the record.
     [<Interface>]
     type IWorkItemActor =
-        inherit IGrainWithGuidKey
+        inherit IGrainWithGuidCompoundKey
 
         /// Returns true if this work item already exists in the database.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>

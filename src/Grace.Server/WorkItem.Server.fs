@@ -100,14 +100,22 @@ module WorkItem =
         | Ok _ -> Ok() |> returnValueTask
         | Error error -> Error error |> returnValueTask
 
-    /// Resolves resolve work item id data from request or repository state.
+    /// Resolves a WorkItem GUID or number to the ID of a WorkItem that exists in this Repository.
     let private resolveWorkItemId (repositoryId: RepositoryId) (workItemIdentifier: string) (correlationId: CorrelationId) =
         task {
             match tryParseWorkItemIdentifier workItemIdentifier with
             | Error error -> return Error(GraceError.Create (WorkItemError.getErrorMessage error) correlationId)
             | Ok identifier ->
                 match identifier with
-                | Id workItemId -> return Ok workItemId
+                | Id workItemId ->
+                    let! exists =
+                        (WorkItem.CreateActorProxy workItemId repositoryId correlationId)
+                            .Exists correlationId
+
+                    if exists then
+                        return Ok workItemId
+                    else
+                        return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
                 | Number workItemNumber ->
                     let workItemNumberActorProxy = WorkItemNumber.CreateActorProxy repositoryId correlationId
                     let! cachedWorkItemId = workItemNumberActorProxy.GetWorkItemId workItemNumber correlationId
@@ -2581,10 +2589,7 @@ module WorkItem =
                             |> result400BadRequest (attachmentUnavailableError correlationId)
                     | Some artifactId ->
                         match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                        | Error _ ->
-                            return!
-                                context
-                                |> result400BadRequest (attachmentUnavailableError correlationId)
+                        | Error error -> return! context |> result400BadRequest error
                         | Ok workItemId ->
                             let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                             let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
@@ -2677,10 +2682,7 @@ module WorkItem =
                         |> result400BadRequest (attachmentUnavailableError correlationId)
                 | Some artifactId ->
                     match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                    | Error _ ->
-                        return!
-                            context
-                            |> result400BadRequest (attachmentUnavailableError correlationId)
+                    | Error error -> return! context |> result400BadRequest error
                     | Ok workItemId ->
                         let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                         let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId

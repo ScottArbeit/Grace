@@ -1183,7 +1183,7 @@ type WorkItemDescriptionReplaySiloTests() =
 
                             let exactEvent = workItemEvent exactCorrelation 1 (DescriptionSet exact)
 
-                            let grain (workItemId: WorkItemId) = silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId)
+                            let grain (workItemId: WorkItemId) = silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId)
 
                             silo.Storage.Seed(
                                 Orleans.GrainExtensions.GetGrainId(grain currentWorkItemId),

@@ -56,10 +56,10 @@ type WorkItemCommentsSiloTests() =
             let! restarted = InProcessSilo.Start(TimeSpan.FromSeconds 30.0)
 
             try
-                let workItemId = Guid.NewGuid()
-                let actor = silo.GrainFactory.GetGrain<IWorkItemActor> workItemId
+                let workItemId, repositoryId = Guid.NewGuid(), Guid.NewGuid()
+                let actor = silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId)
                 let grainId = GrainExtensions.GetGrainId actor
-                let created = WorkItemEventType.Created(workItemId, 1L, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "title", None)
+                let created = WorkItemEventType.Created(workItemId, 1L, Guid.NewGuid(), Guid.NewGuid(), repositoryId, "title", None)
 
                 silo.Storage.Seed(
                     grainId,
@@ -211,7 +211,7 @@ type WorkItemCommentsSiloTests() =
                                     .Value
                             )
 
-                            let restartedActor = restarted.GrainFactory.GetGrain<IWorkItemActor> workItemId
+                            let restartedActor = restarted.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId)
                             do! accept restartedActor (add first) "first" 10L
                             do! accept restartedActor (add correction) "correction" 11L
                             let! eventsAfterRestart = restartedActor.GetEvents "read"
@@ -246,10 +246,10 @@ type WorkItemCommentsSiloTests() =
             let! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.0)
 
             try
-                let workItemId = Guid.NewGuid()
-                let actor = silo.GrainFactory.GetGrain<IWorkItemActor> workItemId
+                let workItemId, repositoryId = Guid.NewGuid(), Guid.NewGuid()
+                let actor = silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId)
                 let grainId = GrainExtensions.GetGrainId actor
-                let created = WorkItemEventType.Created(workItemId, 1L, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "title", None)
+                let created = WorkItemEventType.Created(workItemId, 1L, Guid.NewGuid(), Guid.NewGuid(), repositoryId, "title", None)
                 let by userId (value: WorkItemComment) = { value with CreatorUserId = userId }
                 let unproven = comment "saved without a creator" None |> by Skip
 

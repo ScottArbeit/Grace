@@ -43,7 +43,16 @@ type IGatedQueueActor =
 /// `BeforeWrite` runs before each write commits; throwing there models a write that never reached storage.
 /// `AfterWrite` runs after each write commits; throwing there models a write whose reply is lost.
 type SiloGrainStorage() =
-    let documents = ConcurrentDictionary<GrainId, string>()
+    let documents = ConcurrentDictionary<struct (string * GrainId), string>()
+
+    /// Chooses the partition of each read and write from the state name and grain. Every grain shares one partition by default.
+    member val PartitionOf: string -> GrainId -> string = (fun _ _ -> String.Empty) with get, set
+
+    /// Every committed document with its partition and grain.
+    member _.Documents =
+        documents
+        |> Seq.map (fun (KeyValue (struct (partition, grainId), json)) -> partition, grainId, json)
+        |> Seq.toList
 
     /// Runs before each read, which for Grace's grains is the start of an activation.
     member val BeforeRead: GrainId -> unit = ignore with get, set
@@ -55,19 +64,19 @@ type SiloGrainStorage() =
     member val AfterWrite: GrainId -> unit = ignore with get, set
 
     /// Stores `state` as the grain's committed document.
-    member _.Seed<'T>(grainId: GrainId, state: 'T) = documents[grainId] <- serialize state
+    member _.Seed<'T>(grainId: GrainId, state: 'T) = documents[struct (String.Empty, grainId)] <- serialize state
 
     /// The grain's committed document, if any.
     member _.Stored<'T>(grainId: GrainId) =
-        match documents.TryGetValue grainId with
+        match documents.TryGetValue(struct (String.Empty, grainId)) with
         | true, json -> Some(deserialize<'T> json)
         | _ -> Option.None
 
     interface IGrainStorage with
-        member this.ReadStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
+        member this.ReadStateAsync<'T>(stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             this.BeforeRead grainId
 
-            match documents.TryGetValue grainId with
+            match documents.TryGetValue(struct (this.PartitionOf stateName grainId, grainId)) with
             | true, json ->
                 grainState.State <- deserialize<'T> json
                 grainState.RecordExists <- true
@@ -79,10 +88,19 @@ type SiloGrainStorage() =
 
             Task.CompletedTask
 
-        member this.WriteStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
+        member this.WriteStateAsync<'T>(stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             try
                 this.BeforeWrite grainId
-                documents[grainId] <- serialize grainState.State
+                let document = struct (this.PartitionOf stateName grainId, grainId)
+
+                // Cosmos grain storage replaces a record it has read, so a write to a partition without that record fails.
+                if
+                    not (isNull grainState.ETag)
+                    && not (documents.ContainsKey document)
+                then
+                    raise (InconsistentStateException "The record is not in this partition.")
+
+                documents[document] <- serialize grainState.State
                 this.AfterWrite grainId
                 grainState.RecordExists <- true
                 grainState.ETag <- "stored"
@@ -90,8 +108,10 @@ type SiloGrainStorage() =
             with
             | ex -> Task.FromException ex
 
-        member _.ClearStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
-            documents.TryRemove grainId |> ignore
+        member this.ClearStateAsync<'T>(stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
+            documents.TryRemove(struct (this.PartitionOf stateName grainId, grainId))
+            |> ignore
+
             grainState.RecordExists <- false
             grainState.ETag <- null
             Task.CompletedTask
@@ -148,8 +168,8 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
 
     /// Starts a localhost silo whose calls time out after `responseTimeout`. With `primary`, it joins that silo's cluster
-    /// and shares its grain storage. Otherwise it is a cluster of its own.
-    static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo) =
+    /// and shares its grain storage. Otherwise it is a cluster of its own, over `savedStorage` when given, as a restart is.
+    static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo, ?savedStorage: SiloGrainStorage) =
         task {
             let freePort () =
                 use slot = new TcpListener(IPAddress.Loopback, 0)
@@ -162,7 +182,7 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
             let clusterId, storage, primaryPort =
                 match primary with
                 | Some silo -> silo.ClusterId, silo.Storage, silo.Address.Endpoint.Port
-                | Option.None -> $"mark-interleave-{Guid.NewGuid():N}", SiloGrainStorage(), siloPort
+                | Option.None -> $"mark-interleave-{Guid.NewGuid():N}", defaultArg savedStorage (SiloGrainStorage()), siloPort
 
             let builder = Host.CreateEmptyApplicationBuilder(HostApplicationBuilderSettings())
 
