@@ -21,6 +21,27 @@ module ReferenceActor = Grace.Actors.Reference
 
 module RepositoryContentCounterActor = Grace.Actors.RepositoryContentCounter
 
+/// Holds whole-file payloads and records which reads reached this Repository's container.
+type private WholeFileContainer() =
+    inherit Azure.Storage.Blobs.BlobContainerClient()
+
+    let blobs = Dictionary<string, byte array>()
+    let reads = ResizeArray<string>()
+
+    member _.Blobs = blobs
+    member _.Reads = reads
+
+    override _.GetBlockBlobClientCore(name) =
+        { new Azure.Storage.Blobs.Specialized.BlockBlobClient() with
+            override _.ExistsAsync(_) = Task.FromResult(Azure.Response.FromValue(blobs.ContainsKey name, null))
+
+            override _.OpenReadAsync(position: int64, _: Nullable<int>, _: Azure.Storage.Blobs.Models.BlobRequestConditions, _: Threading.CancellationToken) =
+                let stream = new MemoryStream(blobs[name], false)
+                stream.Position <- position
+                reads.Add name
+                Task.FromResult(stream :> Stream)
+        }
+
 /// Covers save Boundary Actor behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
 type SaveBoundaryActorTests() =
@@ -239,6 +260,186 @@ type SaveBoundaryActorTests() =
                 Assert.That(message, Does.Contain("size mismatch"))
                 Assert.That(message, Does.Contain(string length))
             | other -> Assert.Fail($"Unexpected Save validation result {other}")
+        }
+
+    /// The same FileVersion must be present in each Repository that validates it.
+    [<Test>]
+    member _.SaveLooksUpWholeFileInEachRepository() =
+        task {
+            let bytes = Array.init 100 byte
+            use original = new MemoryStream(bytes)
+            let! sha, blake = Services.computeHashesForFile original "/shared.bin"
+            let file = FileVersion.CreateWithHashes "/shared.bin" sha blake String.Empty true (int64 bytes.Length)
+            let name = StorageKeys.wholeFileContentObjectKey file
+            let a = { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = Guid.NewGuid(); StorageAccountName = StorageAccountName "offline" }
+            let b = { a with RepositoryId = Guid.NewGuid() }
+            let containerA = WholeFileContainer()
+            let containerB = WholeFileContainer()
+            let keyA = $"Con:{a.StorageAccountName}-{a.RepositoryId}"
+            let keyB = $"Con:{b.StorageAccountName}-{b.RepositoryId}"
+            let cache = Utilities.memoryCache
+            containerA.Blobs.Add(name, bytes)
+
+            /// Validate the same metadata and require both computed hashes on success.
+            let validate repository =
+                task {
+                    match! DirectoryVersionActor.validateFileSha256 repository file CorrelationId.Empty with
+                    | DirectoryVersionActor.Valid (_, actualSha, actualBlake, _) ->
+                        Assert.That(actualSha, Is.EqualTo(sha))
+                        Assert.That(actualBlake, Is.EqualTo(blake))
+                    | other -> Assert.Fail($"Expected valid content in {repository.RepositoryId}, got {other}")
+                }
+
+            try
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(cache, keyA, containerA :> Azure.Storage.Blobs.BlobContainerClient)
+                |> ignore
+
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(cache, keyB, containerB :> Azure.Storage.Blobs.BlobContainerClient)
+                |> ignore
+
+                do! validate a
+
+                match! DirectoryVersionActor.validateFileSha256 b file CorrelationId.Empty with
+                | DirectoryVersionActor.MissingInStorage _ -> ()
+                | other -> Assert.Fail($"Expected missing content in {b.RepositoryId}, got {other}")
+
+                containerB.Blobs.Add(name, Array.copy bytes)
+                do! validate b
+                do! validate a
+                Assert.That(containerA.Reads, Is.EqualTo([| name; name |]))
+                Assert.That(containerB.Reads, Is.EqualTo([| name |]))
+            finally
+                cache.Remove keyA
+                cache.Remove keyB
+
+            Assert.That(cache.TryGetValue(keyA) |> fst, Is.False)
+            Assert.That(cache.TryGetValue(keyB) |> fst, Is.False)
+        }
+
+    /// Issue #1364: after an accurate Create, an unchanged Create succeeds without another read. The DirectoryVersion actor
+    /// then refuses the same stored content when only Size or IsBinary differs, and stores no Created event for it.
+    /// A wrong IsBinary makes readers decompress raw bytes, or skip decompressing gzip bytes.
+    [<TestCase(true, true, 101L, "size mismatch (declared 101 bytes, decoded 100 bytes)")>]
+    [<TestCase(true, false, 100L, "File integrity check failed")>]
+    [<TestCase(false, true, 100L, "hash mismatch")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.CreateStoresNothingWhenOnlySizeOrIsBinaryIsWrong(storedBinary: bool, declaredBinary: bool, declaredSize: int64, expectedError: string) =
+        task {
+            let bytes = Array.init 100 byte
+            use original = new MemoryStream(bytes)
+            let! sha, blake = Services.computeHashesForFile original "/stored.bin"
+            use stored = new MemoryStream()
+
+            if storedBinary then
+                stored.Write(bytes)
+            else
+                use gzip = new Compression.GZipStream(stored, Compression.CompressionMode.Compress, true)
+                gzip.Write(bytes)
+
+            let repository =
+                { Grace.Types.Repository.RepositoryDto.Default with
+                    RepositoryId = repositoryId
+                    StorageAccountName = StorageAccountName "offline-changed-size"
+                }
+
+            let container = WholeFileContainer()
+            let cache = Utilities.memoryCache
+            let key = $"Con:{repository.StorageAccountName}-{repository.RepositoryId}"
+            let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+
+            // The Repository's latest validated DirectoryVersion, as the actor's Cosmos query returns it.
+            let latest = Grace.Actors.Services.DirectoryVersionEventValue()
+
+            let cosmos =
+                Grace.Server.Unit.Tests.RecordingCosmosContainer (fun _ ->
+                    [
+                        Ok [| if latest.State.Length > 0 then box latest |]
+                    ])
+
+            /// Declares the stored content with the given IsBinary and Size.
+            let declare binary size = FileVersion.CreateWithHashes "/stored.bin" sha blake String.Empty binary size
+
+            container.Blobs.Add(StorageKeys.wholeFileContentObjectKey (declare storedBinary 100L), stored.ToArray())
+
+            /// Sends Create for the declared file, and returns the answer and the events it stored.
+            let create file =
+                task {
+                    let directoryVersion = hashedDirectory (Guid.NewGuid()) (RelativePath "/") [] [ file ]
+
+                    let document =
+                        StoredGrainDocument<List<Grace.Types.DirectoryVersion.DirectoryVersionEvent>>(
+                            (fun events -> box (events.ToArray())),
+                            (fun stored -> List<_>(unbox<Grace.Types.DirectoryVersion.DirectoryVersionEvent array> stored)),
+                            (fun () -> List<_>())
+                        )
+
+                    let grain = DirectoryVersionActor.DirectoryVersionActor(document.Activate(), Unchecked.defaultof<_>)
+
+                    let grainId =
+                        Orleans.Runtime.GrainId.Create(
+                            Orleans.Runtime.GrainType.Create "directoryversion",
+                            Orleans.Runtime.GrainIdKeyExtensions.CreateGuidKey directoryVersion.DirectoryVersionId
+                        )
+
+                    ActorTestHarness.attachGrain grain grainId factory ignore
+                    do! grain.OnActivateAsync Threading.CancellationToken.None
+
+                    let! answer =
+                        (grain :> Grace.Actors.Interfaces.IDirectoryVersionActor)
+                            .Handle
+                            (Grace.Types.DirectoryVersion.DirectoryVersionCommand.Create(directoryVersion, repository))
+                            (metadata $"corr-create-{directoryVersion.DirectoryVersionId}")
+
+                    let stored =
+                        document.Document
+                        |> Option.map unbox<Grace.Types.DirectoryVersion.DirectoryVersionEvent array>
+                        |> Option.defaultValue Array.empty
+
+                    return answer, stored
+                }
+
+            do!
+                ActorTestHarness.withActorContext factory (fun () ->
+                    task {
+                        let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                        let previousContainer = Grace.Actors.Context.cosmosContainer
+
+                        try
+                            Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                            Grace.Actors.Context.setCosmosContainer cosmos
+
+                            Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(cache, key, container :> Azure.Storage.Blobs.BlobContainerClient)
+                            |> ignore
+
+                            let! accurate, accurateEvents = create (declare storedBinary 100L)
+                            Assert.That(Result.isOk accurate, Is.True, $"The accurate Create answered {accurate}.")
+
+                            match accurateEvents with
+                            | [| { Event = Grace.Types.DirectoryVersion.DirectoryVersionEventType.Created stored } |] ->
+                                Assert.That(stored.Files[0].Size, Is.EqualTo 100L)
+                                Assert.That(stored.Files[0].IsBinary, Is.EqualTo storedBinary)
+                            | other -> Assert.Fail($"Expected one stored Created event, got {other.Length} events.")
+
+                            latest.State <- accurateEvents
+
+                            let! unchanged, unchangedEvents = create (declare storedBinary 100L)
+                            Assert.That(Result.isOk unchanged, Is.True, $"The unchanged Create answered {unchanged}.")
+                            Assert.That(unchangedEvents, Has.Length.EqualTo 1)
+                            Assert.That(container.Reads, Has.Count.EqualTo 1, "Only the first Create reads the stored content.")
+
+                            let! wrong, wrongEvents = create (declare declaredBinary declaredSize)
+                            Assert.That(wrongEvents, Is.Empty, "A Create that declares the wrong Size or IsBinary must store nothing.")
+                            Assert.That(container.Reads, Has.Count.EqualTo 2, "The changed declaration must read the stored content.")
+
+                            match wrong with
+                            | Ok _ -> Assert.Fail("A Create that declares the wrong Size or IsBinary must be refused.")
+                            | Error error -> Assert.That(error.Error, Does.Contain expectedError)
+                        finally
+                            cache.Remove key
+                            Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                            Grace.Actors.Context.setCosmosContainer previousContainer
+                    }
+                    :> Task)
         }
 
     /// Verifies that directory Version Whole File Validation Set Ignores Finalized Manifest Backed Files.

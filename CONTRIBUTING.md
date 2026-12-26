@@ -52,7 +52,7 @@ Environment variables, run modes, and test toggles are listed in `src/docs/ENVIR
 | --- | --- |
 | Ready to implement | The outcome, scope, and acceptance checks are clear. Resolve decisions that affect this slice. |
 | Ready to publish | The PR delivers its agreed slice, focused checks pass, and the author has checked the diff. Start CI and independent review together. |
-| Ready to merge | Required evidence, review, repairs, CI, and Scott's approval cover the exact head. |
+| Ready to merge | Required evidence, review, repairs, and CI cover the exact head. So does Scott's approval, unless the PR changes only tests. |
 | Ready to close the issue | The work has landed where promised and all issue checks are satisfied, even if it took several PRs. |
 
 Outside contributors use the GitHub fork and pull request flow. Include any AI prompts that helped with diagnosis or
@@ -170,12 +170,12 @@ When `Validate` fails, read the newest run for the current head and separate fai
 ones before fixing anything. Before you re-run a failure your change didn't cause, record it: open an issue titled
 `Flaky: <test name>` with the run link and the failing output, or add the run to the issue that already exists.
 
-On `main`, `Validate` runs hosted tests for one commit at a time, in the `main-hosted` slot. A manual run uses the
-workflow file from the branch you pick in **Use workflow from**, so start a hosted run by hand only on `main` or on a
-branch that already contains the current `.github/workflows/validate.yml`. An older branch runs its older workflow,
-which doesn't wait for that slot. A re-run reuses the original event's commit and ref, so it can't show that a later
-workflow change works. To see one take effect, use a new event: the next push to `main`, or a new manual run on `main`.
-To check what a run used:
+On `main`, `Validate` splits the hosted tests into parts. Each part tests one commit at a time, in its own `main-hosted`
+slot. A manual run uses the workflow file from the branch you pick in **Use workflow from**, so start a hosted run by
+hand only on `main` or on a branch that already contains the current `.github/workflows/validate.yml`. An older branch
+runs its older workflow, which doesn't wait for those slots. A re-run reuses the original event's commit and ref, so it
+can't show that a later workflow change works. To see one take effect, use a new event: the next push to `main`, or a
+new manual run on `main`. To check what a run used:
 
 - Event, ref, and attempt: `gh run view <run-id> --json event,headBranch,headSha,attempt`. An `attempt` above 1 is a
   re-run of the original event.
@@ -208,8 +208,21 @@ they allow in a short HTML report.
 ## Merge and cleanup
 
 Require a completed review, verified repairs, all evidence for this PR, and green `Validate` on the final head.
-Windows-only changes also require green `windows-hosted` on that head. Scott approves every merge for the exact
-head he reviewed. A new head needs his approval.
+Windows-only changes also require green `windows-hosted` on that head.
+
+After `Validate` passes on a PR from a branch in this repository, the `PR outcome` workflow builds it with its current
+base branch and with the other ready PRs. It posts a commit status and a comment, which decide who approves the merge.
+"Tests only" means that every changed file is in a test project or `scripts/tests`, and that a changed project file
+changed only its list of source files. A new package or build setting needs Scott.
+
+| `PR outcome` on the exact head | What to do |
+| --- | --- |
+| Success, tests only | The thread that coordinates the PR merges that head once its review passes. It doesn't need Scott's approval. |
+| Success, needs Scott's approval | Scott approves the merge for the exact head he reviewed. A new head needs his approval. |
+| Failure | Do what the comment says. If the comment is wrong, ask Scott. |
+| None, or still pending | Scott approves the merge, as he does for a PR from a fork. |
+
+After the merge:
 
 1. Confirm the target branch contains the change. Close the issue only after verifying all its checks on the
    intended branch. Otherwise keep it open, update dependencies, and advance the next slice.

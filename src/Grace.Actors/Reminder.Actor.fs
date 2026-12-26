@@ -2,11 +2,9 @@ namespace Grace.Actors
 
 open Orleans
 open Orleans.Runtime
-open Grace.Actors
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -18,7 +16,6 @@ open Grace.Shared.Utilities
 open Microsoft.Extensions.Logging
 open NodaTime
 open System
-open System.Collections.Concurrent
 open System.Runtime.ExceptionServices
 open System.Threading.Tasks
 
@@ -51,11 +48,44 @@ module Reminder =
     let internal persistGetOrAddWith recordExists (writeState: unit -> Task) (reminderState: ReminderWrapper) (requestedReminder: ReminderDto) =
         persistReminderWith false recordExists writeState reminderState requestedReminder
 
-    /// Reports whether a DirectoryVersion or Branch answered a physical-deletion reminder with its typed retryable
-    /// error, so the reminder should wait `CounterCapacityRetryDelay` before its next attempt. A Branch answers that way
-    /// while its References still need its delete (#1405).
+    /// The GraceError property a Reference's answer carries the new due time in, when its Save or Checkpoint expiry is
+    /// held because its Repository was deleted (#1219).
+    [<Literal>]
+    let HeldUntilProperty = "HeldUntil"
+
+    /// The error a held expiry answers, carrying the time its reminder is due again.
+    let internal heldExpiryError (heldUntil: Instant) correlationId =
+        (GraceError.Create "The Reference is kept because its Repository was deleted; its expiry is due later." correlationId)
+            .enhance(HeldUntilProperty, NodaTime.Text.InstantPattern.ExtendedIso.Format heldUntil)
+            .enhance ("IsRetryable", "true")
+
+    /// Reads the time a held expiry's answer says its reminder is due again.
+    let private heldUntil (result: Result<unit, GraceError>) =
+        match result with
+        | Error error ->
+            match error.Properties.TryGetValue HeldUntilProperty with
+            | true, value ->
+                Some(
+                    NodaTime
+                        .Text
+                        .InstantPattern
+                        .ExtendedIso
+                        .Parse(string value)
+                        .GetValueOrThrow()
+                )
+            | _ -> None
+        | Ok _ -> None
+
+    /// Reports whether a physical-deletion reminder should be saved with a later due time and kept. A DirectoryVersion or
+    /// Branch asks for that with its typed retryable error, and waits `CounterCapacityRetryDelay`; a Branch does so while
+    /// its References still need its delete (#1405). A Reference asks by naming the time its expiry is held until.
     let internal defersPhysicalDeletion (reminder: ReminderDto) (result: Result<unit, GraceError>) =
         match result with
+        | Error _ when
+            reminder.ActorName = ActorName.Reference
+            && reminder.ReminderType = ReminderTypes.PhysicalDeletion
+            ->
+            (heldUntil result).IsSome
         | Error error when
             (reminder.ActorName = ActorName.DirectoryVersion
              || reminder.ActorName = ActorName.Branch)
@@ -71,9 +101,9 @@ module Reminder =
     [<Literal>]
     let ReclaimPositionProperty = "ReclaimPosition"
 
-    /// The reminder a deferred physical deletion saves: due `CounterCapacityRetryDelay` from now and, when the
-    /// DirectoryVersion's answer carries the position its reclaim continues from, holding that position. One write saves
-    /// both, so a reclaim's progress costs no write of its own.
+    /// The reminder a deferred physical deletion saves: due at the time a held expiry named, or else
+    /// `CounterCapacityRetryDelay` from now and, when the DirectoryVersion's answer carries the position its reclaim
+    /// continues from, holding that position. One write saves both, so a reclaim's progress costs no write of its own.
     let deferredReminder (reminder: ReminderDto) (result: Result<unit, GraceError>) =
         let state =
             match reminder.State, result with
@@ -86,7 +116,11 @@ module Reminder =
                 | _ -> reminder.State
             | state, _ -> state
 
-        { reminder with ReminderTime = getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay; State = state }
+        let reminderTime =
+            heldUntil result
+            |> Option.defaultWith (fun () -> getFutureInstant Grace.Types.RepositoryContentCounter.CounterCapacityRetryDelay)
+
+        { reminder with ReminderTime = reminderTime; State = state }
 
     /// Orleans implementation of the ReminderActor.
     type ReminderActor([<PersistentState(StateName.Reminder, Constants.GraceActorStorage)>] reminderState: IPersistentState<ReminderWrapper>) =
@@ -170,7 +204,7 @@ module Reminder =
                     return Unchecked.defaultof<ReminderDto>
             }
 
-        /// Moves this reminder's own due time forward by `CounterCapacityRetryDelay` and saves it, so the same reminder
+        /// Moves this reminder's own due time forward (see `deferredReminder`) and saves it, so the same reminder
         /// retries later without staying at the head of the reminder service's due queue. A failed save restores the
         /// previous time and propagates; the reminder then stays stored, due at whichever time storage kept. Because a
         /// failed save may still have committed, this activation then reloads the persisted reminder and its ETag before
@@ -449,7 +483,14 @@ module Reminder =
                             return result
                         | ActorName.Reference ->
                             let referenceActorProxy = Reference.CreateActorProxy actorId reminderDto.RepositoryId correlationId
-                            return! referenceActorProxy.ReceiveReminderAsync reminderDto
+                            let! result = referenceActorProxy.ReceiveReminderAsync reminderDto
+
+                            // An expiry held because its Repository was deleted keeps this reminder and its ID, due later
+                            // (#1219). The write follows the Reference's answer, so neither grain waits on the other.
+                            if defersPhysicalDeletion reminderDto result then
+                                do! this.DeferAsync(reminderDto, result, correlationId)
+
+                            return result
                         | ActorName.UploadSession ->
                             let uploadSessionActorProxy = UploadSession.CreateActorProxyForPrimaryKey actorId reminderDto.RepositoryId correlationId
                             return! uploadSessionActorProxy.ReceiveReminderAsync reminderDto

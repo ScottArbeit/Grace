@@ -103,6 +103,7 @@ module WatchTests =
         for arg in args do
             startInfo.ArgumentList.Add(arg)
 
+        TestUserDirectory.addTo startInfo
         use proc = new Process()
         proc.StartInfo <- startInfo
 
@@ -451,22 +452,22 @@ module WatchTests =
         if File.Exists(ipcFileName) then File.Delete(ipcFileName)
 
     /// Runs the supplied action with temp repo applied.
-    /// Creates an empty Grace config file in a new temporary repository root and returns that root and config path.
+    /// Creates an empty Grace config file in a new temporary repository root and returns that root, config path, and a new RepositoryId.
     let private createWatchTempRepo () =
         let tempDir = Path.Combine(Path.GetTempPath(), $"grace-watch-tests-{Guid.NewGuid():N}")
         let graceDir = Path.Combine(tempDir, Constants.GraceConfigDirectory)
         let configPath = Path.Combine(graceDir, Constants.GraceConfigFileName)
         Directory.CreateDirectory(graceDir) |> ignore
         File.WriteAllText(configPath, "{}")
-        tempDir, configPath
+        tempDir, configPath, Guid.NewGuid()
 
     /// Points process-global configuration at the temporary repository and clears Watch caches and pending work.
-    let private enterWatchTempRepo (tempDir: string) (configPath: string) =
+    let private enterWatchTempRepo (tempDir: string) (configPath: string) (repositoryId: RepositoryId) =
         Environment.CurrentDirectory <- tempDir
         Services.parseResult <- GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)
         resetConfiguration ()
         let configuration = Current()
-        configuration.RepositoryId <- Guid.NewGuid()
+        configuration.RepositoryId <- repositoryId
         configuration.RepositoryName <- "watch-test-repository"
         configuration.BranchId <- Guid.NewGuid()
         configuration.BranchName <- "watch-test-branch"
@@ -480,8 +481,8 @@ module WatchTests =
         Watch.clearPendingWatchWorkForTests ()
         Watch.setLocalObservationCandidateSchedulingForWatchTests false
 
-    /// Clears Watch state, restores the process directory and parse result, and deletes the temporary repository.
-    let private exitWatchTempRepo (tempDir: string) (originalDir: string) originalParseResult =
+    /// Clears Watch state, restores the process directory and parse result, and deletes the temporary repository and its marker directory.
+    let private exitWatchTempRepo (tempDir: string) (repositoryId: RepositoryId) (originalDir: string) originalParseResult =
         Watch.clearPendingWatchWorkForTests ()
         Watch.resetWatchIgnoreSnapshotForWatchTests ()
         Services.clearShouldIgnoreCache ()
@@ -492,36 +493,43 @@ module WatchTests =
         Services.parseResult <- originalParseResult
         Environment.CurrentDirectory <- originalDir
 
-        if Directory.Exists(tempDir) then
-            try
-                Directory.Delete(tempDir, true)
-            with
-            | _ -> ()
+        // Idle pooled connections keep grace-local.db open, and Windows then refuses to delete it.
+        SqliteConnection.ClearAllPools()
+
+        // Looking up the update marker path creates this directory. The new RepositoryId in its name means only this test uses it.
+        let markerDirectory = Path.Combine(Path.GetTempPath(), "Grace", "repositories", $"{repositoryId:N}")
+
+        for directory in [| tempDir; markerDirectory |] do
+            if Directory.Exists(directory) then
+                try
+                    Directory.Delete(directory, true)
+                with
+                | ex -> TestContext.Out.WriteLine($"Could not delete temporary directory '{directory}': {ex.Message}")
 
     /// Runs a synchronous Watch test against a temporary repository and always restores process-global state.
     let private withTempRepo (action: string -> unit) =
-        let tempDir, configPath = createWatchTempRepo ()
+        let tempDir, configPath, repositoryId = createWatchTempRepo ()
         let originalDir = Environment.CurrentDirectory
         let originalParseResult = Services.parseResult
 
         try
-            enterWatchTempRepo tempDir configPath
+            enterWatchTempRepo tempDir configPath repositoryId
             action tempDir
         finally
-            exitWatchTempRepo tempDir originalDir originalParseResult
+            exitWatchTempRepo tempDir repositoryId originalDir originalParseResult
 
     /// Awaits an asynchronous Watch test against a temporary repository and restores process-global state only after it completes.
     let private withTempRepoAsync (action: string -> Task) =
         task {
-            let tempDir, configPath = createWatchTempRepo ()
+            let tempDir, configPath, repositoryId = createWatchTempRepo ()
             let originalDir = Environment.CurrentDirectory
             let originalParseResult = Services.parseResult
 
             try
-                enterWatchTempRepo tempDir configPath
+                enterWatchTempRepo tempDir configPath repositoryId
                 do! action tempDir
             finally
-                exitWatchTempRepo tempDir originalDir originalParseResult
+                exitWatchTempRepo tempDir repositoryId originalDir originalParseResult
         }
 
     /// Resets process-global Watch test state while a real repository configuration is active.
@@ -548,6 +556,8 @@ module WatchTests =
         let callbacks = ConcurrentQueue<RealFilesystemWatchCallback>()
         let callbackFailures = ConcurrentQueue<Exception>()
         let callbackSignal = new SemaphoreSlim(0)
+        let rootCallbackLock = obj ()
+        let mutable rootCallbacksStopped = false
         let markerFileName = Services.updateInProgressFileName ()
         let rootWatcher = Watch.createFileSystemWatcher rootDirectory
         let markerWatcher = Watch.createFileSystemWatcher (Path.GetDirectoryName(markerFileName))
@@ -562,6 +572,10 @@ module WatchTests =
             callbacks.Enqueue({ Source = source; FullPath = fullPath })
             callbackSignal.Release() |> ignore
 
+        /// Runs a root callback while holding the lock that StopRootCallbacks takes, and drops callbacks that arrive after the stop.
+        let recordRootCallback source fullPath handler =
+            lock rootCallbackLock (fun () -> if not rootCallbacksStopped then recordCallback source fullPath handler)
+
         /// Fails the current wait as soon as a production Watch callback has thrown.
         let raiseCallbackFailureIfPresent description =
             let mutable callbackFailure = Unchecked.defaultof<Exception>
@@ -573,11 +587,11 @@ module WatchTests =
         let isCurrentMarker fullPath = String.Equals(fullPath, markerFileName, StringComparison.OrdinalIgnoreCase)
 
         do
-            rootWatcher.Created.Add(fun args -> recordCallback "root-created" args.FullPath (fun () -> Watch.OnCreated(args)))
-            rootWatcher.Changed.Add(fun args -> recordCallback "root-changed" args.FullPath (fun () -> Watch.OnChanged(args)))
-            rootWatcher.Deleted.Add(fun args -> recordCallback "root-deleted" args.FullPath (fun () -> Watch.OnDeleted(args)))
+            rootWatcher.Created.Add(fun args -> recordRootCallback "root-created" args.FullPath (fun () -> Watch.OnCreated(args)))
+            rootWatcher.Changed.Add(fun args -> recordRootCallback "root-changed" args.FullPath (fun () -> Watch.OnChanged(args)))
+            rootWatcher.Deleted.Add(fun args -> recordRootCallback "root-deleted" args.FullPath (fun () -> Watch.OnDeleted(args)))
 
-            rootWatcher.Renamed.Add(fun args -> recordCallback "root-renamed" args.FullPath (fun () -> Watch.OnRenamed(args)))
+            rootWatcher.Renamed.Add(fun args -> recordRootCallback "root-renamed" args.FullPath (fun () -> Watch.OnRenamed(args)))
 
             markerWatcher.Created.Add (fun args ->
                 if isCurrentMarker args.FullPath then
@@ -720,6 +734,13 @@ module WatchTests =
                         callback.Source = source
                         && callback.FullPath = markerFileName)
             )
+
+        /// Stops root callbacks and waits for one that is already running, so no later notification can change the scheduled candidates.
+        /// Disabling the watcher alone is not enough, because Windows can still deliver a notification it had already read.
+        member _.StopRootCallbacks() =
+            lock rootCallbackLock (fun () -> rootCallbacksStopped <- true)
+            rootWatcher.EnableRaisingEvents <- false
+            raiseCallbackFailureIfPresent "root callbacks to stop"
 
         interface IDisposable with
             /// Stops both watchers before the temporary repository or marker directory is removed.
@@ -8667,6 +8688,9 @@ module WatchTests =
             File.WriteAllText(filePath, "candidate admitted under old root")
             harness.WaitForCandidates([| filePath |])
 
+            // One write can raise several notifications. A later one would replace this candidate with one that belongs to the replacement root.
+            harness.StopRootCallbacks()
+
             let admittedCandidate =
                 Watch.localObservationCandidateSnapshotForWatchTests ()
                 |> Array.exactlyOne
@@ -8674,6 +8698,9 @@ module WatchTests =
             admittedCandidate.Scope
             |> Option.map (fun scope -> scope.RootDirectoryId)
             |> should equal (Some acceptedStatus.RootDirectoryId)
+
+            replacementStatus.RootDirectoryId
+            |> should not' (equal acceptedStatus.RootDirectoryId)
 
             Watch.setGraceStatusForWatchTests replacementStatus
             Watch.setReadGraceStatusFileForWatchTests (fun () -> Task.FromResult(replacementStatus))
@@ -8684,7 +8711,17 @@ module WatchTests =
                 .RootDirectoryId
             |> should equal replacementStatus.RootDirectoryId
 
+            // Whole-candidate equality includes the generation and the old root's scope.
+            Watch.localObservationCandidateSnapshotForWatchTests ()
+            |> should equal [| admittedCandidate |]
+
             drainRealFilesystemWatchCandidates ()
+
+            Watch.localObservationCandidateSnapshotForWatchTests ()
+            |> should equal Array.empty<Watch.WatchObservationCandidate>
+
+            Watch.pendingWatchWorkReasonNamesForWatchTests ()
+            |> should contain "local observation confidence is lost"
 
             let pending = Watch.pendingWatchWorkSnapshotWithoutCandidateDrainForTests ()
 

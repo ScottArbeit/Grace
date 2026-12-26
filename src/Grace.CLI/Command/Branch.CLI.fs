@@ -3104,7 +3104,7 @@ module Branch =
         AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {references.Length} rows.[/]")
 
     /// Renders references output results only when the selected output mode includes human-readable console text.
-    let private renderReferencesOutput (parseResult: ParseResult) (label: string) (result: GraceResult<BranchDto * ReferenceDto array>) =
+    let internal renderReferencesOutput (parseResult: ParseResult) (label: string) (result: GraceResult<BranchDto * ReferenceDto array>) =
         match result with
         | Ok graceReturnValue ->
             let (branchDto, references) = graceReturnValue.ReturnValue
@@ -3177,6 +3177,13 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
+    /// Merges a Branch's checkpoints and commits, newest first, and returns at most maxCount of them.
+    let internal newestCheckpointsAndCommits (maxCount: int) (checkpoints: ReferenceDto array) (commits: ReferenceDto array) =
+        Seq.append checkpoints commits
+        |> Seq.sortByDescending (fun reference -> reference.CreatedAt)
+        |> Seq.truncate maxCount
+        |> Seq.toArray
+
     /// Executes the get checkpoints command by binding ParseResult values to the SDK request and CLI output contract.
     type GetCheckpoints() =
         inherit AsynchronousCommandLineAction()
@@ -3198,11 +3205,7 @@ module Branch =
 
                                 match commitsResult with
                                 | Ok commitsValue ->
-                                    let combined =
-                                        Seq.append checkpointsValue.ReturnValue commitsValue.ReturnValue
-                                        |> Seq.sortByDescending (fun reference -> reference.CreatedAt)
-                                        |> Seq.take maxCount
-                                        |> Seq.toArray
+                                    let combined = newestCheckpointsAndCommits maxCount checkpointsValue.ReturnValue commitsValue.ReturnValue
 
                                     return Ok(GraceReturnValue.Create combined (getCorrelationId parseResult))
                                 | Error error -> return Error error
@@ -3729,8 +3732,10 @@ module Branch =
                                 |> Seq.distinct
                                 |> Seq.toArray
 
+                            // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
+                            // could not read, so the checks below are what prove the tree is complete.
                             let getDirectoriesParameters =
-                                GetByDirectoryIdsParameters(
+                                Parameters.DirectoryVersion.GetParameters(
                                     OwnerId = graceIds.OwnerIdString,
                                     OwnerName = graceIds.OwnerName,
                                     OrganizationId = graceIds.OrganizationIdString,
@@ -3738,11 +3743,10 @@ module Branch =
                                     RepositoryId = graceIds.RepositoryIdString,
                                     RepositoryName = graceIds.RepositoryName,
                                     DirectoryVersionId = $"{directoryIds[0]}",
-                                    DirectoryIds = List<DirectoryVersionId>(directoryIds),
                                     CorrelationId = graceIds.CorrelationId
                                 )
 
-                            match! DirectoryVersion.GetByDirectoryIds getDirectoriesParameters with
+                            match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
                             | Error error -> return renderOutput parseResult (GraceResult.Error error)
                             | Ok directoryResult ->
                                 let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
@@ -3996,8 +4000,10 @@ module Branch =
                                 tryValidateReferenceTargetGraphRoot reference directoryIds
                                 |> Result.defaultWith (ReferenceSwitchValidationFailure >> raise)
 
+                            // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
+                            // could not read, so the checks below are what prove the tree is complete.
                             let getDirectoriesParameters =
-                                GetByDirectoryIdsParameters(
+                                Parameters.DirectoryVersion.GetParameters(
                                     OwnerId = graceIds.OwnerIdString,
                                     OwnerName = graceIds.OwnerName,
                                     OrganizationId = graceIds.OrganizationIdString,
@@ -4005,11 +4011,10 @@ module Branch =
                                     RepositoryId = graceIds.RepositoryIdString,
                                     RepositoryName = graceIds.RepositoryName,
                                     DirectoryVersionId = $"{directoryIds[0]}",
-                                    DirectoryIds = List<DirectoryVersionId>(directoryIds),
                                     CorrelationId = graceIds.CorrelationId
                                 )
 
-                            match! DirectoryVersion.GetByDirectoryIds getDirectoriesParameters with
+                            match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
                             | Error error -> return renderOutput parseResult (GraceResult.Error error)
                             | Ok directoryResult ->
                                 let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
@@ -4916,8 +4921,10 @@ module Branch =
                                     return
                                         Error(GraceError.Create "The server did not return a selected DirectoryVersion graph." (getCorrelationId parseResult))
                                 else
+                                    // The recursive read checks access once, at the root. It answers 200 even when it leaves out a directory it
+                                    // could not read, so the checks below are what prove the tree is complete.
                                     let getDirectoriesParameters =
-                                        GetByDirectoryIdsParameters(
+                                        Parameters.DirectoryVersion.GetParameters(
                                             OwnerId = graceIds.OwnerIdString,
                                             OwnerName = graceIds.OwnerName,
                                             OrganizationId = graceIds.OrganizationIdString,
@@ -4925,11 +4932,10 @@ module Branch =
                                             RepositoryId = graceIds.RepositoryIdString,
                                             RepositoryName = graceIds.RepositoryName,
                                             DirectoryVersionId = $"{selectedDirectoryIds[0]}",
-                                            DirectoryIds = List<DirectoryVersionId>(selectedDirectoryIds),
                                             CorrelationId = graceIds.CorrelationId
                                         )
 
-                                    match! DirectoryVersion.GetByDirectoryIds getDirectoriesParameters with
+                                    match! DirectoryVersion.GetDirectoryVersionsRecursive getDirectoriesParameters with
                                     | Error error -> return Error error
                                     | Ok directoryResult ->
                                         let directoryDtos = directoryResult.ReturnValue |> Seq.toArray
@@ -6302,7 +6308,9 @@ module Branch =
     let private statusHandler (parseResult: ParseResult) =
         task {
             try
-                if (Current()).FilteredReferenceId <> Guid.Empty then
+                match! WorkingDirectoryUpdate.Connect.describeUnfinishedFiltered (Current()) with
+                | Some reason -> return renderOutput parseResult (Error(GraceError.Create reason (getCorrelationId parseResult)))
+                | None when (Current()).FilteredReferenceId <> Guid.Empty ->
                     let! status = readGraceStatusFile ()
                     let! changes = scanForDifferences status
                     let correlation = getCorrelationId parseResult
@@ -6325,8 +6333,7 @@ module Branch =
                             Console.WriteLine(summary)
 
                         return renderOutput parseResult (Ok(GraceReturnValue.Create summary correlation))
-                else
-                    return! statusHandlerImpl parseResult
+                | None -> return! statusHandlerImpl parseResult
             with
             | :? OperationCanceledException -> return 1
             | ex ->

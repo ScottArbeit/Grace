@@ -1,32 +1,18 @@
 namespace Grace.Server.Tests
 
-open FSharp.Control
-open FSharpPlus
 open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Validation.Errors
 open Grace.Shared.Utilities
-open Microsoft.Extensions.Logging
 open NUnit.Framework
 open System
-open System.Net.Http.Json
 open System.Net
-open System.Threading.Tasks
-open System.IO
-open System.Text
-open System.Diagnostics
 open Grace.Types.Common
 open Grace.Types
-open System.Net.Http
 
 /// Captures owner values used by the test suite.
 [<Parallelizable(ParallelScope.All)>]
 type Owner() =
-
-    let log =
-        LoggerFactory
-            .Create(fun builder -> builder.AddConsole().AddDebug() |> ignore)
-            .CreateLogger("Owner.Server.Tests")
 
     /// Builds a deterministic owner for integration setup fixture for the server integration owner assertions.
     let createOwnerAsync () =

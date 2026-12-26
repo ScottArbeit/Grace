@@ -132,6 +132,41 @@ type ManifestUploadSdkTests() =
             PlannerOptions = { LocalPlanner.Options.Default with EligibilityPolicy = ManifestUploadSdkTests.BinaryPolicy 1024L }
         }
 
+    /// Creates the client configuration, the Library preparation, and the matching prepared session for one file's bytes.
+    static member private PreparedLibraryUpload(bytes: byte array) =
+        let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
+        configuration.OwnerId <- Guid.NewGuid()
+        configuration.OrganizationId <- Guid.NewGuid()
+        configuration.RepositoryId <- Guid.NewGuid()
+        let operationId = Guid.NewGuid()
+        let sessionId = Guid.NewGuid()
+
+        let prepared: Grace.Types.Library.LibraryContentPreparationDto =
+            {
+                UploadSessionId = sessionId
+                AuthorizedScope = $"Library/{sessionId:D}"
+                StoragePoolId = "prepared"
+                Size = bytes.LongLength
+                Sha256Hash = ManifestUploadSdkTests.ComputeSha256Hash bytes
+                Blake3Hash = ContentAddress.computeBlake3Hex bytes
+            }
+
+        let session =
+            { UploadSessionDto.Default with
+                UploadSessionId = sessionId
+                OwnerId = configuration.OwnerId
+                OrganizationId = configuration.OrganizationId
+                RepositoryId = configuration.RepositoryId
+                StoragePoolId = prepared.StoragePoolId
+                AuthorizedScope = prepared.AuthorizedScope
+                FileContentHash = prepared.Blake3Hash
+                ExpectedSize = prepared.Size
+                ChunkingSuiteId = RabinChunking.SuiteName
+                LibraryPreparation = Some { OperationId = operationId; PrincipalId = "writer"; ExpectedSha256 = prepared.Sha256Hash }
+            }
+
+        configuration, operationId, prepared, session
+
     /// Verifies that content block upload conflict detection only accepts azure blob already exists conflict.
     [<Test>]
     member _.ContentBlockUploadConflictDetectionOnlyAcceptsAzureBlobAlreadyExistsConflict() =
@@ -1682,38 +1717,11 @@ type ManifestUploadSdkTests() =
     [<TestCase(false)>]
     member _.LibraryRetriesLostCompletion(verified: bool) =
         task {
-            let configuration = Grace.Shared.Client.Configuration.GraceConfiguration()
-            configuration.OwnerId <- Guid.NewGuid()
-            configuration.OrganizationId <- Guid.NewGuid()
-            configuration.RepositoryId <- Guid.NewGuid()
-            let operationId = Guid.NewGuid()
-            let sessionId = Guid.NewGuid()
             let bytes = Array.create 64000 7uy
+            let configuration, operationId, prepared, initialSession = ManifestUploadSdkTests.PreparedLibraryUpload bytes
+            let sessionId = prepared.UploadSessionId
             let path = Path.GetTempFileName()
-
-            let prepared: Grace.Types.Library.LibraryContentPreparationDto =
-                {
-                    UploadSessionId = sessionId
-                    AuthorizedScope = $"Library/{sessionId:D}"
-                    StoragePoolId = "prepared"
-                    Size = bytes.LongLength
-                    Sha256Hash = ManifestUploadSdkTests.ComputeSha256Hash bytes
-                    Blake3Hash = ContentAddress.computeBlake3Hex bytes
-                }
-
-            let mutable session =
-                { UploadSessionDto.Default with
-                    UploadSessionId = sessionId
-                    OwnerId = configuration.OwnerId
-                    OrganizationId = configuration.OrganizationId
-                    RepositoryId = configuration.RepositoryId
-                    StoragePoolId = prepared.StoragePoolId
-                    AuthorizedScope = prepared.AuthorizedScope
-                    FileContentHash = prepared.Blake3Hash
-                    ExpectedSize = prepared.Size
-                    ChunkingSuiteId = RabinChunking.SuiteName
-                    LibraryPreparation = Some { OperationId = operationId; PrincipalId = "writer"; ExpectedSha256 = prepared.Sha256Hash }
-                }
+            let mutable session = initialSession
 
             /// Return the current durable snapshot for this operation.
             let reply id replay =
@@ -1776,6 +1784,259 @@ type ManifestUploadSdkTests() =
                 Assert.That(completions, Has.Length.EqualTo(2))
                 Assert.That(completions.Head = completions[1], Is.True)
                 Assert.That(second.IsNone, Is.EqualTo(verified))
+            finally
+                File.Delete path
+        }
+
+    /// A retry whose earlier attempt already claimed block 0 must send block 0 itself, because the server rejects a second claim.
+    /// The server here is synthetic. It applies the shared UploadSessionDto reducer and copies the UploadSession actor's claim
+    /// checks, which ClaimReuseRangesRejectsAlreadyClaimedHintWithNewOperationId covers against the real actor decision.
+    [<Test>]
+    member _.LibraryRetryUploadsBlockClaimedByFailedAttempt() =
+        task {
+            // The zero-filled first chunk reaches the maximum size, so the file has exactly two different ContentBlocks.
+            let bytes = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize + 4096)
+            bytes[bytes.Length - 1] <- 1uy
+            let configuration, operationId, prepared, initialSession = ManifestUploadSdkTests.PreparedLibraryUpload bytes
+            let path = Path.GetTempFileName()
+            let mutable session = { initialSession with LifecycleState = UploadSessionLifecycleState.Started }
+            let mutable failBlock1 = true
+            let starts = ResizeArray<string>()
+            let discoveries = ResizeArray<string>()
+            /// Each claim's operation ID, the discovery it names, and whether the server accepted it.
+            let claims = ResizeArray<string * string * bool>()
+            let registered = ResizeArray<ContentBlockAddress>()
+            let sent = ResizeArray<ContentBlockAddress>()
+            let confirmed = ResizeArray<ContentBlockAddress>()
+            let completions = ResizeArray<string * FileManifest>()
+
+            /// Every session call must name the prepared session and scope, never the SDK's generated session ID.
+            let checkSession (sessionId: UploadSessionId) (scope: RelativePath) =
+                Assert.That(sessionId, Is.EqualTo(prepared.UploadSessionId))
+                Assert.That(string scope, Is.EqualTo(string prepared.AuthorizedScope))
+
+            /// Return the saved session for this operation.
+            let reply operationId replay =
+                let result = { Session = session; OperationId = operationId; Events = []; WasIdempotentReplay = replay; Message = "ok" }
+                Task.FromResult(Ok(GraceReturnValue.Create result "retry"))
+
+            /// Save an event's effect on the session, then return the session.
+            let accept operationId event =
+                session <- UploadSessionDto.UpdateDto { Event = event; Metadata = EventMetadata.New "retry" "writer" } session
+                reply operationId false
+
+            try
+                File.WriteAllBytes(path, bytes)
+
+                let blocks =
+                    (LocalPlanner.analyzeFile { LocalPlanner.Options.Default with EligibilityPolicy = ManifestUploadSdkTests.BinaryPolicy 1L } path)
+                        .Blocks
+
+                Assert.That(blocks, Has.Length.EqualTo(2))
+                let block0, block1 = blocks[0], blocks[1]
+                Assert.That(block0.Address, Is.Not.EqualTo(block1.Address))
+
+                let client: ManifestUpload.ManifestUploadClient =
+                    {
+                        StartSession =
+                            fun p ->
+                                checkSession p.UploadSessionId p.AuthorizedScope
+                                starts.Add p.OperationId
+                                reply p.OperationId true
+                        DiscoverContentBlocks =
+                            fun p ->
+                                let discovery =
+                                    {
+                                        RequestedKeyChunkCount = p.KeyChunkAddresses.Length
+                                        AcceptedKeyChunkCount = p.KeyChunkAddresses.Length
+                                        Policy = ManifestUploadSdkTests.DiscoveryPolicy 1
+                                        CandidateContentBlocks =
+                                            [|
+                                                {
+                                                    StoragePoolId = prepared.StoragePoolId
+                                                    ManifestAddress = ManifestAddress "manifest-with-block-0"
+                                                    ContentBlockAddress = block0.Address
+                                                    OrdinalStart = 0
+                                                    OrdinalCount = block0.ChunkAddresses.Length
+                                                    MetadataVersion = 7L
+                                                    MatchingKeyChunkCount = 1
+                                                    ProtectedChunkAddresses =
+                                                        [|
+                                                            ManifestUploadSdkTests.ProtectedChunkAddress prepared.StoragePoolId block0.KeyChunkAddress
+                                                        |]
+                                                }
+                                            |]
+                                        IsPartial = false
+                                        Message = "candidate"
+                                    }
+
+                                Task.FromResult(Ok(GraceReturnValue.Create discovery "retry"))
+                        IssueDedupeDiscovery =
+                            fun p ->
+                                checkSession p.UploadSessionId p.AuthorizedScope
+                                discoveries.Add p.OperationId
+
+                                accept
+                                    p.OperationId
+                                    (UploadSessionEventType.DedupeDiscoveryIssued(
+                                        p.OperationId,
+                                        {
+                                            OperationId = p.OperationId
+                                            ExpiresAt = p.ExpiresAt
+                                            MinimumReuseRunLength = p.MinimumReuseRunLength
+                                            Hints = p.Hints
+                                        }
+                                    ))
+                        ClaimReuseRanges =
+                            fun p ->
+                                checkSession p.UploadSessionId p.AuthorizedScope
+                                Assert.That(p.Hints, Has.Length.EqualTo(1))
+                                let hint = p.Hints[0]
+                                Assert.That(session.DedupeDiscovery.Value.OperationId, Is.EqualTo(p.DiscoveryOperationId))
+                                Assert.That(session.DedupeDiscovery.Value.Hints, Does.Contain(hint))
+
+                                let alreadyClaimed =
+                                    session.ClaimedReuseRanges
+                                    |> Array.exists (fun range ->
+                                        range.StoragePoolId = hint.StoragePoolId
+                                        && range.ContentBlockAddress = hint.ContentBlockAddress
+                                        && range.OrdinalStart = hint.OrdinalStart
+                                        && range.OrdinalCount = hint.OrdinalCount
+                                        && range.MetadataVersion = hint.MetadataVersion)
+
+                                claims.Add(p.OperationId, p.DiscoveryOperationId, not alreadyClaimed)
+
+                                if alreadyClaimed then
+                                    Task.FromResult(Error(GraceError.Create "Reuse range hint has already been claimed." "retry"))
+                                else
+                                    accept
+                                        p.OperationId
+                                        (UploadSessionEventType.ReuseRangesClaimed(
+                                            p.OperationId,
+                                            [|
+                                                {
+                                                    StoragePoolId = hint.StoragePoolId
+                                                    ContentBlockAddress = hint.ContentBlockAddress
+                                                    OrdinalStart = hint.OrdinalStart
+                                                    OrdinalCount = hint.OrdinalCount
+                                                    PhysicalOffset = 0L
+                                                    PhysicalLength = block0.Size
+                                                    MetadataVersion = hint.MetadataVersion
+                                                    ClaimedAt = getCurrentInstant ()
+                                                }
+                                            |]
+                                        ))
+                        RegisterBlockUpload =
+                            fun p ->
+                                checkSession p.UploadSessionId p.AuthorizedScope
+                                registered.Add p.ContentBlockAddress
+
+                                accept
+                                    p.OperationId
+                                    (UploadSessionEventType.BlockUploadIntentRegistered(
+                                        p.OperationId,
+                                        {
+                                            ContentBlockAddress = p.ContentBlockAddress
+                                            LogicalOffset = p.LogicalOffset
+                                            LogicalLength = p.LogicalLength
+                                            ExpectedPayloadLength = p.ExpectedPayloadLength
+                                            RegisteredAt = getCurrentInstant ()
+                                        }
+                                    ))
+                        UploadContentBlock =
+                            fun p _ ->
+                                checkSession p.UploadSessionId p.AuthorizedScope
+                                sent.Add p.ContentBlockAddress
+
+                                if failBlock1
+                                   && p.ContentBlockAddress = block1.Address then
+                                    Task.FromResult(Error(GraceError.Create "block 1 upload failed" "retry"))
+                                else
+                                    Task.FromResult(Ok(GraceReturnValue.Create (ManifestUploadSdkTests.Placement p.ContentBlockAddress None) "retry"))
+                        ConfirmBlockUploaded =
+                            fun p ->
+                                checkSession p.UploadSessionId p.AuthorizedScope
+                                confirmed.Add p.ContentBlockAddress
+
+                                let intent =
+                                    session.BlockUploadIntents
+                                    |> Array.find (fun intent -> intent.ContentBlockAddress = p.ContentBlockAddress)
+
+                                accept
+                                    p.OperationId
+                                    (UploadSessionEventType.BlockUploadConfirmed(
+                                        p.OperationId,
+                                        {
+                                            ContentBlockAddress = p.ContentBlockAddress
+                                            PayloadLength = intent.ExpectedPayloadLength
+                                            StoragePlacement = p.StoragePlacement
+                                            Ranges = Array.empty
+                                            ConfirmedAt = getCurrentInstant ()
+                                        }
+                                    ))
+                        FinalizeManifest =
+                            fun p ->
+                                checkSession p.UploadSessionId p.AuthorizedScope
+                                completions.Add(p.OperationId, p.Manifest)
+                                accept p.OperationId (UploadSessionEventType.Finalized(p.OperationId, p.Manifest))
+                    }
+
+                /// Run the production adapter for the same preparation and return its failure message, if any.
+                let attempt retry =
+                    task {
+                        try
+                            do! Grace.CLI.Command.LibraryManifestUpload.uploadPrepared client retry configuration operationId prepared "retry.bin" path "retry"
+                            return None
+                        with
+                        | :? InvalidOperationException as error -> return Some error.Message
+                    }
+
+                let! first = attempt false
+                Assert.That(first, Is.EqualTo(Some "block 1 upload failed"))
+                Assert.That(sent, Is.EqualTo([| block1.Address |]), "The accepted claim covers block 0 in the first attempt.")
+                Assert.That(confirmed, Is.Empty)
+                Assert.That(completions, Is.Empty)
+                Assert.That(session.ClaimedReuseRanges, Has.Length.EqualTo(1))
+
+                failBlock1 <- false
+                registered.Clear()
+                sent.Clear()
+                let! second = attempt true
+
+                Assert.That(second, Is.EqualTo(None: string option))
+                Assert.That(starts, Is.EqualTo([| $"Library-prepare:{operationId:D}" |]), "Only the retry reads the saved session.")
+                Assert.That(discoveries, Has.Count.EqualTo(2))
+                Assert.That(discoveries, Is.Unique)
+
+                Assert.That(
+                    claims
+                    |> Seq.map (fun (_, discoveryId, accepted) -> discoveryId, accepted),
+                    Is.EqualTo(
+                        [|
+                            discoveries[0], true
+                            discoveries[1], false
+                        |]
+                    ),
+                    "The server accepts the first claim and rejects the retry's claim."
+                )
+
+                Assert.That(claims |> Seq.map (fun (id, _, _) -> id), Is.Unique)
+                let both = [| block0.Address; block1.Address |]
+                Assert.That(sent, Is.EquivalentTo(both), "The retry must send block 0 once after its claim is rejected.")
+                Assert.That(registered, Is.EquivalentTo(both))
+                Assert.That(confirmed, Is.EquivalentTo(both))
+                Assert.That(completions, Has.Count.EqualTo(1))
+                let completionId, manifest = completions[0]
+                Assert.That(completionId, Is.EqualTo($"Library-finalize:{operationId:D}"))
+
+                Assert.That(
+                    manifest.Blocks
+                    |> Seq.map (fun block -> block.Address),
+                    Is.EqualTo(both)
+                )
+
+                Assert.That(string manifest.FileContentHash, Is.EqualTo(string prepared.Blake3Hash))
+                Assert.That(manifest.StoragePoolId, Is.EqualTo(prepared.StoragePoolId))
             finally
                 File.Delete path
         }

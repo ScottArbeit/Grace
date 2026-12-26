@@ -2051,11 +2051,12 @@ module private VisibilityApplyCheckpoint =
                 return {| Status = int status; BodyDigest = VisibilityDelivery.digest body; Attestations = [] |}
         }
 
-    /// Read each seat's visible main through all three Diff selectors and record the same controls at every moment.
+    /// Require each seat's main to have the expected Reference's root, read it through all three Diff selectors and record
+    /// the same controls at every moment.
     let observeAsync
         workControl
         (initial: Reference.ReferenceDto)
-        (readerRoot: Reference.ReferenceDto)
+        (expectedRoot: Reference.ReferenceDto)
         privateId
         afterApply
         repositoryId
@@ -2084,17 +2085,16 @@ module private VisibilityApplyCheckpoint =
             let! main = branchAsync seat client repositoryId mainId
             let! sibling = branchAsync seat client repositoryId siblingId
 
-            if seat = "reader" then
-                Assert.That(
-                    (main.LatestDirectoryId = readerRoot.DirectoryId
-                     && main.LatestSha256 = string readerRoot.Sha256Hash
-                     && main.LatestBlake3 = string readerRoot.Blake3Hash),
-                    Is.True,
-                    "Reader main must match the expected Diff locators."
-                )
+            // The expected root comes from the caller. A root taken from this seat's own response would always match itself.
+            Assert.That(
+                (main.LatestDirectoryId = expectedRoot.DirectoryId
+                 && main.LatestSha256 = string expectedRoot.Sha256Hash
+                 && main.LatestBlake3 = string expectedRoot.Blake3Hash),
+                Is.True,
+                $"{seat} main must match the expected Diff locators."
+            )
 
-            let expectedId = if seat = "reader" then readerRoot.DirectoryId else main.LatestDirectoryId
-            let expected = if expectedId = initial.DirectoryId then None else Some "work.bin"
+            let expected = if expectedRoot.DirectoryId = initial.DirectoryId then None else Some "work.bin"
             let! diff = VisibilityBaseline.readDiffAsync client repositoryId initial.DirectoryId main.LatestDirectoryId expected
 
             /// Resolve full hashes without supplying fallback DirectoryVersion IDs.
@@ -2168,7 +2168,9 @@ module private VisibilityApplyCheckpoint =
             let sibling = Guid.Parse siblingId
             let privateId = Guid.NewGuid()
             let! workControl = createWorkControlAsync contributor repositoryId
-            let observe afterApply readerRoot = observeAsync workControl main.LatestReference readerRoot privateId afterApply repositoryId main.BranchId sibling
+
+            let observe afterApply expectedRoot =
+                observeAsync workControl main.LatestReference expectedRoot privateId afterApply repositoryId main.BranchId sibling
 
             let! publicId, controlBranches, deliveryBefore =
                 task {

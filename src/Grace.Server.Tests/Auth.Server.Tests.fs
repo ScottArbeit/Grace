@@ -13,7 +13,6 @@ open System
 open System.Net
 open System.Net.Http
 open System.Net.Http.Headers
-open System.Threading.Tasks
 
 /// Captures auth info values used by the test suite.
 [<Parallelizable(ParallelScope.All)>]

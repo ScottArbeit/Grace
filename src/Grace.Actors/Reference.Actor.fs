@@ -626,6 +626,19 @@ module Reference =
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
+                        stateWrite <> StateWriteOutcome.Known
+                        ->
+                        // Wait before trusting the logical delete, testing the deletion identity or handing the root to
+                        // reclaim. An unconfirmed delete may have lost (#1401, Decision 45A), and an Ok here would delete the
+                        // only Reminder that expires the Reference.
+                        return
+                            Error(
+                                (GraceError.Create
+                                    "Reference state is still being confirmed after a failed write; retry."
+                                    physicalDeletionReminderState.CorrelationId)
+                                    .enhance ("IsRetryable", "true")
+                            )
+                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
                         referenceDto.DeletedAt.IsSome
                         && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
                         ->
@@ -642,17 +655,6 @@ module Reference =
                         )
 
                         return Ok()
-                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
-                        stateWrite <> StateWriteOutcome.Known
-                        ->
-                        // Wait before testing the deletion identity or handing the root to reclaim.
-                        return
-                            Error(
-                                (GraceError.Create
-                                    "Reference state is still being confirmed after a failed write; retry."
-                                    physicalDeletionReminderState.CorrelationId)
-                                    .enhance ("IsRetryable", "true")
-                            )
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
                         reminder.ReminderId
                         <> automaticPhysicalDeletionReminderId physicalDeletionReminderState.RepositoryId (this.GetPrimaryKey())
@@ -687,76 +689,92 @@ module Reference =
                             else
                                 referenceDto.ReferenceId
 
-                        do!
-                            completeReferencePhysicalDeletion
-                                (fun () ->
-                                    task {
-                                        let relationship =
-                                            ExactRelationship.ReferenceRoot
-                                                {
-                                                    RepositoryId = physicalDeletionReminderState.RepositoryId
-                                                    RootDirectoryVersionId = physicalDeletionReminderState.DirectoryVersionId
-                                                    ReferenceId = referenceId
-                                                }
+                        // Every delivery checks here, immediately before it removes the ReferenceRoot, and the answer is the
+                        // cutoff for this delivery (#1219, 1219R7). Do no other work between the check and the removal.
+                        match! this.ExpiryHeldUntilAsync reminder with
+                        | Some heldUntil ->
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Held automatic expiry until {heldUntil} because the repository was deleted; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                heldUntil,
+                                referenceDto.RepositoryId,
+                                referenceDto.ReferenceId
+                            )
 
-                                        let! _ = exactRelationships.EnsureAbsentAsync(relationship, CancellationToken.None)
+                            return Error(Reminder.heldExpiryError heldUntil physicalDeletionReminderState.CorrelationId)
+                        | None ->
+                            do!
+                                completeReferencePhysicalDeletion
+                                    (fun () ->
+                                        task {
+                                            let relationship =
+                                                ExactRelationship.ReferenceRoot
+                                                    {
+                                                        RepositoryId = physicalDeletionReminderState.RepositoryId
+                                                        RootDirectoryVersionId = physicalDeletionReminderState.DirectoryVersionId
+                                                        ReferenceId = referenceId
+                                                    }
 
-                                        match! exactRelationships.VerifyAsync(relationship, CancellationToken.None) with
-                                        | ExactRelationshipPresence.Absent -> ()
-                                        | ExactRelationshipPresence.Present ->
-                                            invalidOp $"Reference-root relationship remained present for Reference {referenceId}."
-                                    })
-                                (fun () ->
-                                    task {
-                                        // A logically deleted Reference (the branch cascade) and an expired Save or
-                                        // Checkpoint hand their root to reclaim. A redelivery that finds no stored
-                                        // Reference hands off nothing: the delivery that cleared it already did.
-                                        let handsRootToReclaim =
-                                            referenceDto.DeletedAt.IsSome
-                                            || (referenceDto.ReferenceId <> ReferenceId.Empty
-                                                && (referenceDto.ReferenceType = ReferenceType.Save
-                                                    || referenceDto.ReferenceType = ReferenceType.Checkpoint))
+                                            let! _ = exactRelationships.EnsureAbsentAsync(relationship, CancellationToken.None)
 
-                                        if handsRootToReclaim then
-                                            do!
-                                                DirectoryVersion.scheduleReclaimAsync
-                                                    (DirectoryVersion.rootReclaimReminderId
+                                            match! exactRelationships.VerifyAsync(relationship, CancellationToken.None) with
+                                            | ExactRelationshipPresence.Absent -> ()
+                                            | ExactRelationshipPresence.Present ->
+                                                invalidOp $"Reference-root relationship remained present for Reference {referenceId}."
+                                        })
+                                    (fun () ->
+                                        task {
+                                            // A logically deleted Reference (the branch cascade) and an expired Save or
+                                            // Checkpoint hand their root to reclaim. A redelivery that finds no stored
+                                            // Reference hands off nothing: the delivery that cleared it already did.
+                                            let handsRootToReclaim =
+                                                referenceDto.DeletedAt.IsSome
+                                                || (referenceDto.ReferenceId <> ReferenceId.Empty
+                                                    && (referenceDto.ReferenceType = ReferenceType.Save
+                                                        || referenceDto.ReferenceType = ReferenceType.Checkpoint))
+
+                                            if handsRootToReclaim then
+                                                do!
+                                                    DirectoryVersion.scheduleReclaimAsync
+                                                        (DirectoryVersion.rootReclaimReminderId
+                                                            physicalDeletionReminderState.RepositoryId
+                                                            referenceId
+                                                            physicalDeletionReminderState.DirectoryVersionId)
+                                                        physicalDeletionReminderState.DirectoryVersionId
+                                                        referenceDto.OwnerId
+                                                        referenceDto.OrganizationId
                                                         physicalDeletionReminderState.RepositoryId
-                                                        referenceId
-                                                        physicalDeletionReminderState.DirectoryVersionId)
-                                                    physicalDeletionReminderState.DirectoryVersionId
-                                                    referenceDto.OwnerId
-                                                    referenceDto.OrganizationId
+                                                        $"Reference {referenceId} was physically deleted."
+                                                        physicalDeletionReminderState.CorrelationId
+
+                                            // Mark the branch as needing to update its latest references.
+                                            let branchActorProxy =
+                                                Branch.CreateActorProxy
+                                                    physicalDeletionReminderState.BranchId
                                                     physicalDeletionReminderState.RepositoryId
-                                                    $"Reference {referenceId} was physically deleted."
-                                                    physicalDeletionReminderState.CorrelationId
+                                                    this.correlationId
 
-                                        // Mark the branch as needing to update its latest references.
-                                        let branchActorProxy =
-                                            Branch.CreateActorProxy
-                                                physicalDeletionReminderState.BranchId
-                                                physicalDeletionReminderState.RepositoryId
-                                                this.correlationId
+                                            do! branchActorProxy.MarkForRecompute physicalDeletionReminderState.CorrelationId
+                                        }
+                                        :> Task)
+                                    (fun () -> this.ClearStateWhenKnownAsync())
 
-                                        do! branchActorProxy.MarkForRecompute physicalDeletionReminderState.CorrelationId
-                                    }
-                                    :> Task)
-                                (fun () -> this.ClearStateWhenKnownAsync())
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for reference; RepositoryId: {RepositoryId}; BranchId: {BranchId}; ReferenceId: {ReferenceId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                physicalDeletionReminderState.RepositoryId,
+                                physicalDeletionReminderState.BranchId,
+                                referenceId,
+                                physicalDeletionReminderState.DirectoryVersionId,
+                                physicalDeletionReminderState.DeleteReason
+                            )
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for reference; RepositoryId: {RepositoryId}; BranchId: {BranchId}; ReferenceId: {ReferenceId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            physicalDeletionReminderState.RepositoryId,
-                            physicalDeletionReminderState.BranchId,
-                            referenceId,
-                            physicalDeletionReminderState.DirectoryVersionId,
-                            physicalDeletionReminderState.DeleteReason
-                        )
-
-                        this.DeactivateActorOnIdle()
-                        return Ok()
+                            this.DeactivateActorOnIdle()
+                            return Ok()
                     | reminderType, state ->
                         return
                             Error(
@@ -766,6 +784,58 @@ module Reference =
                                     .enhance ("IsRetryable", "false")
                             )
                 }
+
+        /// Returns the later time this Save's or Checkpoint's automatic expiry is due, when its repository's deletion holds
+        /// it and it is still readable (#1219, 1219O1 and 1219R4). An expiry interrupted after it removed the ReferenceRoot
+        /// finishes, unless the root was restored and its DirectoryVersion is neither erased nor marked for deletion.
+        ///
+        /// The root is read before the DirectoryVersion. Reclaim checks for a root and marks the DirectoryVersion in one
+        /// turn, so a turn that found no root has marked it by the time this read is answered, and a later turn finds the
+        /// root. Read the other way round, reclaim could mark it after both reads passed.
+        ///
+        /// `GetExpiryHold`'s answer is the cutoff for this delivery (1219R7): a repository deletion that commits after it doesn't
+        /// stop this delivery. A redelivery asks again. `ReceiveReminderAsync` has already answered for an unconfirmed state write
+        /// and for a logically deleted Reference.
+        member private this.ExpiryHeldUntilAsync(reminder: ReminderDto) : Task<Instant option> =
+            task {
+                let expires =
+                    (referenceDto.ReferenceType = ReferenceType.Save
+                     || referenceDto.ReferenceType = ReferenceType.Checkpoint)
+                    && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
+
+                if not expires then
+                    return None
+                else
+                    let repositoryActor = Repository.CreateActorProxy referenceDto.RepositoryId reminder.CorrelationId
+                    let isCheckpoint = (referenceDto.ReferenceType = ReferenceType.Checkpoint)
+
+                    match! repositoryActor.GetExpiryHold isCheckpoint reminder.ReminderTime reminder.CorrelationId with
+                    | None -> return None
+                    | Some heldUntil when heldUntil <= getCurrentInstant () -> return None
+                    | Some heldUntil ->
+                        let root =
+                            ExactRelationship.ReferenceRoot
+                                {
+                                    RepositoryId = referenceDto.RepositoryId
+                                    RootDirectoryVersionId = referenceDto.DirectoryId
+                                    ReferenceId = referenceDto.ReferenceId
+                                }
+
+                        match! exactRelationships.VerifyAsync(root, CancellationToken.None) with
+                        | ExactRelationshipPresence.Absent -> return None
+                        | ExactRelationshipPresence.Present ->
+                            let directoryVersionActor =
+                                DirectoryVersion.CreateActorProxy referenceDto.DirectoryId referenceDto.RepositoryId reminder.CorrelationId
+
+                            let! directoryVersionDto = directoryVersionActor.Get reminder.CorrelationId
+
+                            return
+                                if directoryVersionDto.DirectoryVersion.DirectoryVersionId = referenceDto.DirectoryId
+                                   && directoryVersionDto.DeletedAt.IsNone then
+                                    Some heldUntil
+                                else
+                                    None
+            }
 
         /// Rebuilds the snapshot from the winning events so the reminder checks the saved logical delete.
         /// A lagging read leaves the tentative snapshot in place and blocks physical deletion.
@@ -788,8 +858,9 @@ module Reference =
             else
                 state.ClearStateAsync()
 
-        /// Applies one persisted Reference event to this activation's in-memory state.
-        member private this.ApplyEvent(referenceEvent: ReferenceEvent) =
+        /// Applies one persisted Reference event to this activation's in-memory state. The event is published unless
+        /// `publish` is false.
+        member private this.ApplyEvent(referenceEvent: ReferenceEvent, publish: bool) =
             task {
                 let correlationId = referenceEvent.Metadata.CorrelationId
 
@@ -824,7 +895,9 @@ module Reference =
                         do! persistReferenceCreatedThenPublish persistEvent (fun () -> publishReferenceCreatedGraceEvent referenceEvent)
                     | _ ->
                         do! persistEvent ()
-                        do! publishGraceEvent (GraceEvent.ReferenceEvent referenceEvent) referenceEvent.Metadata
+
+                        if publish then
+                            do! publishGraceEvent (GraceEvent.ReferenceEvent referenceEvent) referenceEvent.Metadata
 
                     let graceReturnValue =
                         (GraceReturnValue.Create referenceDto correlationId)
@@ -1018,6 +1091,9 @@ module Reference =
                                     revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State
                                     ->
                                     return Ok command
+                                // It carries the Branch Reveal's CorrelationId, which the caller may also have used for a
+                                // command on this Reference. Its operationId keeps a redelivery from storing it twice.
+                                | RevealWithBranch _ -> return Ok command
                                 | _ -> return Error(GraceError.Create (getErrorMessage ReferenceError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
@@ -1107,7 +1183,8 @@ module Reference =
                     task {
                         match command with
                         | Create _ when createCommandMatchesReference referenceDto command -> return! republishSavedCreatedEvent ()
-                        | Reveal (operationId, reason) when
+                        | Reveal (operationId, reason)
+                        | RevealWithBranch (operationId, reason) when
                             referenceDto.Visibility = ResourceVisibility.Public
                             && revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State
                             ->
@@ -1198,7 +1275,8 @@ module Reference =
 
                                         this.DeactivateActorOnIdle()
                                         return Ok PhysicalDeleted
-                                    | Reveal (operationId, reason) ->
+                                    | Reveal (operationId, reason)
+                                    | RevealWithBranch (operationId, reason) ->
                                         if String.IsNullOrWhiteSpace operationId then
                                             return Error(GraceError.Create "Reference reveal operationId is required." metadata.CorrelationId)
                                         elif referenceDto.DeletedAt.IsSome then
@@ -1226,7 +1304,14 @@ module Reference =
                             | Ok ReferenceEventType.PhysicalDeleted -> return Ok(referenceReturnValue PhysicalDeleted)
                             | Ok referenceEventType ->
                                 let referenceEvent: ReferenceEvent = { Event = referenceEventType; Metadata = metadata }
-                                return! this.ApplyEvent referenceEvent
+
+                                // The Branch Reveal's own event is the one notification for every Reference it reveals.
+                                let publish =
+                                    match command with
+                                    | RevealWithBranch _ -> false
+                                    | _ -> true
+
+                                return! this.ApplyEvent(referenceEvent, publish)
                             | Error graceError -> return Error graceError
                     }
 

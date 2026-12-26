@@ -316,6 +316,7 @@ type BranchActorReferenceRetryTests() =
             Blake3Hash = blake3Hash
             ReferenceType = ReferenceType.Commit
             ReferenceText = referenceText
+            CreatedAt = timestamp
             UpdatedAt = Some timestamp
         }
 
@@ -350,9 +351,14 @@ type BranchActorReferenceRetryTests() =
     let saveAt (identity: string) timestamp =
         { persistedCommitAt (Guid.Parse(identity)) timestamp with ReferenceType = ReferenceType.Save; CreatedAt = timestamp }
 
-    /// Runs the production recomputation selection with the durable Branch, projectable Promotion, query result, and a
-    /// recording durable-Reference reader.
-    let projectWith
+    /// Fails a test whose rebuild reads a PromotionSet it has no reason to read.
+    let noPromotionSetRead (promotionSetId: PromotionSetId) : Task<Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option> =
+        failwith $"Unexpected read of PromotionSet {promotionSetId}."
+
+    /// Runs the production recomputation selection with the durable Branch, projectable Promotion, query result, a
+    /// PromotionSet reader, and a recording durable-Reference reader.
+    let projectWithOutcomes
+        readPromotionSetOutcome
         (durableBranch: BranchDto)
         (promotion: ReferenceDto option)
         (branch: BranchDto)
@@ -376,9 +382,15 @@ type BranchActorReferenceRetryTests() =
                 |> Option.defaultValue ReferenceDto.Default
                 |> Task.FromResult
 
-            let! projected, _ = projectLatestReferences branch durableBranch ReferenceId.Empty referenceTypes queriedReferences promotion readReference
+            let! projected, _ =
+                projectLatestReferences branch durableBranch ReferenceId.Empty referenceTypes queriedReferences promotion readPromotionSetOutcome readReference
+
             return projected, reads
         }
+
+    /// Runs the production recomputation selection for a Branch whose rebuild reads no PromotionSet.
+    let projectWith durableBranch promotion branch referenceTypes queried durable =
+        projectWithOutcomes noPromotionSetRead durableBranch promotion branch referenceTypes queried durable
 
     /// The parent Branch whose Promotions the Rebase tests' Rebases name as their base.
     let parentBranchId = Guid.Parse("4a4a4a4a-1189-4000-8000-4a4a4a4a4a4a")
@@ -426,7 +438,15 @@ type BranchActorReferenceRetryTests() =
                 |> Task.FromResult
 
             let! projected, _ =
-                projectLatestReferences branch createdOnFirstBase currentRebase.ReferenceId [| ReferenceType.Rebase |] queriedReferences promotion readReference
+                projectLatestReferences
+                    branch
+                    createdOnFirstBase
+                    currentRebase.ReferenceId
+                    [| ReferenceType.Rebase |]
+                    queriedReferences
+                    promotion
+                    noPromotionSetRead
+                    readReference
 
             return projected, List.ofSeq reads
         }
@@ -615,6 +635,297 @@ type BranchActorReferenceRetryTests() =
         Assert.That(recovered.LatestCommit, Is.EqualTo(newerCommit))
         Assert.That(recovered.LatestReference, Is.EqualTo(newerCommit))
         Assert.That(recovered.ShouldRecomputeLatestReferences, Is.False)
+
+    /// A Commit is revealed after a Save was made, so it has the later UpdatedAt. Both ways the Branch chooses its latest
+    /// Reference, an exact retry of the Commit and a rebuild, go by creation instead (#1521): the newer one wins, and the
+    /// higher ReferenceId wins when both were created at the same instant. The retry still refreshes the Commit slot.
+    [<TestCase("10000000-1521-4000-8000-000000000001", 60, false);
+      TestCase("f0000000-1521-4000-8000-000000000001", 60, false);
+      TestCase("10000000-1521-4000-8000-000000000001", 0, false);
+      TestCase("f0000000-1521-4000-8000-000000000001", 0, true)>]
+    member _.RevealingACommitDoesNotChangeWhichReferenceIsLatest(commitIdentity: string, saveSecondsLater: int, commitIsLatest: bool) =
+        task {
+            let privateCommit = persistedCommitAt (Guid.Parse commitIdentity) earlier
+            let save = saveAt "80000000-1521-4000-8000-000000000001" (earlier.Plus(Duration.FromSeconds(int64 saveSecondsLater)))
+            let revealedCommit = { privateCommit with Visibility = ResourceVisibility.Public; UpdatedAt = Some(later.Plus(Duration.FromHours 1)) }
+            let expected = if commitIsLatest then revealedCommit else save
+
+            for latestBefore in [ save; privateCommit ] do
+                let current = { branchProjection latestBefore privateCommit with LatestSave = save }
+                let afterCommitRetry, _ = reconcileReferenceProjection current revealedCommit
+                let afterBothRetries, _ = reconcileReferenceProjection afterCommitRetry save
+
+                Assert.That(afterBothRetries.LatestReference, Is.EqualTo expected, $"Retries starting from the {latestBefore.ReferenceType}.")
+                Assert.That(afterCommitRetry.LatestCommit, Is.EqualTo revealedCommit)
+                Assert.That(afterBothRetries.LatestSave, Is.EqualTo save)
+
+            for referenceTypes in
+                [
+                    [|
+                        ReferenceType.Commit
+                        ReferenceType.Save
+                    |]
+                    [|
+                        ReferenceType.Save
+                        ReferenceType.Commit
+                    |]
+                ] do
+                let! rebuilt, reads =
+                    projectWith
+                        BranchDto.Default
+                        None
+                        owningBranch
+                        referenceTypes
+                        [
+                            ReferenceType.Commit, revealedCommit
+                            ReferenceType.Save, save
+                        ]
+                        []
+
+                Assert.That(rebuilt.LatestReference, Is.EqualTo expected, $"Rebuild reading {referenceTypes[0]} first.")
+                Assert.That((rebuilt.LatestCommit, rebuilt.LatestSave), Is.EqualTo((revealedCommit, save)))
+                Assert.That(reads, Is.Empty)
+        }
+
+    /// When the Branch's latest Reference is itself revealed, an exact retry replaces the Branch's Private copy with the
+    /// stored Public one and asks for a rebuild. A Tag has no slot of its own, so only LatestReference can show this.
+    [<Test>]
+    member _.RetryRefreshesTheLatestReferencesOwnCopy() =
+        let privateTag = { persistedCommitAt referenceId earlier with ReferenceType = ReferenceType.Tag }
+        let revealedTag = { privateTag with Visibility = ResourceVisibility.Public; UpdatedAt = Some later }
+        let recovered, changed = reconcileReferenceProjection (branchProjection privateTag ReferenceDto.Default) revealedTag
+
+        Assert.That(recovered.LatestReference, Is.EqualTo revealedTag)
+        Assert.That((changed, recovered.ShouldRecomputeLatestReferences), Is.EqualTo((true, true)))
+
+        let repeated, changedAgain = reconcileReferenceProjection { recovered with ShouldRecomputeLatestReferences = false } revealedTag
+        Assert.That(repeated.LatestReference, Is.EqualTo revealedTag)
+        Assert.That(changedAgain, Is.False)
+
+    /// The latest Reference an active Branch already knows can be missing from what a rebuild reads: the query hasn't
+    /// caught up, and the slot of its type names another Reference, or its type has no slot. The rebuild reads that one
+    /// Reference and keeps it as latest, with its stored state. The slots still hold what they held before (#1521).
+    [<TestCase("slot moved to an older Commit");
+      TestCase("Tag");
+      TestCase("Tag with nothing else");
+      TestCase("Tag created with the Commit");
+      TestCase("Save created with the queried Save");
+      TestCase("ordinary Promotion");
+      TestCase("PromotionSet Promotion")>]
+    member _.RebuildKeepsTheKnownLatestReferenceTheQueryOmits(scenario: string) =
+        task {
+            let low = "10000000-1521-4000-8000-000000000001"
+            let high = "80000000-1521-4000-8000-000000000001"
+            let promotionSetId = Guid.Parse "aaaaaaaa-1521-4000-8000-000000000001"
+            let commit = persistedCommitAt (Guid.Parse low) earlier
+            let olderPromotion = { referenceAt low ReferenceType.Promotion 0L with Visibility = ResourceVisibility.Public }
+            let olderSave = saveAt low earlier
+
+            let types =
+                [
+                    ReferenceType.Commit
+                    ReferenceType.Tag
+                ]
+
+            // Each scenario gives the known latest Reference, the Branch's slots, the types read, what the query returns, and
+            // the newest projectable Promotion the rebuild found.
+            let known, slots, referenceTypes, queried, promotion =
+                match scenario with
+                | "slot moved to an older Commit" ->
+                    referenceAt high ReferenceType.Commit 60L, { owningBranch with LatestCommit = commit }, types, [ ReferenceType.Commit, commit ], None
+                | "Tag" -> referenceAt high ReferenceType.Tag 60L, { owningBranch with LatestCommit = commit }, types, [ ReferenceType.Commit, commit ], None
+                | "Tag with nothing else" -> referenceAt high ReferenceType.Tag 60L, owningBranch, types, [], None
+                | "Tag created with the Commit" ->
+                    referenceAt high ReferenceType.Tag 0L, { owningBranch with LatestCommit = commit }, types, [ ReferenceType.Commit, commit ], None
+                | "Save created with the queried Save" ->
+                    let known = saveAt high earlier
+                    known, { owningBranch with LatestSave = known }, [ ReferenceType.Save ], [ ReferenceType.Save, olderSave ], None
+                | "ordinary Promotion" ->
+                    referenceAt high ReferenceType.Promotion 60L, { owningBranch with LatestPromotion = olderPromotion }, types, [], Some olderPromotion
+                | _ ->
+                    { referenceAt high ReferenceType.Promotion 60L with
+                        Visibility = ResourceVisibility.Public
+                        Links =
+                            [
+                                ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                                ReferenceLinkType.PromotionSetTerminal promotionSetId
+                            ]
+                    },
+                    { owningBranch with LatestPromotion = olderPromotion },
+                    types,
+                    [],
+                    Some olderPromotion
+
+            let outcomeReads = List<PromotionSetId>()
+
+            let readOutcome promotionSetId =
+                outcomeReads.Add promotionSetId
+                Task.FromResult((Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some known.ReferenceId))
+
+            let stored = { known with Visibility = ResourceVisibility.Public; UpdatedAt = Some(later.Plus(Duration.FromHours 1)) }
+
+            let rebuild latest =
+                projectWithOutcomes
+                    readOutcome
+                    createdOnFirstBase
+                    promotion
+                    { slots with LatestReference = latest }
+                    (List.toArray referenceTypes)
+                    queried
+                    [ stored ]
+
+            let! rebuilt, reads = rebuild known
+            let expectedOutcomeReads = if scenario = "PromotionSet Promotion" then [ promotionSetId ] else []
+
+            Assert.That(rebuilt.LatestReference, Is.EqualTo stored)
+            Assert.That(reads, Is.EqualTo [ known.ReferenceId ], "One Reference is read once.")
+            Assert.That(outcomeReads, Is.EqualTo expectedOutcomeReads)
+
+            // Everything else is what the same rebuild gives a Branch that doesn't know this latest Reference.
+            let! withoutKnown, _ = rebuild ReferenceDto.Default
+            Assert.That({ rebuilt with LatestReference = withoutKnown.LatestReference }, Is.EqualTo withoutKnown)
+        }
+
+    /// The known latest Reference is kept only while its stored state still allows it. Otherwise the rebuild's own pick
+    /// stands: the queried Commit, or the durable base when nothing was found.
+    [<TestCase("deleted", true);
+      TestCase("no longer stored", true);
+      TestCase("another ReferenceId", true);
+      TestCase("another Branch", true);
+      TestCase("another Repository", true);
+      TestCase("another type", true);
+      TestCase("PromotionSet step", true);
+      TestCase("failed PromotionSet", true);
+      TestCase("private contributor PromotionSet Promotion", true);
+      TestCase("type no longer read", false);
+      TestCase("older than the pick", false);
+      TestCase("created with the pick and a lower ReferenceId", false);
+      TestCase("the pick itself", false);
+      TestCase("Promotion the Promotion lookup already refused", false);
+      TestCase("the parent's Promotion", false)>]
+    member _.RebuildDoesNotKeepAKnownLatestReferenceThatCannotBeLatest(scenario: string, isRead: bool) =
+        task {
+            let promotionSetId = Guid.Parse "aaaaaaaa-1521-4000-8000-000000000001"
+            let commit = referenceAt "80000000-1521-4000-8000-000000000001" ReferenceType.Commit 30L
+            let knownId = "f0000000-1521-4000-8000-000000000001"
+            let tag = referenceAt knownId ReferenceType.Tag 60L
+
+            let setPromotion links =
+                { referenceAt knownId ReferenceType.Promotion 60L with
+                    Visibility = ResourceVisibility.Public
+                    Links =
+                        ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        :: links
+                }
+
+            let terminal = setPromotion [ ReferenceLinkType.PromotionSetTerminal promotionSetId ]
+            let step = setPromotion []
+            let elsewhere = Guid.Parse "bbbbbbbb-1521-4000-8000-000000000001"
+            let privateTerminal = { terminal with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned }
+
+            let known, stored =
+                match scenario with
+                | "deleted" -> tag, { tag with DeletedAt = Some later }
+                | "no longer stored" -> tag, ReferenceDto.Default
+                | "another ReferenceId" -> tag, { tag with ReferenceId = elsewhere }
+                | "another Branch" -> tag, { tag with BranchId = elsewhere }
+                | "another Repository" -> tag, { tag with RepositoryId = elsewhere }
+                | "another type" -> tag, { tag with ReferenceType = ReferenceType.Commit }
+                | "PromotionSet step" -> step, step
+                | "failed PromotionSet"
+                | "Promotion the Promotion lookup already refused" -> terminal, terminal
+                | "private contributor PromotionSet Promotion" -> privateTerminal, privateTerminal
+                | "type no longer read" ->
+                    let external = { tag with ReferenceType = ReferenceType.External }
+                    external, external
+                | "older than the pick" ->
+                    let older = referenceAt knownId ReferenceType.Tag 0L
+                    older, older
+                | "created with the pick and a lower ReferenceId" ->
+                    let tied = referenceAt "10000000-1521-4000-8000-000000000001" ReferenceType.Tag 30L
+                    tied, tied
+                | "the pick itself" -> commit, commit
+                | _ -> secondBase, secondBase
+
+            let branch =
+                { owningBranch with
+                    LatestReference = known
+                    LatestCommit = commit
+                    LatestPromotion =
+                        if scenario = "Promotion the Promotion lookup already refused" then
+                            known
+                        else
+                            ReferenceDto.Default
+                }
+
+            // Only the failed PromotionSet refuses its Promotion. The others are refused by a rule of their own.
+            let status =
+                if scenario = "failed PromotionSet" then
+                    Grace.Types.PromotionSet.PromotionSetStatus.Failed
+                else
+                    Grace.Types.PromotionSet.PromotionSetStatus.Succeeded
+
+            let readOutcome _ = Task.FromResult((status, Some known.ReferenceId))
+
+            for picked in [ Some commit; None ] do
+                // Only the durable base is older than a known Reference that the queried Commit beats, so those need the Commit.
+                let needsTheCommit =
+                    known.ReferenceType <> ReferenceType.Promotion
+                    && not isRead
+                    && scenario <> "type no longer read"
+
+                if picked.IsSome || not needsTheCommit then
+                    let reads = List<ReferenceId>()
+
+                    let readReference referenceId =
+                        reads.Add referenceId
+                        Task.FromResult stored
+
+                    let queried = Dictionary<ReferenceType, ReferenceDto>()
+
+                    picked
+                    |> Option.iter (fun reference -> queried[ReferenceType.Commit] <- reference)
+
+                    let! rebuilt, _ =
+                        projectLatestReferences
+                            { branch with LatestCommit = picked |> Option.defaultValue ReferenceDto.Default }
+                            createdOnFirstBase
+                            ReferenceId.Empty
+                            [|
+                                ReferenceType.Commit
+                                ReferenceType.Tag
+                            |]
+                            queried
+                            None
+                            readOutcome
+                            readReference
+
+                    Assert.That(rebuilt.LatestReference, Is.EqualTo(picked |> Option.defaultValue firstBase), $"Pick: {picked.IsSome}")
+                    Assert.That(rebuilt.BasedOn, Is.EqualTo firstBase)
+                    Assert.That(reads, Is.EqualTo(if isRead then [ known.ReferenceId ] else []))
+        }
+
+    /// A latest Save that expired is judged once for its slot and once as the known latest Reference, from a single read.
+    [<Test>]
+    member _.RebuildReadsAnExpiredLatestSaveOnce() =
+        task {
+            let expired = saveAt "80000000-1521-4000-8000-000000000001" later
+            let branch = { owningBranch with LatestSave = expired; LatestReference = expired }
+
+            let! rebuilt, reads =
+                projectWith
+                    createdOnFirstBase
+                    None
+                    branch
+                    [| ReferenceType.Save |]
+                    []
+                    [
+                        { expired with DeletedAt = Some later }
+                    ]
+
+            Assert.That((rebuilt.LatestSave, rebuilt.LatestReference), Is.EqualTo((ReferenceDto.Default, firstBase)))
+            Assert.That(reads, Is.EqualTo [ expired.ReferenceId ])
+        }
 
     /// Verifies stable Reference reuse with different Commit data remains rejected.
     [<Test>]
@@ -3410,7 +3721,8 @@ type ReferenceLibraryAnchorProofTests() =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root })
-                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto>))
+                    | "GetRecursiveDirectoryVersions" ->
+                        box (Task.FromResult(Orleans.Concurrency.Immutable Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto>))
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             let sentCommands = List<BranchCommand>()
@@ -4522,7 +4834,15 @@ type FreshRepositoryDefaultConnectTests() =
             |> Option.defaultValue ReferenceDto.Default
             |> Task.FromResult
 
-        (Grace.Actors.Branch.projectLatestReferences durable durable ReferenceId.Empty referenceTypes queried (Some latestPromotion) readReference)
+        (Grace.Actors.Branch.projectLatestReferences
+            durable
+            durable
+            ReferenceId.Empty
+            referenceTypes
+            queried
+            (Some latestPromotion)
+            (fun promotionSetId -> failwith $"Unexpected read of PromotionSet {promotionSetId}.")
+            readReference)
             .GetAwaiter()
             .GetResult()
         |> fst
@@ -5880,6 +6200,8 @@ module BranchDeleteCascadeStorage =
     type CascadeStep =
         /// Sends a command to the Branch grain's Handle, as the Branch routes do, with the given CorrelationId.
         | Command of BranchId * BranchCommand * CorrelationId
+        /// Sends a command to the Reference grain's Handle with the given CorrelationId, independently of its Branch.
+        | CommandReference of ReferenceId * ReferenceCommand * CorrelationId
         /// Hands the Branch's last stored LogicalDeleted event to the subscriber, as Service Bus delivers what it published.
         | Deliver of BranchId
         /// Hands the Branch's last stored Undeleted event to the subscriber, as Service Bus delivers what it published.
@@ -6240,6 +6562,20 @@ type BranchDeleteReferenceCascadeTests() =
                                         | Ok _ -> Ok "Ok"
                                         | Error graceError -> Error $"{graceError}"
                                     )
+                                | BranchDeleteCascadeStorage.CommandReference (referenceId, command, correlationId) ->
+                                    let grain = activateReference referenceId
+
+                                    let! answered =
+                                        (grain :> Grace.Actors.Interfaces.IReferenceActor)
+                                            .Handle
+                                            command
+                                            (EventMetadata.New correlationId "user:test")
+
+                                    answers.Add(
+                                        match answered with
+                                        | Ok _ -> Ok "Ok"
+                                        | Error graceError -> Error $"{graceError}"
+                                    )
                                 | BranchDeleteCascadeStorage.Deliver branchId ->
                                     let _, document =
                                         branches
@@ -6576,6 +6912,78 @@ type BranchDeleteReferenceCascadeTests() =
                     )
 
                     Assert.That(referenceDeletionsScheduled redelivered.Reminders, Has.Length.EqualTo(1), "Only the Reference that failed is deleted again."))
+            )
+        }
+
+    /// #1401 partial delete: the Branch is stored as deleted, then one Reference's delete fails while another's commits.
+    /// This checks what is stored right after that failure, before the event is redelivered and with no caller retry: the
+    /// Branch stays deleted, only the failed Reference is live, and the delivery fails so that it is redelivered. The
+    /// Branch's physical-deletion reminder then keeps the Branch while that Reference still needs the delete. With no
+    /// failed write, the same steps delete both References and the reminder starts to erase the Branch.
+    [<TestCase(0); TestCase(2); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AFailedReferenceDeleteLeavesTheBranchDeletedAndOnlyThatReferenceLive(failedWrites: int) =
+        task {
+            let failing = save featureBranchId 1L
+            let healthy = save featureBranchId 2L
+            let failingDocument = referenceDocument failing
+            let healthyDocument = referenceDocument healthy
+
+            // Two failures stop the Reference's write and its own single rewrite. A third attempt would succeed and leave
+            // the Reference deleted, so finding it live also shows that one delivery tries no more than that.
+            failWrites failedWrites failingDocument
+            let branch = featureBranchDocument ()
+            let cascadeFails = failedWrites > 0
+
+            /// Runs steps over the same stored documents, with no recovery period, so the Branch's reminder is due at once.
+            let run =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [
+                        failing, failingDocument
+                        healthy, healthyDocument
+                    ]
+                    []
+
+            let! deleted =
+                run [ BranchDeleteCascadeStorage.Command(
+                          featureBranchId,
+                          BranchCommand.DeleteLogical(false, "test delete", false, None),
+                          "branch-delete-partial"
+                      ) ]
+
+            let! delivered = run [ BranchDeleteCascadeStorage.Deliver featureBranchId ]
+
+            // What is stored as soon as the delivery ends, before anything else runs.
+            let branchDeleted = isLogicallyDeleted (BranchDeleteCascadeStorage.storedEvents branch)
+            let branchDeletedBy = (lastDeletion branch).Metadata.CorrelationId
+            let failingHistory = referenceDeletionHistory failingDocument
+            let healthyHistory = referenceDeletionHistory healthyDocument
+
+            let! reminded = run [ BranchDeleteCascadeStorage.RemindBranch(featureBranchId, branchReminder deleted.Reminders "branch-delete-partial") ]
+
+            let deletedOnce = [ "deleted", "branch-delete-partial" ]
+            let expectedFailing = if cascadeFails then [] else deletedOnce
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(deleted.Answers, Is.EqualTo([| answeredOk |]), "The Branch delete answers before any Reference is deleted.")
+                    Assert.That(Result.isError delivered.Answers[0], Is.EqualTo cascadeFails, "Only a delivery that left a Reference live fails.")
+                    Assert.That(branchDeleted, Is.True, "The Branch is stored as deleted when the delivery ends.")
+                    Assert.That(branchDeletedBy, Is.EqualTo "branch-delete-partial")
+                    Assert.That(failingHistory, Is.EqualTo expectedFailing, "The failed Reference stays live.")
+                    Assert.That(healthyHistory, Is.EqualTo deletedOnce, "The other Reference's delete isn't rolled back.")
+                    Assert.That(branch.ClearAttempts, Is.Zero)
+                    Assert.That(referenceDeletionHistory failingDocument, Is.EqualTo expectedFailing, "The reminder doesn't delete the Reference itself.")
+                    Assert.That(referenceDeletionHistory healthyDocument, Is.EqualTo deletedOnce)
+
+                    match reminded.Answers[0] with
+                    | Error message when cascadeFails ->
+                        Assert.That(message, Does.Contain "1 of its References still need its delete", "The reminder keeps the Branch.")
+                    | answer ->
+                        // With nothing pending the reminder enters EraseBranch, which stops at the IBranchNameActor this
+                        // harness doesn't provide. The Branch's stored state isn't cleared here.
+                        Assert.That(answer, Is.EqualTo(Result<string, string>.Error "Unexpected grain IBranchNameActor.")))
             )
         }
 
@@ -7018,6 +7426,176 @@ type BranchDeleteReferenceCascadeTests() =
                     Assert.That(deletedAfterDocument.Writes, Is.Zero, "A Reference deleted again on its own stays deleted.")
                     Assert.That(restoreWrites, Is.EqualTo(1))
                     Assert.That(duplicates.Reminders, Is.Empty))
+            )
+        }
+
+    /// #1442 recovery: an Undeleted delivery restores one Reference and fails on another, and the restored one is then
+    /// deleted on its own. The redelivery restores only the Reference that failed. Later duplicates write and schedule
+    /// nothing, even when the listing still shows the Branch's delete as current. The undone Branch delete's reminders
+    /// erase nothing, and each independent delete's reminder still goes on to erase.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnUndeleteRedeliveryRestoresOnlyWhatFailedAndKeepsIndependentDeletes() =
+        task {
+            let failing = save featureBranchId 1L
+            let deletedAfterRestore = save featureBranchId 2L
+            let deletedBefore = save featureBranchId 3L
+            let failingDocument = referenceDocument failing
+            let deletedAfterRestoreDocument = referenceDocument deletedAfterRestore
+            let deletedBeforeDocument = referenceDocument deletedBefore
+            let branch = featureBranchDocument ()
+            let deleteAlone = ReferenceCommand.DeleteLogical(false, "own")
+
+            let references =
+                [
+                    failing, failingDocument
+                    deletedAfterRestore, deletedAfterRestoreDocument
+                    deletedBefore, deletedBeforeDocument
+                ]
+
+            let run = runSteps "1.00" [ featureBranchId, branch ] references
+
+            let writes () =
+                failingDocument.Writes
+                + deletedAfterRestoreDocument.Writes
+                + deletedBeforeDocument.Writes
+
+            let! deleted =
+                run [] [
+                    BranchDeleteCascadeStorage.CommandReference(deletedBefore.ReferenceId, deleteAlone, "reference-delete-before-branch")
+                    BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.DeleteLogical(false, "test delete", false, None), "branch-delete-partial")
+                    BranchDeleteCascadeStorage.Deliver featureBranchId
+                    BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-partial")
+                ]
+
+            // What a listing that hasn't caught up shows later: the Branch's delete is still this Reference's latest one.
+            let staleRow = box (referenceRow deletedAfterRestoreDocument)
+
+            // The restore's write fails, and so does the Reference's own rewrite when the subscriber asks about it.
+            failWrites 2 failingDocument
+
+            let! failed =
+                run [] [
+                    BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                ]
+
+            let afterFailure = referenceDeletionHistory failingDocument, referenceDeletionHistory deletedAfterRestoreDocument
+
+            let! deletedAgain =
+                run [] [
+                    BranchDeleteCascadeStorage.CommandReference(deletedAfterRestore.ReferenceId, deleteAlone, "reference-delete-after-restore")
+                ]
+
+            let writesBeforeRedelivery = writes ()
+
+            let! redelivered =
+                run [] [
+                    BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                ]
+
+            let redeliveryWrites = writes () - writesBeforeRedelivery
+
+            let! stale =
+                run [
+                        deletedAfterRestore.ReferenceId, staleRow
+                    ] [
+                    BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                ]
+
+            let! duplicate =
+                run [] [
+                    BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                ]
+
+            let duplicateWrites =
+                writes ()
+                - writesBeforeRedelivery
+                - redeliveryWrites
+
+            let reminders = Array.append deleted.Reminders deletedAgain.Reminders
+
+            /// Delivers the reminder that the delete with the given CorrelationId stored for the Reference.
+            let remind (reference: ReferenceDto) correlationId =
+                BranchDeleteCascadeStorage.RemindReference(reference.ReferenceId, referenceReminder reminders reference correlationId)
+
+            let! undoneReminders =
+                run [] [
+                    remind failing "branch-delete-partial"
+                    remind deletedAfterRestore "branch-delete-partial"
+                ]
+
+            let! independentReminders =
+                run [] [
+                    remind deletedAfterRestore "reference-delete-after-restore"
+                    remind deletedBefore "reference-delete-before-branch"
+                ]
+
+            report "undelete redelivery after a failure" redelivered redeliveryWrites
+            report "duplicate undelete delivery, stale listing" stale duplicateWrites
+            report "duplicate undelete delivery, listing caught up" duplicate duplicateWrites
+
+            let restored =
+                [
+                    "deleted", "branch-delete-partial"
+                    "undeleted", "branch-undelete-partial"
+                ]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(deleted.Answers, Is.All.EqualTo(answeredOk))
+                    Assert.That(deletedAgain.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(Result.isError failed.Answers[0], Is.True, "A delivery that left a Reference deleted fails, so it is redelivered.")
+
+                    Assert.That(
+                        afterFailure,
+                        Is.EqualTo(([ "deleted", "branch-delete-partial" ], restored)),
+                        "The failed delivery restored only one of the two."
+                    )
+
+                    Assert.That(redelivered.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(redeliveryWrites, Is.EqualTo(1), "Only the Reference that failed is written again.")
+                    Assert.That(duplicate.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(duplicateWrites, Is.Zero, "Duplicates store no event, so they publish none.")
+
+                    Assert.That(
+                        Array.concat [ failed.Reminders
+                                       redelivered.Reminders
+                                       stale.Reminders
+                                       duplicate.Reminders ],
+                        Is.Empty,
+                        "No Undeleted delivery schedules a reminder."
+                    )
+
+                    Assert.That(referenceDeletionHistory failingDocument, Is.EqualTo(restored))
+
+                    Assert.That(
+                        referenceDeletionHistory deletedAfterRestoreDocument,
+                        Is.EqualTo(
+                            restored
+                            @ [
+                                "deleted", "reference-delete-after-restore"
+                            ]
+                        ),
+                        "A Reference deleted on its own after its restore stays deleted."
+                    )
+
+                    Assert.That(
+                        referenceDeletionHistory deletedBeforeDocument,
+                        Is.EqualTo(
+                            [
+                                "deleted", "reference-delete-before-branch"
+                            ]
+                        ),
+                        "A Reference deleted on its own before the Branch delete stays deleted."
+                    )
+
+                    Assert.That(undoneReminders.Answers, Is.EqualTo([| answeredOk; answeredOk |]), "The undone Branch delete's reminders are cleared.")
+
+                    // An independent delete's reminder isn't skipped: it goes on to erase, and reaches an erase
+                    // dependency this harness doesn't provide.
+                    Assert.That(
+                        independentReminders.Answers,
+                        Is.All.EqualTo(Result<string, string>.Error "Unexpected exact relationship call EnsureAbsentAsync.")
+                    ))
             )
         }
 

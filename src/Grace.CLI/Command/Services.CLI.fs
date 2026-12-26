@@ -1068,10 +1068,9 @@ module Services =
         |> Path.GetFullPath
         |> Path.TrimEndingDirectorySeparator
 
-    /// Reports whether a path is a directory itself or a separator-bounded descendant under the supplied comparison policy.
-    let isPathWithinDirectoryWithComparison pathComparison directoryPath candidatePath =
+    /// Resolves a directory path once and returns a check for whether a normalized path is that directory or a separator-bounded descendant.
+    let private isNormalizedPathWithin pathComparison directoryPath =
         let normalizedDirectory = normalizeRepositoryClassifierPath directoryPath
-        let normalizedCandidate = normalizeRepositoryClassifierPath candidatePath
 
         let directoryPrefix =
             if Path.EndsInDirectorySeparator(normalizedDirectory) then
@@ -1080,71 +1079,94 @@ module Services =
                 normalizedDirectory
                 + string Path.DirectorySeparatorChar
 
-        String.Equals(normalizedCandidate, normalizedDirectory, pathComparison)
-        || normalizedCandidate.StartsWith(directoryPrefix, pathComparison)
+        fun (normalizedCandidate: string) ->
+            String.Equals(normalizedCandidate, normalizedDirectory, pathComparison)
+            || normalizedCandidate.StartsWith(directoryPrefix, pathComparison)
 
-    /// Classifies a normalized repository path before indexing or Watch can perform ordinary side effects.
-    let classifyRepositoryPath (input: RepositoryPathClassifierInput) pathKind candidatePath =
-        let normalizedCandidate = normalizeRepositoryClassifierPath candidatePath
+    /// Reports whether a path is a directory itself or a separator-bounded descendant under the supplied comparison policy.
+    let isPathWithinDirectoryWithComparison pathComparison directoryPath candidatePath =
+        isNormalizedPathWithin pathComparison directoryPath (normalizeRepositoryClassifierPath candidatePath)
+
+    /// Resolves the configured repository paths once and returns the classifier that uses them, so a tree walk doesn't resolve them again
+    /// for every path. Pass `parentIsEligible` only when this classifier already found the candidate's parent directory eligible; the
+    /// directory rules then can't match the parent and aren't checked against it again.
+    let private createRepositoryPathClassifier (input: RepositoryPathClassifierInput) =
         let normalizedStatusFile = normalizeRepositoryClassifierPath input.GraceStatusFile
 
-        let isLocalStateArtifact =
-            String.Equals(normalizedCandidate, normalizedStatusFile, input.PathComparison)
-            || String.Equals(normalizedCandidate, normalizedStatusFile + "-wal", input.PathComparison)
-            || String.Equals(normalizedCandidate, normalizedStatusFile + "-shm", input.PathComparison)
-            || String.Equals(normalizedCandidate, normalizedStatusFile + "-journal", input.PathComparison)
+        let localStateArtifacts =
+            [|
+                normalizedStatusFile
+                normalizedStatusFile + "-wal"
+                normalizedStatusFile + "-shm"
+                normalizedStatusFile + "-journal"
+            |]
 
-        let isInsideRepository = isPathWithinDirectoryWithComparison input.PathComparison input.RootDirectory normalizedCandidate
+        let isInsideRepository = isNormalizedPathWithin input.PathComparison input.RootDirectory
+        let isGraceInternal = isNormalizedPathWithin input.PathComparison input.GraceDirectory
 
-        let isGraceInternal = isPathWithinDirectoryWithComparison input.PathComparison input.GraceDirectory normalizedCandidate
-
-        let isLibrary =
+        let isInLibrary =
             input.Libraries
-            |> Array.exists (fun library ->
-                let libraryDirectory = Path.Combine(input.RootDirectory, library.Replace('/', Path.DirectorySeparatorChar))
-                isPathWithinDirectoryWithComparison input.PathComparison libraryDirectory normalizedCandidate)
+            |> Array.map (fun library ->
+                isNormalizedPathWithin input.PathComparison (Path.Combine(input.RootDirectory, library.Replace('/', Path.DirectorySeparatorChar))))
 
-        /// Checks whether configured directory rules match the candidate's parent directory.
-        let directoryRuleMatchesParent graceIgnoreLine =
-            let parent = FileInfo(normalizedCandidate).Directory
+        fun parentIsEligible pathKind candidatePath ->
+            let normalizedCandidate = normalizeRepositoryClassifierPath candidatePath
 
-            not (isNull parent)
-            && checkIgnoreLineAgainstDirectory parent graceIgnoreLine
+            /// Checks whether configured directory rules match the candidate's parent directory.
+            let directoryRulesMatchParent () =
+                not parentIsEligible
+                && (let parent = FileInfo(normalizedCandidate).Directory
 
-        /// Checks whether configured directory rules match the candidate as a directory.
-        let directoryRuleMatchesCandidate graceIgnoreLine = checkIgnoreLineAgainstDirectory (DirectoryInfo(normalizedCandidate)) graceIgnoreLine
+                    not (isNull parent)
+                    && input.DirectoryIgnoreEntries
+                       |> Array.exists (checkIgnoreLineAgainstDirectory parent))
 
-        let matchesConfiguredIgnore =
-            match pathKind with
-            | RepositoryPathKind.RemovalReconciliationPath -> false
-            | RepositoryPathKind.DirectoryPath ->
+            /// Checks whether configured directory rules match the candidate as a directory.
+            let directoryRulesMatchCandidate () =
+                let candidate = DirectoryInfo(normalizedCandidate)
+
                 input.DirectoryIgnoreEntries
-                |> Array.exists directoryRuleMatchesCandidate
-            | RepositoryPathKind.FilePath ->
-                normalizedCandidate.EndsWith(".gracetmp", input.PathComparison)
-                || input.DirectoryIgnoreEntries
-                   |> Array.exists directoryRuleMatchesParent
-                || input.DirectoryIgnoreEntries
-                   |> Array.exists (fun graceIgnoreLine -> checkIgnoreLineAgainstFile normalizedCandidate graceIgnoreLine)
-                || input.FileIgnoreEntries
-                   |> Array.exists (fun graceIgnoreLine -> checkIgnoreLineAgainstFile normalizedCandidate graceIgnoreLine)
-            | RepositoryPathKind.UnknownPath ->
-                normalizedCandidate.EndsWith(".gracetmp", input.PathComparison)
-                || input.DirectoryIgnoreEntries
-                   |> Array.exists directoryRuleMatchesParent
-                || input.DirectoryIgnoreEntries
-                   |> Array.exists directoryRuleMatchesCandidate
-                || input.DirectoryIgnoreEntries
-                   |> Array.exists (fun graceIgnoreLine -> checkIgnoreLineAgainstFile normalizedCandidate graceIgnoreLine)
-                || input.FileIgnoreEntries
-                   |> Array.exists (fun graceIgnoreLine -> checkIgnoreLineAgainstFile normalizedCandidate graceIgnoreLine)
+                |> Array.exists (checkIgnoreLineAgainstDirectory candidate)
 
-        if isLocalStateArtifact then LocalStateArtifact
-        elif not isInsideRepository then Ignored
-        elif isGraceInternal then GraceInternal
-        elif isLibrary then Library
-        elif matchesConfiguredIgnore then Ignored
-        else Eligible
+            /// Checks whether any configured rule matches the candidate's file name.
+            let anyRuleMatchesFileName () =
+                input.DirectoryIgnoreEntries
+                |> Array.exists (checkIgnoreLineAgainstFile normalizedCandidate)
+                || input.FileIgnoreEntries
+                   |> Array.exists (checkIgnoreLineAgainstFile normalizedCandidate)
+
+            /// Checks the candidate against the configured rules that apply to its kind.
+            let matchesConfiguredIgnore () =
+                match pathKind with
+                | RepositoryPathKind.RemovalReconciliationPath -> false
+                | RepositoryPathKind.DirectoryPath -> directoryRulesMatchCandidate ()
+                | RepositoryPathKind.FilePath ->
+                    normalizedCandidate.EndsWith(".gracetmp", input.PathComparison)
+                    || directoryRulesMatchParent ()
+                    || anyRuleMatchesFileName ()
+                | RepositoryPathKind.UnknownPath ->
+                    normalizedCandidate.EndsWith(".gracetmp", input.PathComparison)
+                    || directoryRulesMatchParent ()
+                    || directoryRulesMatchCandidate ()
+                    || anyRuleMatchesFileName ()
+
+            if localStateArtifacts
+               |> Array.exists (fun artifact -> String.Equals(normalizedCandidate, artifact, input.PathComparison)) then
+                LocalStateArtifact
+            elif not (isInsideRepository normalizedCandidate) then
+                Ignored
+            elif isGraceInternal normalizedCandidate then
+                GraceInternal
+            elif isInLibrary
+                 |> Array.exists (fun isWithin -> isWithin normalizedCandidate) then
+                Library
+            elif matchesConfiguredIgnore () then
+                Ignored
+            else
+                Eligible
+
+    /// Classifies a normalized repository path before indexing or Watch can perform ordinary side effects.
+    let classifyRepositoryPath (input: RepositoryPathClassifierInput) pathKind candidatePath = createRepositoryPathClassifier input false pathKind candidatePath
 
     /// Builds the live repository classification inputs used by normal indexing, status, and save paths.
     let private currentRepositoryPathClassifierInput () =
@@ -1164,7 +1186,8 @@ module Services =
                     StringComparison.Ordinal
         }
 
-    /// Checks whether a repository file path should be skipped by Grace indexing.
+    /// Checks whether a repository file should be skipped by Grace indexing. Callers pass files they found by listing a directory, so this
+    /// doesn't ask the file system again whether the path is a directory.
     let shouldIgnoreFile (filePath: FilePath) =
         let mutable shouldIgnore = false
         let wasAlreadyCached = shouldIgnoreCache.TryGetValue(filePath, &shouldIgnore)
@@ -1173,13 +1196,7 @@ module Services =
             shouldIgnore
         else
             let shouldIgnoreThisFile =
-                let pathKind =
-                    if Directory.Exists(filePath) then
-                        RepositoryPathKind.DirectoryPath
-                    else
-                        RepositoryPathKind.FilePath
-
-                classifyRepositoryPath (currentRepositoryPathClassifierInput ()) pathKind filePath
+                classifyRepositoryPath (currentRepositoryPathClassifierInput ()) RepositoryPathKind.FilePath filePath
                 <> Eligible
 
 
@@ -1273,49 +1290,6 @@ module Services =
             PathComparison = pathComparison
         }
 
-    /// Coordinates should ignore file for scan behavior for this CLI command path.
-    let private shouldIgnoreFileForScan pathComparison (scanInput: WorkingTreeScanInput) (cache: ConcurrentDictionary<FilePath, bool>) (filePath: FilePath) =
-        let mutable shouldIgnore = false
-
-        if cache.TryGetValue(filePath, &shouldIgnore) then
-            shouldIgnore
-        else
-            let shouldIgnoreThisFile =
-                let pathKind =
-                    if Directory.Exists(filePath) then
-                        RepositoryPathKind.DirectoryPath
-                    else
-                        RepositoryPathKind.FilePath
-
-                classifyRepositoryPath (repositoryPathClassifierInputForScan pathComparison scanInput) pathKind filePath
-                <> Eligible
-
-            cache.TryAdd(filePath, shouldIgnoreThisFile)
-            |> ignore
-
-            shouldIgnoreThisFile
-
-    /// Coordinates should ignore directory for scan behavior for this CLI command path.
-    let private shouldIgnoreDirectoryForScan
-        pathComparison
-        (scanInput: WorkingTreeScanInput)
-        (cache: ConcurrentDictionary<FilePath, bool>)
-        (directoryPath: string)
-        =
-        let mutable shouldIgnore = false
-
-        if cache.TryGetValue(directoryPath, &shouldIgnore) then
-            shouldIgnore
-        else
-            let shouldIgnoreDirectory =
-                classifyRepositoryPath (repositoryPathClassifierInputForScan pathComparison scanInput) RepositoryPathKind.DirectoryPath directoryPath
-                <> Eligible
-
-            cache.TryAdd(directoryPath, shouldIgnoreDirectory)
-            |> ignore
-
-            shouldIgnoreDirectory
-
     /// Converts a scanned file into the local file-version record stored in the index.
     let private createLocalFileVersionForScan (scanInput: WorkingTreeScanInput) (fileInfo: FileInfo) =
         task {
@@ -1348,29 +1322,39 @@ module Services =
                 return None
         }
 
-    /// Reads working directory write times for scan from ParseResult, local configuration, or Grace ids.
+    /// Lists one eligible directory and returns its eligible files and all of its subdirectories. The listing already says which entries are
+    /// directories and when each was written, so nothing is read again for each file.
+    let private listWorkingDirectory classify (directoryInfo: DirectoryInfo) =
+        let files = List<FileInfo>()
+        let subdirectories = List<DirectoryInfo>()
+
+        for entry in directoryInfo.EnumerateFileSystemInfos() do
+            match entry with
+            | :? DirectoryInfo as subdirectory -> subdirectories.Add(subdirectory)
+            | :? FileInfo as file when classify true RepositoryPathKind.FilePath file.FullName = Eligible -> files.Add(file)
+            | _ -> ()
+
+        struct (files, subdirectories)
+
+    /// Reads the write times of eligible working-tree entries for a copied scan snapshot, one directory at a time and parents first.
     let private getWorkingDirectoryWriteTimesForScan pathComparison (scanInput: WorkingTreeScanInput) =
-        let cache = ConcurrentDictionary<FilePath, bool>()
+        let classify = createRepositoryPathClassifier (repositoryPathClassifierInputForScan pathComparison scanInput)
         let localWriteTimes = Dictionary<FileSystemEntryType * RelativePath, DateTime>()
 
-        /// Coordinates rec behavior for this CLI command path.
+        /// Gets an entry's RelativePath under the scanned root.
+        let relativePath (entry: FileSystemInfo) = RelativePath(normalizeFilePath (Path.GetRelativePath(scanInput.RootDirectory, entry.FullName)))
+
+        /// Records an eligible directory and its files, then does the same for its subdirectories.
         let rec collect (directoryInfo: DirectoryInfo) =
-            if not (shouldIgnoreDirectoryForScan pathComparison scanInput cache directoryInfo.FullName) then
-                let directoryFullPath = RelativePath(normalizeFilePath (Path.GetRelativePath(scanInput.RootDirectory, directoryInfo.FullName)))
+            if classify false RepositoryPathKind.DirectoryPath directoryInfo.FullName = Eligible then
+                localWriteTimes[(FileSystemEntryType.Directory, relativePath directoryInfo)] <- directoryInfo.LastWriteTimeUtc
+                let struct (files, subdirectories) = listWorkingDirectory classify directoryInfo
 
-                localWriteTimes[(FileSystemEntryType.Directory, directoryFullPath)] <- directoryInfo.LastWriteTimeUtc
+                for file in files do
+                    localWriteTimes[(FileSystemEntryType.File, relativePath file)] <- file.LastWriteTimeUtc
 
-                directoryInfo
-                    .GetFiles()
-                    .Where(fun file -> not (shouldIgnoreFileForScan pathComparison scanInput cache file.FullName))
-                |> Seq.iter (fun fileInfo ->
-                    let fileFullPath = RelativePath(normalizeFilePath (Path.GetRelativePath(scanInput.RootDirectory, fileInfo.FullName)))
-                    localWriteTimes[(FileSystemEntryType.File, fileFullPath)] <- fileInfo.LastWriteTimeUtc)
-
-                directoryInfo
-                    .GetDirectories()
-                    .Where(fun directory -> not (shouldIgnoreDirectoryForScan pathComparison scanInput cache directory.FullName))
-                |> Seq.iter collect
+                for subdirectory in subdirectories do
+                    collect subdirectory
 
         collect (DirectoryInfo(scanInput.RootDirectory))
         localWriteTimes
@@ -1475,38 +1459,24 @@ module Services =
 
     /// Gets a dictionary of local paths and their last write times.
     let getWorkingDirectoryWriteTimes (directoryInfo: DirectoryInfo) =
+        let classifierInput = currentRepositoryPathClassifierInput ()
+        let classify = createRepositoryPathClassifier classifierInput
         let localWriteTimes = ConcurrentDictionary<FileSystemEntryType * RelativePath, DateTime>()
+
+        /// Gets an entry's RelativePath under the repository root.
+        let relativePath (entry: FileSystemInfo) = RelativePath(normalizeFilePath (Path.GetRelativePath(classifierInput.RootDirectory, entry.FullName)))
 
         /// Adds non-ignored working-tree entries to the current scan's write-time map.
         let rec addWorkingDirectoryWriteTimes (directoryInfo: DirectoryInfo) =
-            if shouldNotIgnoreDirectory directoryInfo.FullName then
-                // Add the current directory to the lookup dictionary
-                let directoryFullPath = RelativePath(normalizeFilePath (Path.GetRelativePath(Current().RootDirectory, directoryInfo.FullName)))
+            if classify false RepositoryPathKind.DirectoryPath directoryInfo.FullName = Eligible then
+                localWriteTimes[(FileSystemEntryType.Directory, relativePath directoryInfo)] <- directoryInfo.LastWriteTimeUtc
+                let struct (files, subdirectories) = listWorkingDirectory classify directoryInfo
 
-                localWriteTimes.AddOrUpdate(
-                    (FileSystemEntryType.Directory, directoryFullPath),
-                    (fun _ -> directoryInfo.LastWriteTimeUtc),
-                    (fun _ _ -> directoryInfo.LastWriteTimeUtc)
-                )
+                for file in files do
+                    localWriteTimes[(FileSystemEntryType.File, relativePath file)] <- file.LastWriteTimeUtc
+
+                Parallel.ForEach(subdirectories, Constants.ParallelOptions, addWorkingDirectoryWriteTimes)
                 |> ignore
-
-                // Add each file to the lookup dictionary
-                for f in
-                    directoryInfo
-                        .GetFiles()
-                        .Where(fun f -> not <| shouldIgnoreFile f.FullName) do
-                    let fileFullPath = RelativePath(normalizeFilePath (Path.GetRelativePath(Current().RootDirectory, f.FullName)))
-
-                    localWriteTimes.AddOrUpdate((FileSystemEntryType.File, fileFullPath), (fun _ -> f.LastWriteTimeUtc), (fun _ _ -> f.LastWriteTimeUtc))
-                    |> ignore
-
-                // Call recursively for each subdirectory
-                let parallelLoopResult = Parallel.ForEach(directoryInfo.GetDirectories(), Constants.ParallelOptions, (fun d -> addWorkingDirectoryWriteTimes d))
-
-                if parallelLoopResult.IsCompleted then
-                    ()
-                else
-                    printfn $"Failed while gathering local write times."
 
         addWorkingDirectoryWriteTimes directoryInfo
         localWriteTimes
@@ -1720,8 +1690,6 @@ module Services =
                         )
 
                     // Create or reuse existing LocalDirectoryVersion instances for each subdirectory in this directory.
-                    let defaultDirectoryVersion = KeyValuePair(String.Empty, LocalDirectoryVersion.Default)
-
                     do!
                         Parallel.ForEachAsync(
                             directoryInfo
@@ -1744,13 +1712,9 @@ module Services =
 
                                             // Check if we already have a LocalDirectoryVersion for this subdirectory.
                                             let existingSubdirectoryVersion =
-                                                previousDirectoryVersions
-                                                    .FirstOrDefault(
-                                                        (fun existingDirectoryVersion ->
-                                                            existingDirectoryVersion.Key = normalizeFilePath subdirectoryRelativePath),
-                                                        defaultValue = defaultDirectoryVersion
-                                                    )
-                                                    .Value
+                                                match previousDirectoryVersions.TryGetValue(normalizeFilePath subdirectoryRelativePath) with
+                                                | true, existingDirectoryVersion -> existingDirectoryVersion
+                                                | _ -> LocalDirectoryVersion.Default
 
                                             // Check if we already have this exact SHA-256 hash for this relative path; if so, keep the existing SubdirectoryVersion and its Guid.
                                             // If the DirectoryId is Guid.Empty (from LocalDirectoryVersion.Default), or the Sha256Hash doesn't match, create a new LocalDirectoryVersion reflecting the changes.
@@ -2532,20 +2496,13 @@ module Services =
                 previousDirectoryVersion
                     .Directories
                     .Select(fun directoryId ->
-                        let localDirectoryVersion =
-                            newGraceStatus
-                                .Index
-                                .FirstOrDefault(
-                                    (fun kvp -> kvp.Key = directoryId),
-                                    KeyValuePair(Guid.Empty, LocalDirectoryVersion.Default)
-                                )
-                                .Value
-
-                        if localDirectoryVersion.DirectoryVersionId
-                           <> Guid.Empty then
+                        match newGraceStatus.Index.TryGetValue directoryId with
+                        | true, localDirectoryVersion when
+                            localDirectoryVersion.DirectoryVersionId
+                            <> Guid.Empty
+                            ->
                             Some localDirectoryVersion
-                        else
-                            None)
+                        | _ -> None)
                     .Where(fun opt -> Option.isSome opt)
                     .Select(fun opt -> Option.get opt)
                     .ToList()
@@ -2927,10 +2884,6 @@ module Services =
                     match processDirectoryChange newGraceStatus previousGraceStatus difference with
                     | Some newDirectoryVersion ->
                         let previousDirectoryVersions = newGraceStatus.Index.Values.Where(fun dv -> dv.RelativePath = difference.RelativePath)
-
-                        logToAnsiConsole
-                            Colors.Verbose
-                            $"Processing directory {difference.DifferenceType} for path: {difference.RelativePath}. Previous versions: {serialize previousDirectoryVersions}."
 
                         let mutable previous = LocalDirectoryVersion.Default
                         // Remove the previous directory version from the index.
@@ -4314,6 +4267,13 @@ module Services =
         let newGraceIndex = GraceIndex(graceStatus.Index)
         let mutable dvForDeletions = LocalDirectoryVersion.Default
 
+        // Finds the entry for a RelativePath without searching the index. Each path has one entry, because the index comes from
+        //   the local database, where relative_path is the primary key, or from a scan that replaces the entry for a changed path.
+        let directoryVersionIdsByPath = Dictionary<RelativePath, DirectoryVersionId>()
+
+        for kvp in newGraceIndex do
+            directoryVersionIdsByPath[kvp.Value.RelativePath] <- kvp.Key
+
         if parseResult |> isOutputFormat "Verbose" then
             logToAnsiConsole
                 Colors.Verbose
@@ -4323,43 +4283,33 @@ module Services =
         for newDirectoryVersionDto in newDirectoryVersionDtos do
             let newDirectoryVersion = newDirectoryVersionDto.DirectoryVersion
 
-            logToAnsiConsole Colors.Verbose $"Processing new DirectoryVersion: {newDirectoryVersion.RelativePath}."
+            if parseResult |> isOutputFormat "Verbose" then
+                logToAnsiConsole Colors.Verbose $"Processing new DirectoryVersion: {newDirectoryVersion.RelativePath}."
 
-            let existingDirectoryVersion =
-                newGraceIndex.Values.FirstOrDefault((fun dv -> dv.RelativePath = newDirectoryVersion.RelativePath), LocalDirectoryVersion.Default)
-
-            if existingDirectoryVersion.DirectoryVersionId
-               <> LocalDirectoryVersion.Default.DirectoryVersionId then
-                // We already have an entry with the same RelativePath, so remove the old one and add the new one.
+            match directoryVersionIdsByPath.TryGetValue newDirectoryVersion.RelativePath with
+            | true, existingDirectoryVersionId ->
+                // We already have an entry with the same RelativePath, so remove the old one before adding the new one.
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Replacing existing DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
-                newGraceIndex.TryRemove(existingDirectoryVersion.DirectoryVersionId, &dvForDeletions)
+                newGraceIndex.TryRemove(existingDirectoryVersionId, &dvForDeletions)
                 |> ignore
 
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Removed old DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
+            | _ -> ()
 
-                newGraceIndex.AddOrUpdate(
-                    newDirectoryVersion.DirectoryVersionId,
-                    (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
-                    (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
-                )
-                |> ignore
+            newGraceIndex.AddOrUpdate(
+                newDirectoryVersion.DirectoryVersionId,
+                (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
+                (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
+            )
+            |> ignore
 
-                if parseResult |> isOutputFormat "Verbose" then
-                    logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
-            else
-                // We didn't find the RelativePath, so it's a new DirectoryVersion.
-                newGraceIndex.AddOrUpdate(
-                    newDirectoryVersion.DirectoryVersionId,
-                    (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
-                    (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
-                )
-                |> ignore
+            directoryVersionIdsByPath[newDirectoryVersion.RelativePath] <- newDirectoryVersion.DirectoryVersionId
 
-                if parseResult |> isOutputFormat "Verbose" then
-                    logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
+            if parseResult |> isOutputFormat "Verbose" then
+                logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
         // Finally, delete any that don't exist anymore.
         // Get the list of the all of the subdirectories referenced in the DirectoryVersions left after replacing existing ones and adding new ones.
@@ -4369,14 +4319,13 @@ module Services =
                 |> Seq.collect (fun dvs -> dvs)
             )
 
-        let allSubdirectoriesDistinct = allSubdirectories |> Seq.distinct
         // Now check every DirectoryVersion in newGraceIndex to see if it's in the list of subdirectories.
         //   If it's no longer referenced by anyone, that means we can delete it.
         for directoryVersion in newGraceIndex.Values do
             if not
                <| (directoryVersion.RelativePath = Constants.RootDirectoryPath)
                && not
-                  <| allSubdirectoriesDistinct.Contains(directoryVersion.DirectoryVersionId) then
+                  <| allSubdirectories.Contains(directoryVersion.DirectoryVersionId) then
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole
                         Colors.Verbose

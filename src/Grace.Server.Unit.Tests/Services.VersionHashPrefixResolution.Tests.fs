@@ -8,14 +8,7 @@ open System
 open System.Threading.Tasks
 
 /// Covers hash Candidate behavior in no-Aspire server unit tests.
-type HashCandidate =
-    {
-        RepositoryId: RepositoryId
-        ReferenceId: ReferenceId
-        DirectoryVersionId: DirectoryVersionId
-        Sha256Hash: Sha256Hash
-        Blake3Hash: Blake3Hash
-    }
+type HashCandidate = { ReferenceId: ReferenceId; DirectoryVersionId: DirectoryVersionId; Sha256Hash: Sha256Hash; Blake3Hash: Blake3Hash }
 
 /// Covers services Version Hash Prefix Resolution behavior in no-Aspire server unit tests.
 [<Parallelizable(ParallelScope.All)>]
@@ -24,9 +17,8 @@ type ServicesVersionHashPrefixResolutionTests() =
     let sharedDirectoryVersionId = Guid.Parse("33333333-3530-4444-8888-333333333333")
 
     /// Builds candidate test data for the server unit services Version Hash Prefix Resolution scenarios in this file.
-    let candidate index repositoryId directoryVersionId (sha256Hash: string) (blake3Hash: string) =
+    let candidate index directoryVersionId (sha256Hash: string) (blake3Hash: string) =
         {
-            RepositoryId = repositoryId
             ReferenceId = Guid.Parse($"44444444-3530-4444-8888-00000000000{index}")
             DirectoryVersionId = directoryVersionId
             Sha256Hash = Sha256Hash sha256Hash
@@ -98,7 +90,7 @@ type ServicesVersionHashPrefixResolutionTests() =
     member _.Sha256PrefixResolutionReturnsNoMatchesForZeroScopedCandidates() =
         let resolution =
             [
-                candidate 1 repositoryId (Guid.NewGuid()) unrelatedSha256 "ab-only-in-blake3"
+                candidate 1 (Guid.NewGuid()) unrelatedSha256 "ab-only-in-blake3"
             ]
             |> Services.resolveScopedVersionHashPrefix "ab" (fun candidate -> candidate.Sha256Hash)
 
@@ -109,12 +101,12 @@ type ServicesVersionHashPrefixResolutionTests() =
     /// Verifies that sha256 Prefix Resolution Returns Unique Match For One Scoped Candidate.
     [<Test>]
     member _.Sha256PrefixResolutionReturnsUniqueMatchForOneScopedCandidate() =
-        let expected = candidate 1 repositoryId (Guid.NewGuid()) uniqueSha256 "blake3-value"
+        let expected = candidate 1 (Guid.NewGuid()) uniqueSha256 "blake3-value"
 
         let resolution =
             [
                 expected
-                candidate 2 repositoryId (Guid.NewGuid()) unrelatedSha256 "ab-only-in-blake3"
+                candidate 2 (Guid.NewGuid()) unrelatedSha256 "ab-only-in-blake3"
             ]
             |> Services.resolveScopedVersionHashPrefix "abc" (fun candidate -> candidate.Sha256Hash)
 
@@ -125,14 +117,14 @@ type ServicesVersionHashPrefixResolutionTests() =
     /// Verifies that sha256 Prefix Resolution Returns Ambiguous Matches Instead Of First Match.
     [<Test>]
     member _.Sha256PrefixResolutionReturnsAmbiguousMatchesInsteadOfFirstMatch() =
-        let first = candidate 1 repositoryId (Guid.NewGuid()) uniqueSha256 "first-blake3"
-        let second = candidate 2 repositoryId (Guid.NewGuid()) ambiguousSha256 "second-blake3"
+        let first = candidate 1 (Guid.NewGuid()) uniqueSha256 "first-blake3"
+        let second = candidate 2 (Guid.NewGuid()) ambiguousSha256 "second-blake3"
 
         let resolution =
             [
                 first
                 second
-                candidate 3 repositoryId (Guid.NewGuid()) "ab11110123456789abcdef0123456789abcdef0123456789abcdef0123456789" "third-blake3"
+                candidate 3 (Guid.NewGuid()) "ab11110123456789abcdef0123456789abcdef0123456789abcdef0123456789" "third-blake3"
             ]
             |> Services.resolveScopedVersionHashPrefix "ab" (fun candidate -> candidate.Sha256Hash)
 
@@ -156,8 +148,8 @@ type ServicesVersionHashPrefixResolutionTests() =
     /// Verifies that option Compatibility Wrapper Only Returns Unique Matches.
     [<Test>]
     member _.OptionCompatibilityWrapperOnlyReturnsUniqueMatches() =
-        let first = candidate 1 repositoryId (Guid.NewGuid()) uniqueSha256 "first-blake3"
-        let second = candidate 2 repositoryId (Guid.NewGuid()) ambiguousSha256 "second-blake3"
+        let first = candidate 1 (Guid.NewGuid()) uniqueSha256 "first-blake3"
+        let second = candidate 2 (Guid.NewGuid()) ambiguousSha256 "second-blake3"
 
         let uniqueResult = Services.tryGetUniqueVersionHashPrefixMatch (Services.UniqueMatch first)
 
@@ -176,8 +168,8 @@ type ServicesVersionHashPrefixResolutionTests() =
     /// Verifies that reference Scope Treats Multiple References To One Root As Ambiguous References.
     [<Test>]
     member _.ReferenceScopeTreatsMultipleReferencesToOneRootAsAmbiguousReferences() =
-        let first = candidate 1 repositoryId sharedDirectoryVersionId uniqueSha256 "first-blake3"
-        let second = candidate 2 repositoryId sharedDirectoryVersionId ambiguousSha256 "second-blake3"
+        let first = candidate 1 sharedDirectoryVersionId uniqueSha256 "first-blake3"
+        let second = candidate 2 sharedDirectoryVersionId ambiguousSha256 "second-blake3"
 
         let resolution =
             [ first; second ]
@@ -200,8 +192,8 @@ type ServicesVersionHashPrefixResolutionTests() =
     member _.LegacyDirectoryVersionWithoutBlake3HashCannotSatisfyBlake3Lookup() =
         let resolution =
             [
-                candidate 1 repositoryId (Guid.NewGuid()) uniqueSha256 String.Empty
-                candidate 2 repositoryId (Guid.NewGuid()) unrelatedSha256 unrelatedBlake3
+                candidate 1 (Guid.NewGuid()) uniqueSha256 String.Empty
+                candidate 2 (Guid.NewGuid()) unrelatedSha256 unrelatedBlake3
             ]
             |> Services.resolveScopedVersionHashPrefix "ba" (fun candidate -> candidate.Blake3Hash)
 
@@ -212,8 +204,8 @@ type ServicesVersionHashPrefixResolutionTests() =
     /// Verifies that paired Hash Resolution Filters Ambiguous Blake3 Prefix By Sha256 Prefix.
     [<Test>]
     member _.PairedHashResolutionFiltersAmbiguousBlake3PrefixBySha256Prefix() =
-        let expected = candidate 1 repositoryId (Guid.NewGuid()) uniqueSha256 uniqueBlake3
-        let sameBlake3Prefix = candidate 2 repositoryId (Guid.NewGuid()) ambiguousSha256 ambiguousBlake3
+        let expected = candidate 1 (Guid.NewGuid()) uniqueSha256 uniqueBlake3
+        let sameBlake3Prefix = candidate 2 (Guid.NewGuid()) ambiguousSha256 ambiguousBlake3
 
         let resolution =
             [ expected; sameBlake3Prefix ]
@@ -226,8 +218,8 @@ type ServicesVersionHashPrefixResolutionTests() =
     /// Verifies that paired Hash Resolution Keeps Ambiguity When Both Prefixes Match Multiple Versions.
     [<Test>]
     member _.PairedHashResolutionKeepsAmbiguityWhenBothPrefixesMatchMultipleVersions() =
-        let first = candidate 1 repositoryId (Guid.NewGuid()) uniqueSha256 uniqueBlake3
-        let second = candidate 2 repositoryId (Guid.NewGuid()) uniqueSha256 ambiguousBlake3
+        let first = candidate 1 (Guid.NewGuid()) uniqueSha256 uniqueBlake3
+        let second = candidate 2 (Guid.NewGuid()) uniqueSha256 ambiguousBlake3
 
         let resolution =
             [ first; second ]

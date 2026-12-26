@@ -2,6 +2,7 @@ namespace Grace.Server.Unit.Tests
 
 open Giraffe
 open Grace.Actors.Interfaces
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Services
 open Grace.Server
 open Grace.Server.Security
@@ -311,11 +312,26 @@ type FixedBranchActor(branchDto: Branch.BranchDto, grainContext: IGrainContext) 
         member _.ReceiveReminderAsync _ = notUsed ()
         member _.ScheduleReminderAsync _ _ _ _ = notUsed ()
 
-/// An Orleans grain factory stand-in that answers GetGrain<IBranchActor> with one fixed Branch actor and records the key.
+/// Both roots are readable, but one root's recursive listing is unavailable.
+type BranchHashReadProxy() =
+    inherit DispatchProxy()
+
+    member val Root = DirectoryVersion.DirectoryVersionDto.Default with get, set
+    member val EmptyListing = false with get, set
+
+    override this.Invoke(methodInfo, _) =
+        match methodInfo.Name with
+        | "GetPathPermissions" -> box (Task.FromResult<PathPermission list> [])
+        | "Get" -> box (Task.FromResult this.Root)
+        | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable(if this.EmptyListing then [||] else [| this.Root |])))
+        | other -> failwith $"Unexpected hash lookup call {other}."
+
+/// Supplies the fixed Branch and any roots configured for hash lookup.
 type FixedBranchGrainFactory() =
     inherit DispatchProxy()
 
     member val Actor: obj = null with get, set
+    member val Roots = Dictionary<Guid, IDirectoryVersionActor>()
     member val RequestedKeys = List<Guid>() with get, set
 
     override this.Invoke(methodInfo, arguments) =
@@ -326,10 +342,18 @@ type FixedBranchGrainFactory() =
            && (arguments[0] :? Guid) then
             this.RequestedKeys.Add(arguments[0] :?> Guid)
             this.Actor
+        elif methodInfo.Name = "GetGrain"
+             && methodInfo.IsGenericMethod
+             && methodInfo.GetGenericArguments()[0] = typeof<IDirectoryVersionActor> then
+            box this.Roots[arguments[0] :?> Guid]
+        elif methodInfo.Name = "GetGrain"
+             && methodInfo.IsGenericMethod
+             && methodInfo.GetGenericArguments()[0] = typeof<IRepositoryPermissionActor> then
+            box (DispatchProxy.Create<IRepositoryPermissionActor, BranchHashReadProxy>())
         else
             raise (NotSupportedException($"IGrainFactory.{methodInfo.Name} is not used by the reference-list witness."))
 
-/// Runs the real Branch reference-list handlers over fixed Cosmos pages, inside a child process of this test assembly
+/// Runs the real Branch reference-list and hash lookup handlers over fixed Cosmos pages, inside a child process of this test assembly
 /// (see Program.fs). Pointing Grace.Actors' process-wide context at stand-ins loads Grace.Shared's Azure settings once per
 /// process, so it must not happen in the process that runs the other tests.
 module BranchReferenceListHandlerChild =
@@ -372,7 +396,7 @@ module BranchReferenceListHandlerChild =
 
     /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
     /// options the Cosmos client uses.
-    let storedRowWith (properties: Dictionary<string, string>) (referenceId: Guid) (timestamp: Instant) =
+    let storedRootRow directoryId (properties: Dictionary<string, string>) (referenceId: Guid) (timestamp: Instant) =
         let created: Reference.ReferenceEvent =
             {
                 Event =
@@ -382,7 +406,7 @@ module BranchReferenceListHandlerChild =
                         organizationId,
                         repositoryId,
                         branchId,
-                        Guid.Parse("00000000-0000-4000-8000-0000000000ff"),
+                        directoryId,
                         "0000000000000000000000000000000000000000000000000000000000001237",
                         "0000000000000000000000000000000000000000000000000000000000001237",
                         ReferenceType.Save,
@@ -402,6 +426,9 @@ module BranchReferenceListHandlerChild =
 
         let json = JsonSerializer.Serialize({| State = [| created |] |}, Constants.JsonSerializerOptions)
         JsonSerializer.Deserialize<ReferenceEventValue>(json, Constants.JsonSerializerOptions)
+
+    /// Reference-list cases share one directory.
+    let storedRowWith = storedRootRow (Guid.Parse("00000000-0000-4000-8000-0000000000ff"))
 
     /// A Reference every caller can see: no inherited visibility, so it is public.
     let storedRow referenceId timestamp = storedRowWith (Dictionary<string, string>()) referenceId timestamp
@@ -529,7 +556,23 @@ module BranchReferenceListHandlerChild =
             context.Request.Method <- "POST"
             context.Request.Path <- PathString route
             context.Request.ContentType <- "application/json"
-            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(parameters, Constants.JsonSerializerOptions)))
+
+            let request =
+                match route with
+                | "/branch/getVersion"
+                | "/branch/listContents" ->
+                    box
+                        {|
+                            OwnerId = parameters.OwnerId
+                            OrganizationId = parameters.OrganizationId
+                            RepositoryId = parameters.RepositoryId
+                            BranchId = parameters.BranchId
+                            CorrelationId = correlationId
+                            Sha256Hash = "aaaaaaaaaaaa"
+                        |}
+                | _ -> box parameters
+
+            context.Request.Body <- new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(request, Constants.JsonSerializerOptions))
             context.Response.Body <- new MemoryStream()
             context.Items[ Constants.CorrelationId ] <- correlationId
 
@@ -564,6 +607,8 @@ module BranchReferenceListHandlerChild =
                 match route with
                 | "/branch/getReferences" -> Grace.Server.Branch.GetReferences
                 | "/branch/getSaves" -> Grace.Server.Branch.GetSaves
+                | "/branch/getVersion" -> Grace.Server.Branch.GetVersion
+                | "/branch/listContents" -> Grace.Server.Branch.ListContents
                 | other -> failwith $"Unknown route {other}."
 
             let pipeline = ApplicationBuilder(services)
@@ -585,7 +630,38 @@ module BranchReferenceListHandlerChild =
             Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
             ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
 
-            let container = RecordingReferenceContainer(fun queryDefinition _ -> answer maxCount queryDefinition)
+            let factory = DispatchProxy.Create<IGrainFactory, FixedBranchGrainFactory>()
+
+            let answerQuery =
+                match route with
+                | "/branch/getVersion"
+                | "/branch/listContents" ->
+                    Utilities.memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId Constants.MemoryCache.Exists
+                    Utilities.memoryCache.CreateBranchIdEntry branchId Constants.MemoryCache.Exists
+
+                    /// Pair a visible Reference with its current root and a fixed recursive response.
+                    let root id referenceId timestamp suffix empty =
+                        let hash = "aaaaaaaaaaaa" + String.replicate 52 suffix
+                        let node = DirectoryVersion.CreateWithHashes id ownerId organizationId repositoryId "." hash hash (List()) (List()) 0L
+                        let actor = DispatchProxy.Create<IDirectoryVersionActor, BranchHashReadProxy>()
+                        (actor :?> BranchHashReadProxy).Root <- { DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = node }
+                        (actor :?> BranchHashReadProxy).EmptyListing <- empty
+
+                        (factory :?> FixedBranchGrainFactory)
+                            .Roots.Add(id, actor)
+
+                        box (storedRootRow id (Dictionary()) referenceId timestamp)
+
+                    let rows =
+                        [|
+                            root tenth newer (boundarySecond.PlusNanoseconds 1L) "1" true
+                            root half whole boundarySecond "2" false
+                        |]
+
+                    fun _ -> [ rows ]
+                | _ -> answer maxCount
+
+            let container = RecordingReferenceContainer(fun queryDefinition _ -> answerQuery queryDefinition)
 
             let branchDto =
                 { Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
@@ -602,7 +678,6 @@ module BranchReferenceListHandlerChild =
                     branchDto
 
             let grainContext = DispatchProxy.Create<IGrainContext, PhysicalDeletionTestGrainProxy>()
-            let factory = DispatchProxy.Create<IGrainFactory, FixedBranchGrainFactory>()
             (factory :?> FixedBranchGrainFactory).Actor <- box (FixedBranchActor(branchDto, grainContext))
 
             Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
@@ -649,7 +724,7 @@ module BranchReferenceListHandlerChild =
             Console.WriteLine($"ERROR {ex}")
             2
 
-/// Runs the real, unchanged Branch reference-list handlers over fixed Cosmos pages, in a child process of this test
+/// Runs the Branch reference-list and hash lookup handlers over fixed Cosmos pages, in a child process of this test
 /// assembly. The pages are predetermined, so this checks the queries the handler sends and what it does with the rows
 /// that come back; it does not check how Cosmos evaluates TOP, ORDER BY, or STARTSWITH, or its string ordering.
 [<NonParallelizable>]
@@ -959,3 +1034,13 @@ type BranchReferenceListHandlerTests() =
                 |]
             )
         )
+
+    /// A recursive listing failure cannot turn two visible matching roots into one.
+    [<TestCase("/branch/getVersion")>]
+    [<TestCase("/branch/listContents")>]
+    member _.SharedRootPrefixRemainsAmbiguousWhenOneListingIsEmpty(route: string) =
+        use outcome = runChild route 2 BranchReferenceListHandlerChild.DecidedChecks
+        let response = outcome.RootElement
+        let body = response.GetProperty("Body").GetString()
+        Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 400, body)
+        Assert.That(body, Does.Contain("is ambiguous in repository scope"))

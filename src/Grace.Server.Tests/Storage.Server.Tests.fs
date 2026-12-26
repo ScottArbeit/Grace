@@ -180,6 +180,148 @@ module internal LibraryActorSnapshots =
     let rewriteFrom<'T> state containerName grainType matches rewrite description =
         rewriteObserved<'T> state (RewriteObservations()) containerName grainType matches rewrite description
 
+    /// Reads every document in one exact Library partition without scanning other repositories.
+    let private readPartition (container: Container) (components: string list) =
+        task {
+            let builder = PartitionKeyBuilder()
+
+            for value in components do
+                builder.Add(value) |> ignore
+
+            let options = QueryRequestOptions(PartitionKey = Nullable(builder.Build()))
+
+            use iterator = container.GetItemQueryIterator<Dictionary<string, JsonElement>>(QueryDefinition("SELECT * FROM c"), requestOptions = options)
+
+            let documents = ResizeArray<Dictionary<string, JsonElement>>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+                documents.AddRange page
+
+            return documents.ToArray()
+        }
+
+    /// Reads one repository's control document and its decoded state.
+    let private readControl (container: Container) (repositoryId: Guid) =
+        task {
+            let! documents = readPartition container [ repositoryId.ToString("D") ]
+
+            let document =
+                documents
+                |> Array.find (fun document -> document[ "GrainType" ].GetString() = Grace.Actors.LibraryRecords.controlType)
+
+            return document, JsonSerializer.Deserialize<LibraryControlDocument>(document[ "State" ].GetRawText(), Constants.JsonSerializerOptions)
+        }
+
+    /// Runs `work` while a copy of the last accepted change occupies the next cursor, then deletes that copy. The Library
+    /// actor saves a new decision in control before it writes the decision's change, and it refuses to replace a different
+    /// change, so a submit made by `work` fails with its decision saved and nothing after it written. The repository needs
+    /// an accepted change, and its next cursor must fall in the same 200-change partition.
+    let withNextChangeOccupied (state: TestHostState) (repositoryId: Guid) (work: unit -> System.Threading.Tasks.Task<'T>) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let! _, control = readControl (client.GetContainer(state.CosmosDatabaseName, Grace.Actors.LibraryRecords.ControlContainerName)) repositoryId
+            let changes = client.GetContainer(state.CosmosDatabaseName, Grace.Actors.LibraryRecords.ChangesContainerName)
+            let committed = control.CommittedCursor
+            let segment = ((committed - 1L) / 200L).ToString("D20")
+            let committedSuffix = committed.ToString("D20")
+            let! documents = readPartition changes [ repositoryId.ToString("D"); segment ]
+
+            let last =
+                documents
+                |> Array.find (fun document ->
+                    document["id"]
+                        .GetString()
+                        .EndsWith(committedSuffix, StringComparison.Ordinal))
+
+            let lastId = last[ "id" ].GetString()
+
+            let occupiedId =
+                lastId.Substring(0, lastId.Length - committedSuffix.Length)
+                + (committed + 1L).ToString("D20")
+
+            let occupied = writableDocument last
+            occupied["id"] <- occupiedId
+            let key = partitionKey last
+            let! _ = changes.CreateItemAsync(occupied, key)
+
+            let! outcome =
+                task {
+                    try
+                        let! value = work ()
+                        return Ok value
+                    with
+                    | error -> return Error(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+                }
+
+            let! _ = changes.DeleteItemAsync<obj>(occupiedId, key)
+
+            return
+                match outcome with
+                | Ok value -> value
+                | Error error ->
+                    error.Throw()
+                    Unchecked.defaultof<'T>
+        }
+
+    /// Runs `work` while rewriting the control document unchanged, and returns its result and the number of rewrites. Control
+    /// must already hold the named operation's saved decision. Rewriting starts before `work` and each rewrite names the ETag
+    /// left by the one before, so the actor's final control write fails once a rewrite lands after the actor reads control.
+    /// The last rewrite, made after `work` ends, succeeds only if nothing else wrote control, so a commit by the actor always
+    /// raises here.
+    let whileRewritingControl (state: TestHostState) (repositoryId: Guid) (operationId: Guid) (work: unit -> System.Threading.Tasks.Task<'T>) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, Grace.Actors.LibraryRecords.ControlContainerName)
+            let! document, control = readControl container repositoryId
+
+            match control.Pending with
+            | Some (LibraryPendingDecision.ItemChange record) when record.Change.OperationId = operationId -> ()
+            | _ -> invalidOp $"Library control does not hold the saved decision for operation {operationId:D}."
+
+            let writable = writableDocument document
+            let id = document[ "id" ].GetString()
+            let key = partitionKey document
+            let etag = ref (document[ "_etag" ].GetString())
+            let rewrites = ref 0
+
+            /// Replaces control with the same content under a new ETag.
+            let rewrite () =
+                task {
+                    let! response = container.ReplaceItemAsync(writable, id, key, ItemRequestOptions(IfMatchEtag = etag.Value))
+                    etag.Value <- response.ETag
+                    rewrites.Value <- rewrites.Value + 1
+                }
+
+            // The first rewrite opens the connection, so the rest start without that delay.
+            do! rewrite ()
+            let running = work ()
+            let mutable failure = None
+
+            while not running.IsCompleted && failure.IsNone do
+                try
+                    do! rewrite ()
+                with
+                | error -> failure <- Some error
+
+            let! result = running
+
+            try
+                match failure with
+                | Some error -> raise error
+                | None -> do! rewrite ()
+            with
+            | error ->
+                raise (
+                    InvalidOperationException(
+                        $"Library control for operation {operationId:D} could not be rewritten after {rewrites.Value} rewrites. The interrupted call returned {result}.",
+                        error
+                    )
+                )
+
+            return result, rewrites.Value
+        }
+
     /// Deletes and returns one exact persisted document so a visibility-gap test can restore it unchanged.
     let takeFrom<'T> (state: TestHostState) containerName grainType (matches: 'T -> bool) description =
         task {
@@ -2840,138 +2982,98 @@ type StorageManifestUploadSessionRoutes() =
             )
         }
 
-    /// Verifies the confirm content block upload deletes final CAS when actor rejects after confirm race scenario.
+    /// #1276 1276A: a confirmation commits its final bytes, then the manifest completes without that block. Completion and
+    /// a refused late confirmation through the old grant remove only staging. The final blob is read back unchanged.
+    /// ConfirmContentBlockUploadRejectsTerminalSessionBeforeFinalCasMaterialization covers completion before the PUT.
     [<Test>]
-    member _.ConfirmContentBlockUploadDeletesFinalCasWhenActorRejectsAfterConfirmRace() =
+    member _.FinalBytesOmittedFromTheManifestSurviveCompletionAndALateConfirmation() =
         task {
             let repositoryId = repositoryIds[0]
             let correlationId = generateCorrelationId ()
             let sessionId = Guid.NewGuid()
-            let acceptedPayload = pseudoRandomBytes 220000
-            acceptedPayload[0] <- 9uy
-            let acceptedBlock = encodeBlock acceptedPayload
-            let manifest = manifestFor acceptedPayload acceptedBlock
-            let racingPayload = pseudoRandomBytes (8 * 1024 * 1024)
-            racingPayload[0] <- 10uy
+            let scope = exactUploadScope sessionId
 
-            Guid
-                .NewGuid()
-                .ToByteArray()
-                .CopyTo(racingPayload, 1)
+            /// Random bytes keep both final keys unique to this run.
+            let uniquePayload () = Security.Cryptography.RandomNumberGenerator.GetBytes 220000
 
-            let racingBlock = encodeBlock racingPayload
+            let includedPayload = uniquePayload ()
+            let includedBlock = encodeBlock includedPayload
+            let omittedPayload = uniquePayload ()
+            let omittedBlock = encodeBlock omittedPayload
 
-            let start = Parameters.Storage.StartManifestUploadSessionParameters()
-            setStorageParameters start repositoryId correlationId
-            start.UploadSessionId <- sessionId
-            start.AuthorizedScope <- exactUploadScope sessionId
-            start.FileContentHash <- manifest.FileContentHash
-            start.ExpectedSize <- manifest.Size
-            start.ChunkingSuiteId <- manifest.ChunkingSuiteId
-            start.SamplingPolicySnapshot <- "sdk-no-global-dedupe-v1"
-            start.OperationId <- "start-actor-race"
+            let! started =
+                startManifestUploadSession
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    "start-omitted"
+                    (manifestFor includedPayload includedBlock)
+                    "sdk-no-global-dedupe-v1"
 
-            let! startResult = postUploadSessionDecision "/storage/startManifestUploadSession" start
-            let manifest = manifestForStoragePool startResult.ReturnValue.Session.StoragePoolId acceptedPayload acceptedBlock
+            let manifest = manifestForStoragePool started.ReturnValue.Session.StoragePoolId includedPayload includedBlock
 
-            let register = Parameters.Storage.RegisterContentBlockUploadParameters()
-            setStorageParameters register repositoryId correlationId
-            register.UploadSessionId <- sessionId
-            register.AuthorizedScope <- exactUploadScope sessionId
-            register.OperationId <- "register-accepted"
-            register.ContentBlockAddress <- acceptedBlock.Address
-            register.LogicalOffset <- 0L
-            register.LogicalLength <- int64 acceptedPayload.Length
-            register.ExpectedPayloadLength <- int64 acceptedBlock.Payload.Length
+            let! _ =
+                confirmUploadedBlock
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    includedBlock
+                    0L
+                    (int64 includedPayload.Length)
+                    "register-included"
+                    "confirm-included"
 
-            let! _ = postUploadSessionDecision "/storage/registerContentBlockUpload" register
+            // The HTTP 200 orders this confirmation, and so its final PUT, before completion.
+            let! _, omitted, uploadUri =
+                confirmUploadedBlockWithRequest
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    omittedBlock
+                    (int64 includedPayload.Length)
+                    (int64 omittedPayload.Length)
+                    "register-omitted"
+                    "confirm-omitted"
 
-            let uploadUriParameters = Parameters.Storage.GetContentBlockUploadUriParameters()
-            setStorageParameters uploadUriParameters repositoryId correlationId
-            uploadUriParameters.UploadSessionId <- sessionId
-            uploadUriParameters.ContentBlockAddress <- acceptedBlock.Address
-            uploadUriParameters.AuthorizedScope <- exactUploadScope sessionId
+            let finalBlob = finalContentBlockClientFromUploadUri uploadUri omittedBlock.Address
+            let! committed = finalBlob.GetPropertiesAsync()
 
-            let! uploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent uploadUriParameters)
-            let! uploadUriBody = uploadUriResponse.Content.ReadAsStringAsync()
-            Assert.That(uploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), uploadUriBody)
+            /// Staging is gone, and the committed final blob is the same blob with the same bytes.
+            let checkStorage step =
+                task {
+                    let! stagingExists = contentBlockExistsAtPlacement uploadUri omitted.StoragePlacement
+                    Assert.That(stagingExists, Is.False, $"Staging {step}")
+                    let! final = finalBlob.DownloadContentAsync()
+                    Assert.That(final.Value.Details.ETag, Is.EqualTo committed.Value.ETag, $"Final ETag {step}")
 
-            let acceptedUploadUri = Uri uploadUriBody
-            let! acceptedUploadETag = uploadContentBlockWithSas acceptedBlock.Payload acceptedUploadUri
+                    Assert.That(
+                        final
+                            .Value
+                            .Content
+                            .ToArray()
+                            .AsSpan()
+                            .SequenceEqual(omittedBlock.Payload),
+                        Is.True,
+                        $"Final bytes {step}"
+                    )
+                }
 
-            let confirm = Parameters.Storage.ConfirmContentBlockUploadParameters()
-            setStorageParameters confirm repositoryId correlationId
-            confirm.UploadSessionId <- sessionId
-            confirm.AuthorizedScope <- exactUploadScope sessionId
-            confirm.OperationId <- "confirm-accepted"
-            confirm.ContentBlockAddress <- acceptedBlock.Address
-            confirm.Payload <- acceptedBlock.Payload
-            confirm.StoragePlacement <- StoragePlacementTestHelpers.contentBlockPlacementFromUri acceptedUploadUri (Some acceptedUploadETag)
+            let! completed = finalizeManifestUpload repositoryId correlationId sessionId scope "finalize-omitted" manifest
+            Assert.That(completed.ReturnValue.Session.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
+            do! checkStorage "after completion"
 
-            let! _ = postUploadSessionDecision "/storage/confirmContentBlockUpload" confirm
-
-            let registerRacing = Parameters.Storage.RegisterContentBlockUploadParameters()
-            setStorageParameters registerRacing repositoryId correlationId
-            registerRacing.UploadSessionId <- sessionId
-            registerRacing.AuthorizedScope <- exactUploadScope sessionId
-            registerRacing.OperationId <- "register-racing"
-            registerRacing.ContentBlockAddress <- racingBlock.Address
-            registerRacing.LogicalOffset <- int64 acceptedPayload.Length
-            registerRacing.LogicalLength <- int64 racingPayload.Length
-            registerRacing.ExpectedPayloadLength <- int64 racingBlock.Payload.Length
-
-            let! _ = postUploadSessionDecision "/storage/registerContentBlockUpload" registerRacing
-
-            let racingUploadUriParameters = Parameters.Storage.GetContentBlockUploadUriParameters()
-            setStorageParameters racingUploadUriParameters repositoryId correlationId
-            racingUploadUriParameters.UploadSessionId <- sessionId
-            racingUploadUriParameters.ContentBlockAddress <- racingBlock.Address
-            racingUploadUriParameters.AuthorizedScope <- exactUploadScope sessionId
-
-            let! racingUploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent racingUploadUriParameters)
-            let! racingUploadUriBody = racingUploadUriResponse.Content.ReadAsStringAsync()
-            Assert.That(racingUploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), racingUploadUriBody)
-
-            let racingUploadUri = Uri racingUploadUriBody
-            let! racingUploadETag = uploadContentBlockWithSas racingBlock.Payload racingUploadUri
-            let racingStagingPlacement = StoragePlacementTestHelpers.contentBlockPlacementFromUri racingUploadUri (Some racingUploadETag)
-
-            let racingConfirm = Parameters.Storage.ConfirmContentBlockUploadParameters()
-            setStorageParameters racingConfirm repositoryId correlationId
-            racingConfirm.UploadSessionId <- sessionId
-            racingConfirm.AuthorizedScope <- exactUploadScope sessionId
-            racingConfirm.OperationId <- "confirm-racing"
-            racingConfirm.ContentBlockAddress <- racingBlock.Address
-            racingConfirm.Payload <- racingBlock.Payload
-            racingConfirm.StoragePlacement <- racingStagingPlacement
-
-            use racingConfirmContent = createJsonContent racingConfirm
-            let racingConfirmTask = Client.PostAsync("/storage/confirmContentBlockUpload", racingConfirmContent)
-
-            let finalize = Parameters.Storage.FinalizeManifestUploadParameters()
-            setStorageParameters finalize repositoryId correlationId
-            finalize.UploadSessionId <- sessionId
-            finalize.AuthorizedScope <- exactUploadScope sessionId
-            finalize.OperationId <- "finalize-during-confirm-race"
-            finalize.Manifest <- manifest
-
-            let! finalizeResult = postUploadSessionDecision "/storage/finalizeManifestUpload" finalize
-            Assert.That(finalizeResult.ReturnValue.Session.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
-
-            let! racingResponse = racingConfirmTask
-            let! racingBody = racingResponse.Content.ReadAsStringAsync()
-            Assert.That(racingResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), racingBody)
+            let! _ = restageForConfirmation omitted uploadUri "confirm-late"
+            let! refusal = postUploadSessionBadRequest "/storage/confirmContentBlockUpload" omitted
 
             Assert.That(
-                (deserialize<GraceError> racingBody).Error,
-                Is.AnyOf(
-                    "UploadSession must be active before confirming a ContentBlock upload; current state is RetentionPending.",
-                    "UploadSession is waiting for cleanup and cannot be changed by ConfirmBlockUploaded."
-                )
+                (deserialize<GraceError> refusal).Error,
+                Is.EqualTo("UploadSession must be active before confirming a ContentBlock upload; current state is RetentionPending.")
             )
 
-            let! finalBlockExists = finalContentBlockExistsByAddress racingUploadUri racingBlock.Address
-            Assert.That(finalBlockExists, Is.False)
+            do! checkStorage "after the late confirmation"
         }
 
     /// Verifies the confirm content block upload rejects terminal session before final CAS materialization scenario.
@@ -5182,56 +5284,27 @@ module LibraryRestartScenarios =
 
                 match scenario with
                 | PendingRecovery ->
-                    let counts = LibraryActorSnapshots.RewriteObservations()
-
-                    let pendingBump =
-                        LibraryActorSnapshots.rewriteObserved<LibraryControlDocument>
-                            state
-                            counts
-                            "grace-library-control"
-                            "Grace.Library.Control.v2"
-                            (fun control ->
-                                control.Catalog.RepositoryId = Guid.Parse repositoryId
-                                && (match control.Pending with
-                                    | Some (LibraryPendingDecision.ItemChange record) -> record.Change.OperationId = updateYOperationId
-                                    | _ -> false))
-                            id
-                            $"Library control pending operation {updateYOperationId:D}"
-
-                    use submitCancellation = new Threading.CancellationTokenSource()
-                    use submitContent = createJsonContent updateY
-
-                    let interruptedSubmit =
+                    /// Submits the update and returns its HTTP status, giving up after a minute.
+                    let submitStatus () =
                         task {
-                            try
-                                use! response = Client.PostAsync("/libraries/changes/submit", submitContent, submitCancellation.Token)
-                                return Ok response.StatusCode
-                            with
-                            | error -> return Error(error.GetType().Name)
+                            use cancellation = new Threading.CancellationTokenSource(TimeSpan.FromSeconds(60.0))
+                            use content = createJsonContent updateY
+                            use! response = Client.PostAsync("/libraries/changes/submit", content, cancellation.Token)
+                            return response.StatusCode
                         }
 
-                    let submitSummary outcome =
-                        match outcome with
-                        | Ok status -> $"HTTP {int status}"
-                        | Error failure -> failure
+                    // The first submit saves its decision, then fails. The second finishes everything except the final control
+                    // write, which fails because control was rewritten after the actor read it.
+                    let! reserved = LibraryActorSnapshots.withNextChangeOccupied state (Guid.Parse repositoryId) submitStatus
+                    Assert.That(reserved, Is.EqualTo(HttpStatusCode.InternalServerError))
 
-                    try
-                        let! _ = pendingBump
-                        TestContext.Progress.WriteLine($"Library pending operation {updateYOperationId:D} rewritten {counts}")
-                    with
-                    | error ->
-                        // Stop waiting for the response and observe the client task before fixture teardown.
-                        submitCancellation.Cancel()
-                        let! outcome = interruptedSubmit
-                        let submit = submitSummary outcome
-                        raise (InvalidOperationException($"Library pending operation {updateYOperationId:D} rewrite failed. submit={submit} {counts}", error))
+                    let! interrupted, rewrites = LibraryActorSnapshots.whileRewritingControl state (Guid.Parse repositoryId) updateYOperationId submitStatus
 
-                    let! outcome = interruptedSubmit
-                    TestContext.Progress.WriteLine($"Library pending operation {updateYOperationId:D} submit={submitSummary outcome}")
+                    TestContext.Progress.WriteLine(
+                        $"Library pending operation {updateYOperationId:D} submit=HTTP {int interrupted} after {rewrites} control rewrites"
+                    )
 
-                    match outcome with
-                    | Ok status -> Assert.That(status, Is.EqualTo(HttpStatusCode.InternalServerError))
-                    | Error failure -> invalidOp $"Library submit failed with {failure}."
+                    Assert.That(interrupted, Is.EqualTo(HttpStatusCode.InternalServerError))
 
                     // The failed HTTP response has completed; no Library call may recover this repository before restart.
 

@@ -909,7 +909,7 @@ module PromotionSet =
                 else
                     match! queuePublisher (Scope.Repository(dto.OwnerId, dto.OrganizationId, dto.RepositoryId)) correlationId with
                     | Error error -> return Error error
-                    | Ok publisher -> return! actor.Handle (PromotionSetCommand.Apply []) (EventMetadata.New correlationId publisher)
+                    | Ok publisher -> return! actor.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New correlationId publisher)
         }
 
     /// Applies a promotion set.
@@ -930,7 +930,13 @@ module PromotionSet =
 
                 let promotionSetId = Guid.Parse(parameters.PromotionSetId)
                 let correlationId = getCorrelationId context
-                let command = PromotionSetCommand.Apply []
+
+                // Event metadata names an identity without a name claim, such as a personal access token, "http".
+                let callerUserId =
+                    PrincipalMapper.tryGetUserId context.User
+                    |> Option.map UserId
+
+                let command = PromotionSetCommand.Apply([], callerUserId)
                 return! processCommand context parameters validations promotionSetId true command
             }
 

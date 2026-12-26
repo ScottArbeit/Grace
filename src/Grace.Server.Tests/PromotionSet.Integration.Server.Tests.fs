@@ -461,6 +461,156 @@ type PromotionSetRouteIntegrationTests() =
                 |]
         }
 
+    /// Issue #1562: the first Apply on a Branch with an approval policy saves the whole ApprovalRequest and promotes
+    /// nothing. Once the required responder approves that request, the same Apply succeeds. The policy lives in
+    /// Grace.Server's memory and covers only the Branch made here, so it needs no cleanup.
+    [<Test>]
+    member _.ApplyAsksForApprovalAndSucceedsOnceTheRequiredResponderApproves() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! receiving, promotionSetId = EventingIntegrationHelpers.createVisiblePromotionSetAsync ()
+            let receivingId = $"{receiving.BranchId}"
+            let! before = BranchServerTestHelpers.getBranchAsync repositoryId receivingId
+
+            // Alice holds only the responder role. The test user, who applies, isn't the required responder.
+            let aliceId = $"{Guid.NewGuid()}"
+            do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId receivingId aliceId "BranchApprovalResponder"
+            use alice = BranchServerTestHelpers.createClientWithUserId aliceId
+
+            let create = ApprovalTestHelpers.createPolicyParameters repositoryId receivingId
+            create.RequiredResponder <- $"user:{aliceId}"
+            create.TimeoutSeconds <- Nullable 3600
+            let! createBody = PromotionSetIntegrationHelpers.postOkAsync "/approval/policy/create" create
+
+            let policy =
+                (deserialize<GraceReturnValue<Webhooks.ApprovalPolicy>> createBody)
+                    .ReturnValue
+
+            let! _ =
+                PromotionSetIntegrationHelpers.postOkAsync
+                    "/approval/policy/enable"
+                    (ApprovalTestHelpers.showPolicyParameters repositoryId receivingId $"{policy.ApprovalPolicyId}")
+
+            let apply = ApplyPromotionSetParameters()
+            apply.OwnerId <- ownerId
+            apply.OrganizationId <- organizationId
+            apply.RepositoryId <- repositoryId
+            apply.PromotionSetId <- $"{promotionSetId}"
+            apply.CorrelationId <- generateCorrelationId ()
+            use! firstResponse = PromotionSetIntegrationHelpers.postAsync "/promotion-set/apply" (createJsonContent apply)
+            let! firstBody = firstResponse.Content.ReadAsStringAsync()
+            let firstError = (deserialize<GraceError> firstBody).Error
+
+            // Whatever the first Apply answers, it must not promote.
+            Assert.That(firstResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), firstBody)
+            let! promotionSet = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId $"{promotionSetId}" receivingId
+            Assert.That(promotionSet.Status, Is.EqualTo(PromotionSetStatus.Ready), firstBody)
+            let! afterFirst = BranchServerTestHelpers.getBranchAsync repositoryId receivingId
+            Assert.That(afterFirst.LatestPromotion.ReferenceId, Is.EqualTo(before.LatestPromotion.ReferenceId), firstBody)
+
+            Assert.That(
+                firstError,
+                Is.EqualTo("Approval is required before apply can continue."),
+                $"The first Apply must save an ApprovalRequest and ask for approval. {firstBody}"
+            )
+
+            let expected =
+                { Webhooks.ApprovalRequest.Default with
+                    ApprovalPolicyId = policy.ApprovalPolicyId
+                    ApprovalPolicyVersion = policy.Version
+                    Subject = "promotion"
+                    Scope =
+                        { Webhooks.ApprovalScope.Default with
+                            OwnerId = Guid.Parse ownerId
+                            OrganizationId = Guid.Parse organizationId
+                            RepositoryId = Guid.Parse repositoryId
+                            TargetBranchId = receiving.BranchId
+                            PromotionSetId = Option.Some promotionSetId
+                            StepsComputationAttempt = Option.Some promotionSet.StepsComputationAttempt
+                            ApprovalPolicyId = Option.Some policy.ApprovalPolicyId
+                            ApprovalPolicyVersion = Option.Some policy.Version
+                        }
+                    RequiredResponder = $"user:{aliceId}"
+                    CreatedBy = UserId testUserId
+                }
+
+            let requestId = $"{Grace.Server.ApprovalStore.buildGeneratedApprovalRequestId expected}"
+            Assert.That(firstBody, Does.Contain(requestId), "Apply must name the saved ApprovalRequest.")
+
+            /// Posts one ApprovalRequest route as Alice and requires success.
+            let postAsAlice (route: string) parameters =
+                task {
+                    use! response = alice.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+                    return body
+                }
+
+            let! shownBody =
+                postAsAlice
+                    "/approval/request/show"
+                    (ApprovalTestHelpers.requestParameters<Parameters.Approval.ShowApprovalRequestParameters> repositoryId receivingId requestId)
+
+            let saved =
+                (deserialize<GraceReturnValue<Webhooks.ApprovalRequest>> shownBody)
+                    .ReturnValue
+
+            Assert.That(
+                saved,
+                Is.EqualTo
+                    { expected with
+                        ApprovalRequestId = Guid.Parse requestId
+                        CreatedAt = saved.CreatedAt
+                        ExpiresAt = Option.Some(saved.CreatedAt.Plus(NodaTime.Duration.FromSeconds 3600.0))
+                    }
+            )
+
+            let approve = ApprovalTestHelpers.requestParameters<Parameters.Approval.ApproveApprovalRequestParameters> repositoryId receivingId requestId
+            approve.Reason <- "looks good"
+            let! approvedBody = postAsAlice "/approval/request/approve" approve
+
+            let approved =
+                (deserialize<GraceReturnValue<Webhooks.ApprovalRequest>> approvedBody)
+                    .ReturnValue
+
+            Assert.That(approved.ApprovalRequestId, Is.EqualTo(saved.ApprovalRequestId), approvedBody)
+            Assert.That(approved.Status, Is.EqualTo(Webhooks.ApprovalRequestStatus.Approved), approvedBody)
+            Assert.That(approved.Decision.IsSome, Is.True, approvedBody)
+            Assert.That(approved.Decision.Value.Decision, Is.EqualTo(Webhooks.ApprovalDecision.Approve), approvedBody)
+            Assert.That(approved.Decision.Value.DecidedBy, Is.EqualTo(UserId aliceId), approvedBody)
+
+            // This requires 200, a Succeeded PromotionSet and exactly one Applied event.
+            let! terminalReferenceId = EventingIntegrationHelpers.applyVisiblePromotionSetAsync promotionSetId
+            let! afterSecond = BranchServerTestHelpers.getBranchAsync repositoryId receivingId
+            Assert.That(afterSecond.LatestPromotion.ReferenceId, Is.EqualTo(terminalReferenceId))
+
+            let! historyBody =
+                postAsAlice
+                    "/approval/request/history"
+                    (ApprovalTestHelpers.requestParameters<Parameters.Approval.ApprovalRequestHistoryParameters> repositoryId receivingId requestId)
+
+            let history =
+                (deserialize<GraceReturnValue<Webhooks.ApprovalRequest array>> historyBody)
+                    .ReturnValue
+
+            Assert.That(
+                history
+                |> Array.map (fun request -> request.Status),
+                Is.EqualTo(
+                    [|
+                        Webhooks.ApprovalRequestStatus.Pending
+                        Webhooks.ApprovalRequestStatus.Approved
+                    |]
+                ),
+                "The second Apply must reuse the approved request."
+            )
+
+            let decision = history[1].Decision.Value
+            Assert.That(decision.Decision, Is.EqualTo(Webhooks.ApprovalDecision.Approve))
+            Assert.That(decision.DecidedBy, Is.EqualTo(UserId aliceId))
+            Assert.That(decision.Reason, Is.EqualTo(Option.Some "looks good"))
+        }
+
     /// A PromotionSet takes only a genuine Promotion whose base it can verify. A Save, a mismatched or unknown pointer,
     /// and a Promotion with no BasedOn are refused with an error instead of applying as a no-op.
     [<Test>]

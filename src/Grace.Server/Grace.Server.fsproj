@@ -29,16 +29,12 @@
 		<NoWarn>1057,3391</NoWarn>
 		<UseAppHost>false</UseAppHost>
 		<PackageProjectUrl>https://github.com/ScottArbeit/Grace</PackageProjectUrl>
-		<OtherFlags>--test:GraphBasedChecking</OtherFlags>
-		<OtherFlags>--test:ParallelOptimization</OtherFlags>
-		<OtherFlags>--test:ParallelIlxGen</OtherFlags>
 	</PropertyGroup>
-	<PropertyGroup Condition="'$(Configuration)'=='Debug'">
-		<PublishReadyToRun>false</PublishReadyToRun>
+	<PropertyGroup>
+		<!-- The same in Debug and Release. Restore reads this setting, so a value that depends on the configuration makes each
+		     switch between them, and Aspire's build of a server restored without -c Release, compile the project again. -->
+		<PublishReadyToRun>true</PublishReadyToRun>
 	</PropertyGroup>
-    <PropertyGroup Condition="'$(Configuration)'=='Release'">
-        <PublishReadyToRun>true</PublishReadyToRun>
-    </PropertyGroup>
     <ItemGroup>
       <Content Remove="web.config" />
     </ItemGroup>
@@ -112,6 +108,7 @@
                 <Compile Include="ManifestContributionAccounting.Server.fs" />
                 <Compile Include="ManifestContributionDiagnosis.Server.fs" />
                 <Compile Include="ManifestContributionRepair.Server.fs" />
+                <Compile Include="ManifestHolderComparison.Server.fs" />
 		<Compile Include="DirectoryVersion.Server.fs" />
 		<Compile Include="Cache.Server.fs" />
 		<Compile Include="Diff.Server.fs" />
@@ -186,6 +183,25 @@
 		<PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" Version="11.0.1" />
 		<PackageReference Include="StackExchange.Redis" Version="3.5.0" />
 	</ItemGroup>
+	<!-- Microsoft.Orleans.Persistence.Cosmos comes from this pinned public file, so restore needs no GitHub Packages
+	     login. nuget.config maps the package to the src/packages folder. To change the version, update the name and hash
+	     here, the PackageReference above, and the Dockerfile. -->
+	<PropertyGroup>
+		<OrleansCosmosPackageFile>microsoft.orleans.persistence.cosmos.10.4.2-hpk.1.nupkg</OrleansCosmosPackageFile>
+		<OrleansCosmosPackageUrl>https://woodlakefoundry.blob.core.windows.net/nuget/$(OrleansCosmosPackageFile)</OrleansCosmosPackageUrl>
+		<OrleansCosmosPackageSha256>ae33394dc2e20744a3cc59f820dfe5234b1c672cafae2c1505caa9aaa6e3e17f</OrleansCosmosPackageSha256>
+		<OrleansCosmosPackagePath>$(MSBuildThisFileDirectory)../packages/$(OrleansCosmosPackageFile)</OrleansCosmosPackagePath>
+	</PropertyGroup>
+	<!-- Runs before NuGet reads this project's packages. A missing or altered file is downloaded to obj and copied to
+	     src/packages only after its hash matches, so a partial or wrong download never reaches NuGet. -->
+	<Target Name="FetchOrleansCosmosPackage" BeforeTargets="CollectPackageReferences">
+		<GetFileHash Files="$(OrleansCosmosPackagePath)" Algorithm="SHA256" HashEncoding="hex" Condition="Exists('$(OrleansCosmosPackagePath)')">
+			<Output TaskParameter="Hash" PropertyName="_OrleansCosmosPackageHash" />
+		</GetFileHash>
+		<DownloadFile SourceUrl="$(OrleansCosmosPackageUrl)" DestinationFolder="$(BaseIntermediateOutputPath)" Condition="'$(_OrleansCosmosPackageHash)' != '$(OrleansCosmosPackageSha256)'" />
+		<VerifyFileHash File="$(BaseIntermediateOutputPath)$(OrleansCosmosPackageFile)" Hash="$(OrleansCosmosPackageSha256)" Algorithm="SHA256" HashEncoding="hex" Condition="'$(_OrleansCosmosPackageHash)' != '$(OrleansCosmosPackageSha256)'" />
+		<Copy SourceFiles="$(BaseIntermediateOutputPath)$(OrleansCosmosPackageFile)" DestinationFiles="$(OrleansCosmosPackagePath)" Condition="'$(_OrleansCosmosPackageHash)' != '$(OrleansCosmosPackageSha256)'" />
+	</Target>
 	<ItemGroup>
 		<PackageReference Update="FSharp.Core" Version="11.0.102" />
 	</ItemGroup>

@@ -243,6 +243,21 @@ module Program =
                     ))
         |> ignore
 
+    /// Chooses the blob container for saved diffs: the configured name, then the environment variable, then `diffs`.
+    /// DiffBlobGrainStorage creates the container when it first writes a diff, so startup doesn't.
+    let internal getDiffContainerName (configuration: IConfiguration) =
+        let configuredDiffContainerName = configuration[getConfigKey EnvironmentVariables.DiffContainerName]
+
+        if String.IsNullOrWhiteSpace configuredDiffContainerName then
+            let environmentDiffContainerName = Environment.GetEnvironmentVariable EnvironmentVariables.DiffContainerName
+
+            if String.IsNullOrWhiteSpace environmentDiffContainerName then
+                "diffs"
+            else
+                environmentDiffContainerName
+        else
+            configuredDiffContainerName
+
     /// Configures and builds the generic host for the Grace server application.
     let createHostBuilder (args: string []) (configuration: IConfiguration) =
         let storageEndpoints = AzureEnvironment.storageEndpoints
@@ -551,18 +566,7 @@ module Program =
                     useOrleansPorts siloBuilder siloPort gatewayPort
                 | None -> ()
 
-                let diffContainerName =
-                    let configuredDiffContainerName = configuration[getConfigKey EnvironmentVariables.DiffContainerName]
-
-                    if String.IsNullOrWhiteSpace configuredDiffContainerName then
-                        let environmentDiffContainerName = Environment.GetEnvironmentVariable EnvironmentVariables.DiffContainerName
-
-                        if String.IsNullOrWhiteSpace environmentDiffContainerName then
-                            "diffs"
-                        else
-                            environmentDiffContainerName
-                    else
-                        configuredDiffContainerName
+                let diffContainerName = getDiffContainerName configuration
 
                 siloBuilder.Services.AddKeyedSingleton<IGrainStorage>(
                     GraceDiffStorage,

@@ -1841,6 +1841,14 @@ module Notification =
 
             }
 
+        /// Reads a property the Branch recorded on one of its events.
+        let private recordedOn (recordedEvent: Grace.Types.Branch.BranchEvent) name =
+            match recordedEvent.Metadata.Properties.TryGetValue name with
+            | true, value when not (String.IsNullOrWhiteSpace value) -> value
+            | _ ->
+                invalidOp
+                    $"The Branch {getDiscriminatedUnionCaseName recordedEvent.Event} event {recordedEvent.Metadata.CorrelationId} doesn't record {name}, so its References can't be brought in line."
+
         /// Brings a Branch's References in line with the Branch's current delete-related history when Service Bus delivers
         /// its LogicalDeleted or Undeleted event (#1405). Each Reference delete and undelete reuses the CorrelationId of
         /// the Branch event it carries out, and the Reference refuses a CorrelationId it already stored, so a late or
@@ -1863,16 +1871,8 @@ module Notification =
                 | Grace.Types.Branch.BranchEventType.Undeleted ->
                     let correlationId = branchEvent.Metadata.CorrelationId
 
-                    /// Reads a property the Branch recorded on one of its events.
-                    let recorded (recordedEvent: Grace.Types.Branch.BranchEvent) name =
-                        match recordedEvent.Metadata.Properties.TryGetValue name with
-                        | true, value when not (String.IsNullOrWhiteSpace value) -> value
-                        | _ ->
-                            invalidOp
-                                $"The Branch {getDiscriminatedUnionCaseName recordedEvent.Event} event {recordedEvent.Metadata.CorrelationId} doesn't record {name}, so its References can't be brought in line."
-
-                    let repositoryId = Guid.Parse(recorded branchEvent (nameof RepositoryId))
-                    let branchId = Guid.Parse(recorded branchEvent (nameof BranchId))
+                    let repositoryId = Guid.Parse(recordedOn branchEvent (nameof RepositoryId))
+                    let branchId = Guid.Parse(recordedOn branchEvent (nameof BranchId))
 
                     /// Reads whether the Branch is stored, and its LogicalDeleted and Undeleted events in order.
                     let readBranchHistory () =
@@ -1962,10 +1962,10 @@ module Notification =
                                                 | _ -> []
 
                                             send
-                                                (ReferenceCommand.DeleteLogical(true, $"Branch {recorded deletion (nameof BranchName)} is being deleted."))
+                                                (ReferenceCommand.DeleteLogical(true, $"Branch {recordedOn deletion (nameof BranchName)} is being deleted."))
                                                 deletion.Metadata.CorrelationId
                                                 ([
-                                                    "RepositoryLogicalDeleteDays", recorded deletion "RepositoryLogicalDeleteDays"
+                                                    "RepositoryLogicalDeleteDays", recordedOn deletion "RepositoryLogicalDeleteDays"
                                                  ]
                                                  @ retentionStart)
                                                 true
@@ -2000,6 +2000,110 @@ module Notification =
                        <> deletionEvents.Length then
                         invalidOp $"Branch {branchId} was deleted or undeleted while its References were brought in line; the event is redelivered."
                 | _ -> ()
+            }
+            :> Task
+
+        /// Makes a revealed Branch's earlier References Public when Service Bus delivers a Branch Reveal that asked for its
+        /// existing References (#1521). The saved event's Timestamp is the cutoff, and its Principal is recorded as the one
+        /// who revealed each Reference. BranchRevealHistory decides which References are eligible. The Branch event is the
+        /// only notification.
+        ///
+        /// - The References are listed once. One that the listing doesn't show yet may stay Private.
+        /// - It never reads the Repository's visibility. If the Repository becomes Private, this job still finishes, and the
+        ///   Repository's own job may overlap it.
+        /// - A delivery that leaves an eligible Reference Private fails, so Service Bus redelivers it. The redelivery compares
+        ///   with the same saved timestamp, so it never reveals later private work.
+        let private revealReferences operationId (branchReveal: Grace.Types.Branch.BranchEvent) =
+            task {
+                let correlationId = branchReveal.Metadata.CorrelationId
+                let repositoryId = Guid.Parse(recordedOn branchReveal (nameof RepositoryId))
+                let branchId = Guid.Parse(recordedOn branchReveal (nameof BranchId))
+                let! histories = getReferenceHistories repositoryId branchId correlationId
+
+                let eligibleReferenceIds =
+                    histories
+                    |> Array.choose (Grace.Actors.Types.BranchRevealHistory.tryGetEligibleReferenceId branchReveal.Metadata.Timestamp)
+
+                let failedReferenceIds = System.Collections.Concurrent.ConcurrentBag<ReferenceId>()
+
+                do!
+                    Parallel.ForEachAsync(
+                        eligibleReferenceIds,
+                        Constants.ParallelOptions,
+                        (fun referenceId _ ->
+                            ValueTask(
+                                task {
+                                    // One Reference that can't be written doesn't keep the others Private.
+                                    try
+                                        let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
+                                        let metadata = EventMetadata.New correlationId branchReveal.Metadata.Principal
+                                        metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+
+                                        // The same operation on every redelivery, so a Reference already revealed by it isn't
+                                        // revealed again.
+                                        let command = ReferenceCommand.RevealWithBranch($"branch-reveal-{operationId}", "Revealed with its Branch.")
+
+                                        match! referenceActorProxy.Handle command metadata with
+                                        | Ok _ -> ()
+                                        | Error error ->
+                                            // Since it was listed, the Reference may have been revealed, deleted or erased.
+                                            let! referenceDto = referenceActorProxy.Get correlationId
+
+                                            if referenceDto.ReferenceId <> ReferenceId.Empty
+                                               && referenceDto.DeletedAt.IsNone
+                                               && referenceDto.Visibility = ResourceVisibility.Private then
+                                                invalidOp $"{error}"
+                                    with
+                                    | ex ->
+                                        log.LogWarning(
+                                            ex,
+                                            "{CurrentInstant}: CorrelationId: {CorrelationId}; Reference {ReferenceId} of branch {BranchId} wasn't revealed with its branch.",
+                                            getCurrentInstantExtended (),
+                                            correlationId,
+                                            referenceId,
+                                            branchId
+                                        )
+
+                                        failedReferenceIds.Add referenceId
+                                }
+                                :> Task
+                            ))
+                    )
+
+                // An active Branch holds copies of its latest References, so its next read rebuilds them.
+                do!
+                    (Branch.CreateActorProxy branchId repositoryId correlationId)
+                        .MarkForRecompute correlationId
+
+                if not failedReferenceIds.IsEmpty then
+                    invalidOp $"References {String.Join(',', failedReferenceIds)} of branch {branchId} weren't revealed with it; the event is redelivered."
+            }
+            :> Task
+
+        /// Finishes the Public copy a default Branch Reveal promised when Service Bus delivers its event, so it exists even if
+        /// the request was interrupted and nobody repeats it (#1521). The event names the Reference to copy, so work saved
+        /// since is never copied. A delivery that can't finish fails, so Service Bus redelivers it. When the source was
+        /// deleted or has expired, a redelivery can't help, so the delivery finishes without a copy.
+        let private finishRevealCopy operationId sourceReferenceId (branchReveal: Grace.Types.Branch.BranchEvent) =
+            task {
+                let correlationId = branchReveal.Metadata.CorrelationId
+                let repositoryId = Guid.Parse(recordedOn branchReveal (nameof RepositoryId))
+                let branchId = Guid.Parse(recordedOn branchReveal (nameof BranchId))
+
+                match! Grace.Actors.Branch.ensureRevealCopy repositoryId branchId operationId sourceReferenceId branchReveal with
+                | Ok (Some _) ->
+                    // An active Branch may not know the copy yet, so its next read rebuilds its latest References.
+                    do!
+                        (Branch.CreateActorProxy branchId repositoryId correlationId)
+                            .MarkForRecompute correlationId
+                | Ok None ->
+                    log.LogWarning(
+                        "{CurrentInstant}: CorrelationId: {CorrelationId}; Branch {BranchId} was revealed without a Public Reference, because the Reference to copy was deleted or has expired.",
+                        getCurrentInstantExtended (),
+                        correlationId,
+                        branchId
+                    )
+                | Error error -> invalidOp $"The Public Reference of revealed branch {branchId} isn't finished; the event is redelivered. {error}"
             }
             :> Task
 
@@ -2043,6 +2147,12 @@ module Notification =
                     )
 
                     do! reconcileReferencesOfBranch branchEvent
+
+                    match branchEvent.Event with
+                    | Grace.Types.Branch.BranchEventType.Revealed (operationId, true, _) -> do! revealReferences operationId branchEvent
+                    | Grace.Types.Branch.BranchEventType.Revealed (operationId, false, Some sourceReferenceId) ->
+                        do! finishRevealCopy operationId sourceReferenceId branchEvent
+                    | _ -> ()
                 | DirectoryVersionEvent directoryVersionEvent ->
                     let correlationId = directoryVersionEvent.Metadata.CorrelationId
 

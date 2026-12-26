@@ -10,6 +10,58 @@ open Grace.Server.Tests.Measurement
 [<TestFixture>]
 type ManifestContributionGroupedMeasurementTests() =
 
+    /// Creates the summary a leaf scenario writes when it ran and then hit a runtime failure.
+    let failedSummary scenarioId failure =
+        ScenarioSummary.derive "run" scenarioId (GroupedMeasurement.requiredAssertionsForScenario scenarioId) Array.empty [| failure |] false
+
+    /// Observes a run in which baseline passed and the shared topology test threw, using only synthetic summaries.
+    let observe (topologySummaries: ScenarioSummary array) (registeredTopologies: string array) =
+        let baselineAssertions =
+            Baseline.requiredAssertionIds
+            |> Array.map (fun assertionId -> MeasurementAssertion.Create("run", "baseline", assertionId, true, "synthetic"))
+
+        let baseline = ScenarioSummary.derive "run" "baseline" Baseline.requiredAssertionIds baselineAssertions Array.empty false
+        let summaries = Array.append [| baseline |] topologySummaries
+
+        let attempted =
+            HashSet<string>(
+                [|
+                    "baseline"
+                    "hot-manifest"
+                    "highly-shared"
+                |],
+                StringComparer.Ordinal
+            )
+
+        let failures = Dictionary<string, string>(StringComparer.Ordinal)
+        failures["hot-manifest"] <- "synthetic topology failure"
+        failures["highly-shared"] <- "synthetic topology failure"
+
+        let repositories =
+            Array.append [| "baseline" |] registeredTopologies
+            |> Array.map (fun scenarioId -> scenarioId, $"repository-{scenarioId}")
+            |> dict
+
+        GroupedMeasurement.observeResults attempted failures repositories summaries, summaries
+
+    /// Builds the grouped ledger and summaries the same way the hosted grouped run does.
+    let groupedEvidence topologySummaries registeredTopologies =
+        let observed, summaries = observe topologySummaries registeredTopologies
+        let results = GroupedMeasurement.materializeResults observed
+        results, GroupedMeasurement.completeSummaries "run" results summaries
+
+    /// Requires every supplied scenario to be recorded as skipped with no side effects.
+    let assertNeverStarted (results: GroupedScenarioResult array) (summaries: ScenarioSummary array) =
+        Assert.That(results, Is.Not.Empty)
+
+        results
+        |> Array.iter (fun result ->
+            Assert.That(result.Outcome, Is.EqualTo("Skipped"), result.ScenarioId)
+            Assert.That(result.SideEffectsStarted, Is.False, result.ScenarioId))
+
+        summaries
+        |> Array.iter (fun summary -> Assert.That(summary.Outcome, Is.EqualTo("Skipped"), summary.ScenarioId))
+
     /// Verifies a failed lifecycle scenario skips every later mutation without invoking its executor.
     [<Test>]
     member _.``failed prerequisite propagates skips without later side effects``() =
@@ -92,6 +144,90 @@ type ManifestContributionGroupedMeasurementTests() =
             |> Array.forall (fun summary -> summary.Outcome = "Skipped"),
             Is.True
         )
+
+    /// Verifies two scenarios that both ran and failed keep their own failures, and that scenarios after them stay skipped.
+    [<Test>]
+    member _.``failed scenarios that both ran keep their own failures``() =
+        let hotFailure = "synthetic hot-manifest failure"
+        let sharedFailure = "synthetic highly-shared failure"
+
+        let topologySummaries =
+            [|
+                failedSummary "hot-manifest" hotFailure
+                failedSummary "highly-shared" sharedFailure
+            |]
+
+        let results, summaries = groupedEvidence topologySummaries [| "hot-manifest"; "highly-shared" |]
+
+        Assert.That(
+            results[0..2]
+            |> Array.map (fun result -> result.Outcome),
+            Is.EqualTo<string array>([| "Passed"; "Failed"; "Failed" |])
+        )
+
+        Assert.That(results[2].SideEffectsStarted, Is.True)
+        Assert.That(results[1].FailureReason, Does.Contain(hotFailure))
+        Assert.That(results[2].FailureReason, Does.Contain(sharedFailure))
+        Assert.That((summaries[1..2] = topologySummaries), Is.True, "Each scenario must keep the summary it wrote.")
+        assertNeverStarted results[3..] summaries[3..]
+
+        let propagation =
+            GroupedMeasurement.auditAssertion
+                "run"
+                "grouped.lifecycle-dependency-propagation"
+                (GroupedMeasurement.auditLifecycleDependencyPropagation results)
+                "propagated"
+
+        Assert.That(propagation.Passed, Is.False)
+        Assert.That(propagation.Detail, Does.Contain("scenario=highly-shared; expected=Skipped; actual=Failed"))
+
+    /// Verifies the skipped summary written by the shared topology test is not mistaken for a scenario that ran.
+    [<Test>]
+    member _.``scenario skipped inside the shared topology test never starts side effects``() =
+        let skipped = ScenarioSummary.derive "run" "highly-shared" HighlySharedDirectoryVersion.requiredAssertionIds Array.empty Array.empty true
+
+        let topologySummaries =
+            [|
+                failedSummary "hot-manifest" "synthetic hot-manifest failure"
+                skipped
+            |]
+
+        let observed, _ = observe topologySummaries [| "hot-manifest" |]
+
+        Assert.That(
+            (observed
+             |> Array.find (fun result -> result.ScenarioId = "highly-shared"))
+                .SideEffectsStarted,
+            Is.False
+        )
+
+        let results, summaries = groupedEvidence topologySummaries [| "hot-manifest" |]
+
+        Assert.That(results[1].Outcome, Is.EqualTo("Failed"))
+        assertNeverStarted results[2..] summaries[2..]
+        Assert.That(GroupedMeasurement.auditLifecycleDependencyPropagation results, Is.Empty)
+
+    /// Verifies a topology test that dies without summaries reports highly-shared as failed only if that scenario had started.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.``missing topology summaries report only started scenarios as failed``(sharedStarted: bool) =
+        let registered =
+            if sharedStarted then
+                [| "hot-manifest"; "highly-shared" |]
+            else
+                [| "hot-manifest" |]
+
+        let results, summaries = groupedEvidence Array.empty registered
+        Assert.That(results[1].Outcome, Is.EqualTo("Failed"))
+        Assert.That(summaries[1].RuntimeFailures, Has.Some.Contains("synthetic topology failure"))
+
+        if sharedStarted then
+            Assert.That(results[2].Outcome, Is.EqualTo("Failed"))
+            Assert.That(results[2].SideEffectsStarted, Is.True)
+            Assert.That(summaries[2].RuntimeFailures, Has.Some.Contains("synthetic topology failure"))
+            assertNeverStarted results[3..] summaries[3..]
+        else
+            assertNeverStarted results[2..] summaries[2..]
 
     /// Verifies grouped assertion truth is derived from concrete audit errors instead of caller-supplied success.
     [<Test>]

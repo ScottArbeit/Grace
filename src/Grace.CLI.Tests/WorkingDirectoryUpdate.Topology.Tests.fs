@@ -706,3 +706,46 @@ module WorkingDirectoryUpdateTopologyTests =
             let before = snapshotTree root
             let result = plan currentStatus (manifest [])
             shouldRejectWithoutTreeChange root before result)
+
+    /// A tracked folder can be a link into another checkout. Its update has its own lock, so its temporary files must be left alone.
+    [<TestCase("linked")>]
+    [<TestCase("linked/nested")>]
+    let ``topology refuses a leftover temporary file reached through a link`` (directory: string) =
+        withTempRepo (fun root configuration ->
+            configuration.GraceFileIgnoreEntries <- Array.empty
+            configuration.GraceDirectoryIgnoreEntries <- Array.empty
+            let link = Path.Combine(root, "linked")
+            let otherCheckout = Path.Combine(Path.GetTempPath(), $"grace-wdu-other-{Guid.NewGuid():N}")
+            let leftover = $"{directory}/file.txt.wdu-0123456789abcdef0123456789abcdef.gracetmp"
+
+            try
+                Directory.CreateDirectory(Path.Combine(otherCheckout, "nested"))
+                |> ignore
+
+                if OperatingSystem.IsWindows() then
+                    use mklink = Diagnostics.Process.Start("cmd.exe", $"/c mklink /J \"{link}\" \"{otherCheckout}\"")
+                    mklink.WaitForExit()
+                else
+                    Directory.CreateSymbolicLink(link, otherCheckout)
+                    |> ignore
+
+                DirectoryInfo(link).LinkTarget
+                |> should not' (be Null)
+
+                File.WriteAllText(Path.Combine(root, leftover), "still being written")
+
+                let result =
+                    plan
+                        (status [ "linked"; "linked/nested" ] [])
+                        (manifest [ WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "linked")
+                                    WorkingDirectoryUpdateContracts.PreparedManifestEntry.Directory(RelativePath "linked/nested") ])
+
+                match result with
+                | WorkingDirectoryUpdate.Topology.Rejected rejection ->
+                    WorkingDirectoryUpdate.Topology.Rejection.path rejection
+                    |> should equal (RelativePath leftover)
+                | WorkingDirectoryUpdate.Topology.Planned topologyPlan ->
+                    Assert.Fail($"Expected a rejection, got {WorkingDirectoryUpdate.Topology.Plan.actions topologyPlan}.")
+            finally
+                if Directory.Exists(link) then Directory.Delete(link)
+                if Directory.Exists(otherCheckout) then Directory.Delete(otherCheckout, true))

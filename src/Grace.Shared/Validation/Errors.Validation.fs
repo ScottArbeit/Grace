@@ -46,6 +46,7 @@ module Errors =
         | InvalidOrganizationName
         | InvalidOwnerId
         | InvalidOwnerName
+        | InvalidPromotionMode
         | InvalidReferenceId
         | InvalidReferenceType
         | InvalidRepositoryId
@@ -113,6 +114,9 @@ module Errors =
             | InvalidOrganizationName -> getLocalizedString StringResourceName.InvalidOrganizationName
             | InvalidOwnerId -> getLocalizedString StringResourceName.InvalidOwnerId
             | InvalidOwnerName -> getLocalizedString StringResourceName.InvalidOwnerName
+            | InvalidPromotionMode ->
+                let allowedModes = String.Join(", ", Grace.Types.Common.BranchPromotionMode.Names)
+                $"The promotion mode is not valid. Allowed values: {allowedModes}."
             | InvalidReferenceId -> getLocalizedString StringResourceName.InvalidReferenceId
             | InvalidReferenceType -> getLocalizedString StringResourceName.InvalidReferenceType
             | InvalidRepositoryId -> getLocalizedString StringResourceName.InvalidRepositoryId
@@ -688,6 +692,10 @@ module Errors =
         | FailedWhileApplyingEvent
         | WorkItemAlreadyExists
         | WorkItemDoesNotExist
+        | InvalidCommentId
+        | CommentCreatorUserIdRequired
+        | CommentIdAlreadyUsed
+        | CorrectedCommentDoesNotExist
         | InvalidWorkItemId
         | InvalidWorkItemNumber
         | InvalidReferenceId
@@ -705,6 +713,10 @@ module Errors =
             | FailedWhileApplyingEvent -> "An error occurred while processing the work item event."
             | WorkItemAlreadyExists -> "A work item with this ID already exists."
             | WorkItemDoesNotExist -> "The specified work item does not exist."
+            | InvalidCommentId -> "The comment ID is invalid."
+            | CommentCreatorUserIdRequired -> "Adding a comment requires an authenticated Grace user ID."
+            | CommentIdAlreadyUsed -> "This comment ID is already used on the work item. Only its creator can retry it, with the same content."
+            | CorrectedCommentDoesNotExist -> "The comment to correct does not exist on this work item."
             | InvalidWorkItemId -> "The work item ID is invalid."
             | InvalidWorkItemNumber -> "The work item number is invalid. Use a positive integer."
             | InvalidReferenceId -> "The reference ID is invalid."
@@ -892,6 +904,10 @@ module Errors =
         | InvalidArtifactType
         | InvalidMimeType
         | InvalidSize
+        | InvalidWorkItemId
+        | InvalidOwnerId
+        | InvalidOrganizationId
+        | InvalidRepositoryId
 
         interface IErrorDiscriminatedUnion
 
@@ -906,6 +922,10 @@ module Errors =
             | InvalidArtifactType -> "The artifact type is invalid."
             | InvalidMimeType -> "The mime type is invalid."
             | InvalidSize -> "Artifact size must be zero or greater."
+            | InvalidWorkItemId -> "The work item ID is invalid."
+            | InvalidOwnerId -> "The owner ID is invalid."
+            | InvalidOrganizationId -> "The organization ID is invalid."
+            | InvalidRepositoryId -> "The repository ID is invalid."
 
         /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.
         static member getErrorMessage(artifactError: ArtifactError option) : string =

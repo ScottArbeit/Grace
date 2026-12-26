@@ -28,6 +28,7 @@ type private ScriptedWorkItemWriteOutcome =
     | FailBeforePersist
     | PersistThenFail
     | PersistThenFailWithStaleRead
+    | FailWithoutReload of committed: bool
     | Persist
 
 /// Simulates WorkItem persistence outcomes while keeping activation and durable event streams independently observable.
@@ -39,6 +40,7 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
     // Each replacement list is a new version. A stale read retains the previous version for the next conditional write.
     let mutable observed = durableEvents
     let mutable staleRead = false
+    let mutable reloadFails = false
 
     /// Exposes committed events independently of the activation's reads.
     member _.DurableEvents = durableEvents |> Seq.toList
@@ -56,10 +58,13 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
         member _.RecordExists = durableEvents.Count > 0
 
         member _.ReadStateAsync() =
-            if not staleRead then observed <- durableEvents
-            staleRead <- false
-            activationEvents <- List<WorkItemEvent>(observed)
-            Task.CompletedTask
+            if reloadFails then
+                Task.FromException(InvalidOperationException("simulated WorkItem reload failure"))
+            else
+                if not staleRead then observed <- durableEvents
+                staleRead <- false
+                activationEvents <- List<WorkItemEvent>(observed)
+                Task.CompletedTask
 
         member _.WriteStateAsync() =
             writeCount <- writeCount + 1
@@ -75,6 +80,10 @@ type private ScriptedWorkItemEventState(initialDurableEvents: seq<WorkItemEvent>
                 staleRead <- outcome = PersistThenFailWithStaleRead
                 durableEvents <- List<WorkItemEvent>(activationEvents)
                 Task.FromException(InvalidOperationException("simulated WorkItem persistence failure after durable copy"))
+            | FailWithoutReload committed ->
+                reloadFails <- true
+                if committed then durableEvents <- List<WorkItemEvent>(activationEvents)
+                Task.FromException(InvalidOperationException("simulated lost WorkItem write result"))
             | Persist ->
                 durableEvents <- List<WorkItemEvent>(activationEvents)
                 observed <- durableEvents
@@ -1242,3 +1251,479 @@ type WorkItemDescriptionReplaySiloTests() =
                     .GetAwaiter()
                     .GetResult()
         }
+
+/// Checks which create failures let the server delete newly uploaded text, and which saved text counts as accepted.
+[<NonParallelizable>]
+type WorkItemTextAcceptanceActorTests() =
+
+    /// Starts one activation of the real WorkItem grain over scripted storage and counts its deactivation requests.
+    let activate (storage: ScriptedWorkItemEventState) workItemId =
+        let mutable deactivations = 0
+        let grain = WorkItemActor(storage)
+
+        let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+
+        ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create "workitem", GrainIdKeyExtensions.CreateGuidKey workItemId)) factory (fun () ->
+            deactivations <- deactivations + 1)
+
+        (grain.OnActivateAsync Threading.CancellationToken.None)
+            .GetAwaiter()
+            .GetResult()
+
+        grain :> IWorkItemActor, (fun () -> deactivations)
+
+    /// A lost create result keeps the uploaded text for retry. Only a saved event counts it, once, at its original UTF-8 length.
+    [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.UnknownCreateResultKeepsTextAndOnlySavedEventsCountOriginalBytes(committed: bool) =
+        ActorTestHarness.withActorContext
+            (ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}."))
+            (fun () ->
+                task {
+                    let ownerId, organizationId, repositoryId, workItemId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+                    let scope: Grace.Types.Usage.UsageScope = { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+                    let text = String.replicate 512 "é😀"
+                    let originalBytes = 3_072L
+
+                    Assert.That(
+                        TextContentStorage.compressText(text).LongLength,
+                        Is.LessThan(originalBytes),
+                        "The sample must distinguish original from stored bytes."
+                    )
+
+                    /// Sends one create carrying the reference that a text upload under this correlation would return.
+                    let create (actor: IWorkItemActor) correlationId text =
+                        let description = TextContentStorage.createDescription repositoryId workItemId correlationId text
+
+                        let metadata: EventMetadata =
+                            {
+                                Timestamp = Instant.FromUnixTimeSeconds 1L
+                                CorrelationId = correlationId
+                                Principal = "tester"
+                                ClientType = Microsoft.FSharp.Core.Option.None
+                                Properties = Dictionary<string, string>()
+                            }
+
+                        actor.Handle (WorkItemCommand.Create(workItemId, 1L, ownerId, organizationId, repositoryId, "title", Some description)) metadata
+
+                    /// Totals accepted text from saved events through the production decoder. No events means no saved document.
+                    let accepted (storage: ScriptedWorkItemEventState) =
+                        task {
+                            let rows =
+                                match storage.DurableEvents with
+                                | [] -> [||]
+                                | events ->
+                                    use document = Text.Json.JsonDocument.Parse(Grace.Shared.Utilities.serialize {| State = events |})
+
+                                    [|
+                                        Grace.Actors.Services.decodeTextContentSizeDocument document.RootElement
+                                    |]
+
+                            let! bytes, count, _, _ =
+                                Grace.Actors.Services.enumerateTextContentSizeWith
+                                    (fun _ -> Task.FromResult(rows, false))
+                                    scope
+                                    Threading.CancellationToken.None
+
+                            return bytes, count
+                        }
+
+                    let storage = ScriptedWorkItemEventState(Seq.empty, [ FailWithoutReload committed ])
+                    let actor, deactivations = activate storage workItemId
+
+                    match! create actor "create" text with
+                    | Ok _ -> Assert.Fail("The actor must not report acceptance when it cannot reload the write result.")
+                    | Error error -> Assert.That(WorkItem.classifyDescriptionAppendFailure error, Is.EqualTo(WorkItem.AmbiguousAppendOutcome))
+
+                    Assert.That(deactivations (), Is.EqualTo(1))
+                    let! afterLostResult = accepted storage
+                    Assert.That(afterLostResult, Is.EqualTo(if committed then (originalBytes, 1L) else (0L, 0L)))
+
+                    let reactivated = storage.CreateReactivatedState()
+                    let retryActor, _ = activate reactivated workItemId
+                    let! state, correlatedEvent = WorkItem.getDescriptionReplayEvidence retryActor "create"
+                    let expected = TextContentStorage.createDescription repositoryId workItemId "create" text
+
+                    let replay =
+                        WorkItem.classifyDescriptionReplay
+                            WorkItem.DescriptionOperation.CreateDescription
+                            workItemId
+                            repositoryId
+                            (Some expected)
+                            state
+                            correlatedEvent
+
+                    Assert.That(
+                        replay,
+                        Is.EqualTo(
+                            if committed then
+                                WorkItem.ExactDescriptionReplay
+                            else
+                                WorkItem.FreshDescriptionOperation
+                        )
+                    )
+
+                    if not committed then
+                        match! create retryActor "create" text with
+                        | Ok _ -> ()
+                        | Error error -> Assert.Fail($"The retry must be accepted, but got {error.Error}.")
+
+                    // A saved event under the same correlation can reference the same text, so only the other create's text can be deleted.
+                    for correlationId, expected in
+                        [
+                            "create", WorkItem.AmbiguousAppendOutcome
+                            "another-create", WorkItem.ProvenPreAppendRejection
+                        ] do
+                        match! create retryActor correlationId "rejected é😀" with
+                        | Ok _ -> Assert.Fail("A second create must be rejected.")
+                        | Error error -> Assert.That(WorkItem.classifyDescriptionAppendFailure error, Is.EqualTo expected)
+
+                    let! afterRejections = accepted reactivated
+                    Assert.That(afterRejections, Is.EqualTo((originalBytes, 1L)))
+                })
+
+    /// Superseded and cleared text stays counted. The real actor saves a create, an edit to identical text and a clear,
+    /// and the diagnostic reads that one saved document from two pages. Fixed pages stand in for Cosmos, so this is not E2E.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.SavedIdenticalTextCountsOncePerIdentityAfterClearAndRepeatedPages() =
+        let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let ownerId, organizationId = Guid.NewGuid(), Guid.NewGuid()
+                let repositoryId = Guid.Parse "11111111-1111-1111-1111-111111111111"
+                let workItemId = Guid.Parse "22222222-2222-2222-2222-222222222222"
+                // Seven UTF-8 bytes, but four UTF-16 units and three Unicode scalars.
+                let text = "é😀x"
+                let storage = ScriptedWorkItemEventState(Seq.empty, Seq.empty)
+                let actor, _ = activate storage workItemId
+
+                /// Sends one command that the actor must accept.
+                let accept correlationId command =
+                    task {
+                        let metadata: EventMetadata =
+                            {
+                                Timestamp = Instant.FromUnixTimeSeconds 1L
+                                CorrelationId = correlationId
+                                Principal = "tester"
+                                ClientType = Microsoft.FSharp.Core.Option.None
+                                Properties = Dictionary<string, string>()
+                            }
+
+                        match! actor.Handle command metadata with
+                        | Ok _ -> ()
+                        | Error error -> Assert.Fail($"The {correlationId} command must be accepted, but got {error.Error}.")
+                    }
+
+                let describe correlationId = TextContentStorage.createDescription repositoryId workItemId correlationId text
+                let clearId, _ = TextContentStorage.createIds repositoryId workItemId "clear"
+                do! accept "create" (WorkItemCommand.Create(workItemId, 1L, ownerId, organizationId, repositoryId, "title", Some(describe "create")))
+                do! accept "edit" (WorkItemCommand.SetDescription(describe "edit"))
+                do! accept "clear" (WorkItemCommand.ClearDescription { DescriptionId = clearId; TextContent = Microsoft.FSharp.Core.Option.None })
+
+                // Grain storage's own document envelope and serializer produce the JSON. Grace types take no part in reading it here.
+                let savedJson = ActorTestHarness.toCosmosGrainDocument (List<WorkItemEvent>(storage.DurableEvents))
+                use saved = Text.Json.JsonDocument.Parse savedJson
+                let state = saved.RootElement.GetProperty "State"
+
+                let savedEvents =
+                    state.EnumerateArray()
+                    |> Seq.map (fun item ->
+                        (item.GetProperty "Event").EnumerateObject()
+                        |> Seq.exactlyOne)
+                    |> Seq.toArray
+
+                Assert.That(
+                    savedEvents |> Array.map (fun event -> event.Name),
+                    Is.EqualTo [| "created"
+                                  "descriptionSet"
+                                  "descriptionCleared" |]
+                )
+
+                let createdText =
+                    (savedEvents[ 0 ].Value.GetProperty "description")
+                        .GetProperty "TextContent"
+
+                let editedText = savedEvents[ 1 ].Value.GetProperty "TextContent"
+                let clearedText = savedEvents[ 2 ].Value.GetProperty "TextContent"
+
+                // SHA-256 of "{repository:N}|{work item:N}|{correlation}|text-content", computed outside Grace.
+                Assert.That(
+                    (createdText.GetProperty "TextContentId")
+                        .GetString(),
+                    Is.EqualTo "3786daf6-06a6-f373-73e6-0d5be9235376"
+                )
+
+                Assert.That(
+                    (editedText.GetProperty "TextContentId")
+                        .GetString(),
+                    Is.EqualTo "2a3b014a-1403-f9ca-89d6-3aadc39c07e8"
+                )
+
+                Assert.That(
+                    (createdText.GetProperty "Utf8ByteLength")
+                        .GetInt64(),
+                    Is.EqualTo 7L
+                )
+
+                Assert.That(
+                    (editedText.GetProperty "Utf8ByteLength")
+                        .GetInt64(),
+                    Is.EqualTo 7L
+                )
+
+                Assert.That(
+                    (editedText.GetProperty "Blake3Hash").GetString(),
+                    Is.EqualTo((createdText.GetProperty "Blake3Hash").GetString()),
+                    "Both saved texts must be identical, or deduplication by content would go unnoticed."
+                )
+
+                Assert.That(clearedText.ValueKind, Is.EqualTo Text.Json.JsonValueKind.Null)
+
+                // The diagnostic selects only c.State, so each page holds that part of the JSON inspected above.
+                use row = Text.Json.JsonDocument.Parse($"{{\"State\":{state.GetRawText()}}}")
+                let page: Result<obj array, exn> = Ok [| box row.RootElement |]
+                let container = Grace.Server.Unit.Tests.RecordingCosmosContainer(fun _ -> [ page; page ])
+                let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                let previousContainer = Grace.Actors.Context.cosmosContainer
+                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                Grace.Actors.Context.setCosmosContainer container
+
+                try
+                    let scope: Grace.Types.Usage.UsageScope = { OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+                    let! bytes, count, _, _ = Grace.Actors.Services.readTextContentSize scope Threading.CancellationToken.None
+                    Assert.That((bytes, count), Is.EqualTo((14L, 2L)))
+                    Assert.That(container.PagesRead, Is.EqualTo 2)
+                finally
+                    Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                    Grace.Actors.Context.setCosmosContainer previousContainer
+            })
+
+/// Holds one Artifact payload in memory. `submit` decides what a PUT without overwrite does, and `read` what a download returns.
+type private ScriptedArtifactBlob(submit: byte array -> unit, read: unit -> byte array) =
+    inherit Azure.Storage.Blobs.BlobClient()
+
+    override _.UploadAsync(stream: IO.Stream, overwrite: bool, _: Threading.CancellationToken) =
+        Assert.That(overwrite, Is.False)
+        use bytes = new IO.MemoryStream()
+        stream.CopyTo bytes
+        submit (bytes.ToArray())
+        Task.FromResult(Azure.Response.FromValue(Azure.Storage.Blobs.Models.BlobsModelFactory.BlobContentInfo(eTag = Azure.ETag "created"), null))
+
+    override _.DownloadContentAsync() =
+        Task.FromResult(Azure.Response.FromValue(Azure.Storage.Blobs.Models.BlobsModelFactory.BlobDownloadResult(content = BinaryData(read ())), null))
+
+/// Checks what AddSummary accepts as a stored payload when the Artifact's recorded Size exists before its upload succeeds.
+[<NonParallelizable>]
+type WorkItemSummaryPayloadActorTests() =
+
+    /// Keeps one actor's events as the grain document JSON that each new activation reads.
+    let storedEvents () =
+        StoredGrainDocument<List<'T>>(
+            (ActorTestHarness.toCosmosGrainDocument >> box),
+            (unbox<string>
+             >> ActorTestHarness.fromCosmosGrainDocument<List<'T>>),
+            (fun () -> List<'T>())
+        )
+
+    /// The recorded Size comes from the submitted bytes and is saved before the PUT. A failed PUT, a stored payload with other
+    /// bytes at any length, or a failed download must leave both saved documents alone. Only a download of the submitted bytes
+    /// completes the retry, which adds exactly one link.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RecordedSizeAloneNeverLinksASummaryWhoseStoredBytesAreMissingDifferentOrUnreadable() =
+        let ownerId, organizationId, repositoryId, workItemId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let correlationId = "summary-payload"
+        let content = "é😀"
+        let submitted = Encoding.UTF8.GetBytes content
+
+        let repository =
+            { Grace.Types.Repository.RepositoryDto.Default with
+                OwnerId = ownerId
+                OrganizationId = organizationId
+                RepositoryId = repositoryId
+                StorageAccountName = "summary-payload-test"
+            }
+
+        let artifactId = WorkItem.buildDeterministicAddSummaryArtifactId repositoryId workItemId $"{correlationId}:add-summary:summary-artifact"
+        let path = WorkItem.buildDeterministicAddSummaryBlobPath artifactId
+
+        let artifacts: StoredGrainDocument<List<ArtifactEvent>> = storedEvents ()
+        let workItems: StoredGrainDocument<List<WorkItemEvent>> = storedEvents ()
+
+        let mutable stored: byte array option = None
+        let mutable rejectPut = true
+        let mutable rejectRead = false
+
+        let submit (bytes: byte array) =
+            Assert.That(bytes, Is.EqualTo submitted)
+
+            if rejectPut then
+                raise (Azure.RequestFailedException(403, "rejected PUT", "AuthorizationFailure", null))
+
+            if stored.IsSome then
+                raise (Azure.RequestFailedException(409, "existing", "BlobAlreadyExists", null))
+
+            stored <- Some bytes
+
+        let read () =
+            if rejectRead then
+                raise (Azure.RequestFailedException(403, "rejected GET", "AuthorizationFailure", null))
+
+            stored.Value
+
+        let container =
+            { new Azure.Storage.Blobs.BlobContainerClient() with
+                override _.Name = string repositoryId
+
+                override _.CreateIfNotExistsAsync
+                    (
+                        _: Azure.Storage.Blobs.Models.PublicAccessType,
+                        _: IDictionary<string, string>,
+                        _: Azure.Storage.Blobs.Models.BlobContainerEncryptionScopeOptions,
+                        _: Threading.CancellationToken
+                    ) =
+                    Task.FromResult<Azure.Response<Azure.Storage.Blobs.Models.BlobContainerInfo>>(null)
+
+                override _.ExistsAsync(_) = Task.FromResult(Azure.Response.FromValue(true, null))
+
+                override _.GetBlobClient(key) =
+                    Assert.That(key, Is.EqualTo path)
+                    ScriptedArtifactBlob(submit, read)
+            }
+
+        let mutable factory = Unchecked.defaultof<Orleans.IGrainFactory>
+
+        /// Starts a fresh activation from the saved document.
+        let activate (grain: Orleans.Grain) kind (key: Guid) =
+            ActorTestHarness.attachGrain grain (GrainId.Create(GrainType.Create kind, GrainIdKeyExtensions.CreateGuidKey key)) factory ignore
+
+            (grain.OnActivateAsync Threading.CancellationToken.None)
+                .GetAwaiter()
+                .GetResult()
+
+            box grain
+
+        factory <-
+            ActorTestHarness.grainFactory (fun kind key ->
+                if kind = typeof<IArtifactActor>
+                   && key = box artifactId then
+                    activate (Grace.Actors.Artifact.ArtifactActor(artifacts.Activate())) "artifact" artifactId
+                elif kind = typeof<IWorkItemActor>
+                     && key = box workItemId then
+                    activate (WorkItemActor(workItems.Activate())) "workitem" workItemId
+                elif kind = typeof<IRepositoryActor>
+                     && key = box repositoryId then
+                    box (
+                        ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                            match methodInfo.Name with
+                            | "Get" -> box (Task.FromResult repository)
+                            | name -> failwith $"Unexpected Repository call {name}.")
+                    )
+                else
+                    failwith $"Unexpected grain {kind.Name}/{key}.")
+
+        /// Sends the same AddSummary request through the server handler.
+        let addSummary () =
+            let context = Grace.Server.Unit.Tests.EntityNotFoundAnswers.createContext [  ]
+            let parameters = AddSummaryParameters(WorkItemId = string workItemId, SummaryContent = content, SummaryMimeType = "text/plain")
+            context.Request.Body <- new IO.MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
+            context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
+
+            context.Items[ nameof GraceIds ] <-
+                { GraceIds.Default with
+                    OwnerId = ownerId
+                    OwnerIdString = string ownerId
+                    OrganizationId = organizationId
+                    OrganizationIdString = string organizationId
+                    RepositoryId = repositoryId
+                    RepositoryIdString = string repositoryId
+                }
+
+            Grace.Server.Unit.Tests.EntityNotFoundAnswers.run WorkItem.AddSummary context
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let seed = workItems.Activate()
+
+                seed.State.Add(
+                    {
+                        Event = WorkItemEventType.Created(workItemId, 1L, ownerId, organizationId, repositoryId, "title", None)
+                        Metadata = EventMetadata.New "create" "tester"
+                    }
+                )
+
+                do! seed.WriteStateAsync()
+                let unlinked = workItems.Document
+                let cacheKey = $"Con:{repository.StorageAccountName}-{repositoryId}"
+                let previousLoggerFactory = ApplicationContext.loggerFactory
+                ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(Grace.Shared.Utilities.memoryCache, cacheKey, container)
+                |> ignore
+
+                try
+                    let! failedPut = addSummary ()
+                    Assert.That(failedPut.Status, Is.EqualTo 400, failedPut.Body)
+                    Assert.That(failedPut.Body, Does.Contain "rejected PUT")
+                    Assert.That(stored.IsNone, Is.True)
+                    Assert.That(workItems.Document, Is.EqualTo unlinked)
+
+                    let created = artifacts.Activate().State |> Seq.exactlyOne
+                    Assert.That(created.Event, Is.EqualTo ArtifactEventNames.Created)
+                    Assert.That(created.BlobPath, Is.EqualTo path)
+                    Assert.That(created.Size, Is.EqualTo 6L)
+                    let recorded = artifacts.Document
+
+                    /// Repeats the request over `payload`, which must be refused without changing either saved document.
+                    let refuse (payload: byte array) (reason: string) =
+                        task {
+                            stored <- Some payload
+                            let! answer = addSummary ()
+                            Assert.That(answer.Status, Is.EqualTo 400, answer.Body)
+                            Assert.That(answer.Body, Does.Contain reason)
+                            Assert.That(stored, Is.EqualTo(Some payload))
+                            Assert.That(artifacts.Document, Is.EqualTo recorded, reason)
+                            Assert.That(workItems.Document, Is.EqualTo unlinked, reason)
+                        }
+
+                    rejectPut <- false
+                    do! refuse submitted[0..1] "Stored Artifact content differs"
+
+                    let sameLength = Encoding.UTF8.GetBytes "é😁"
+                    Assert.That(sameLength.Length, Is.EqualTo submitted.Length)
+                    do! refuse sameLength "Stored Artifact content differs"
+
+                    rejectRead <- true
+                    do! refuse submitted "rejected GET"
+
+                    rejectRead <- false
+                    let! completed = addSummary ()
+                    Assert.That(completed.Status, Is.EqualTo 200, completed.Body)
+
+                    // The WorkItem gains this one link and nothing else.
+                    let added =
+                        workItems.Activate().State
+                        |> Seq.skip 1
+                        |> Seq.map (fun event -> event.Event)
+                        |> Seq.toList
+
+                    Assert.That(
+                        added,
+                        Is.EqualTo(
+                            [
+                                WorkItemEventType.ArtifactLinked artifactId
+                            ]
+                        )
+                    )
+
+                    let! workItem =
+                        (activate (WorkItemActor(workItems.Activate())) "workitem" workItemId :?> IWorkItemActor)
+                            .Get correlationId
+
+                    Assert.That(workItem.ArtifactIds, Is.EqualTo([ artifactId ]))
+
+                    // Completing the upload adds nothing to the Artifact. Its Created event still holds the only recorded length.
+                    Assert.That(artifacts.Document, Is.EqualTo recorded)
+                finally
+                    Grace.Shared.Utilities.memoryCache.Remove cacheKey
+                    ApplicationContext.loggerFactory <- previousLoggerFactory
+            })

@@ -1504,9 +1504,7 @@ module MeasurementPreflight =
                                     "--untracked-files=all"
                                 |]
 
-                        let worktreeState = if String.IsNullOrWhiteSpace status then "clean" else status
-
-                        writer.Append(MeasurementRun.Create(runId, commitSha, worktree, worktreeState, command, evidenceDirectory, [| scenarioId |]))
+                        writer.Append(MeasurementRun.Create(runId, commitSha, worktree, status, command, evidenceDirectory, [| scenarioId |]))
 
                         return Ready { Writer = writer; Worktree = worktree; Command = command; EvidenceDirectory = evidenceDirectory }
                     with

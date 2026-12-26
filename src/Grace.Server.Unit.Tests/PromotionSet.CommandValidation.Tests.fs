@@ -153,7 +153,7 @@ type PromotionSetCommandValidationTests() =
     [<Test>]
     member _.ApplyAllowedWhenPromotionSetAlreadySucceeded() =
         let dto = existingPromotionSet PromotionSetStatus.Succeeded StepsComputationStatus.Computed
-        let result = PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply []) (createMetadata "repeat")
+        let result = PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply([], Option.None)) (createMetadata "repeat")
         Assert.That(Result.isOk result, Is.True)
 
     /// Verifies that apply Rejected When Promotion Set Already Running.
@@ -162,7 +162,7 @@ type PromotionSetCommandValidationTests() =
         let dto = existingPromotionSet PromotionSetStatus.Running StepsComputationStatus.Computing
         let metadata = createMetadata "corr-apply-running"
 
-        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply []) metadata with
+        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply([], Option.None)) metadata with
         | Ok _ -> Assert.Fail("Expected apply validation to fail for running PromotionSet.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is already running."))
 
@@ -206,7 +206,7 @@ type PromotionSetCommandValidationTests() =
                 }
             ]
 
-        match PromotionSet.validateCommandForState existingEvents dto (PromotionSetCommand.Apply []) (createMetadata duplicateCorrelationId) with
+        match PromotionSet.validateCommandForState existingEvents dto (PromotionSetCommand.Apply([], Option.None)) (createMetadata duplicateCorrelationId) with
         | Ok _ -> Assert.Fail("Expected duplicate correlation ID validation to fail.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("Duplicate correlation ID for PromotionSet command."))
 

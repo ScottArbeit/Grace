@@ -1654,7 +1654,7 @@ type PhysicalDeletionAspireTests() =
                 $"deleted at {deletedAt:o}; days={logicalDeleteDays}; reminders (created, due)={String.Join(',', reminderTimes)}"
 
             let! resentStarts = peekRetentionStartsAsync state state.ServiceBusTestSubscription deleteCorrelationId
-            let deletedAtText = formatInstantExtended deletion.Metadata.Timestamp
+            let deletedAtText = NodaTime.Text.InstantPattern.ExtendedIso.Format deletion.Metadata.Timestamp
 
             named
                 "resends-carry-the-branch-delete-time"
@@ -1852,8 +1852,9 @@ type PhysicalDeletionAspireTests() =
             let repositoryId = AspireTestHost.branchDeletionSendFaultExpiredRetentionRepositoryId.ToString("D")
             do! createRepositoryAsync organizationId repositoryId $"expired-{Guid.NewGuid():N}"
 
-            // About three minutes: longer than a reminder pass, shorter than the test.
-            let logicalDeleteDays = 0.002f
+            // About one minute (60.48 seconds): longer than a reminder pass, which is five seconds apart in hosted runs, and
+            // long enough to tell References erased on a following pass from References that waited out a new retention.
+            let logicalDeleteDays = 0.0007f
             do! setLogicalDeleteDaysAsync repositoryId logicalDeleteDays
             let retention = TimeSpan.FromDays(float logicalDeleteDays)
             let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId

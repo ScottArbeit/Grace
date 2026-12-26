@@ -23,6 +23,7 @@ open Grace.Types.ArtifactGrant
 open Grace.Types.Common
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Hosting
+open Microsoft.Data.Sqlite
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open NUnit.Framework
@@ -394,9 +395,22 @@ type CacheServerIntegrationTests() =
         | :? IOException
         | :? UnauthorizedAccessException -> ()
 
-    /// Runs one real `grace` CLI process in a working directory with a PAT and Server address, and returns its exit
-    /// code, output, and wall-clock time.
-    let runGrace (token: string) (serverUri: string) workingDirectory (arguments: string array) =
+    /// Reads all staged and complete entries without creating a database or retaining a pooled file handle.
+    let cacheEntries root =
+        let settings = SqliteConnectionStringBuilder(DataSource = Path.Combine(root, "cache.db"), Mode = SqliteOpenMode.ReadOnly, Pooling = false)
+        use connection = new SqliteConnection(settings.ToString())
+        connection.Open()
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT artifact_key, state FROM cache_artifact_states ORDER BY artifact_key"
+        use reader = command.ExecuteReader()
+
+        [|
+            while reader.Read() do
+                yield reader.GetString(0), reader.GetString(1)
+        |]
+
+    /// Runs the real CLI with the test's PAT, Server and optional Cache address scoped to the child process.
+    let runGraceWithCache (cacheUri: Uri option) (token: string) (serverUri: string) workingDirectory (arguments: string array) =
         task {
             let info = ProcessStartInfo("dotnet")
             info.WorkingDirectory <- workingDirectory
@@ -413,8 +427,11 @@ type CacheServerIntegrationTests() =
                 Constants.EnvironmentVariables.GraceServerUri
             ] <- serverUri
 
-            info.Environment.Remove("GRACE_CACHE_URI")
-            |> ignore
+            match cacheUri with
+            | Some uri -> info.Environment[ "GRACE_CACHE_URI" ] <- string uri
+            | None ->
+                info.Environment.Remove("GRACE_CACHE_URI")
+                |> ignore
 
             info.ArgumentList.Add(graceCliAssembly ())
             arguments |> Array.iter info.ArgumentList.Add
@@ -440,10 +457,13 @@ type CacheServerIntegrationTests() =
             return cli.ExitCode, output + error, stopwatch.ElapsedMilliseconds
         }
 
+    /// Runs the CLI without inheriting the machine's Cache address.
+    let runGrace = runGraceWithCache None
+
     /// Runs one `grace` command and fails the test with its output unless it succeeds.
-    let requireGrace token serverUri workingDirectory arguments =
+    let requireGrace cacheUri token serverUri workingDirectory arguments =
         task {
-            let! exitCode, output, elapsed = runGrace token serverUri workingDirectory arguments
+            let! exitCode, output, elapsed = runGraceWithCache cacheUri token serverUri workingDirectory arguments
             Assert.That(exitCode, Is.EqualTo(0), $"""grace {String.Join(' ', (arguments: string array))}{Environment.NewLine}{output}""")
             return elapsed
         }
@@ -505,7 +525,7 @@ type CacheServerIntegrationTests() =
 
         total
 
-    /// Maps each file's relative path in a working directory to its SHA-256, leaving out Grace's own .grace folder.
+    /// Maps each file's relative path in a working directory to its BLAKE3 hash, leaving out Grace's own .grace folder.
     let workingDirectoryHashes root =
         Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
         |> Seq.map (fun path ->
@@ -514,7 +534,7 @@ type CacheServerIntegrationTests() =
                 .Replace('\\', '/'),
             path)
         |> Seq.filter (fun (relative, _) -> not (relative.StartsWith(Constants.GraceConfigDirectory + "/", StringComparison.Ordinal)))
-        |> Seq.map (fun (relative, path) -> relative, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))))
+        |> Seq.map (fun (relative, path) -> relative, BranchServerTestHelpers.blake3Hex (File.ReadAllBytes(path)))
         |> Map.ofSeq
 
     /// Counts the ZIP downloads a process started through an object-storage proxy, and the ZIP bytes it read. Only a
@@ -784,6 +804,7 @@ type CacheServerIntegrationTests() =
 
                 let! _ =
                     requireGrace
+                        None
                         token
                         graceServerBaseAddress
                         source
@@ -802,6 +823,7 @@ type CacheServerIntegrationTests() =
 
                 let! _ =
                     requireGrace
+                        None
                         token
                         graceServerBaseAddress
                         source
@@ -882,7 +904,7 @@ type CacheServerIntegrationTests() =
                     ]
 
                 /// Runs one connect into a fresh directory and returns its measurement and the files it wrote.
-                let connectAs token mode (cacheArguments: string array) =
+                let connectAs token cacheUri mode (cacheArguments: string array) =
                     task {
                         proxies |> List.iter (fun proxy -> proxy.Clear())
                         let workingDirectory = Path.Combine(root, mode)
@@ -907,7 +929,7 @@ type CacheServerIntegrationTests() =
                                 |]
                                 cacheArguments
 
-                        let! elapsed = requireGrace token cliServer.Authority workingDirectory arguments
+                        let! elapsed = requireGrace cacheUri token cliServer.Authority workingDirectory arguments
                         let cliZipDownloads, cliZipBytes = zipReads cliObjectStorage
                         let cacheZipDownloads, cacheZipBytes = zipReads cacheObjectStorage
 
@@ -937,7 +959,7 @@ type CacheServerIntegrationTests() =
                         string cliCache.BaseAddress
                     |]
 
-                let connect = connectAs token
+                let connect = connectAs token None
                 let! direct, directFiles = connect "direct" [||]
                 let! cold, coldFiles = connect "cold" cacheArguments
                 let! warm, warmFiles = connect "warm" cacheArguments
@@ -1121,14 +1143,25 @@ type CacheServerIntegrationTests() =
                         then
                             disclosed <- true
 
-                let! filtered, files = connectAs readerToken "filtered" [||]
+                // The warm full-reader ZIP proves we are observing the populated Cache. Direct ignores GRACE_CACHE_URI.
+                let before = cacheEntries cacheRoot
+                Assert.That(before |> Array.map snd, Is.EqualTo([| "Complete" |]))
+                let! filtered, files = connectAs readerToken (Some cliCache.BaseAddress) "filtered" [||]
+                let after = cacheEntries cacheRoot
+                Assert.That(after, Is.EqualTo(before), "Filtered Connect must leave the Cache entries unchanged.")
+
+                TestContext.Progress.WriteLine(
+                    $"Filtered Connect with GRACE_CACHE_URI: {before.Length} Cache entries before, {after.Length} after, same keys and states."
+                )
+
                 Assert.That(disclosed, Is.False, "Filtered responses must omit hidden paths and the stored root identity.")
                 Assert.That(files, Is.EqualTo(visible))
 
                 Assert.That(
                     filtered.CliCacheRequests
                     + filtered.CacheServerRequests
-                    + filtered.CliZipDownloads,
+                    + filtered.CliZipDownloads
+                    + filtered.CacheZipDownloads,
                     Is.Zero
                 )
 

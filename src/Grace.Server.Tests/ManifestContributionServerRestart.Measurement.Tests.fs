@@ -7,7 +7,6 @@ open Grace.Shared
 open Grace.Types
 open Grace.Types.Common
 open Grace.Types.ContentBlockMetadata
-open Grace.Types.Events
 open Grace.Types.ManifestContributionAccounting
 open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.RepositoryContentCounter
@@ -15,7 +14,6 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.IO
-open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 
@@ -252,10 +250,9 @@ type ManifestContributionServerRestartMeasurementTests() =
                         "--untracked-files=all"
                     |]
 
-            let worktreeState = if String.IsNullOrWhiteSpace status then "clean" else status
             use writer = new EvidenceWriter(evidenceDirectory, BaselineRuntime.MaximumRecordBytes)
             let plan = [| ServerRestartRuntime.ScenarioId |]
-            writer.Append(MeasurementRun.Create(runId, commitSha, worktree, worktreeState, command, evidenceDirectory, plan))
+            writer.Append(MeasurementRun.Create(runId, commitSha, worktree, status, command, evidenceDirectory, plan))
             let assertions = ResizeArray<MeasurementAssertion>()
             let failures = ResizeArray<string>()
             let mutable host: TestHostState option = None

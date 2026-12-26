@@ -1,0 +1,165 @@
+name: PR outcome
+
+# Runs after Validate passes on a PR. It builds the PR with the current base branch and with the other PRs that are ready,
+# then says whether the PR can merge without Scott, needs his approval, or goes back to its worker. The result is a
+# commit status named "PR outcome" and one comment on the PR. CONTRIBUTING.md says who may merge on which result, and
+# scripts/pr-outcome.ps1 holds the rules. This is the trial in Issue #1563.
+#
+# GitHub always uses the workflow_run file from the default branch, and every job takes its scripts from there too. So a
+# PR can't change the rules it's judged by, and a change here takes effect only once it's on main.
+on:
+  workflow_run:
+    workflows: [Validate]
+    types: [completed]
+
+# Each commit of a PR keeps one run, and a newer run for that commit replaces it. The commit is in the group because
+# re-running Validate for an older commit would otherwise cancel the newest commit's run. An older commit's run can
+# therefore still be going when a newer one reports. The report job handles that.
+concurrency:
+  group: pr-outcome-${{ github.event.workflow_run.pull_requests[0].number || github.run_id }}-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+  PR_HEAD: ${{ github.event.workflow_run.head_sha }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  start:
+    # A PR from a fork gets no outcome, so it needs Scott as before.
+    if: >-
+      ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.pull_requests[0] != null }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One PR at a time. When two PRs pass Validate together, the second one then sees that the first is pending.
+    concurrency:
+      group: pr-outcome-start
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    outputs:
+      ready: ${{ steps.start.outputs.ready }}
+      base: ${{ steps.start.outputs.base }}
+      others: ${{ steps.start.outputs.others }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Mark the commit as pending and find the other ready PRs
+        id: start
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/pr-outcome.ps1 -Step Start -PullRequest $env:PR_NUMBER -Head $env:PR_HEAD -RunUrl $env:RUN_URL
+
+  # This job runs the PR's code, so its token can only read what Validate's token can. Its three checks don't need each
+  # other's results, so each runs on its own machine.
+  build:
+    needs: start
+    if: needs.start.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [base, others, help]
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Build the PR with its base branch, with the other ready PRs, or for its CLI help
+        shell: pwsh
+        env:
+          BASE: ${{ needs.start.outputs.base }}
+          OTHERS: ${{ needs.start.outputs.others }}
+          NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The script moves this checkout to other commits, so run a copy of it from outside.
+          $script = Copy-Item ./scripts/build-pr-evidence.ps1 $env:RUNNER_TEMP -PassThru
+          & $script -Check ${{ matrix.check }} -Base $env:BASE -Head $env:PR_HEAD -OthersJson $env:OTHERS -OutputDirectory (Join-Path $env:RUNNER_TEMP "pr-build")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pr-build-${{ matrix.check }}
+          path: ${{ runner.temp }}/pr-build
+          retention-days: 7
+
+  # This job can write to the PR. It never runs the PR's code, and reads the files from the other jobs as text.
+  report:
+    needs: [start, build]
+    # A failed build job still gets a report, which says that the build check didn't finish.
+    if: ${{ !cancelled() && needs.start.outputs.ready == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # All of a PR's commits share one comment, so its reports run one at a time and none cancels another. Each one checks
+    # the PR's head after its turn comes. GitHub keeps up to 100 waiting, and may run them in any order.
+    concurrency:
+      group: pr-outcome-report-${{ github.event.workflow_run.pull_requests[0].number }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      # The report names whichever of these two is missing, so a failed download doesn't stop it.
+      - name: Download the build results
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: pr-build-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence
+      # Without all three results there's no build.json, and the report says that the build check didn't finish.
+      - name: Join the build results
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP "evidence"
+          $build = [ordered]@{}
+          foreach ($check in "base", "others", "help") {
+            $result = Get-Content -LiteralPath (Join-Path $evidence "build-$check.json") -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable
+            foreach ($key in $result.Keys) { $build[$key] = $result[$key] }
+          }
+          ConvertTo-Json -InputObject $build -Depth 5 | Set-Content -LiteralPath (Join-Path $evidence "build.json")
+      - name: Download the test times from Validate
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: test-durations-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/evidence
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Write the outcome
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.start.outputs.base }}
+          VALIDATE_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          ./scripts/pr-outcome.ps1 -Step Report -PullRequest $env:PR_NUMBER -Head $env:PR_HEAD -Base $env:BASE `
+            -EvidenceDirectory (Join-Path $env:RUNNER_TEMP "evidence") -ValidateRunId $env:VALIDATE_RUN_ID -RunUrl $env:RUN_URL

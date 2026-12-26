@@ -68,6 +68,10 @@ module LocalStateDb =
         + "VALUES ($created_at, $repository_id, $branch_id, $workspace_root, $watch_root, $root_directory_version_id, "
         + "$root_directory_sha256_hash, $root_directory_blake3_hash, $watch_mode, $event_type, $message, 0);"
 
+    /// Limits how long one process waits for another to finish checking or recreating the local database.
+    [<Literal>]
+    let private InitLockTimeoutMs = 30000
+
     let private retryDelaysMs = [| 50; 100; 200; 400; 800; 1600 |]
 
     let mutable private verboseEnabled = false
@@ -162,6 +166,14 @@ module LocalStateDb =
         use cmd = connection.CreateCommand()
         cmd.CommandText <- sql
         cmd.ExecuteNonQuery() |> ignore
+
+    /// Rolls back after a failed write without replacing the error that the caller is about to raise.
+    /// SQLite can cancel the transaction itself, for example when the disk is full, and ROLLBACK then fails because no transaction is active.
+    let private rollbackAfterFailure (connection: SqliteConnection) =
+        try
+            executeNonQuery connection "ROLLBACK;"
+        with
+        | _ -> ()
 
     /// Executes a reusable command workflow.
     let private executePragma (connection: SqliteConnection) (sql: string) =
@@ -1513,6 +1525,9 @@ module LocalStateDb =
             | "quarantined" -> normalized
             | _ -> invalidArg (nameof stateFilter) "Watch journal state must be one of: all, applied, pending, quarantined."
 
+    /// Determines whether a journal path contains the path filter, ignoring case with .NET's ordinal rules.
+    let private watchJournalPathMatches (pathFilter: string) (relativePath: string) = relativePath.Contains(pathFilter, StringComparison.OrdinalIgnoreCase)
+
     /// Determines whether a diagnostic journal row should be returned for the requested filters.
     let private watchJournalRowMatches stateFilter pathFilter (row: WatchJournalRow) =
         let stateMatches =
@@ -1526,7 +1541,7 @@ module LocalStateDb =
         let pathMatches =
             match pathFilter, row.RelativePath with
             | None, _ -> true
-            | Some filter, Some relativePath -> relativePath.Contains((filter: string), StringComparison.OrdinalIgnoreCase)
+            | Some filter, Some relativePath -> watchJournalPathMatches filter relativePath
             | Some _, None -> false
 
         stateMatches && pathMatches
@@ -1591,10 +1606,11 @@ module LocalStateDb =
         | _ -> ()
 
         if File.Exists(dbPath) then
-            let timestamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss")
+            let timestamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff")
             let directoryPath = Path.GetDirectoryName(dbPath)
             let corruptPath = Path.Combine(directoryPath, $"grace-local.corrupt.{timestamp}.db")
-            File.Move(dbPath, corruptPath, true)
+            // Never overwrite an earlier backup. It may be the only copy of the original database.
+            File.Move(dbPath, corruptPath, false)
 
         let sidecars = [| "-wal"; "-shm"; "-journal" |]
 
@@ -1603,7 +1619,40 @@ module LocalStateDb =
             let sidecarPath = dbPath + suffix
             if File.Exists(sidecarPath) then File.Delete(sidecarPath))
 
-    /// Ensures required command context is present.
+    /// Waits for exclusive use of the lock file beside the local database. Windows cannot move a database that another process has open, so a process must take this lock before it opens SQLite to check the schema, and keep it until any recreation is complete.
+    /// The operating system releases the lock when its holder exits. The empty file stays behind because deleting it could let two processes lock different files.
+    let private acquireInitLock (dbPath: string) =
+        let lockPath = dbPath + ".init.lock"
+
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath))
+        |> ignore
+
+        let stopwatch = Stopwatch.StartNew()
+
+        /// Opens the lock file, trying again until the time limit passes.
+        let rec tryOpen () =
+            task {
+                try
+                    return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+                with
+                | :? IOException as ex ->
+                    if stopwatch.ElapsedMilliseconds
+                       >= int64 InitLockTimeoutMs then
+                        return
+                            raise (
+                                IOException(
+                                    $"Could not lock {lockPath} within {InitLockTimeoutMs / 1000} seconds. Another Grace process may still be preparing the local database. {ex.Message}",
+                                    ex
+                                )
+                            )
+                    else
+                        do! Task.Delay(50)
+                        return! tryOpen ()
+            }
+
+        tryOpen ()
+
+    /// Prepares the local database once per process. The schema check and any recreation run under a lock shared with other Grace processes, so a process that waited checks the version again and uses the database the first process prepared.
     let ensureDbInitialized (dbPath: string) =
         task {
             let normalizedPath = Path.GetFullPath(dbPath)
@@ -1625,18 +1674,32 @@ module LocalStateDb =
 
                 try
                     if not (initializedDatabaseStillExists ()) then
+                        use! _initLock = acquireInitLock normalizedPath
+
                         do!
                             executeWithRetry (fun () ->
                                 task {
-                                    /// Coordinates local SQLite state for run schema, including Grace status, object cache, or watch metadata.
+                                    /// Creates the whole schema in one transaction. Another Grace process that saw only some of the tables would treat the database as damaged and recreate it while this process still has it open.
                                     let runSchema (connection: SqliteConnection) =
                                         ensureJournalMode connection
+                                        executeNonQuery connection "BEGIN IMMEDIATE;"
+                                        let mutable committed = false
 
-                                        schemaStatements
-                                        |> Array.iteri (fun index statement ->
-                                            logTraceStatement $"schema[{index}] start" statement
-                                            executeNonQuery connection statement
-                                            logTrace $"schema[{index}] done")
+                                        try
+                                            schemaStatements
+                                            |> Array.iteri (fun index statement ->
+                                                logTraceStatement $"schema[{index}] start" statement
+                                                executeNonQuery connection statement
+                                                logTrace $"schema[{index}] done")
+
+                                            executeNonQuery connection "COMMIT;"
+                                            committed <- true
+                                        finally
+                                            if not committed then
+                                                try
+                                                    executeNonQuery connection "ROLLBACK;"
+                                                with
+                                                | _ -> ()
 
                                     /// Coordinates local SQLite state for schema exists, including Grace status, object cache, or watch metadata.
                                     let schemaExists (connection: SqliteConnection) =
@@ -1868,10 +1931,9 @@ module LocalStateDb =
 
             match normalizedPathFilter with
             | Some filter ->
-                whereClauses.Add("instr(lower(relative_path), lower($path_filter)) > 0")
-
-                command.Parameters.AddWithValue("$path_filter", filter)
-                |> ignore
+                // SQLite's lower() changes only A to Z, so SQL calls the .NET comparison. It stays in the WHERE clause so LIMIT counts only matching rows.
+                connection.CreateFunction("grace_path_matches", Func<string, bool>(watchJournalPathMatches filter), true)
+                whereClauses.Add("grace_path_matches(relative_path)")
             | None -> ()
 
             let whereSql =
@@ -3523,7 +3585,7 @@ module LocalStateDb =
                             return committedRevision
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     finally
                         connection.Dispose()
@@ -3722,7 +3784,7 @@ module LocalStateDb =
                             return ()
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
 
@@ -3819,7 +3881,7 @@ module LocalStateDb =
                             return ()
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
 
@@ -4107,7 +4169,7 @@ module LocalStateDb =
                             | value -> invalidOp $"Invalid Working Directory Update completion state '{value}'."
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
         }
@@ -4151,7 +4213,7 @@ module LocalStateDb =
                             executeNonQuery connection "COMMIT;"
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
         }
@@ -4221,7 +4283,7 @@ module LocalStateDb =
                                 executeNonQuery connection "COMMIT;"
                             with
                             | ex ->
-                                executeNonQuery connection "ROLLBACK;"
+                                rollbackAfterFailure connection
                                 return raise ex
                         finally
                             connection.Dispose()
@@ -4388,7 +4450,7 @@ module LocalStateDb =
                                 return committedRevision
                             with
                             | ex ->
-                                executeNonQuery connection "ROLLBACK;"
+                                rollbackAfterFailure connection
                                 return raise ex
                         finally
                             connection.Dispose()

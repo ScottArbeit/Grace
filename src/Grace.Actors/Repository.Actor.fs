@@ -152,6 +152,39 @@ module Repository =
         |> Option.map (fun repositoryEvent -> recordedPhysicalDeletion repositoryEvent.Metadata)
         |> Option.defaultValue NotRecorded
 
+    /// Works out how long this repository's deletions hold a Save or Checkpoint expiry that came due at `due` (#1219,
+    /// 1219O1). A deletion holds an expiry that came due before the repository was undeleted until that deletion's recovery
+    /// deadline plus the full retention. An undelete keeps that time, however late the reminder is delivered. A deletion
+    /// that recorded no readable deadline counts `logicalDeleteDays` from its own time.
+    let internal expiryHeldUntil (events: RepositoryEvent seq) (logicalDeleteDays: single) (retention: Duration) (due: Instant) =
+        let extend heldUntil (deadline: Instant) = Some(Instant.Max(Option.defaultValue due heldUntil, deadline.Plus retention))
+
+        let heldUntil, openDeadline =
+            events
+            |> Seq.fold
+                (fun (heldUntil, openDeadline) repositoryEvent ->
+                    match repositoryEvent.Event, openDeadline with
+                    | LogicalDeleted _, _ ->
+                        let deadline =
+                            match recordedPhysicalDeletion repositoryEvent.Metadata with
+                            | Recorded (_, deadline) -> deadline
+                            | NotRecorded
+                            | Unreadable -> repositoryEvent.Metadata.Timestamp.Plus(Duration.FromDays(float logicalDeleteDays))
+
+                        heldUntil, Some deadline
+                    | Undeleted, Some deadline when
+                        Option.defaultValue due heldUntil
+                        <= repositoryEvent.Metadata.Timestamp
+                        ->
+                        extend heldUntil deadline, None
+                    | Undeleted, _ -> heldUntil, None
+                    | _ -> heldUntil, openDeadline)
+                (None, None)
+
+        match openDeadline with
+        | Some deadline -> extend heldUntil deadline
+        | None -> heldUntil
+
     /// Decides a delete without Force from the live-Branch query (#1220). It proceeds only when the query completes and
     /// finds no live Branch. A live Branch refuses with RepositoryContainsBranches. A query that fails, times out or is
     /// cancelled refuses with its error, so it never counts as an empty result.
@@ -187,6 +220,10 @@ module Repository =
 
         let mutable repositoryDto = RepositoryDto.Default
 
+        /// True from the moment an event joins `state.State` until its write commits. A call that interleaves with the
+        /// write leaves that event out. A failed write retires this activation, so it stays true until then.
+        let mutable lastEventIsUncommitted = false
+
         /// Reports whether a command exactly replays the immutable persisted Repository creation facts.
         let createCommandMatchesPersistedCreation command =
             state.State
@@ -194,10 +231,17 @@ module Repository =
             |> fun repositoryEventTypes -> createCommandMatchesCreationHistory repositoryEventTypes command
 
         /// Branch deletion and Reference work can wait for Get while publication waits for the Branch.
-        /// Only Get may interleave. It reads the immutable DTO and never touches the command in progress.
+        /// Only Get and GetExpiryHold may interleave. They read committed state and never touch the command in progress.
         static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
+            let actor = Unchecked.defaultof<IRepositoryActor>
+
             request.GetInterfaceType() = typeof<IRepositoryActor>
-            && request.GetMethod().Name = nameof Unchecked.defaultof<IRepositoryActor>.Get
+            && List.contains
+                (request.GetMethod().Name)
+                [
+                    nameof actor.Get
+                    nameof actor.GetExpiryHold
+                ]
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -260,7 +304,9 @@ module Repository =
                     if not matchingCreatedRetry then
                         // Add the new event to the list of events, and write the state to storage.
                         state.State.Add repositoryEvent
+                        lastEventIsUncommitted <- true
                         do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                        lastEventIsUncommitted <- false
 
                         if Option.isSome (PhysicalDeletionGuard.repositoryDeletionEvent repositoryEvent) then
                             this.ForgetCachedDeletedState()
@@ -278,8 +324,20 @@ module Repository =
                             repositoryDto
                             |> RepositoryDto.UpdateDto repositoryEvent
 
-                    /// Concatenates repository errors into a single GraceError instance.
+                    /// Adds the Repository creation step that failed to the original error message. The exception goes only to the
+                    /// server's log, because callers receive this error as JSON and an exception can carry private values.
                     let processGraceError (repositoryError: RepositoryError) repositoryEvent previousGraceError =
+                        log.LogError(
+                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Creation of repository {RepositoryId} stopped: {RepositoryError}. {Error} Exception details: {Exception}",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            repositoryEvent.Metadata.CorrelationId,
+                            repositoryDto.RepositoryId,
+                            getDiscriminatedUnionCaseName repositoryError,
+                            previousGraceError.Error,
+                            serialize previousGraceError.Exception
+                        )
+
                         Error(
                             GraceError.Create
                                 $"{getErrorMessage repositoryError}{Environment.NewLine}{previousGraceError.Error}"
@@ -385,46 +443,51 @@ module Repository =
                                                 | Error graceError -> return Error graceError
                                         }
 
-                                    logToConsole $"In Repository.Actor.handleEvent: Successfully created the empty directory version."
+                                    match directoryResult with
+                                    | Error graceError ->
+                                        // The initial Promotion needs this DirectoryVersion. The same create, sent again, resumes here.
+                                        logToConsole $"In Repository.Actor.handleEvent: Failed to create the empty directory version."
+                                        return processGraceError FailedCreatingEmptyDirectoryVersion repositoryEvent graceError
+                                    | Ok () ->
+                                        logToConsole $"In Repository.Actor.handleEvent: Successfully created the empty directory version."
 
-                                    let! promotionResult =
-                                        branchActor.Handle
-                                            (BranchCommand.Promote(
-                                                initialPromotionReferenceId,
-                                                emptyDirectoryId,
-                                                emptySha256Hash,
-                                                emptyBlake3Hash,
-                                                (getLocalizedString StringResourceName.InitialPromotionMessage),
-                                                None,
-                                                // The initial Promotion is the Repository's root, so it has no base.
-                                                ReferenceId.Empty
-                                            ))
-                                            repositoryEvent.Metadata
+                                        let! promotionResult =
+                                            branchActor.Handle
+                                                (BranchCommand.Promote(
+                                                    initialPromotionReferenceId,
+                                                    emptyDirectoryId,
+                                                    emptySha256Hash,
+                                                    emptyBlake3Hash,
+                                                    (getLocalizedString StringResourceName.InitialPromotionMessage),
+                                                    None,
+                                                    // The initial Promotion is the Repository's root, so it has no base.
+                                                    ReferenceId.Empty
+                                                ))
+                                                repositoryEvent.Metadata
 
-                                    logToConsole $"In Repository.Actor.handleEvent: After trying to create the first promotion."
+                                        logToConsole $"In Repository.Actor.handleEvent: After trying to create the first promotion."
 
-                                    match directoryResult, promotionResult with
-                                    | (Ok (), Ok promotionGraceReturnValue) ->
-                                        logToConsole $"In Repository.Actor.handleEvent: Successfully created the initial promotion."
+                                        match promotionResult with
+                                        | Ok promotionGraceReturnValue ->
+                                            logToConsole $"In Repository.Actor.handleEvent: Successfully created the initial promotion."
 
-                                        //logToConsole $"promotionGraceReturnValue.Properties:"
+                                            //logToConsole $"promotionGraceReturnValue.Properties:"
 
-                                        //promotionGraceReturnValue.Properties
-                                        //|> Seq.iter (fun kv -> logToConsole $"  {kv.Key}: {kv.Value}")
-                                        // Set current, empty directory as the based-on reference.
-                                        let referenceId = Guid.Parse($"{promotionGraceReturnValue.Properties[nameof ReferenceId]}")
+                                            //promotionGraceReturnValue.Properties
+                                            //|> Seq.iter (fun kv -> logToConsole $"  {kv.Key}: {kv.Value}")
+                                            // Set current, empty directory as the based-on reference.
+                                            let referenceId = Guid.Parse($"{promotionGraceReturnValue.Properties[nameof ReferenceId]}")
 
-                                        //logToConsole $"In Repository.Actor.handleEvent: Before trying to rebase the initial branch."
-                                        //let! rebaseResult = branchActor.Handle (Commands.Branch.BranchCommand.Rebase(referenceId)) repositoryEvent.Metadata
-                                        //logToConsole $"In Repository.Actor.handleEvent: After trying to rebase the initial branch."
+                                            //logToConsole $"In Repository.Actor.handleEvent: Before trying to rebase the initial branch."
+                                            //let! rebaseResult = branchActor.Handle (Commands.Branch.BranchCommand.Rebase(referenceId)) repositoryEvent.Metadata
+                                            //logToConsole $"In Repository.Actor.handleEvent: After trying to rebase the initial branch."
 
 
-                                        //match rebaseResult with
-                                        //| Ok rebaseGraceReturn -> return Ok(branchId, referenceId)
-                                        //| Error graceError -> return processGraceError FailedRebasingInitialBranch repositoryEvent graceError
-                                        return Ok(branchId, referenceId)
-                                    | (_, Error graceError) -> return processGraceError FailedCreatingInitialPromotion repositoryEvent graceError
-                                    | (Error graceError, _) -> return processGraceError FailedCreatingEmptyDirectoryVersion repositoryEvent graceError
+                                            //match rebaseResult with
+                                            //| Ok rebaseGraceReturn -> return Ok(branchId, referenceId)
+                                            //| Error graceError -> return processGraceError FailedRebasingInitialBranch repositoryEvent graceError
+                                            return Ok(branchId, referenceId)
+                                        | Error graceError -> return processGraceError FailedCreatingInitialPromotion repositoryEvent graceError
                                 | Error graceError ->
                                     logToConsole $"In Repository.Actor.handleEvent: Failed to create the new branch."
                                     return processGraceError FailedCreatingInitialBranch repositoryEvent graceError
@@ -728,6 +791,19 @@ module Repository =
         interface IRepositoryActor with
             /// Return the last stored snapshot without changing the active command correlation.
             member _.Get _ = repositoryDto |> returnTask
+
+            /// Reads committed deletion history without changing the active command correlation.
+            member _.GetExpiryHold isCheckpoint due _ =
+                let committedEvents =
+                    if lastEventIsUncommitted then
+                        state.State |> Seq.take (state.State.Count - 1)
+                    else
+                        state.State
+
+                let retentionDays = if isCheckpoint then repositoryDto.CheckpointDays else repositoryDto.SaveDays
+
+                expiryHeldUntil committedEvents repositoryDto.LogicalDeleteDays (Duration.FromDays(float retentionDays)) due
+                |> returnTask
 
             /// Returns the current state when the repository was created with this name; reads only loaded events.
             member this.GetIfCreatedAs repositoryName correlationId =

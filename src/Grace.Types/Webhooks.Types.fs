@@ -338,8 +338,10 @@ module Webhooks =
                 UpdatedAt = None
             }
 
+    // ApprovalRequestDecision, ApprovalRequest and ApprovalRequestCommand use Grace's Orleans JSON fallback.
+    // Without field IDs the generated Orleans codecs and copiers omit every record field and lose the command's case.
     /// Represents approval request decision.
-    [<CLIMutable; GenerateSerializer>]
+    [<CLIMutable>]
     type ApprovalRequestDecision =
         {
             Decision: ApprovalDecision
@@ -360,7 +362,7 @@ module Webhooks =
             }
 
     /// Represents approval request.
-    [<CLIMutable; GenerateSerializer>]
+    [<CLIMutable>]
     type ApprovalRequest =
         {
             Class: string
@@ -420,7 +422,7 @@ module Webhooks =
                     SupersededByApprovalRequestId = Some supersededByApprovalRequestId
                 }
 
-    and [<KnownType("GetKnownTypes"); GenerateSerializer>] ApprovalRequestCommand =
+    and [<KnownType("GetKnownTypes")>] ApprovalRequestCommand =
         | Create of request: ApprovalRequest
         | RecordDecision of decision: ApprovalRequestDecision
         | Expire

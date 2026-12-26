@@ -356,6 +356,45 @@ type ValidateIdsDecisionsTests() =
             Assert.That(error, Is.EqualTo(Some expected))
         }
 
+    /// A create or lookup whose name ends with a newline gets that entity's invalid-name error before anything is resolved (#1788).
+    [<TestCase("Owner", "/owner/create")>]
+    [<TestCase("Owner", "/owner/get")>]
+    [<TestCase("Organization", "/organization/create")>]
+    [<TestCase("Organization", "/organization/get")>]
+    [<TestCase("Repository", "/repository/create")>]
+    [<TestCase("Repository", "/repository/get")>]
+    [<TestCase("Branch", "/branch/create")>]
+    [<TestCase("Branch", "/branch/get")>]
+    member _.FirstFormatErrorRejectsANameThatEndsWithANewline(entity: string, path: string) =
+        task {
+            let nameFor kind = if kind = entity then "acme\n" else "acme"
+
+            let body =
+                BodyWithAllEntityProperties(
+                    OwnerId = Guid.NewGuid().ToString(),
+                    OwnerName = nameFor "Owner",
+                    OrganizationId = Guid.NewGuid().ToString(),
+                    OrganizationName = nameFor "Organization",
+                    RepositoryId = Guid.NewGuid().ToString(),
+                    RepositoryName = nameFor "Repository",
+                    BranchId = Guid.NewGuid().ToString(),
+                    BranchName = nameFor "Branch"
+                )
+
+            let properties = ValidateIdsDecisions.discoverEntityProperties typeof<BodyWithAllEntityProperties>
+            let! error = ValidateIdsDecisions.firstFormatError path properties body
+
+            let expected =
+                match entity with
+                | "Owner" -> OwnerError.getErrorMessage OwnerError.InvalidOwnerName
+                | "Organization" -> OrganizationError.getErrorMessage OrganizationError.InvalidOrganizationName
+                | "Repository" -> RepositoryError.getErrorMessage RepositoryError.InvalidRepositoryName
+                | "Branch" -> BranchError.getErrorMessage BranchError.InvalidBranchName
+                | _ -> failwith "Unexpected test case."
+
+            Assert.That(error, Is.EqualTo(Some expected))
+        }
+
     /// With more than one malformed entity, the first in Owner, Organization, Repository, Branch order is reported.
     [<Test>]
     member _.FirstFormatErrorReportsTheEarliestEntity() =
@@ -442,6 +481,10 @@ type DeletedRepositoryGateCoverageTests() =
 
     let startupPath = IO.Path.GetFullPath(IO.Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Startup.Server.fs"))
 
+    /// The one route whose body names a repository but registers no body type, so ValidateIds doesn't look the repository
+    /// up before the route's SystemAdmin check. Its handler refuses a deleted repository after that check (#1367).
+    let routeThatChecksDeletionAfterPermission = "/admin/manifest-contribution/compare"
+
     /// POST routes that register no body type, because their body has no RepositoryId property.
     let routesWithoutRepositoryBody =
         set [ "/admin/manifest-contribution/repair"
@@ -450,7 +493,10 @@ type DeletedRepositoryGateCoverageTests() =
 
     /// Reads each route Startup registers: its method, full path, and the body type named by addMetadata, if any.
     let startupRoutes () =
-        let lines = IO.File.ReadAllLines startupPath
+        // Keep a route and its path together for both discovery and the metadata lookahead.
+        let startup = Text.RegularExpressions.Regex.Replace(IO.File.ReadAllText startupPath, "\\b(routef?)\\s+(?=\")", "$1 ")
+        let lines = startup.Split('\n')
+
         let subRoute = Text.RegularExpressions.Regex("subRoute\\s*(\"(?<path>[^\"]+)\")?\\s*$|subRoute\\s+\"(?<inline>[^\"]+)\"")
         let methodRegex = Text.RegularExpressions.Regex("\\b(?<method>GET|POST|PUT)\\s*\\[")
         let routeRegex = Text.RegularExpressions.Regex("\\b(route|routef)\\s+\"(?<path>[^\"]+)\"")
@@ -546,10 +592,20 @@ type DeletedRepositoryGateCoverageTests() =
             |> List.filter (fun (method_, path, bodyType) ->
                 (method_ = "POST" || method_ = "PUT")
                 && bodyType.IsNone
-                && not (routesWithoutRepositoryBody.Contains path))
+                && not (routesWithoutRepositoryBody.Contains path)
+                && path <> routeThatChecksDeletionAfterPermission)
             |> List.map (fun (method_, path, _) -> $"{method_} {path}")
 
         Assert.That(unregistered, Is.Empty, "Register the body type with addMetadata, so the deleted-repository gate can read it.")
+
+    /// ValidateIds must not know the body of the route that checks permission first.
+    [<Test>]
+    member _.TheRouteThatChecksPermissionFirstRegistersNoBodyType() =
+        let registered =
+            startupRoutes ()
+            |> List.filter (fun (_, path, _) -> path = routeThatChecksDeletionAfterPermission)
+
+        Assert.That(registered, Is.EqualTo [ "POST", routeThatChecksDeletionAfterPermission, (None: string option) ])
 
     /// Every route whose body names a repository by RepositoryId gets the deleted-repository gate.
     [<Test>]
@@ -611,16 +667,34 @@ open Giraffe
 open Giraffe.EndpointRouting
 open Microsoft.AspNetCore.Builder
 
-/// Covers how the deleted-repository gate identifies a route (#1220): from the endpoint routing selects, so each request
-/// path that routing maps to one endpoint gets that endpoint's open, gate-only, and gated decisions.
+/// Covers how ValidateIds identifies a route: from the endpoint routing selects, so each request path that routing maps to
+/// one endpoint gets that endpoint's create, open, gate-only, and gated decisions (#1220, #1763).
 [<Parallelizable(ParallelScope.All)>]
 type DeletedRepositoryGateEndpointTests() =
 
     static let handler: HttpHandler = fun _ context -> Task.FromResult(Some context)
 
-    /// Routes shaped like Startup's, for the routes whose gate decision differs.
+    /// Routes shaped like Startup's, for the routes whose gate or create decision differs.
     static let routes =
         [
+            subRoute
+                "/owner"
+                [
+                    POST [ route "/create" handler
+                           route "/get" handler ]
+                ]
+            subRoute
+                "/organization"
+                [
+                    POST [ route "/create" handler
+                           route "/get" handler ]
+                ]
+            subRoute
+                "/branch"
+                [
+                    POST [ route "/create" handler
+                           route "/get" handler ]
+                ]
             subRoute
                 "/repository"
                 [
@@ -681,6 +755,49 @@ type DeletedRepositoryGateEndpointTests() =
             Assert.That(resolvable.RepositoryName.IsSome, Is.EqualTo(not gateOnly), $"{requestPath}: resolves names")
             Assert.That(ValidateIdsDecisions.deletedRepositoryGateApplies gatePath properties, Is.EqualTo gated, $"{requestPath}: gated")
             Assert.That(gatePath, Is.EqualTo routePath, $"{requestPath}: decided as its endpoint's route")
+        }
+
+    /// A trailing slash doesn't change whether a route creates its entity (#1763). The body has names and no Ids: a create
+    /// route requires the new entity's Id, and any other route accepts the names and goes on to look the entity up.
+    [<TestCase("/owner", ValidateIdsDecisions.EntityKind.Owner)>]
+    [<TestCase("/organization", ValidateIdsDecisions.EntityKind.Organization)>]
+    [<TestCase("/repository", ValidateIdsDecisions.EntityKind.Repository)>]
+    [<TestCase("/branch", ValidateIdsDecisions.EntityKind.Branch)>]
+    member _.ATrailingSlashKeepsTheRoutesCreateDecision(area: string, entityKind: ValidateIdsDecisions.EntityKind) =
+        task {
+            let idIsRequired =
+                match entityKind with
+                | ValidateIdsDecisions.EntityKind.Owner -> OwnerError.getErrorMessage OwnerError.OwnerIdIsRequired
+                | ValidateIdsDecisions.EntityKind.Organization -> OrganizationError.getErrorMessage OrganizationError.OrganizationIdIsRequired
+                | ValidateIdsDecisions.EntityKind.Repository -> RepositoryError.getErrorMessage RepositoryError.RepositoryIdIsRequired
+                | ValidateIdsDecisions.EntityKind.Branch -> BranchError.getErrorMessage BranchError.BranchIdIsRequired
+                | _ -> failwith "Unexpected test case."
+
+            let body =
+                BodyWithAllEntityProperties(
+                    OwnerName = "owner-name",
+                    OrganizationName = "organization-name",
+                    RepositoryName = "repository-name",
+                    BranchName = "branch-name"
+                )
+
+            let properties = ValidateIdsDecisions.discoverEntityProperties typeof<BodyWithAllEntityProperties>
+
+            for requestPath, expectedMode, expectedError in
+                [
+                    $"{area}/create", ValidateIdsDecisions.EntityValidationMode.Create, Some idIsRequired
+                    $"{area}/create/", ValidateIdsDecisions.EntityValidationMode.Create, Some idIsRequired
+                    $"{area}/get", ValidateIdsDecisions.EntityValidationMode.Existing, None
+                    $"{area}/get/", ValidateIdsDecisions.EntityValidationMode.Existing, None
+                ] do
+                let! endpoint = selectEndpoint "POST" requestPath
+                Assert.That(endpoint, Is.Not.Null, $"Routing selects an endpoint for {requestPath}.")
+
+                let gatePath = ValidateIdsDecisions.endpointPath endpoint requestPath
+                Assert.That(ValidateIdsDecisions.validationModeForPath entityKind gatePath, Is.EqualTo expectedMode, $"{requestPath}: mode")
+
+                let! error = ValidateIdsDecisions.firstFormatError gatePath properties body
+                Assert.That(error, Is.EqualTo expectedError, $"{requestPath}: format error")
         }
 
     /// Without a selected route endpoint, the decision falls back to the request path.

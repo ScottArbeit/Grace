@@ -70,7 +70,6 @@ module LocalStateDbTests =
             let root = Path.Combine(Path.GetTempPath(), $"grace-tests-{Guid.NewGuid()}")
             Directory.CreateDirectory(root) |> ignore
             let previousDirectory = Environment.CurrentDirectory
-            let previousConfiguration = if configurationFileExists () then Some(Current()) else None
 
             try
                 Environment.CurrentDirectory <- root
@@ -81,9 +80,7 @@ module LocalStateDbTests =
             finally
                 Environment.CurrentDirectory <- previousDirectory
 
-                match previousConfiguration with
-                | Some configuration -> updateConfiguration configuration
-                | None -> resetConfiguration ()
+                resetConfiguration ()
 
                 if Directory.Exists(root) then
                     try
@@ -2254,6 +2251,120 @@ module LocalStateDbTests =
                 corruptAfter |> should equal (corruptBefore + 1)
             })
 
+    /// Verifies that two processes that find an obsolete schema wait for a third that holds the initialization lock, then upgrade once and keep the original.
+    [<Test>]
+    let ``competing processes upgrade an obsolete database once after the lock holder dies`` () =
+        withTempDir (fun root configuration ->
+            task {
+                match tryGetWorkerCommand () with
+                | None -> Assert.Ignore("Worker binary was not found; build the solution before running this test.")
+                | Some worker ->
+                    let dbPath = configuration.GraceStatusFile
+                    let writesPerProcess = 25
+                    seedSchemaVersionOnly dbPath "12"
+
+                    do
+                        use connection = openRawConnection dbPath
+                        executeNonQuery connection "INSERT INTO meta (key, value) VALUES ('original_marker', 'keep-me');"
+
+                    SqliteConnection.ClearAllPools()
+                    let originalBytes = File.ReadAllBytes(dbPath)
+
+                    /// Starts one worker process with redirected error output.
+                    let startWorker (arguments: string) =
+                        let startInfo = ProcessStartInfo(worker.FileName, $"{worker.ArgumentsPrefix} {arguments}")
+                        startInfo.RedirectStandardError <- true
+                        startInfo.UseShellExecute <- false
+                        startInfo.CreateNoWindow <- true
+                        Process.Start(startInfo)
+
+                    let processes = List<Process>()
+
+                    try
+                        let readyFile = Path.Combine(root, "lock-held.txt")
+                        let holder = startWorker $"hold-file-lease \"{dbPath}.init.lock\" \"{readyFile}\""
+                        processes.Add(holder)
+
+                        let holderStarted = SpinWait.SpinUntil((fun () -> File.Exists(readyFile)), 30000)
+                        holderStarted |> should equal true
+
+                        // Each competitor writes its file when the initializer's own attempt to open the lock is refused.
+                        let blockedFiles = Array.init 2 (fun index -> Path.Combine(root, $"competitor-{index}-blocked.txt"))
+
+                        let competitors =
+                            blockedFiles
+                            |> Array.map (fun blockedFile ->
+                                startWorker $"\"{dbPath}\" {Guid.NewGuid()} root-hash root-blake3 {writesPerProcess} \"{blockedFile}\"")
+
+                        processes.AddRange(competitors)
+
+                        SpinWait.SpinUntil(
+                            (fun () ->
+                                blockedFiles |> Array.forall File.Exists
+                                || competitors
+                                   |> Array.exists (fun competitor -> competitor.HasExited)),
+                            30000
+                        )
+                        |> ignore
+
+                        for blockedFile in blockedFiles do
+                            Assert.That(File.Exists(blockedFile), Is.True, "A competitor did not wait for the initialization lock.")
+
+                        for competitor in competitors do
+                            competitor.HasExited |> should equal false
+
+                        getCorruptBackups dbPath |> should be Empty
+
+                        do
+                            // Windows refuses this open if a waiting process already has the database open, which would also block the upgrade.
+                            use exclusive = new FileStream(dbPath, FileMode.Open, FileAccess.Read, FileShare.None)
+                            let currentBytes = Array.zeroCreate<byte> (int exclusive.Length)
+                            exclusive.ReadExactly(currentBytes)
+                            currentBytes |> should equal originalBytes
+
+                        holder.Kill()
+
+                        for competitor in competitors do
+                            let! errorOutput =
+                                competitor
+                                    .StandardError
+                                    .ReadToEndAsync()
+                                    .WaitAsync(TimeSpan.FromSeconds(60.0))
+
+                            do!
+                                competitor
+                                    .WaitForExitAsync()
+                                    .WaitAsync(TimeSpan.FromSeconds(60.0))
+
+                            Assert.That(competitor.ExitCode, Is.EqualTo(0), errorOutput)
+                    finally
+                        for proc in processes do
+                            if not proc.HasExited then
+                                proc.Kill(true)
+                                proc.WaitForExit()
+
+                            proc.Dispose()
+
+                    use upgraded = openRawConnection dbPath
+
+                    executeScalarString upgraded "SELECT value FROM meta WHERE key = 'schema_version';"
+                    |> should equal LocalStateDb.SchemaVersion
+
+                    // Each write advances the revision once, so a smaller number means a committed write was lost.
+                    executeScalarString upgraded "SELECT value FROM meta WHERE key = 'LocalStatusRevision';"
+                    |> should equal (string (2 * writesPerProcess))
+
+                    let backups = getCorruptBackups dbPath
+                    backups.Length |> should equal 1
+                    use original = openRawConnection backups[0]
+
+                    executeScalarString original "SELECT value FROM meta WHERE key = 'schema_version';"
+                    |> should equal "12"
+
+                    executeScalarString original "SELECT value FROM meta WHERE key = 'original_marker';"
+                    |> should equal "keep-me"
+            })
+
     /// Verifies that ensure db initialized recreates db when Watch recovery metadata is malformed.
     [<TestCase("not-a-number")>]
     [<TestCase("-1")>]
@@ -3001,6 +3112,56 @@ module LocalStateDbTests =
 
                 backupsAfter |> should equal backupsBefore
             })
+
+    /// Verifies that the Watch journal path filter ignores case beyond A to Z, and that the limit counts only matching rows.
+    /// The database path is explicit, so this test never finds or saves a Grace configuration file.
+    [<TestCase("ÉCOLE", 10, "2,1")>]
+    [<TestCase("ÉCOLE", 1, "2")>]
+    [<TestCase("ÉCOLE.TXT", 1, "1")>]
+    [<TestCase("DOCS\\ÉCOLE.TXT", 1, "1")>]
+    [<TestCase("привет", 1, "3")>]
+    [<TestCase("SRC\\README", 1, "4")>]
+    [<TestCase("ecole", 10, "5")>]
+    [<TestCase("missing", 10, "")>]
+    let ``watch journal path filter ignores non-English case before applying the limit`` (pathFilter: string, limit: int, expectedSequences: string) =
+        task {
+            let root = Path.Combine(Path.GetTempPath(), $"grace-tests-{Guid.NewGuid()}")
+            let dbPath = Path.Combine(root, Constants.GraceLocalStateDbFileName)
+            Directory.CreateDirectory(root) |> ignore
+
+            try
+                do! LocalStateDb.ensureDbInitialized dbPath
+
+                do
+                    use connection = openRawConnection dbPath
+
+                    [|
+                        "docs/école.txt"
+                        "docs/École-notes.txt"
+                        "docs/ПРИВЕТ.txt"
+                        "src/ReadMe.md"
+                        "docs/ecole.md"
+                    |]
+                    |> Array.iteri (fun index relativePath ->
+                        executeNonQuery
+                            connection
+                            $"INSERT INTO watch_journal (sequence, created_at_unix_ticks, difference_type, entry_type, relative_path) VALUES ({index + 1}, {index + 1}, 'Change', 'File', '{relativePath}');")
+
+                SqliteConnection.ClearAllPools()
+                let dbBefore = snapshotFile dbPath
+
+                let! snapshot = LocalStateDb.readWatchJournalSnapshot dbPath "all" (Some pathFilter) limit
+
+                snapshot.Rows
+                |> Array.map (fun row -> string row.Sequence)
+                |> String.concat ","
+                |> should equal expectedSequences
+
+                snapshotFile dbPath |> should equal dbBefore
+            finally
+                SqliteConnection.ClearAllPools()
+                Directory.Delete(root, true)
+        }
 
     /// Verifies that read only inspection reports foreign key inconsistency without repair.
     [<Test>]
@@ -4429,6 +4590,144 @@ module LocalStateDbTests =
                 |> should equal revisionBeforeFailure
             })
 
+    /// Runs a test against a new temporary database without reading or replacing the current Grace configuration.
+    let private withStandaloneDatabase (action: GraceConfiguration -> Task<unit>) =
+        task {
+            let root = Path.Combine(Path.GetTempPath(), $"grace-tests-{Guid.NewGuid()}")
+            let configuration = GraceConfiguration()
+            configuration.OwnerId <- Guid.NewGuid()
+            configuration.OrganizationId <- Guid.NewGuid()
+            configuration.RepositoryId <- Guid.NewGuid()
+            configuration.BranchId <- Guid.NewGuid()
+            configuration.GraceStatusFile <- Path.Combine(root, Constants.GraceLocalStateDbFileName)
+
+            try
+                do! action configuration
+            finally
+                SqliteConnection.ClearAllPools()
+                if Directory.Exists(root) then Directory.Delete(root, true)
+        }
+
+    /// Reads every row of every table, so a comparison detects any change to the stored data.
+    let private readAllRows (dbPath: string) =
+        use connection = openRawConnection dbPath
+
+        let tables =
+            use command = connection.CreateCommand()
+            command.CommandText <- "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;"
+            use reader = command.ExecuteReader()
+
+            [|
+                while reader.Read() do
+                    reader.GetString(0)
+            |]
+
+        [|
+            for table in tables do
+                use command = connection.CreateCommand()
+                command.CommandText <- $"SELECT * FROM \"{table}\" ORDER BY 1, 2;"
+                use reader = command.ExecuteReader()
+
+                while reader.Read() do
+                    let values = Array.init reader.FieldCount (fun index -> $"{reader.GetValue(index)}")
+                    let row = String.Join("|", values)
+                    $"{table}: {row}"
+        |]
+
+    /// Verifies that a write reports SQLite's own error, and changes nothing, when SQLite has already cancelled the transaction.
+    [<TestCase("replace status", "AFTER INSERT ON meta WHEN NEW.key = 'LocalStatusRevision'")>]
+    [<TestCase("update status", "AFTER INSERT ON meta WHEN NEW.key = 'LocalStatusRevision'")>]
+    [<TestCase("update object cache", "AFTER INSERT ON object_cache_directory_files")>]
+    [<TestCase("remove from object cache", "AFTER DELETE ON object_cache_directories")>]
+    [<TestCase("establish remote Reference boundary", "AFTER INSERT ON remote_reference_boundaries")>]
+    [<TestCase("advance remote Reference boundary", "AFTER UPDATE ON remote_reference_boundaries")>]
+    [<TestCase("finish working directory update", "AFTER UPDATE ON working_directory_update_completions")>]
+    let ``a write reports the original error when SQLite cancels the transaction`` (write: string) (triggerEvent: string) =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let rootId = Guid.NewGuid()
+                let sha256Hash = Sha256Hash(String.replicate 64 "a")
+                let blake3Hash = Blake3Hash(String.replicate 64 "b")
+                let status, rootDirectory = completionStatus configuration rootId sha256Hash blake3Hash 123L
+                let target, operation, completionDetails = completionTargetAndOperation configuration rootId sha256Hash blake3Hash
+
+                let boundary =
+                    { Grace.Types.Reference.ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = rootId
+                        Sha256Hash = sha256Hash
+                        Blake3Hash = blake3Hash
+                        EventCursor = "cursor-before"
+                    }
+
+                let! _ = LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary dbPath status boundary CancellationToken.None
+                let! _ = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath status [ rootDirectory ] completionDetails target operation
+
+                let changedStatus = { status with LastSuccessfulFileUpload = Instant.FromUnixTimeTicks(999L) }
+                let lastWrite = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let file = createFileVersion "src/file.txt" "file-hash" false 1L (Instant.FromUnixTimeTicks(999L)) lastWrite
+                let sourceDirectory = createDirectoryVersion configuration (Guid.NewGuid()) "src" "src-hash" [||] [| file |] file.Size lastWrite
+
+                let runWrite () : Task =
+                    match write with
+                    | "replace status" -> LocalStateDb.replaceStatusSnapshot dbPath changedStatus
+                    | "update status" -> LocalStateDb.applyStatusIncremental dbPath changedStatus Seq.empty Seq.empty
+                    | "update object cache" -> LocalStateDb.upsertObjectCache dbPath [ sourceDirectory ]
+                    | "remove from object cache" -> LocalStateDb.removeObjectCacheDirectory dbPath rootId
+                    | "establish remote Reference boundary" ->
+                        LocalStateDb.establishRemoteReferenceBoundaryIfAbsent dbPath status { boundary with BranchId = Guid.NewGuid() } CancellationToken.None
+                    | "advance remote Reference boundary" ->
+                        LocalStateDb.advanceRemoteReferenceBoundaryCursor dbPath boundary { boundary with EventCursor = "cursor-after" } CancellationToken.None
+                    | "finish working directory update" -> LocalStateDb.finalizeWorkingDirectoryUpdateCompletion dbPath target operation
+                    | unknown -> invalidArg (nameof write) $"Unknown write '{unknown}'."
+
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection $"CREATE TRIGGER cancel_transaction {triggerEvent} BEGIN SELECT RAISE(ROLLBACK, 'original failure'); END;"
+
+                let rowsBefore = readAllRows dbPath
+                let! failure = Assert.ThrowsAsync<SqliteException>(Func<Task>(runWrite))
+
+                Assert.That(failure.Message, Does.Contain("original failure"))
+                Assert.That(readAllRows dbPath, Is.EqualTo<string array>(rowsBefore))
+
+                // The same write must succeed once the cause is gone, which also shows the trigger caused the failure.
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection "DROP TRIGGER cancel_transaction;"
+
+                do! runWrite ()
+                Assert.That(readAllRows dbPath, Is.Not.EqualTo<string array>(rowsBefore))
+            })
+
+    /// Verifies that each verbose local database log line closes the parenthesis around its time and level.
+    [<Test>]
+    let ``verbose log lines put the time and level in matching parentheses`` () =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let originalOut = Console.Out
+                use output = new StringWriter()
+
+                try
+                    Console.SetOut(output)
+                    LocalStateDb.setVerbose true
+                    do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
+                finally
+                    LocalStateDb.setVerbose false
+                    configureVerboseLogging ()
+                    Console.SetOut(originalOut)
+
+                let lines =
+                    output
+                        .ToString()
+                        .Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+
+                Assert.That(lines, Is.Not.Empty)
+                Assert.That(lines, Has.All.Matches(@"^\([^()]+ LogLevel\.Verbose\) \S"))
+            })
+
     /// Verifies that concurrent ensure db initialized calls do not deadlock or corrupt.
     [<Test>]
     let ``concurrent ensureDbInitialized calls do not deadlock or corrupt`` () =
@@ -5823,6 +6122,35 @@ module LocalStateDbTests =
 
                 let! stillExists = LocalStateDb.isDirectoryVersionInObjectCache configuration.GraceStatusFile childId
                 stillExists |> should equal true
+            })
+
+    /// Verifies that a process starting during first-time creation cannot mistake an unfinished schema for a damaged database.
+    [<Test>]
+    let ``first-time initialization never exposes a partly created schema`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                use observer = openRawConnection dbPath
+                executeNonQuery observer "PRAGMA journal_mode = WAL;"
+
+                /// Counts the schema objects that another connection can see at this moment.
+                let countSchemaObjects () = executeScalarInt observer "SELECT COUNT(*) FROM sqlite_master;"
+
+                let observedCounts = HashSet<int>([ countSchemaObjects () ])
+                let initialization = Task.Run<unit>(fun () -> LocalStateDb.ensureDbInitialized dbPath)
+
+                while not initialization.IsCompleted do
+                    observedCounts.Add(countSchemaObjects ())
+                    |> ignore
+
+                do! initialization
+                let completeCount = countSchemaObjects ()
+                completeCount |> should be (greaterThan 0)
+
+                observedCounts
+                |> Seq.filter (fun count -> count <> 0 && count <> completeCount)
+                |> Seq.toArray
+                |> should be Empty
             })
 
     /// Verifies that multi process writers do not crash or corrupt database.

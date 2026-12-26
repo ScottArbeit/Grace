@@ -6,7 +6,6 @@ open Grace.Shared
 open Grace.Shared.Parameters.Review
 open Grace.Shared.Utilities
 open Grace.Types.Common
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Review
 open NUnit.Framework
@@ -14,7 +13,6 @@ open System
 open System.Net
 open System.Net.Http
 open System.Text.Json
-open System.Threading.Tasks
 
 /// Groups shared helpers for review integration helpers.
 module private ReviewIntegrationHelpers =
