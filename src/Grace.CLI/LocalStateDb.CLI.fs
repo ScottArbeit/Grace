@@ -2275,9 +2275,6 @@ module LocalStateDb =
                   | DifferenceType.Delete) -> None
         | _ -> None
 
-    /// Reads a nullable text column from a journal query without converting database null into a trusted value.
-    let private readNullableText (reader: SqliteDataReader) ordinal = if reader.IsDBNull(ordinal) then None else Some(reader.GetString(ordinal))
-
     /// Reads a nullable journal text field without trusting SQLite's dynamic type coercion.
     let private tryReadNullableJournalText (reader: SqliteDataReader) ordinal fieldName =
         if reader.IsDBNull(ordinal) then
