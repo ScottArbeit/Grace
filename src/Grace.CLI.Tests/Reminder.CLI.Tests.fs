@@ -105,18 +105,32 @@ module ReminderCommandTests =
     /// Counts how many times a piece of text appears in the output.
     let private occurrences (text: string) (output: string) = output.Split(text).Length - 1
 
-    /// Verifies that create sends every value given on the command line.
+    /// The old option accepted zero or one value. Both forms must fail on the option itself.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``reminder create refuses state-json as an unknown option`` (withValue: bool) =
+        let state = if withValue then [ "--state-json"; "{\"Sample\":1}" ] else [ "--state-json" ]
+        let result = parse (createArguments requiredCreateOptions @ state)
+
+        result.UnmatchedTokens
+        |> should contain "--state-json"
+
+        result.Errors |> should not' (be Empty)
+
+    /// Verifies that create still parses the actor, reminder type and fire time without a state option.
+    [<Test>]
+    let ``reminder create parses the required options`` () =
+        let result = parse (createArguments requiredCreateOptions)
+        result.Errors.Count |> should equal 0
+
+        for name, value in requiredCreateOptions do
+            result.GetValue<string>(name)
+            |> should equal value
+
+    /// Verifies that create sends the parsed values and repository scope.
     [<Test>]
     let ``reminder create sends the values it was given`` () =
-        let exitCode, _, parameters, _ =
-            runCreate
-                [
-                    "--state-json"
-                    "{\"Sample\":1}"
-                    "--output"
-                    "Silent"
-                ]
-                created
+        let exitCode, _, parameters, _ = runCreate [ "--output"; "Silent" ] created
 
         exitCode |> should equal 0
         parameters.ActorName |> should equal "Branch"
@@ -127,9 +141,6 @@ module ReminderCommandTests =
 
         parameters.FireAt |> should equal fireAt
 
-        parameters.StateJson
-        |> should equal "{\"Sample\":1}"
-
         parameters.OwnerId |> should equal ownerId
 
         parameters.OrganizationId
@@ -137,13 +148,6 @@ module ReminderCommandTests =
 
         parameters.RepositoryId
         |> should equal repositoryId
-
-    /// Verifies that leaving out the optional state sends an empty string.
-    [<Test>]
-    let ``reminder create sends empty state when none is given`` () =
-        let _, _, parameters, _ = runCreate [ "--output"; "Silent" ] created
-
-        parameters.StateJson |> should equal String.Empty
 
     /// Verifies that Normal output shows the server's confirmation, which holds the ReminderId, exactly once.
     /// Verbose output isn't run here, because it looks for a configuration file in every directory above the test.

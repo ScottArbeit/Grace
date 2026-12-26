@@ -150,14 +150,6 @@ module Admin =
                     Arity = ArgumentArity.ExactlyOne
                 )
 
-            let stateJson =
-                new Option<String>(
-                    "--state-json",
-                    Required = false,
-                    Description = "Optional JSON payload for the reminder state.",
-                    Arity = ArgumentArity.ZeroOrOne
-                )
-
             /// The actor name that create requires. List uses the optional actorName filter instead.
             let createActorName =
                 new Option<String>(
@@ -569,10 +561,6 @@ module Admin =
                                 ActorId = parseResult.GetValue(Options.actorId),
                                 ReminderType = parseResult.GetValue(Options.createReminderType),
                                 FireAt = parseResult.GetValue(Options.fireAt),
-                                StateJson =
-                                    (parseResult.GetValue(Options.stateJson)
-                                     |> Option.ofObj
-                                     |> Option.defaultValue ""),
                                 CorrelationId = getCorrelationId parseResult
                             )
 
@@ -690,7 +678,6 @@ module Admin =
                 |> addOption Options.actorId
                 |> addOption Options.createReminderType
                 |> addOption Options.fireAt
-                |> addOption Options.stateJson
 
             createCommand.Action <- new Create()
             reminderCommand.Subcommands.Add(createCommand)
