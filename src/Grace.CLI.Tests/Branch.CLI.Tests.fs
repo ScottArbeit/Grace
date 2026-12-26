@@ -276,6 +276,86 @@ module BranchCommandTests =
         finally
             exitTempBranchSwitchRepo tempDir originalDir originalParseResult
 
+    /// Runs Branch status against fake server replies. The named Branch ("current", "parent" or "neither") gets a failed
+    /// Reference read, and every other Reference read succeeds with no References.
+    let private runBranchStatus output failingBranch =
+        let result = ref (0, String.Empty)
+
+        withTempBranchSwitchRepo (fun () ->
+            let parentBranchId = Guid.NewGuid()
+
+            let currentBranch =
+                { Grace.Types.Branch.BranchDto.Default with BranchId = branchId; BranchName = BranchName "feature"; ParentBranchId = parentBranchId }
+
+            let parentBranch = { Grace.Types.Branch.BranchDto.Default with BranchId = parentBranchId; BranchName = BranchName "main" }
+
+            /// Replies to one Reference read according to which Branch it asks about.
+            let getReferences (parameters: GetReferencesParameters) =
+                let requestedBranch = if parameters.BranchId = string parentBranchId then "parent" else "current"
+
+                if requestedBranch = failingBranch then
+                    Task.FromResult(Error(GraceError.Create $"Could not read [{requestedBranch}] References." correlationId))
+                else
+                    Task.FromResult(Ok(GraceReturnValue.Create Array.empty<ReferenceDto> correlationId))
+
+            let parseResult =
+                parse [| "branch"
+                         "status"
+                         "--output"
+                         output |]
+
+            parseResult.Errors.Count |> should equal 0
+
+            result.Value <-
+                captureOutput (fun () ->
+                    (Branch.showBranchStatusWith
+                        (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create currentBranch correlationId)))
+                        (fun _ -> Task.FromResult(Ok(GraceReturnValue.Create parentBranch correlationId)))
+                        getReferences
+                        parseResult)
+                        .GetAwaiter()
+                        .GetResult()))
+
+        result.Value
+
+    /// Verifies a failed Reference read for either Branch prints the server's error, shows no status, and returns an error code.
+    [<TestCase("current")>]
+    [<TestCase("parent")>]
+    let ``branch status reports a failed Reference read`` failingBranch =
+        let exitCode, output = runBranchStatus "Normal" failingBranch
+
+        Assert.Multiple (fun () ->
+            Assert.That(exitCode, Is.EqualTo(-1))
+            Assert.That(output, Does.Contain($"Could not read [{failingBranch}] References."))
+            Assert.That(output, Does.Not.Contain("Most recent references")))
+
+    /// Verifies JSON output for a failed Reference read is only the GraceError.
+    [<TestCase("current")>]
+    [<TestCase("parent")>]
+    let ``branch status writes a failed Reference read as a JSON error`` failingBranch =
+        let exitCode, output = runBranchStatus "Json" failingBranch
+        Assert.That(exitCode, Is.EqualTo(-1))
+        use document = JsonDocument.Parse(output)
+
+        Assert.That(
+            document
+                .RootElement
+                .GetProperty("Error")
+                .GetString(),
+            Is.EqualTo($"Could not read [{failingBranch}] References.")
+        )
+
+    /// Verifies Branches that really have no References still show their status and succeed.
+    [<Test>]
+    let ``branch status succeeds when both Branches have no References`` () =
+        let exitCode, output = runBranchStatus "Normal" "neither"
+
+        Assert.Multiple (fun () ->
+            Assert.That(exitCode, Is.EqualTo(0))
+            Assert.That(output, Does.Contain("feature"))
+            Assert.That(output, Does.Contain("main"))
+            Assert.That(output, Does.Contain("Most recent references")))
+
     /// Awaits an asynchronous branch switch test inside the temporary repository and restores process state only after it completes.
     let private withTempBranchSwitchRepoAsync (action: unit -> Task) =
         task {
