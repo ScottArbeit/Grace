@@ -3302,6 +3302,7 @@ module Branch =
         | false, _ when not inspection.Exists -> Some "the Grace Watch status file is missing."
         | false, _ when inspection.ReadError.IsSome -> Some "the Grace Watch status file exists but could not be read."
         | false, None -> Some "the Grace Watch status file is unreadable."
+        | false, Some _ when not inspection.WatchIsRunning -> Some "Grace Watch is not running, so its status file is out of date."
         | false, Some status when not inspection.IsFresh -> Some "the Grace Watch status heartbeat is stale."
         | false, Some status when status.IsStartupClaim -> Some "Grace Watch is still starting and has not published a usable clean snapshot."
         | false, Some status when not inspection.HasCurrentRepositoryIdentity ->
@@ -3329,6 +3330,9 @@ module Branch =
             Some "the Grace Watch status is resynchronizing because it lacks trusted root or directory index data."
         | false, Some status when not status.IsWorkingTreeClean -> Some "Grace Watch reports a dirty working tree."
         | false, Some status when status.HasPendingWatchWork -> Some "Grace Watch reports pending local observations or pending status apply work."
+        | false, Some _ when not inspection.IsFromCurrentWatchAndConfiguration ->
+            Some
+                "the Grace Watch status does not match the saved Grace configuration. Wait a few seconds and try again. If this continues, run `grace connect` again to save the configuration."
         | false, Some _ when not inspection.IsUsable ->
             let flags =
                 if isNull inspection.SafetyFlags
