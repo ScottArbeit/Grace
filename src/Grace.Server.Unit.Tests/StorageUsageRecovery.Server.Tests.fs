@@ -84,7 +84,8 @@ type StorageUsageRecoveryTests() =
             let container =
                 RecordingCosmosContainer (fun _ ->
                     [
-                        Ok [| row repositoryA; row repositoryA |]
+                        Ok [| row repositoryA
+                              row repositoryA |]
                         Ok [||]
                         Ok [| row repositoryB |]
                     ])
