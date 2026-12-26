@@ -318,42 +318,83 @@ module ManifestContributionRepair =
             |> Seq.toArray
             |> Ok
 
-    /// Splits a valid plan into the actions a repair may run and the actions it refuses (#1159). A count above its
-    /// relationships can mean that a retried Save counted the manifest twice, or that a Save has counted it and not yet
-    /// written its relationship. Nothing Grace stores tells these apart, so the repair never lowers a count. It also leaves
-    /// that manifest's relationships alone. Writing a missing one would stop a Save that has not counted yet from counting.
+    /// Finds the counters whose count is above their relationships.
+    let private countersAboveRelationships (report: ManifestContributionDiagnosisReport) =
+        report.CountEvidence
+        |> Array.choose (fun evidence ->
+            match evidence.StoredCount, evidence.RebuiltCount, counterFromEvidence evidence with
+            | Some stored, Some rebuilt, Ok counter when rebuilt < stored -> Some counter
+            | _ -> None)
+
+    /// Names the counter that counts one DirectoryVersionManifest relationship.
+    let private counterForRelationship (relationship: DirectoryVersionManifestRelationship) : CounterTuple =
+        { RepositoryId = relationship.RepositoryId; StoragePoolId = relationship.StoragePoolId; ManifestAddress = relationship.ManifestAddress }
+
+    /// Splits a valid plan into the actions a repair may run and the actions it refuses (#1159):
+    ///
+    /// - A count above its relationships holds the manifest's count and all its relationships. A retried Save may have counted
+    ///   the manifest twice, or a Save may have counted it and not yet written its relationship. Nothing Grace stores tells
+    ///   these apart, so the repair never lowers a count.
+    /// - A missing relationship holds itself and the manifest's count. The Save retry counts the manifest and then writes the
+    ///   relationship. Writing it here would stop a Save that has not counted yet from counting, and a count that looks correct
+    ///   can hide that. Raising the count here would make the retry count the manifest twice. Removing a stale relationship
+    ///   changes neither the count nor the missing relationship, so the repair still does that.
     let private splitRefused (report: ManifestContributionDiagnosisReport) (plan: RepairMutation array) =
-        let refusedCounters =
-            report.CountEvidence
-            |> Array.choose (fun evidence ->
-                match evidence.StoredCount, evidence.RebuiltCount, counterFromEvidence evidence with
-                | Some stored, Some rebuilt, Ok counter when rebuilt < stored -> Some counter
+        let missingRelationshipCounters =
+            plan
+            |> Array.choose (fun mutation ->
+                match mutation.Action.Kind, mutation.Target with
+                | "GetOrAddExactRelationship", RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship) ->
+                    Some(counterForRelationship relationship)
                 | _ -> None)
+
+        let aboveRelationships = countersAboveRelationships report
 
         let isRefused mutation =
             match mutation.Target with
-            | RepairMutationTarget.Counter (counter, _) -> refusedCounters |> Array.contains counter
+            | RepairMutationTarget.Counter (counter, _) ->
+                aboveRelationships |> Array.contains counter
+                || missingRelationshipCounters
+                   |> Array.contains counter
             | RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship) ->
-                refusedCounters
-                |> Array.contains
-                    { RepositoryId = relationship.RepositoryId; StoragePoolId = relationship.StoragePoolId; ManifestAddress = relationship.ManifestAddress }
+                mutation.Action.Kind = "GetOrAddExactRelationship"
+                || aboveRelationships
+                   |> Array.contains (counterForRelationship relationship)
             | RepairMutationTarget.Relationship _ -> false
 
         let refused, permitted = plan |> Array.partition isRefused
         permitted, refused
 
-    /// Tells the operator which counts were not lowered and why.
-    let private refusalMessage (refused: RepairMutation array) =
-        let counters =
+    /// Tells the operator which counts were not lowered and which missing relationships were left to the Save retry, and why.
+    let private refusalMessage (report: ManifestContributionDiagnosisReport) (refused: RepairMutation array) =
+        let aboveRelationships = countersAboveRelationships report
+
+        let notLowered =
             refused
             |> Array.choose (fun mutation ->
                 match mutation.Target with
-                | RepairMutationTarget.Counter _ -> Some mutation.Action.Identity
-                | RepairMutationTarget.Relationship _ -> None)
+                | RepairMutationTarget.Counter (counter, _) when aboveRelationships |> Array.contains counter -> Some mutation.Action.Identity
+                | _ -> None)
 
-        let identities = String.Join(", ", counters)
+        let leftToSave =
+            refused
+            |> Array.filter (fun mutation -> mutation.Action.Kind = "GetOrAddExactRelationship")
+            |> Array.map (fun mutation -> mutation.Action.Identity)
 
-        $"Refused to lower the count for {identities}. Grace cannot establish that no Save has counted the manifest and not yet written its relationship, so the repair left each manifest's count and relationships unchanged."
+        let sentences =
+            [|
+                if notLowered.Length > 0 then
+                    let identities = String.Join(", ", notLowered)
+
+                    $"Refused to lower the count for {identities}. Grace cannot establish that no Save has counted the manifest and not yet written its relationship, so the repair left each manifest's count and relationships unchanged."
+
+                if leftToSave.Length > 0 then
+                    let identities = String.Join(", ", leftToSave)
+
+                    $"Left the missing relationship {identities} and its manifest's count to the Save retry, which counts the manifest before it writes the relationship. Run a fresh diagnosis after the retry."
+            |]
+
+        String.Join(" ", sentences)
 
     /// Returns the source actor facts that must remain byte-for-byte stable during one signed execution.
     let private sourceFacts (report: ManifestContributionDiagnosisReport) =
@@ -464,39 +505,8 @@ module ManifestContributionRepair =
                 let! _ = dependencies.GetOrAdd exact cancellationToken
 
                 ()
-            | "GetOrAddExactRelationship", RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship as exact) ->
-                let! current = dependencies.GetDirectoryVersion relationship.DirectoryVersionId
-
-                let fact =
-                    actorFact "DirectoryVersion" $"{relationship.DirectoryVersionId:D}" report
-                    |> Option.defaultWith (fun () -> invalidOp "Fresh diagnosis did not retain the DirectoryVersion snapshot.")
-
-                let sourceContainsManifest =
-                    match directManifests current fact.ActorId with
-                    | Error error -> invalidOp $"DirectoryVersion manifests became unreadable before exact relationship repair: {error.Error}"
-                    | Ok manifests ->
-                        manifests
-                        |> Array.exists (fun manifest ->
-                            manifest.StoragePoolId = relationship.StoragePoolId
-                            && manifest.ManifestAddress = relationship.ManifestAddress)
-
-                if
-                    current.DirectoryVersion.DirectoryVersionId
-                    <> relationship.DirectoryVersionId
-                    || current.DirectoryVersion.RepositoryId
-                       <> relationship.RepositoryId
-                    || not sourceContainsManifest
-                    || not (String.Equals(fact.SnapshotJson, actorSnapshotJson current, StringComparison.Ordinal))
-                then
-                    invalidOp "DirectoryVersion manifest source changed before exact relationship repair."
-
-                if not (hasCompleteManifestAccountingEvidence report relationship) then
-                    invalidOp "DirectoryVersion manifest repair requires complete current Increment accounting evidence."
-
-                cancellationToken.ThrowIfCancellationRequested()
-                let! _ = dependencies.GetOrAdd exact cancellationToken
-
-                ()
+            | "GetOrAddExactRelationship", RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest _) ->
+                invalidOp "A missing DirectoryVersionManifest relationship is left to the Save retry."
             | _ -> invalidOp "The missing relationship action did not match its typed target."
         }
 
@@ -747,8 +757,8 @@ module ManifestContributionRepair =
             Message = message
         }
 
-    /// Executes each distinct permitted action at most once, then runs one final bounded diagnosis. A repair that refuses to
-    /// lower a count never reports VerifiedComplete.
+    /// Executes each distinct permitted action at most once, then runs one final bounded diagnosis. A repair that refuses an
+    /// action never reports VerifiedComplete.
     let internal repairWith
         (dependencies: RepairDependencies)
         generatedAt
@@ -942,7 +952,7 @@ module ManifestContributionRepair =
                     if refused.Length = 0 then
                         terminal.Value
                     else
-                        { terminal.Value with Message = $"{terminal.Value.Message} {refusalMessage refused}" }
+                        { terminal.Value with Message = $"{terminal.Value.Message} {refusalMessage report refused}" }
 
                 let terminalOutcome =
                     match completed.Outcome with
@@ -1003,7 +1013,7 @@ module ManifestContributionRepair =
                 return Ok repairReport
         }
 
-    /// Creates the production bounded reads and the five approved repair-only mutations.
+    /// Creates the production bounded reads and the four approved repair-only mutations.
     let private productionDependencies (context: HttpContext) (bound: ExactRelationshipReadBound) =
         let store = ManifestContributionAccounting.CosmosExactRelationshipStore(cosmosContainer) :> IExactRelationshipStore
 
