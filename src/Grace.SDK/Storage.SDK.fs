@@ -335,7 +335,6 @@ module Storage =
                 metadata[nameof RepositoryId] <- $"{Current().RepositoryId}"
                 metadata[nameof Sha256Hash] <- fileVersion.Sha256Hash
                 metadata[nameof Blake3Hash] <- fileVersion.Blake3Hash
-                metadata["UncompressedSize"] <- $"{fileInfo.Length}"
 
                 match Current().ObjectStorageProvider with
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
@@ -398,9 +397,14 @@ module Storage =
                                     // If the file is not a binary file, gzip it, and stream the compressed file to Blob Storage.
                                     blobUploadOptions.HttpHeaders.ContentEncoding <- "gzip"
                                     use memoryStream = new MemoryStream(64 * 1024) // Setting initial capacity larger than most files will need.
-                                    use gzipStream = new GZipStream(stream = memoryStream, compressionLevel = CompressionLevel.SmallestSize, leaveOpen = false)
-                                    do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
-                                    do! gzipStream.FlushAsync()
+
+                                    // GZipStream writes the last block and the checksum only when it is disposed, so dispose it before uploading.
+                                    do!
+                                        task {
+                                            use gzipStream = new GZipStream(memoryStream, CompressionLevel.SmallestSize, leaveOpen = true)
+                                            do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
+                                        }
+
                                     memoryStream.Position <- 0
 
                                     if memoryStream.Length > 1024L * 1024L then
