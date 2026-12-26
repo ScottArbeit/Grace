@@ -6008,7 +6008,6 @@ module Branch =
     type ParentBranchReferencesState =
         | NoParentBranch
         | References of ReferenceDto array
-        | FetchError of GraceError
 
     /// Classifies the strict parent lookup result for status rendering while preserving valid parentless branches.
     let internal classifyParentBranchForStatus parentBranchResult =
@@ -6017,8 +6016,8 @@ module Branch =
         | Error error when error.Error = BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist -> Ok BranchDto.Default
         | Error error -> Error error
 
-    /// Reads parent branch references state from ParseResult, local configuration, or Grace ids.
-    let private getParentBranchReferencesState (graceIds: GraceIds) (branchDto: BranchDto) =
+    /// Reads the parent Branch's most recent References, or returns the error when they can't be read.
+    let private getParentBranchReferencesState (getReferences: GetReferenceQuery) (graceIds: GraceIds) (branchDto: BranchDto) =
         if branchDto.ParentBranchId
            <> Constants.DefaultParentBranchId then
             let getParentBranchReferencesParameters =
@@ -6032,15 +6031,15 @@ module Branch =
                 )
 
             task {
-                let! parentBranchReferencesResult = Branch.GetReferences(getParentBranchReferencesParameters)
+                let! parentBranchReferencesResult = getReferences getParentBranchReferencesParameters
 
                 return
                     match parentBranchReferencesResult with
-                    | Ok returnValue -> References returnValue.ReturnValue
-                    | Error error -> FetchError error
+                    | Ok returnValue -> Ok(References returnValue.ReturnValue)
+                    | Error error -> Error error
             }
         else
-            Task.FromResult NoParentBranch
+            Task.FromResult(Ok NoParentBranch)
 
     /// Renders branch status results only when the selected output mode includes human-readable console text.
     let private renderBranchStatus
@@ -6189,7 +6188,6 @@ module Branch =
             parentBranchPanel.Header <- PanelHeader(parentBranchHeader, Justify.Left)
             parentBranchPanel.Border <- BoxBorder.Double
             outerTable.AddRow(parentBranchPanel) |> ignore
-        | FetchError error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
         | NoParentBranch ->
             outerTable.AddRow($"[{Colors.Important}]Parent branch[/]: None")
             |> ignore
@@ -6203,11 +6201,15 @@ module Branch =
 
         0
 
-    /// Routes the status handler command from parsed options through validation, the SDK call, and result rendering.
-    let private statusHandlerImpl (parseResult: ParseResult) =
+    /// Reads the current Branch, its parent Branch, and their most recent References with the supplied operations, then renders them.
+    /// If any read fails, it prints that error and returns an error code instead of showing a partial status.
+    let internal showBranchStatusWith
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        (getParentBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        (getReferences: GetReferenceQuery)
+        (parseResult: ParseResult)
+        =
         task {
-            if parseResult |> verbose then printParseResult parseResult
-            do! Auth.ensureAccessToken parseResult
             let graceIds = parseResult |> getNormalizedIdsAndNames
 
             // Show repo and branch names.
@@ -6224,8 +6226,8 @@ module Branch =
                     CorrelationId = graceIds.CorrelationId
                 )
 
-            let! branchResult = Branch.Get(getParameters)
-            let! parentBranchResult = Branch.GetParentBranch(getParameters)
+            let! branchResult = getBranch getParameters
+            let! parentBranchResult = getParentBranch getParameters
 
             match branchResult, classifyParentBranchForStatus parentBranchResult with
             | Ok branchReturnValue, Ok parentBranchDto ->
@@ -6245,20 +6247,31 @@ module Branch =
                         CorrelationId = graceIds.CorrelationId
                     )
 
-                let! referencesResult = Branch.GetReferences(getReferencesParameters)
-
-                let mostRecentReferences =
-                    match referencesResult with
-                    | Ok returnValue -> returnValue.ReturnValue
-                    | Error _ -> Array.Empty<ReferenceDto>()
-
-                let! parentBranchReferencesState = getParentBranchReferencesState graceIds branchDto
-
-                return renderBranchStatus parseResult branchDto parentBranchDto mostRecentReferences parentBranchReferencesState
+                match! getReferences getReferencesParameters with
+                | Error error -> return renderOutput parseResult (Error error)
+                | Ok referencesReturnValue ->
+                    match! getParentBranchReferencesState getReferences graceIds branchDto with
+                    | Error error -> return renderOutput parseResult (Error error)
+                    | Ok parentBranchReferencesState ->
+                        return renderBranchStatus parseResult branchDto parentBranchDto referencesReturnValue.ReturnValue parentBranchReferencesState
             | Error error, _
             | _, Error error ->
                 logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                 return -1
+        }
+
+    /// Signs in if needed, then shows Branch status from the server.
+    let private statusHandlerImpl (parseResult: ParseResult) =
+        task {
+            if parseResult |> verbose then printParseResult parseResult
+            do! Auth.ensureAccessToken parseResult
+
+            return!
+                showBranchStatusWith
+                    (fun parameters -> Branch.Get(parameters))
+                    (fun parameters -> Branch.GetParentBranch(parameters))
+                    (fun parameters -> Branch.GetReferences(parameters))
+                    parseResult
         }
 
     /// Routes the status command from parsed options through validation, the SDK call, and result rendering.
