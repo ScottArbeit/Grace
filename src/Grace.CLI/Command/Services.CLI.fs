@@ -1960,7 +1960,90 @@ module Services =
         | Some fileVersion -> fileVersion
         | None -> downloadFile.LocalFileVersion.ToFileVersion
 
-    /// Reads download files from object storage with clients data needed by the command workflow without changing remote state.
+    /// The most files that one command downloads from object storage at the same time.
+    [<Literal>]
+    let private MaximumConcurrentDownloads = 16
+
+    /// Downloads one file into the object cache. The file gets its final name only when it is complete.
+    let private downloadFileToObjectCache
+        (manifestDownload: ManifestDownload.ManifestDownloadRequest -> Task<GraceResult<ManifestDownload.ManifestDownloadResult>>)
+        (wholeFileDownload: GetDownloadUriParameters -> FileVersion -> string -> Task<GraceResult<string>>)
+        (getDownloadUriParameters: GetDownloadUriParameters)
+        (downloadFile: ObjectStorageDownloadFile)
+        (correlationId: string)
+        =
+        task {
+            let parameters = GetDownloadUriParameters()
+            parameters.OwnerId <- getDownloadUriParameters.OwnerId
+            parameters.OwnerName <- getDownloadUriParameters.OwnerName
+            parameters.OrganizationId <- getDownloadUriParameters.OrganizationId
+            parameters.OrganizationName <- getDownloadUriParameters.OrganizationName
+            parameters.RepositoryId <- getDownloadUriParameters.RepositoryId
+            parameters.RepositoryName <- getDownloadUriParameters.RepositoryName
+            let fileVersion = fileVersionForObjectStorageDownload downloadFile
+            parameters.ReferenceId <- getDownloadUriParameters.ReferenceId
+            parameters.RelativePath <- fileVersion.RelativePath
+            parameters.Sha256Hash <- fileVersion.Sha256Hash
+            parameters.Blake3Hash <- fileVersion.Blake3Hash
+            parameters.CorrelationId <- getDownloadUriParameters.CorrelationId
+
+            if fileVersion.ContentReference.ReferenceType = FileContentReferenceType.FileManifest then
+                let objectFilePath = downloadFile.LocalFileVersion.FullObjectPath
+                let temporaryPath = getTemporarySiblingPath objectFilePath
+
+                /// Deletes the temporary file after a manifest download that did not produce a complete file.
+                let deleteTemporaryFile () =
+                    try
+                        File.Delete temporaryPath
+                    with
+                    | ex -> logToAnsiConsole Colors.Verbose $"Failed to delete temporary manifest download {temporaryPath}: {ExceptionResponse.Create ex}"
+
+                try
+                    Directory.CreateDirectory(Path.GetDirectoryName objectFilePath)
+                    |> ignore
+
+                    use outputStream = File.Open(temporaryPath, fileStreamOptionsWrite)
+
+                    let manifestRequest: ManifestDownload.ManifestDownloadRequest =
+                        {
+                            OwnerId = getDownloadUriParameters.OwnerId
+                            OwnerName = getDownloadUriParameters.OwnerName
+                            OrganizationId = getDownloadUriParameters.OrganizationId
+                            OrganizationName = getDownloadUriParameters.OrganizationName
+                            RepositoryId = getDownloadUriParameters.RepositoryId
+                            RepositoryName = getDownloadUriParameters.RepositoryName
+                            ReferenceId = getDownloadUriParameters.ReferenceId
+                            FileVersion = fileVersion
+                            OutputStream = Some outputStream
+                            CorrelationId = getDownloadUriParameters.CorrelationId
+                            ExpectedChunkingSuiteId = ChunkingSuiteId RabinChunking.SuiteName
+                        }
+
+                    match! manifestDownload manifestRequest with
+                    | Error error ->
+                        outputStream.Dispose()
+                        deleteTemporaryFile ()
+                        return Error error
+                    | Ok returnValue when returnValue.ReturnValue.UsedManifestDownload ->
+                        outputStream.Dispose()
+                        File.Move(temporaryPath, objectFilePath, overwrite = true)
+                        return Ok(GraceReturnValue.Create "Retrieved manifest-backed file from object storage." correlationId)
+                    | Ok _ ->
+                        outputStream.Dispose()
+                        deleteTemporaryFile ()
+                        return! wholeFileDownload parameters fileVersion correlationId
+                with
+                | ex ->
+                    deleteTemporaryFile ()
+
+                    return Error(GraceError.Create $"Failed writing manifest-backed file to object cache: {ExceptionResponse.Create ex}" correlationId)
+            else
+                return! wholeFileDownload parameters fileVersion correlationId
+        }
+
+    /// Downloads the files that are missing from the object cache, a limited number at a time and without holding a thread while
+    /// a download waits. After the first failure no more downloads start. The running ones finish before this returns, so nothing
+    /// writes to the object cache afterwards, and the files that did arrive are kept for a retry.
     let internal downloadFilesFromObjectStorageWithClients
         (manifestDownload: ManifestDownload.ManifestDownloadRequest -> Task<GraceResult<ManifestDownload.ManifestDownloadResult>>)
         (wholeFileDownload: GetDownloadUriParameters -> FileVersion -> string -> Task<GraceResult<string>>)
@@ -1972,117 +2055,51 @@ module Services =
             match Current().ObjectStorageProvider with
             | ObjectStorageProvider.Unknown -> return Ok()
             | AzureBlobStorage ->
-                let results =
+                let missingFiles =
                     files.ToArray()
                     |> Array.where (fun f ->
                         not
                         <| File.Exists(f.LocalFileVersion.FullObjectPath))
-                    |> Array.Parallel.map (fun downloadFile ->
-                        (task {
-                            let localFileVersion = downloadFile.LocalFileVersion
-                            let parameters = GetDownloadUriParameters()
-                            parameters.OwnerId <- getDownloadUriParameters.OwnerId
-                            parameters.OwnerName <- getDownloadUriParameters.OwnerName
-                            parameters.OrganizationId <- getDownloadUriParameters.OrganizationId
-                            parameters.OrganizationName <- getDownloadUriParameters.OrganizationName
-                            parameters.RepositoryId <- getDownloadUriParameters.RepositoryId
-                            parameters.RepositoryName <- getDownloadUriParameters.RepositoryName
-                            let fileVersion = fileVersionForObjectStorageDownload downloadFile
-                            parameters.ReferenceId <- getDownloadUriParameters.ReferenceId
-                            parameters.RelativePath <- fileVersion.RelativePath
-                            parameters.Sha256Hash <- fileVersion.Sha256Hash
-                            parameters.Blake3Hash <- fileVersion.Blake3Hash
-                            parameters.CorrelationId <- getDownloadUriParameters.CorrelationId
 
-                            if fileVersion.ContentReference.ReferenceType = FileContentReferenceType.FileManifest then
-                                let objectFilePath = localFileVersion.FullObjectPath
+                let errors = ConcurrentQueue<struct (RelativePath * GraceError)>()
 
-                                /// Coordinates delete partial manifest cache file behavior for this CLI command path.
-                                let deletePartialManifestCacheFile () =
-                                    try
-                                        if File.Exists objectFilePath then File.Delete objectFilePath
-                                    with
-                                    | ex ->
-                                        logToAnsiConsole
-                                            Colors.Verbose
-                                            $"Failed to delete partial manifest cache file {objectFilePath}: {ExceptionResponse.Create ex}"
+                /// Downloads one file and records its failure, unless another download has already failed.
+                let downloadUnlessFailed (downloadFile: ObjectStorageDownloadFile) =
+                    task {
+                        if errors.IsEmpty then
+                            let relativePath = downloadFile.LocalFileVersion.RelativePath
 
-                                try
-                                    let objectFileInfo = FileInfo(objectFilePath)
+                            try
+                                match! downloadFileToObjectCache manifestDownload wholeFileDownload getDownloadUriParameters downloadFile correlationId with
+                                | Ok _ -> ()
+                                | Error error -> errors.Enqueue(struct (relativePath, error))
+                            with
+                            | ex -> errors.Enqueue(struct (relativePath, GraceError.Create $"{ExceptionResponse.Create ex}" correlationId))
+                    }
 
-                                    Directory.CreateDirectory(objectFileInfo.Directory.FullName)
-                                    |> ignore
+                do!
+                    Parallel.ForEachAsync(
+                        missingFiles,
+                        ParallelOptions(MaxDegreeOfParallelism = MaximumConcurrentDownloads),
+                        fun downloadFile _ -> ValueTask(downloadUnlessFailed downloadFile :> Task)
+                    )
 
-                                    use outputStream = File.Open(objectFileInfo.FullName, fileStreamOptionsWrite)
-
-                                    let manifestRequest: ManifestDownload.ManifestDownloadRequest =
-                                        {
-                                            OwnerId = getDownloadUriParameters.OwnerId
-                                            OwnerName = getDownloadUriParameters.OwnerName
-                                            OrganizationId = getDownloadUriParameters.OrganizationId
-                                            OrganizationName = getDownloadUriParameters.OrganizationName
-                                            RepositoryId = getDownloadUriParameters.RepositoryId
-                                            RepositoryName = getDownloadUriParameters.RepositoryName
-                                            ReferenceId = getDownloadUriParameters.ReferenceId
-                                            FileVersion = fileVersion
-                                            OutputStream = Some outputStream
-                                            CorrelationId = getDownloadUriParameters.CorrelationId
-                                            ExpectedChunkingSuiteId = ChunkingSuiteId RabinChunking.SuiteName
-                                        }
-
-                                    match! manifestDownload manifestRequest with
-                                    | Error error ->
-                                        outputStream.Dispose()
-                                        deletePartialManifestCacheFile ()
-                                        return Error error
-                                    | Ok returnValue when returnValue.ReturnValue.UsedManifestDownload ->
-                                        return Ok(GraceReturnValue.Create "Retrieved manifest-backed file from object storage." correlationId)
-                                    | Ok _ ->
-                                        outputStream.Dispose()
-                                        deletePartialManifestCacheFile ()
-                                        return! wholeFileDownload parameters fileVersion correlationId
-                                with
-                                | ex ->
-                                    deletePartialManifestCacheFile ()
-
-                                    return
-                                        Error(
-                                            GraceError.Create
-                                                $"Failed writing manifest-backed file to object cache: {ExceptionResponse.Create ex}"
-                                                correlationId
-                                        )
-                            else
-                                return! wholeFileDownload parameters fileVersion correlationId
-                        })
-                            .Result)
-
-                let (results, errors) =
-                    results
-                    |> Array.partition (fun result ->
-                        match result with
-                        | Ok _ -> true
-                        | Error _ -> false)
-
-                if errors.Count() > 0 then
+                if errors.IsEmpty then
+                    return Ok()
+                else
                     let sb = stringBuilderPool.Get()
 
                     try
                         sb.Append($"Some files could not be downloaded from object storage.{Environment.NewLine}")
                         |> ignore
 
-                        errors
-                        |> Seq.iter (fun e ->
-                            match e with
-                            | Ok _ -> ()
-                            | Error e ->
-                                sb.AppendLine($"{e.Error}{Environment.NewLine}{serialize e.Properties}")
-                                |> ignore)
+                        for struct (relativePath, error) in errors do
+                            sb.AppendLine($"{relativePath}: {error.Error}{Environment.NewLine}{serialize error.Properties}")
+                            |> ignore
 
                         return Error(sb.ToString())
                     finally
                         stringBuilderPool.Return(sb) |> ignore
-                else
-                    return Ok()
             | AWSS3 -> return Ok()
             | GoogleCloudStorage -> return Ok()
         }

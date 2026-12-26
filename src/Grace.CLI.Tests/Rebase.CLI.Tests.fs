@@ -1,0 +1,430 @@
+namespace Grace.CLI.Tests
+
+open Grace.CLI
+open Grace.CLI.Command
+open Grace.SDK
+open Grace.Shared
+open Grace.Shared.Client.Configuration
+open Grace.Shared.Parameters.Storage
+open Grace.Shared.Utilities
+open Grace.Types.Branch
+open Grace.Types.Common
+open Grace.Types.Diff
+open Grace.Types.DirectoryVersion
+open Grace.Types.Reference
+open Microsoft.Data.Sqlite
+open NUnit.Framework
+open Spectre.Console
+open System
+open System.Collections.Concurrent
+open System.Collections.Generic
+open System.IO
+open System.IO.Compression
+open System.Net
+open System.Net.Sockets
+open System.Security.Cryptography
+open System.Text
+open System.Threading
+open System.Threading.Tasks
+
+/// Runs the real rebase command, or its download step, against a stand-in Grace Server and object storage.
+[<NonParallelizable>]
+module RebaseTests =
+
+    /// The names of the files that the parent branch changed.
+    let private fileNames = [| "one.txt"; "two.txt"; "three.txt" |]
+
+    /// Builds 200,000 bytes of text, more than one read of the blob, so a damaged one writes part of the file before it fails.
+    let private createText (seed: int) =
+        let bytes = Array.zeroCreate<byte> 100_000
+        Random(seed).NextBytes bytes
+        Encoding.UTF8.GetBytes(Convert.ToHexString bytes)
+
+    /// Compresses content the way Grace stores text files.
+    let private gzip (content: byte array) =
+        use output = new MemoryStream()
+
+        do
+            use compressor = new GZipStream(output, CompressionLevel.Fastest, leaveOpen = true)
+            compressor.Write(content, 0, content.Length)
+
+        output.ToArray()
+
+    /// Changes the checksum at the end of a gzip blob. Unpacking it then fails only after most of the file has been written.
+    let private damage (blob: byte array) =
+        blob
+        |> Array.mapi (fun index value -> if index = blob.Length - 6 then value ^^^ 1uy else value)
+
+    /// Creates a root DirectoryVersion that holds one text file for each name.
+    let private createRoot (configuration: GraceConfiguration) (contents: Map<string, byte array>) =
+        let files =
+            contents
+            |> Map.toArray
+            |> Array.map (fun (name, bytes) ->
+                LocalFileVersion.CreateWithHashes
+                    (RelativePath name)
+                    (Sha256Hash(Convert.ToHexStringLower(SHA256.HashData bytes)))
+                    (Blake3Hash(ContentAddress.computeBlake3Hex bytes))
+                    false
+                    (int64 bytes.Length)
+                    (getCurrentInstant ())
+                    true
+                    DateTime.UtcNow)
+
+        let entries =
+            files
+            |> Array.map (fun file -> Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
+
+        LocalDirectoryVersion.CreateWithHashes
+            (DirectoryVersionId.NewGuid())
+            configuration.OwnerId
+            configuration.OrganizationId
+            configuration.RepositoryId
+            (RelativePath Constants.RootDirectoryPath)
+            (Services.computeSha256ForDirectoryEntries (RelativePath Constants.RootDirectoryPath) entries)
+            (Services.computeBlake3ForDirectory (RelativePath Constants.RootDirectoryPath) entries)
+            (List<DirectoryVersionId>())
+            (List<LocalFileVersion> files)
+            (files |> Array.sumBy (fun file -> file.Size))
+            DateTime.UtcNow
+
+    /// Sends Spectre output to the writer.
+    let private setAnsiConsoleOutput (writer: TextWriter) =
+        let settings = AnsiConsoleSettings()
+        settings.Out <- AnsiConsoleOutput(writer)
+        AnsiConsole.Console <- AnsiConsole.Create(settings)
+
+    /// Runs one Grace command in this process and returns its exit code and output.
+    let private runGrace (arguments: string array) =
+        use writer = new StringWriter()
+        let originalOut = Console.Out
+
+        try
+            Console.SetOut writer
+            setAnsiConsoleOutput writer
+            let exitCode = GraceCommand.main arguments
+            exitCode, writer.ToString()
+        finally
+            Console.SetOut originalOut
+            setAnsiConsoleOutput originalOut
+
+    /// Reads every file in the working directory, apart from Grace's own.
+    let private readWorkingFiles root =
+        Directory.GetFiles root
+        |> Array.map (fun path -> Path.GetFileName path, File.ReadAllBytes path)
+        |> Map.ofArray
+
+    /// Describes one Repository whose parent branch has moved on, and the requests its stand-in server received.
+    type private RebaseFixture =
+        {
+            Configuration: GraceConfiguration
+            Before: Map<string, byte array>
+            After: Map<string, byte array>
+            Requests: ConcurrentQueue<string>
+        }
+
+        /// Counts the requests received for one route.
+        member this.Count route =
+            this.Requests
+            |> Seq.filter (fun request -> request = route)
+            |> Seq.length
+
+    /// Runs an action in a temporary Repository in which the parent branch changed every file. `answerBlob` receives a file name and
+    /// its stored bytes, and returns the status and bytes that object storage sends.
+    let private withRebase (answerBlob: string -> byte array -> HttpStatusCode * byte array) (action: RebaseFixture -> unit) =
+        let root = Path.Combine(Path.GetTempPath(), $"grace-rebase-tests-{Guid.NewGuid():N}")
+        let originalDirectory = Environment.CurrentDirectory
+        let originalParseResult = Services.parseResult
+        let savedToken = Environment.GetEnvironmentVariable("GRACE_TOKEN")
+        let savedServer = Environment.GetEnvironmentVariable("GRACE_SERVER_URI")
+
+        use port = new TcpListener(IPAddress.Loopback, 0)
+        port.Start()
+        let uri = $"http://127.0.0.1:{(port.LocalEndpoint :?> IPEndPoint).Port}"
+        port.Stop()
+        use listener = new HttpListener()
+        listener.Prefixes.Add(uri + "/")
+        listener.Start()
+        use stop = new CancellationTokenSource()
+        let mutable server = Task.CompletedTask
+
+        try
+            let graceDirectory = Path.Combine(root, Constants.GraceConfigDirectory)
+            let configurationPath = Path.Combine(graceDirectory, Constants.GraceConfigFileName)
+
+            Directory.CreateDirectory graceDirectory |> ignore
+            File.WriteAllText(configurationPath, "{}")
+            Environment.CurrentDirectory <- root
+            Services.parseResult <- GraceCommand.fullRootCommand.Value.Parse Array.empty<string>
+            resetConfiguration ()
+
+            let configuration = Current()
+            configuration.OwnerId <- Guid.NewGuid()
+            configuration.OrganizationId <- Guid.NewGuid()
+            configuration.RepositoryId <- Guid.NewGuid()
+            configuration.RepositoryName <- "rebase-tests"
+            configuration.BranchId <- Guid.NewGuid()
+            configuration.BranchName <- "child"
+            configuration.RootDirectory <- root
+            configuration.ServerUri <- uri
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            saveConfigFile configurationPath configuration
+            resetConfiguration ()
+            let configuration = Current()
+
+            let before =
+                fileNames
+                |> Array.mapi (fun index name -> name, createText index)
+                |> Map.ofArray
+
+            let after =
+                fileNames
+                |> Array.mapi (fun index name -> name, createText (index + 100))
+                |> Map.ofArray
+
+            before
+            |> Map.iter (fun name bytes -> File.WriteAllBytes(Path.Combine(root, name), bytes))
+
+            let beforeRoot = createRoot configuration before
+            let afterRoot = createRoot configuration after
+            let index = GraceIndex()
+            index[beforeRoot.DirectoryVersionId] <- beforeRoot
+
+            (Services.writeGraceStatusFile
+                { GraceStatus.Default with
+                    Index = index
+                    RootDirectoryId = beforeRoot.DirectoryVersionId
+                    RootDirectorySha256Hash = beforeRoot.Sha256Hash
+                    RootDirectoryBlake3Hash = beforeRoot.Blake3Hash
+                })
+                .GetAwaiter()
+                .GetResult()
+
+            /// Creates a Reference to one of the two root DirectoryVersions.
+            let createReference (directory: LocalDirectoryVersion) =
+                { ReferenceDto.Default with
+                    ReferenceId = ReferenceId.NewGuid()
+                    DirectoryId = directory.DirectoryVersionId
+                    Sha256Hash = directory.Sha256Hash
+                    Blake3Hash = directory.Blake3Hash
+                    ReferenceType = ReferenceType.Promotion
+                }
+
+            let parent = { BranchDto.Default with BranchId = Guid.NewGuid(); BranchName = BranchName "parent"; LatestPromotion = createReference afterRoot }
+
+            let childBranch =
+                { BranchDto.Default with
+                    BranchId = configuration.BranchId
+                    BranchName = BranchName "child"
+                    ParentBranchId = parent.BranchId
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = configuration.RepositoryId
+                    SaveEnabled = true
+                    BasedOn = createReference beforeRoot
+                }
+
+            let branch = ref childBranch
+            let latestReference = createReference beforeRoot
+            let requests = ConcurrentQueue<string>()
+
+            /// Serializes one successful SDK response.
+            let envelope value = Encoding.UTF8.GetBytes(serialize (GraceReturnValue.Create value "rebase-tests"))
+
+            /// Answers one request. A saved Rebase moves the branch, as it does on the real server.
+            let answer (route: string) (body: string) =
+                match route.ToLowerInvariant() with
+                | "/branch/get" -> HttpStatusCode.OK, envelope branch.Value
+                | "/branch/getparentbranch" -> HttpStatusCode.OK, envelope parent
+                | "/branch/getreferences" -> HttpStatusCode.OK, envelope [| latestReference |]
+                | "/diff/getdiff" ->
+                    let differences =
+                        if body.Contains($"{afterRoot.DirectoryVersionId}", StringComparison.OrdinalIgnoreCase) then
+                            fileNames
+                            |> Array.map (fun name -> FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File (RelativePath name))
+                        else
+                            Array.empty
+
+                    HttpStatusCode.OK, envelope { DiffDto.Default with Differences = List<FileSystemDifference> differences }
+                | "/directory/getdirectoryversionsrecursive" ->
+                    let directory =
+                        if body.Contains($"{afterRoot.DirectoryVersionId}", StringComparison.OrdinalIgnoreCase) then
+                            afterRoot
+                        else
+                            beforeRoot
+
+                    HttpStatusCode.OK, envelope [| { DirectoryVersionDto.Default with DirectoryVersion = directory.ToDirectoryVersion } |]
+                | "/storage/getdownloaduri" ->
+                    let parameters = deserialize<GetDownloadUriParameters> body
+                    HttpStatusCode.OK, Encoding.UTF8.GetBytes($"{uri}/blob/{parameters.RelativePath}")
+                | "/directory/savedirectoryversions"
+                | "/branch/save" -> HttpStatusCode.OK, envelope "saved"
+                | "/branch/rebase" ->
+                    branch.Value <- { branch.Value with BasedOn = parent.LatestPromotion }
+                    HttpStatusCode.OK, envelope "rebased"
+                | blob when blob.StartsWith("/blob/", StringComparison.Ordinal) ->
+                    let name = blob.Substring 6
+                    answerBlob name (gzip after[name])
+                | _ -> HttpStatusCode.NotFound, Array.empty
+
+            server <-
+                task {
+                    try
+                        while not stop.IsCancellationRequested do
+                            let! context = listener.GetContextAsync().WaitAsync stop.Token
+                            use response = context.Response
+                            response.KeepAlive <- false
+                            let route = context.Request.Url.AbsolutePath
+                            requests.Enqueue(route.ToLowerInvariant())
+                            use reader = new StreamReader(context.Request.InputStream)
+                            let! body = reader.ReadToEndAsync()
+                            let status, content = answer route body
+
+                            if route.StartsWith("/blob/", StringComparison.Ordinal) then
+                                response.ContentType <- "application/octet-stream"
+                                response.Headers[ "ETag" ] <- "\"rebase\""
+                                response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
+                                response.Headers[ "x-ms-blob-type" ] <- "BlockBlob"
+
+                                if status = HttpStatusCode.OK then
+                                    response.StatusCode <- int HttpStatusCode.PartialContent
+                                    response.Headers[ "Content-Range" ] <- $"bytes 0-{content.Length - 1}/{content.Length}"
+                                else
+                                    response.StatusCode <- int status
+                            else
+                                response.ContentType <- "application/json"
+                                response.StatusCode <- int status
+
+                            response.ContentLength64 <- int64 content.Length
+                            do! response.OutputStream.WriteAsync(content, 0, content.Length)
+                    with
+                    | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                }
+
+            Environment.SetEnvironmentVariable("GRACE_TOKEN", Grace.Types.PersonalAccessToken.formatToken "rebase" (Guid.NewGuid()) (Array.zeroCreate 32))
+            Environment.SetEnvironmentVariable("GRACE_SERVER_URI", uri)
+            action { Configuration = configuration; Before = before; After = after; Requests = requests }
+        finally
+            stop.Cancel()
+            server.GetAwaiter().GetResult()
+            Environment.SetEnvironmentVariable("GRACE_TOKEN", savedToken)
+            Environment.SetEnvironmentVariable("GRACE_SERVER_URI", savedServer)
+            Services.parseResult <- originalParseResult
+            Environment.CurrentDirectory <- originalDirectory
+            resetConfiguration ()
+            SqliteConnection.ClearAllPools()
+            if Directory.Exists root then Directory.Delete(root, true)
+
+    /// Reads the root DirectoryVersion recorded in Grace Status.
+    let private readStatusRoot () =
+        (Services.readGraceStatusFile ()).GetAwaiter()
+            .GetResult()
+            .RootDirectoryId
+
+    /// A failed download must leave everything as it was, so that the same command can be run again. The two failures are a blob that
+    /// can't be read and a blob that turns out to be damaged while it is being unpacked, which used to leave part of the file in the object cache.
+    [<TestCase("missing")>]
+    [<TestCase("damaged")>]
+    let ``rebase changes nothing when a download fails and the same command then succeeds`` (failure: string) =
+        let failing = ref true
+
+        let answerBlob name blob =
+            if failing.Value && name = "two.txt" then
+                if failure = "missing" then
+                    HttpStatusCode.NotFound, Array.empty
+                else
+                    HttpStatusCode.OK, damage blob
+            else
+                HttpStatusCode.OK, blob
+
+        withRebase answerBlob (fun fixture ->
+            let root = fixture.Configuration.RootDirectory
+            let statusRoot = readStatusRoot ()
+
+            let exitCode, output = runGrace [| "branch"; "rebase" |]
+
+            Assert.Multiple (fun () ->
+                Assert.That(exitCode, Is.Not.Zero, $"Rebase reported success after a failed download. {output}")
+                Assert.That(output, Does.Contain "two.txt")
+                Assert.That((readWorkingFiles root = fixture.Before), Is.True, "Rebase changed the working directory.")
+                Assert.That(readStatusRoot (), Is.EqualTo statusRoot)
+                Assert.That(fixture.Count "/directory/savedirectoryversions", Is.Zero)
+                Assert.That(fixture.Count "/branch/save", Is.Zero)
+                Assert.That(fixture.Count "/branch/rebase", Is.Zero)
+                Assert.That(File.Exists(Services.updateInProgressFileName ()), Is.False))
+
+            failing.Value <- false
+            let exitCode, output = runGrace [| "branch"; "rebase" |]
+            Assert.That(exitCode, Is.Zero, output)
+
+            Assert.Multiple (fun () ->
+                Assert.That((readWorkingFiles root = fixture.After), Is.True, "The working directory does not match the parent branch.")
+                Assert.That(readStatusRoot (), Is.Not.EqualTo statusRoot)
+                Assert.That(fixture.Count "/branch/save", Is.EqualTo 1)
+                Assert.That(fixture.Count "/branch/rebase", Is.EqualTo 1)
+
+                // Everything in the object cache must be a complete file, because a later command trusts it without reading it.
+                let cached = Directory.GetFiles(fixture.Configuration.ObjectDirectory, "*", SearchOption.AllDirectories)
+                Assert.That(cached.Length, Is.EqualTo fileNames.Length, String.Join(Environment.NewLine, cached))))
+
+    /// After one download fails, the running ones finish and no more start. A long list would otherwise keep the user waiting for an error.
+    [<Test>]
+    let ``downloads stop starting after one fails and the running ones finish`` () =
+        withRebase
+            (fun _ blob -> HttpStatusCode.OK, blob)
+            (fun fixture ->
+                let started = ref 0
+                let running = ref 0
+                let failed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let files =
+                    [|
+                        for index in 1..500 ->
+                            LocalFileVersion.CreateWithHashes
+                                (RelativePath $"file-{index}.txt")
+                                (Sha256Hash $"{index:x64}")
+                                (Blake3Hash $"{index:x64}")
+                                false
+                                1L
+                                (getCurrentInstant ())
+                                true
+                                DateTime.UtcNow
+                            |> Services.objectStorageDownloadFileFromLocal
+                    |]
+
+                /// Fails the first file, and keeps every other download running until then.
+                let download (_: GetDownloadUriParameters) (fileVersion: FileVersion) (correlationId: string) =
+                    task {
+                        Interlocked.Increment started |> ignore
+                        Interlocked.Increment running |> ignore
+
+                        try
+                            if string fileVersion.RelativePath = "file-1.txt" then
+                                failed.SetResult()
+                                return Error(GraceError.Create "made-up failure" correlationId)
+                            else
+                                do! failed.Task
+                                // Leaves the loop ample time to see the failure before it could start the rest of the list.
+                                do! Task.Delay 50
+                                return Ok(GraceReturnValue.Create "downloaded" correlationId)
+                        finally
+                            Interlocked.Decrement running |> ignore
+                    }
+
+                let result =
+                    (Services.downloadFilesFromObjectStorageWithClients
+                        ManifestDownload.downloadFile
+                        download
+                        (GetDownloadUriParameters())
+                        files
+                        "stop-after-failure")
+                        .GetAwaiter()
+                        .GetResult()
+
+                Assert.Multiple (fun () ->
+                    match result with
+                    | Ok () -> Assert.Fail "A failed download was reported as success."
+                    | Error error -> Assert.That(error, Does.Contain "file-1.txt")
+
+                    Assert.That(running.Value, Is.Zero, "Downloads were still running when the result was returned.")
+                    Assert.That(started.Value, Is.LessThan files.Length, "Every remaining download still started after the failure.")))
