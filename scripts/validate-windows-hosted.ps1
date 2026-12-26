@@ -14,7 +14,9 @@ failure. The worktree, which also holds the tests' temp files, is removed afterw
 directory in it or the script can't tell; the TRX file is kept and its path printed.
 
 Before starting Git or any other program, the script checks both run paths and gives child processes a fresh home and
-temporary directory under the results directory. The test launcher still selects the test process's own Grace profile.
+temporary directory under the results directory. It removes that home, including NuGet's package copies, even with
+-KeepWorktree. It warns and leaves the home alone if it finds a link or can't verify ownership. The test launcher
+still selects the test process's own Grace profile in the worktree.
 
 .EXAMPLE
 pwsh ./scripts/validate-windows-hosted.ps1 -PullRequest 1170
@@ -94,6 +96,7 @@ $workRoot = [IO.Path]::Combine((& $checkDirectory), 'grace-windows-hosted')
 $worktree = [IO.Path]::Combine($workRoot, $stamp)
 $resultsDirectory = [IO.Path]::Combine($workRoot, 'results', $stamp)
 $runHome = [IO.Path]::Combine($resultsDirectory, 'home')
+$homeMarker = [IO.Path]::Combine($runHome, ".$stamp")
 $temporary = [IO.Path]::Combine($runHome, 't')
 $testResults = [IO.Path]::Combine($worktree, 'TestResults')
 $projectDirectory = [IO.Path]::Combine($worktree, 'src', 'Grace.Server.Tests')
@@ -118,13 +121,27 @@ function Assert-RunDirectories {
     }
 }
 
+# Check the whole home before deleting anything. A child may have replaced it or linked part of its cache elsewhere.
+function Remove-RunHome {
+    $null = & $checkDirectory -Path $runHome -Require Existing
+    Assert-RegularFile $homeMarker
+    $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push([IO.DirectoryInfo]::new($runHome))
+    while ($pending.Count) {
+        foreach ($entry in $pending.Pop().EnumerateFileSystemInfos()) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Found a link at '$($entry.FullName)'." }
+            if ($entry -is [IO.DirectoryInfo]) { $pending.Push($entry) }
+        }
+    }
+    $null = & $checkDirectory -Path $runHome -Require Existing
+    Assert-RegularFile $homeMarker
+    [IO.Directory]::Delete($runHome, $true)
+}
+
 $null = & $checkDirectory -Path $worktree -Require New
 $null = & $checkDirectory -Path $resultsDirectory -Require New
 $null = & $checkDirectory -Path $temporary -Require New
 New-Item -ItemType Directory -Path $resultsDirectory | Out-Null
-New-Item -ItemType Directory -Path $runHome | Out-Null
-New-Item -ItemType Directory -Path $temporary | Out-Null
-$null = & $checkDirectory -Path $temporary -Require Existing
 
 $settings = @{
     HOME = $runHome
@@ -137,7 +154,12 @@ $settings = @{
 }
 $previous = @{}
 $resultLease = $null
+New-Item -ItemType Directory -Path $runHome | Out-Null
 try {
+    $null = & $checkDirectory -Path $runHome -Require Existing
+    [IO.File]::Open($homeMarker, 'CreateNew', 'Write', 'None').Dispose()
+    New-Item -ItemType Directory -Path $temporary | Out-Null
+    $null = & $checkDirectory -Path $temporary -Require Existing
     foreach ($name in $settings.Keys) {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name)
         [Environment]::SetEnvironmentVariable($name, $settings[$name])
@@ -192,7 +214,7 @@ try {
 
     try {
         $null = & $checkDirectory -Path $worktree -Require New
-        Invoke-Native "git worktree add" { git -C $repoRoot worktree add --quiet --detach $worktree $commitSha }
+        Invoke-Native "git worktree add" { git -C $repoRoot -c core.longpaths=true worktree add --quiet --detach $worktree $commitSha }
         $createdWorktree = $true
         Assert-RunDirectories
         Assert-RegularFile $launcher
@@ -289,6 +311,12 @@ try {
         } else {
             [Environment]::SetEnvironmentVariable($name, $previous[$name])
         }
+    }
+    # Keep the results lease until cleanup finishes. A cleanup failure must not hide the build or test result.
+    try {
+        Remove-RunHome
+    } catch {
+        Write-Warning "Could not remove the run home '$runHome'. $($_.Exception.Message)"
     }
     if ($null -ne $resultLease) {
         $resultLease.Dispose()

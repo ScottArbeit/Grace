@@ -4,7 +4,8 @@ Checks the hosted and help launchers with only recording stand-ins on PATH.
 
 .DESCRIPTION
 Every checkout, temporary directory and junction belongs to this script. The Windows framework compiler builds a
-stand-in named dotnet.exe. It records its settings, never loads an assembly, and stops the hosted script at build.
+stand-in named dotnet.exe. It records its settings and never loads an assembly. Only the success case runs a
+stand-in test launcher that writes a synthetic TRX.
 Pass -ScriptsUnderTest to check another revision's launchers.
 #>
 [CmdletBinding()]
@@ -24,13 +25,28 @@ $tools = @'
 $tool = [IO.Path]::GetFileNameWithoutExtension($PSCommandPath)
 "$tool $args|$env:HOME|$env:USERPROFILE|$env:DOTNET_CLI_HOME|$env:TMP|$env:TEMP|$env:TMPDIR" |
     Add-Content -LiteralPath "$env:CASE_ROOT/calls"
+if ($env:SCENARIO -in 'safe', 'success' -and -not [IO.Directory]::Exists($env:TMP)) { throw 'Missing temporary directory.' }
 if ($tool -eq 'docker') { 'linux' }
-elseif ($tool -eq 'gh') { 'synthetic/repository' }
+elseif ($tool -eq 'gh') {
+    if ($env:SCENARIO -eq 'replaced' -and $args -contains 'state=failure') {
+        if (-not $env:USERPROFILE.StartsWith("$env:CASE_ROOT\temp\grace-windows-hosted\results\")) { throw 'Expected a synthetic home.' }
+        Rename-Item -LiteralPath $env:USERPROFILE -NewName 'original'
+        $null = [IO.Directory]::CreateDirectory($env:TMP)
+        Set-Content -LiteralPath "$env:USERPROFILE/keep" -Value 'replacement'
+    }
+    'synthetic/repository'
+}
 elseif ($args -contains '--show-toplevel') { $env:CASE_ROOT }
 elseif ($args -contains 'rev-parse') { 'a' * 40 }
 elseif ($args -contains '--name-only') { 'src/Grace.CLI/Example.fs' }
 elseif ($args -contains 'add') {
     $checkout = $args[[array]::IndexOf($args, '--detach') + 1]
+    if (-not $env:USERPROFILE.StartsWith("$env:CASE_ROOT\temp\grace-windows-hosted\results\")) {
+        throw 'Expected a synthetic home.'
+    }
+    $packages = [IO.Directory]::CreateDirectory("$env:USERPROFILE/.nuget/packages")
+    Set-Content -LiteralPath "$packages/copy" -Value 'package'
+    Set-Content -LiteralPath "$env:USERPROFILE/../evidence" -Value 'keep'
     if ($env:SCENARIO -eq 'worktree') {
         New-Item -ItemType Junction -Path $checkout -Target "$env:CASE_ROOT/other" | Out-Null
         exit 0
@@ -39,8 +55,16 @@ elseif ($args -contains 'add') {
     $null = [IO.Directory]::CreateDirectory("$checkout/src/Grace.Server.Tests")
     Set-Content -LiteralPath "$checkout/src/Grace.Server.Tests/Grace.Server.Tests.fsproj" -Value ''
     Set-Content -LiteralPath "$checkout/scripts/dotnet-test.ps1" -Value 'throw "Unexpected test attempt"'
-    if ($env:SCENARIO -eq 'changed') {
+    if ($env:SCENARIO -eq 'success') {
+        Copy-Item -LiteralPath "$env:CASE_ROOT/write-trx.ps1" -Destination "$checkout/scripts/dotnet-test.ps1"
+    } elseif ($env:SCENARIO -eq 'linked-cache') {
+        Set-Content -LiteralPath "$env:CASE_ROOT/other/keep" -Value 'outside'
+        New-Item -ItemType Junction -Path "$packages/linked" -Target "$env:CASE_ROOT/other" | Out-Null
+    } elseif ($env:SCENARIO -eq 'changed') {
         New-Item -ItemType Junction -Path "$checkout/TestResults" -Target "$env:CASE_ROOT/other" | Out-Null
+    } elseif ($env:SCENARIO -eq 'home') {
+        Rename-Item -LiteralPath $env:USERPROFILE -NewName 'original'
+        New-Item -ItemType Junction -Path $env:USERPROFILE -Target "$env:CASE_ROOT/other" | Out-Null
     } elseif ($env:SCENARIO -eq 'profile') {
         if (-not $env:TMP.StartsWith("$env:CASE_ROOT\temp\")) { throw 'Expected a synthetic profile.' }
         Rename-Item -LiteralPath $env:TMP -NewName 'original'
@@ -62,8 +86,9 @@ public class Recorder {
                 "DOTNET_STARTUP_HOOKS", "GRACE_CLI_TESTS_OWNED_PROFILE", "GRACE_CLI_TESTS_USER_DIRECTORY",
                 "GRACE_CLI_TESTS_REAL_PROFILE" }) line += "|" + Read(key);
         File.AppendAllText(Path.Combine(root, "dotnet"), line + "|" + Environment.CurrentDirectory + Environment.NewLine);
+        if (!Directory.Exists(Read("TMP"))) return 17;
         if (args[0] == "build") {
-            if (args[1].Contains("Grace.Server.Tests")) return 19;
+            if (args[1].Contains("Grace.Server.Tests")) return Read("SCENARIO") == "success" ? 0 : 19;
             int output = Array.IndexOf(args, "--output");
             string bin = output < 0 ? Path.Combine(root, args[1], "bin/Release/net11.0") : args[output + 1];
             Directory.CreateDirectory(bin);
@@ -93,6 +118,15 @@ function Invoke-Case([string]$Scenario, [switch]$HelpCheck) {
     }
     Set-Content -LiteralPath "$root/src/Grace.CLI.Tests/UserDirectoryIsolation.fs" -Value ''
     switch ($Scenario) {
+        'success' {
+            Copy-Item -LiteralPath "$scripts/test-results.ps1" -Destination $root
+            Set-Content -LiteralPath "$root/write-trx.ps1" -Value @'
+$directory = $args[[array]::IndexOf($args, '--results-directory') + 1]
+$name = $args[[array]::IndexOf($args, '--logger') + 1].Split('=')[-1]
+Set-Content -LiteralPath "$directory/$name" -Value '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><Results><UnitTestResult testName="synthetic" outcome="Passed"/></Results></TestRun>'
+exit 0
+'@
+        }
         { $_ -in 'unsafe', 'help-unsafe' } { $temp = Join-Path $root '.GRACE/scratch' }
         'root' { New-Item -ItemType Junction -Path $hosted -Target $other | Out-Null }
         'results' { New-Item -ItemType Junction -Path "$hosted/results" -Target $other -Force | Out-Null }
@@ -103,7 +137,8 @@ function Invoke-Case([string]$Scenario, [switch]$HelpCheck) {
     $info.RedirectStandardError = $info.RedirectStandardOutput = $true
     $command = if ($HelpCheck) {
         'build-pr-evidence.ps1', '-Check', 'help', '-Base', 'base', '-Head', 'head', '-OutputDirectory', "$root/output"
-    } else { 'validate-windows-hosted.ps1', '-Sha', ('a' * 40), '-KeepWorktree' }
+    } else { 'validate-windows-hosted.ps1', '-Sha', ('a' * 40) }
+    if (-not $HelpCheck -and $Scenario -ne 'success') { $command += '-KeepWorktree' }
     foreach ($arg in @('-NoProfile', '-NonInteractive', '-File') + $command) { $info.ArgumentList.Add($arg) }
     $info.Environment['PATH'] = $bin
     $info.Environment['CASE_ROOT'] = $root
@@ -133,9 +168,12 @@ function Invoke-Case([string]$Scenario, [switch]$HelpCheck) {
         if ($child.ExitCode -ne 0 -or $helps.Count -ne 4) { throw "Expected two levels of help on each revision. $log" }
         $report = Get-Content -LiteralPath "$root/output/build-help.json" -Raw | ConvertFrom-Json
         if ($report.commandsWithHelp -ne 2) { throw "Wrong help count. $log" }
+        # On Windows the hook gets the original path from the OS, even with a synthetic USERPROFILE.
+        $original = [Environment]::GetFolderPath('UserProfile', 'DoNotVerify')
         $seen = @()
         foreach ($line in $helps) {
             $fields = $line.Split('|')
+            if (-not $original -or $fields[10] -cne $original) { throw 'Help received the wrong original profile.' }
             $owned = $fields[8]
             if ($fields[0].EndsWith(' example --help')) {
                 if ($owned -ne $seen[-1]) { throw 'The nested command lost its profile.' }
@@ -145,22 +183,54 @@ function Invoke-Case([string]$Scenario, [switch]$HelpCheck) {
             }
             if (-not $owned.StartsWith("$temp\") -or $owned -notmatch '\\grace-tests-user-[a-f0-9]{32}$' -or
                 $fields[7] -ne ([IO.Path]::Combine((Split-Path $fields[0]), 'Grace.CLI.Tests.dll')) -or
-                $fields[9] -ne "$owned\.grace" -or -not $fields[10] -or $fields[11] -ne "$owned\t" -or
-                @($fields[4..6] -ne "$owned\t").Count) { throw "Missing help redirect. $line" }
+                $fields[9] -ne "$owned\.grace" -or $fields[11] -ne "$owned\t" -or
+                @($fields[4..6] -ne "$owned\t").Count) { throw 'Missing help redirect.' }
         }
-    } elseif ($Scenario -eq 'safe') {
-        if ($dotnet.Count -ne 1 -or $log -notmatch 'build failed with exit code 19') { throw "Expected the recording build. $log" }
+    } elseif ($Scenario -in 'safe', 'success', 'linked-cache', 'replaced') {
+        if ($dotnet.Count -ne 1) { throw "Expected the recording build. $log" }
+        $runHome = $dotnet[0].Split('|')[1]
         foreach ($line in $calls + $dotnet) {
             $fields = $line.Split('|')
-            if (-not $fields[1].StartsWith("$hosted\") -or @($fields[1..3] -ne $fields[1]).Count -or
-                @($fields[4..6] -ne "$($fields[1])\t").Count -or -not [IO.Directory]::Exists($fields[4])) {
+            if (-not $runHome.StartsWith("$hosted\results\") -or @($fields[1..3] -ne $runHome).Count -or
+                @($fields[4..6] -ne "$runHome\t").Count) {
                 throw "Unredirected child. $line"
             }
         }
+        $results = Split-Path $runHome
+        if ((Get-Content -LiteralPath "$results/evidence") -ne 'keep') { throw 'Lost sibling evidence.' }
+        if ($Scenario -eq 'success') {
+            $trx = [IO.Directory]::GetFiles($results, '*.trx')
+            if ($child.ExitCode -or $log -notmatch 'Posted windows-hosted = success' -or $trx.Count -ne 1 -or
+                (Get-Content -LiteralPath $trx[0]) -notmatch 'testName="synthetic"') { throw "Expected a preserved TRX. $log" }
+            foreach ($verb in 'add', 'remove') {
+                if (-not ($calls -match " -c core\.longpaths=true worktree $verb ")) { throw "Missing long paths for worktree $verb." }
+            }
+        } elseif (-not $child.ExitCode -or $log -notmatch 'build failed with exit code 19') {
+            throw "Expected the recording build to fail. $log"
+        }
+        if ($Scenario -in 'linked-cache', 'replaced') {
+            $file = $Scenario -eq 'replaced' ? "$runHome/keep" : "$other/keep"
+            $expected = $Scenario -eq 'replaced' ? 'replacement' : 'outside'
+            if ((Get-Content -LiteralPath $file) -ne $expected -or $log -notmatch 'Could not remove the run home') {
+                throw "Expected a cleanup warning and untouched file. $log"
+            }
+            if ($Scenario -eq 'linked-cache' -and (Get-Content -LiteralPath "$runHome/.nuget/packages/copy") -ne 'package') {
+                throw 'Cleanup removed part of a linked cache.'
+            }
+        } elseif ([IO.Directory]::GetFileSystemEntries($results, 'home').Length) {
+            throw 'Left the run home and package cache behind.'
+        }
     } else {
-        if ($Scenario -in 'worktree', 'changed', 'profile') {
+        if ($Scenario -in 'worktree', 'changed', 'profile', 'home') {
             if (-not ($calls -match 'worktree add')) { throw "The stand-in did not create the junction. $log" }
-            if ($Scenario -eq 'profile' -and $calls[-1] -notmatch 'worktree add') { throw 'Started another program with the linked profile.' }
+            if ($Scenario -in 'profile', 'home' -and $calls[-1] -notmatch 'worktree add') { throw 'Started another program with the linked profile.' }
+            if ($Scenario -eq 'home') {
+                $results = Split-Path $calls[-1].Split('|')[1]
+                if (-not ([IO.File]::GetAttributes("$results/home") -band [IO.FileAttributes]::ReparsePoint) -or
+                    (Get-Content -LiteralPath "$results/original/.nuget/packages/copy") -ne 'package') {
+                    throw 'Cleanup changed the replacement or the renamed home.'
+                }
+            }
         } elseif ($calls.Count) { throw "Started $($calls[0])" }
         if ($dotnet.Count -or $child.ExitCode -eq 0 -or $log -notmatch 'Refusing to run Grace tests' -or
             [IO.Directory]::GetFileSystemEntries($other).Length) { throw "Did not refuse safely. Exit $($child.ExitCode), builds $($dotnet.Count). $log" }
@@ -178,7 +248,8 @@ try {
     $process = [Diagnostics.Process]::Start($compiler)
     $process.WaitForExit()
     if ($process.ExitCode) { throw 'Could not compile the stand-in.' }
-    foreach ($case in 'unsafe', 'root', 'results', 'file', 'worktree', 'changed', 'profile', 'safe', 'help', 'help-unsafe', 'missing', 'failed') {
+    foreach ($case in 'unsafe', 'root', 'results', 'file', 'worktree', 'changed', 'profile', 'home', 'safe', 'success', 'linked-cache', 'replaced',
+        'help', 'help-unsafe', 'missing', 'failed') {
         try {
             Invoke-Case $case -HelpCheck:($case -in 'help', 'help-unsafe', 'missing', 'failed')
             Write-Host "PASS $case"
@@ -189,7 +260,9 @@ try {
     }
 } finally {
     if ((Split-Path $work) -eq $parent -and (Split-Path $work -Leaf) -match '^synthetic-[a-f0-9]{32}$') {
-        Remove-Item -LiteralPath $work -Recurse -Force
+        $null = & "$PSScriptRoot/../test-directory.ps1" -Path $work -Require Existing
+        # Windows removes the junctions created by the cases without descending through them.
+        [IO.Directory]::Delete($work, $true)
     }
 }
 if ($failures.Count) { throw "Failed checks: $failures" }
