@@ -254,6 +254,40 @@ type WorkItemAttachmentUnitTests() =
         Assert.That(links.ReviewNotesArtifactIds = [ notesId ], Is.True)
         Assert.That(links.OtherArtifactIds = [ unknownId; missingMetadataId ], Is.True)
 
+    /// Verifies that owned summary and notes aliases are grouped by attachment type in link order, while unknown types stay in other.
+    [<Test>]
+    member _.BuildLinksDtoGroupsAttachmentAliasesByAttachmentType() =
+        let workItemId = artifactId "20000000-0000-0000-0000-000000000001"
+
+        let linked =
+            [
+                ArtifactType.Other "summary"
+                ArtifactType.Other "mystery"
+                ArtifactType.Other "notes"
+                ArtifactType.AgentSummary
+                ArtifactType.Other "NoTeS"
+                ArtifactType.ReviewNotes
+                ArtifactType.Other "SuMmArY"
+                ArtifactType.Other "summary-report"
+                ArtifactType.ValidationOutput
+            ]
+            |> List.mapi (fun index artifactType -> artifactId $"10000000-0000-0000-0000-{index + 1:D12}", artifactType)
+
+        let ids = linked |> List.map fst
+        let workItemDto = { WorkItemDto.Default with WorkItemId = workItemId; ArtifactIds = ids }
+        let metadataById = Dictionary<ArtifactId, ArtifactMetadata option>()
+
+        for linkedId, artifactType in linked do
+            metadataById[linkedId] <- Some { metadata linkedId artifactType "text/markdown" 10L Instant.MinValue with WorkItemId = Some workItemId }
+
+        let links = WorkItemAttachments.buildLinksDto workItemDto metadataById
+
+        Assert.That(links.ArtifactIds, Is.EqualTo ids)
+        Assert.That(links.AgentSummaryArtifactIds, Is.EqualTo [ ids[0]; ids[3]; ids[6] ])
+        Assert.That(links.PromptArtifactIds, Is.Empty)
+        Assert.That(links.ReviewNotesArtifactIds, Is.EqualTo [ ids[2]; ids[4]; ids[5] ])
+        Assert.That(links.OtherArtifactIds, Is.EqualTo [ ids[1]; ids[7]; ids[8] ])
+
     /// Verifies that logically deleted attachments remain linked durably but disappear from normal link projections.
     [<Test>]
     member _.BuildLinksDtoHidesLogicallyDeletedAttachments() =

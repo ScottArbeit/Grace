@@ -569,15 +569,17 @@ module Constants =
     /// <summary>
     /// Validates that a string is a valid Grace object name.
     ///
-    /// Regex: ^[A-Za-z][A-Za-z0-9\-]{1,63}$
+    /// Regex: ^[A-Za-z][A-Za-z0-9\-]{1,63}\z
     ///
     /// A valid object name in Grace has between 2 and 64 characters, has a letter for the first character ([A-Za-z]), and letters, numbers, or a dash (-) for the rest ([A-Za-z0-9\-_]{1,63}).
+    ///
+    /// It ends with \z because $ also matches just before a final newline in .NET.
     ///
     /// See https://regexper.com for a diagram.
     /// </summary>
     let GraceNameRegex =
         new Regex(
-            "^[A-Za-z][A-Za-z0-9\-]{1,63}$",
+            "^[A-Za-z][A-Za-z0-9\-]{1,63}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)
@@ -586,10 +588,10 @@ module Constants =
 
     /// Validates that a string is a full or partial valid SHA-256 hash value, between 2 and 64 hexadecimal characters.
     ///
-    /// Regex: ^[0-9a-fA-F]{2,64}$
+    /// Regex: ^[0-9a-fA-F]{2,64}\z
     let Sha256Regex =
         new Regex(
-            "^[0-9a-fA-F]{2,64}$",
+            "^[0-9a-fA-F]{2,64}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)
@@ -597,10 +599,10 @@ module Constants =
 
     /// Validates that a string is a lowercase full SHA-256 hash value.
     ///
-    /// Regex: ^[0-9a-f]{64}$
+    /// Regex: ^[0-9a-f]{64}\z
     let Sha256FullHashRegex =
         new Regex(
-            "^[0-9a-f]{64}$",
+            "^[0-9a-f]{64}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)
@@ -608,10 +610,10 @@ module Constants =
 
     /// Validates that a string is a full or partial valid BLAKE3 hash value, between 2 and 64 hexadecimal characters.
     ///
-    /// Regex: ^[0-9a-fA-F]{2,64}$
+    /// Regex: ^[0-9a-fA-F]{2,64}\z
     let Blake3HashPrefixRegex =
         new Regex(
-            "^[0-9a-fA-F]{2,64}$",
+            "^[0-9a-fA-F]{2,64}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)
@@ -619,10 +621,10 @@ module Constants =
 
     /// Validates that a string is a lowercase full BLAKE3 hash value.
     ///
-    /// Regex: ^[0-9a-f]{64}$
+    /// Regex: ^[0-9a-f]{64}\z
     let Blake3FullHashRegex =
         new Regex(
-            "^[0-9a-f]{64}$",
+            "^[0-9a-f]{64}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)

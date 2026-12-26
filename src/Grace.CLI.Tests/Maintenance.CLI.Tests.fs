@@ -579,6 +579,8 @@ module MaintenanceCliTests =
                     Constants.EnvironmentVariables.GraceServerUri
                 ] <- uri
 
+                TestUserDirectory.addTo startInfo
+
                 use cli = Process.Start(startInfo)
                 let standardOut = cli.StandardOutput.ReadToEndAsync()
                 let standardError = cli.StandardError.ReadToEndAsync()
@@ -803,6 +805,11 @@ module MaintenanceCliTests =
         withTempRepo (fun root ->
             createIndex ()
             File.WriteAllText(Path.Combine(root, "changed.txt"), "changed content")
+
+            Directory.CreateDirectory(Path.Combine(root, "added"))
+            |> ignore
+
+            File.WriteAllText(Path.Combine(root, "added", "new.txt"), "new content")
 
             /// Verifies that the CLI maintenance scenario exits with the expected process status.
             let exitCode, standardOut, standardError = runJsonMaintenance [| "scan" |]

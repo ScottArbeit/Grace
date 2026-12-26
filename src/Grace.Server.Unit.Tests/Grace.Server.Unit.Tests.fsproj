@@ -10,7 +10,6 @@
     <GenerateProgramFile>false</GenerateProgramFile>
     <AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
     <SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
-    <OtherFlags>--test:GraphBasedChecking --test:ParallelOptimization --test:ParallelIlxGen</OtherFlags>
   </PropertyGroup>
 
   <ItemGroup>
@@ -45,6 +44,7 @@
     <Compile Include="Eventing.Server.Tests.fs" />
     <Compile Include="PubSubStartup.Server.Tests.fs" />
     <Compile Include="ManifestContributionTelemetry.Server.Tests.fs" />
+    <Compile Include="TraceIdentity.Server.Tests.fs" />
     <Compile Include="ManifestContributionMeasurement.fs" />
     <Compile Include="ManifestContributionDeadLetterMeasurement.fs" />
     <Compile Include="ManifestContributionGroupedMeasurement.fs" />
@@ -81,6 +81,7 @@
     <Compile Include="DedupeIndexLocalRequestUnits.Tests.fs" />
     <Compile Include="ReminderDelivery.Server.Tests.fs" />
     <Compile Include="DirectoryVersion.CacheCleanup.Actor.Tests.fs" />
+    <Compile Include="DiffContainer.Startup.Tests.fs" />
     <Compile Include="UploadSession.Progress.Actor.Tests.fs" />
     <Compile Include="Library.Actor.Tests.fs" />
     <Compile Include="UploadSession.CleanupReminder.Actor.Tests.fs" />
@@ -93,6 +94,7 @@
     <Compile Include="ManifestContributionWorkflow.Actor.Tests.fs" />
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="CosmosTestContainer.fs" />
+    <Compile Include="RefusedField.Server.Tests.fs" />
     <Compile Include="EventPublication.Continuation.Server.Tests.fs" />
     <Compile Include="EventPublication.NoSendRecovery.Tests.fs" />
     <Compile Include="AccessControlBranchRead.Tests.fs" />
@@ -124,18 +126,22 @@
     <Compile Include="Branch.Server.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
+    <Compile Include="PromotionQueue.RepeatedEnqueue.Tests.fs" />
     <Compile Include="DirectoryVersion.Notification.Actor.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
+    <Compile Include="Branch.PromotionMode.Routes.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Silo.Tests.fs" />
     <Compile Include="RepositoryPublication.Actor.Tests.fs" />
+    <Compile Include="Repository.CreateRetry.Tests.fs" />
     <Compile Include="NotificationHub.EntryPoint.Tests.fs" />
     <Compile Include="TextContent.Server.Tests.fs" />
     <Compile Include="WorkItem.Server.Tests.fs" />
     <Compile Include="WorkItem.Attachments.Tests.fs" />
     <Compile Include="WorkItem.SummaryRetry.Silo.Tests.fs" />
+    <Compile Include="WorkItem.CreateRace.Silo.Tests.fs" />
     <Compile Include="Artifact.DeletionRetry.Silo.Tests.fs" />
     <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
     <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />

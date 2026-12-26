@@ -225,10 +225,10 @@ module WorkItemCommand =
         let promotionSetId = new Argument<string>("promotion-set-id", Description = "Promotion set ID <Guid>.")
 
     /// Defines structured data exchanged by CLI helpers.
-    type private AttachmentInput = { Bytes: byte array; MimeType: string }
+    type internal AttachmentInput = { Bytes: byte array; MimeType: string }
 
     /// Defines structured data exchanged by CLI helpers.
-    type private AttachmentResult = { WorkItem: string; ArtifactId: ArtifactId; ArtifactType: string }
+    type internal AttachmentResult = { WorkItem: string; ArtifactId: ArtifactId; ArtifactType: string }
 
     /// Defines structured data exchanged by CLI helpers.
     type private AttachmentDownloadResult = { WorkItem: string; ArtifactId: ArtifactId; AttachmentType: string; OutputFile: string; Size: int64 }
@@ -810,8 +810,14 @@ module WorkItemCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes canonical attachment creation through input validation, upload, linking, and result rendering once.
-    let private attachmentsAddHandler (parseResult: ParseResult) =
+    /// Runs attachment creation with injected server calls so tests can check each request without a server.
+    let internal attachmentsAddHandlerWith
+        (getWorkItem: Parameters.WorkItem.GetWorkItemParameters -> Task<GraceResult<WorkItemDto>>)
+        (createAndUpload: GraceIds -> WorkItemId -> ArtifactType -> AttachmentInput -> Task<Result<ArtifactId, GraceError>>)
+        (linkArtifact: Parameters.WorkItem.LinkArtifactParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        : Task<GraceResult<AttachmentResult>>
+        =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
@@ -826,18 +832,21 @@ module WorkItemCommand =
                         Parameters.WorkItem.GetWorkItemParameters(
                             WorkItemId = workItem,
                             OwnerId = graceIds.OwnerIdString,
+                            OwnerName = graceIds.OwnerName,
                             OrganizationId = graceIds.OrganizationIdString,
+                            OrganizationName = graceIds.OrganizationName,
                             RepositoryId = graceIds.RepositoryIdString,
+                            RepositoryName = graceIds.RepositoryName,
                             CorrelationId = graceIds.CorrelationId
                         )
 
-                    match! WorkItem.Get(getParameters) with
+                    match! tryGetAttachmentInput parseResult with
                     | Error error -> return Error error
-                    | Ok workItemResult ->
-                        match! tryGetAttachmentInput parseResult with
+                    | Ok attachmentInput ->
+                        match! getWorkItem getParameters with
                         | Error error -> return Error error
-                        | Ok attachmentInput ->
-                            match! createAndUploadArtifact graceIds workItemResult.ReturnValue.WorkItemId attachmentType.ArtifactType attachmentInput with
+                        | Ok workItemResult ->
+                            match! createAndUpload graceIds workItemResult.ReturnValue.WorkItemId attachmentType.ArtifactType attachmentInput with
                             | Error error -> return Error error
                             | Ok artifactId ->
                                 let linkParameters =
@@ -853,7 +862,7 @@ module WorkItemCommand =
                                         CorrelationId = graceIds.CorrelationId
                                     )
 
-                                match! WorkItem.LinkArtifact(linkParameters) with
+                                match! linkArtifact linkParameters with
                                 | Error error -> return Error error
                                 | Ok _ ->
                                     let result = { WorkItem = workItem; ArtifactId = artifactId; ArtifactType = attachmentType.Label }
@@ -870,6 +879,10 @@ module WorkItemCommand =
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
+
+    /// Routes canonical attachment creation through input validation, upload, linking, and result rendering once.
+    let private attachmentsAddHandler (parseResult: ParseResult) =
+        attachmentsAddHandlerWith WorkItem.Get createAndUploadArtifact WorkItem.LinkArtifact parseResult
 
     /// Executes canonical attachment creation by binding one typed command to the generic workflow.
     type AttachmentsAdd() =
@@ -1139,8 +1152,11 @@ module WorkItemCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes recoverable attachment deletion through the aligned SDK contract.
-    let private attachmentsDeleteHandler (parseResult: ParseResult) =
+    /// Runs attachment deletion with an injected server call so tests can check the request without a server.
+    let internal attachmentsDeleteHandlerWith
+        (deleteAttachment: Parameters.WorkItem.DeleteWorkItemAttachmentParameters -> Task<GraceResult<ArtifactDeletionResult>>)
+        (parseResult: ParseResult)
+        =
         task {
             let graceIds = parseResult |> getNormalizedIdsAndNames
             let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
@@ -1156,12 +1172,15 @@ module WorkItemCommand =
                         ArtifactId = artifactId,
                         DeleteReason = deleteReason,
                         OwnerId = graceIds.OwnerIdString,
+                        OwnerName = graceIds.OwnerName,
                         OrganizationId = graceIds.OrganizationIdString,
+                        OrganizationName = graceIds.OrganizationName,
                         RepositoryId = graceIds.RepositoryIdString,
+                        RepositoryName = graceIds.RepositoryName,
                         CorrelationId = graceIds.CorrelationId
                     )
 
-                let! result = WorkItem.DeleteAttachment(parameters)
+                let! result = deleteAttachment parameters
 
                 match result with
                 | Ok value when
@@ -1176,6 +1195,9 @@ module WorkItemCommand =
                 return result
         }
 
+    /// Routes recoverable attachment deletion through the aligned SDK contract.
+    let private attachmentsDeleteHandler (parseResult: ParseResult) = attachmentsDeleteHandlerWith WorkItem.DeleteAttachment parseResult
+
     /// Executes the attachment delete command through the asynchronous CLI action boundary.
     type AttachmentsDelete() =
         inherit AsynchronousCommandLineAction()
@@ -1187,8 +1209,11 @@ module WorkItemCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes attachment recovery through the aligned SDK contract.
-    let private attachmentsUndeleteHandler (parseResult: ParseResult) =
+    /// Runs attachment recovery with an injected server call so tests can check the request without a server.
+    let internal attachmentsUndeleteHandlerWith
+        (undeleteAttachment: Parameters.WorkItem.UndeleteWorkItemAttachmentParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        =
         task {
             let graceIds = parseResult |> getNormalizedIdsAndNames
             let workItemRaw = parseResult.GetValue(Arguments.workItemIdentifier)
@@ -1202,12 +1227,15 @@ module WorkItemCommand =
                         WorkItemId = workItem,
                         ArtifactId = artifactId,
                         OwnerId = graceIds.OwnerIdString,
+                        OwnerName = graceIds.OwnerName,
                         OrganizationId = graceIds.OrganizationIdString,
+                        OrganizationName = graceIds.OrganizationName,
                         RepositoryId = graceIds.RepositoryIdString,
+                        RepositoryName = graceIds.RepositoryName,
                         CorrelationId = graceIds.CorrelationId
                     )
 
-                let! result = WorkItem.UndeleteAttachment(parameters)
+                let! result = undeleteAttachment parameters
 
                 match result with
                 | Ok _ when
@@ -1219,6 +1247,9 @@ module WorkItemCommand =
 
                 return result
         }
+
+    /// Routes attachment recovery through the aligned SDK contract.
+    let private attachmentsUndeleteHandler (parseResult: ParseResult) = attachmentsUndeleteHandlerWith WorkItem.UndeleteAttachment parseResult
 
     /// Executes the attachment undelete command through the asynchronous CLI action boundary.
     type AttachmentsUndelete() =

@@ -36,6 +36,13 @@ namespace Grace.Server.Unit.Tests
 // 18. As 15, interrupted after the removal, and repair then restores the root. The redelivery treats the first delivery's
 //     cutoff as final and erases content 1219R4 keeps.
 // 19. An ordinary expiry reads the Repository more than once, or stores something to coordinate with it.
+//
+// Ways it can go wrong when a logical delete of the Reference itself loses to another write (#1401, Decision 45A):
+//
+// 20. The expiry reaches the activation whose delete lost while its recovery read still lags. It takes the unconfirmed
+//     delete as saved and answers Ok, so its Reminder is deleted. The Reference is live and nothing ever expires it.
+// 21. As 20, but the expiry erases the Reference before a read confirms what storage holds.
+// 22. Once a read confirms the other write, the kept Reminder doesn't expire the Reference.
 
 open Grace.Actors
 open Grace.Actors.Interfaces
@@ -76,6 +83,12 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
     let blake3Hash = Blake3Hash "b3-expiry-interruption"
     let metadata correlationId = EventMetadata.New correlationId "unit-test"
 
+    /// The Save or Checkpoint was created on a Private Branch, so it can still be revealed.
+    let createdMetadata =
+        let created = metadata "reference-created"
+        created.Properties[ "InheritedVisibility" ] <- "Private"
+        created
+
     let created: ReferenceEvent =
         {
             Event =
@@ -93,7 +106,7 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
                     [],
                     System.Text.Json.Serialization.Skippable.Skip
                 )
-            Metadata = metadata "reference-created"
+            Metadata = createdMetadata
         }
 
     let referenceDocument = BranchDeleteCascadeStorage.storedDocument<ReferenceEvent> [ created ]
@@ -425,6 +438,21 @@ type ExpiryInterruptionHost(referenceType: ReferenceType, saveDays: single, chec
     member _.RepositoryDocument = unbox<string> repositoryDocument.Document.Value
     member _.RepositoryStorage = repositoryDocument
     member _.ExpiryReminderStorage = reminderDocument expiryReminderId
+    member _.ReferenceStorage = referenceDocument
+
+    /// The Reference's current activation.
+    member _.Reference = reference ()
+
+    /// Activates the same Reference a second time from what storage holds now, as another server does when both briefly
+    /// run it. Grain calls keep reaching the current activation.
+    member _.ActivateReferenceElsewhere() =
+        task {
+            let grain = Grace.Actors.Reference.ReferenceActor(referenceDocument.Activate(), store)
+            ActorTestHarness.attachGrain grain (grainId "reference" referenceId) factory.Value ignore
+            do! grain.OnActivateAsync CancellationToken.None
+            return grain :> IReferenceActor
+        }
+
     member _.BeforeEnsurePresent = beforeEnsurePresent
     member _.BeforeEnsureAbsent = beforeEnsureAbsent
     member _.BeforeVerify = beforeVerify
@@ -850,6 +878,41 @@ type ReferenceExpiryInterruptionTests() =
 
                 let! _ = host.DeliverExpiry()
                 assertHeld host
+            })
+
+    /// Failures 20 to 22: a logical delete loses to a reveal another activation saved, and the activation that lost still
+    /// reads the older record when the overdue expiry arrives. The expiry keeps its Reminder and erases nothing. The next
+    /// delivery reads the saved reveal, finds the Reference live, and expires it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExpiryWaitsForAReadAfterALosingDelete() =
+        withOverdueReference ReferenceType.Save (fun host ->
+            task {
+                host.ReferenceStorage.EnforceEtag <- true
+                let! before = host.Reference.Get "activate"
+                Assert.That(before.DeletedAt.IsNone, Is.True)
+
+                let! elsewhere = host.ActivateReferenceElsewhere()
+                let! revealed = elsewhere.Handle (ReferenceCommand.Reveal("reveal", "test")) (EventMetadata.New "winning-reveal" "unit-test")
+                Assert.That(Result.isOk revealed, Is.True, $"The reveal answered {revealed}.")
+
+                let! deleted = host.Reference.Handle (ReferenceCommand.DeleteLogical(true, "test")) (EventMetadata.New "losing-delete" "unit-test")
+                Assert.That(Result.isError deleted, Is.True, "The delete lost.")
+                Assert.That(host.ReferenceStorage.RejectedWrites, Is.EqualTo 1, "Storage rejected the delete's write.")
+
+                host.ReferenceStorage.StaleReads <- 1
+                let! waiting = host.DeliverExpiry()
+                Assert.That(host.ReferenceStorage.StaleReads, Is.Zero, "The recovery read reached the older record.")
+
+                Assert.Multiple (fun () ->
+                    Assert.That(host.ExpiryReminder.IsSome, Is.True, "The expiry keeps its Reminder until a read confirms what was saved.")
+                    Assert.That(Result.isError waiting, Is.True, "The delivery asks to be retried.")
+                    Assert.That(host.ReferenceStored && host.RootPresent, Is.True, "Nothing is erased.")
+                    Assert.That(host.ReclaimReminder.IsNone, Is.True, "The root isn't handed to reclaim."))
+
+                let! expired = host.DeliverExpiry()
+                Assert.That(Result.isOk expired, Is.True, $"The next delivery answered {expired}.")
+                assertFinished host
+                Assert.That(host.ReclaimReminder.IsSome, Is.True, "The root is handed to reclaim.")
             })
 
     /// Failures 12 and 13: an expiry delivered while the Repository's delete is being written neither waits for that write

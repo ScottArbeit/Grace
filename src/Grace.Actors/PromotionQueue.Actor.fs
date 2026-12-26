@@ -210,6 +210,16 @@ module PromotionQueue =
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
                     match! isValid command metadata with
+                    // Adding a PromotionSet that is already queued succeeds and changes nothing, so callers can safely repeat it.
+                    | Ok (Enqueue promotionSetId) when
+                        promotionQueue.PromotionSetIds
+                        |> List.contains promotionSetId
+                        ->
+                        return
+                            Ok(
+                                (GraceReturnValue.Create "The PromotionSet is already queued." metadata.CorrelationId)
+                                    .enhance (nameof BranchId, promotionQueue.TargetBranchId)
+                            )
                     | Ok command -> return! processCommand command metadata
                     | Error error -> return Error error
                 }

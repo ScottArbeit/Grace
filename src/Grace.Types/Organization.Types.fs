@@ -100,7 +100,8 @@ module Organization =
                 | TypeSet (organizationType) -> { currentOrganizationDto with OrganizationType = organizationType }
                 | SearchVisibilitySet (searchVisibility) -> { currentOrganizationDto with SearchVisibility = searchVisibility }
                 | DescriptionSet (description) -> { currentOrganizationDto with Description = description }
-                | LogicalDeleted (_, deleteReason) -> { currentOrganizationDto with DeleteReason = deleteReason; DeletedAt = Some(getCurrentInstant ()) }
+                | LogicalDeleted (_, deleteReason) ->
+                    { currentOrganizationDto with DeleteReason = deleteReason; DeletedAt = Some organizationEvent.Metadata.Timestamp }
                 | PhysicalDeleted -> currentOrganizationDto // Do nothing because it's about to be deleted anyway.
                 | Undeleted -> { currentOrganizationDto with DeletedAt = None; DeleteReason = String.Empty }
 

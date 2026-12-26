@@ -21,7 +21,6 @@ open System.Globalization
 open System.Linq
 open System.Text.Json
 open System.Threading.Tasks
-open Spectre.Console.Rendering
 open Spectre.Console.Json
 open System.Text.RegularExpressions
 
@@ -974,11 +973,6 @@ module Common =
 
     /// Resolves one create-owned hierarchy identity for command output, local reporting, and request construction.
     let resolveCreateGraceIds createdIdOptionName parseResult = resolveCreateGraceIdsWith Guid.NewGuid createdIdOptionName parseResult
-
-    /// Prints AnsiConsole markup to the console.
-    let writeMarkup (markup: IRenderable) =
-        AnsiConsole.Write(markup)
-        AnsiConsole.WriteLine()
 
     let private redactedValue = "[redacted]"
 

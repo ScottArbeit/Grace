@@ -302,9 +302,6 @@ module DedupeIndexActor =
 
         let log = loggerFactory.CreateLogger("DedupeManifest.Actor")
 
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
-
         /// Deactivates this grain once idle, so the next call reloads the record from storage.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
@@ -316,8 +313,6 @@ module DedupeIndexActor =
             /// Adds the registered scope to the stored record. A scope the record already lists writes nothing.
             member this.Register record correlationId =
                 task {
-                    this.correlationId <- correlationId
-
                     let previous = state.State
                     let stored = if state.RecordExists then previous else Unchecked.defaultof<_>
 
@@ -345,8 +340,6 @@ module DedupeIndexActor =
 
             /// Returns the stored record.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
                 if
                     state.RecordExists
                     && not (isNull (box state.State))
@@ -593,9 +586,6 @@ module DedupeIndexActor =
             else
                 DedupeIndex.DedupeTokenPostingState.Empty
 
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
-
         override this.OnActivateAsync(ct) =
             logActorActivation log this.IdentityString (getCurrentInstant ()) (getActorActivationMessage state.RecordExists)
             current <- storedOrEmpty ()
@@ -633,19 +623,14 @@ module DedupeIndexActor =
 
         interface IDedupeTokenPostingActor with
             /// Adds a window reference unless the posting already holds it.
-            member this.AddReference reference correlationId =
-                this.correlationId <- correlationId
-                this.Change(fun posting -> DedupeIndex.addPostingReference posting reference) :> Task
+            member this.AddReference reference correlationId = this.Change(fun posting -> DedupeIndex.addPostingReference posting reference) :> Task
 
             /// Drops stale references.
-            member this.RemoveReferences references correlationId =
-                this.correlationId <- correlationId
-                this.Change(fun posting -> DedupeIndex.removePostingReferences posting references) :> Task
+            member this.RemoveReferences references correlationId = this.Change(fun posting -> DedupeIndex.removePostingReferences posting references) :> Task
 
             /// Returns the posting's references.
             member this.Get correlationId =
                 task {
-                    this.correlationId <- correlationId
                     do! this.Reload()
                     return (if isNull current.References then Array.empty else Array.copy current.References)
                 }

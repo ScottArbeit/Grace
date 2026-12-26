@@ -1715,8 +1715,6 @@ module Services =
                         )
 
                     // Create or reuse existing LocalDirectoryVersion instances for each subdirectory in this directory.
-                    let defaultDirectoryVersion = KeyValuePair(String.Empty, LocalDirectoryVersion.Default)
-
                     do!
                         Parallel.ForEachAsync(
                             directoryInfo
@@ -1739,13 +1737,9 @@ module Services =
 
                                             // Check if we already have a LocalDirectoryVersion for this subdirectory.
                                             let existingSubdirectoryVersion =
-                                                previousDirectoryVersions
-                                                    .FirstOrDefault(
-                                                        (fun existingDirectoryVersion ->
-                                                            existingDirectoryVersion.Key = normalizeFilePath subdirectoryRelativePath),
-                                                        defaultValue = defaultDirectoryVersion
-                                                    )
-                                                    .Value
+                                                match previousDirectoryVersions.TryGetValue(normalizeFilePath subdirectoryRelativePath) with
+                                                | true, existingDirectoryVersion -> existingDirectoryVersion
+                                                | _ -> LocalDirectoryVersion.Default
 
                                             // Check if we already have this exact SHA-256 hash for this relative path; if so, keep the existing SubdirectoryVersion and its Guid.
                                             // If the DirectoryId is Guid.Empty (from LocalDirectoryVersion.Default), or the Sha256Hash doesn't match, create a new LocalDirectoryVersion reflecting the changes.
@@ -2535,20 +2529,13 @@ module Services =
                 previousDirectoryVersion
                     .Directories
                     .Select(fun directoryId ->
-                        let localDirectoryVersion =
-                            newGraceStatus
-                                .Index
-                                .FirstOrDefault(
-                                    (fun kvp -> kvp.Key = directoryId),
-                                    KeyValuePair(Guid.Empty, LocalDirectoryVersion.Default)
-                                )
-                                .Value
-
-                        if localDirectoryVersion.DirectoryVersionId
-                           <> Guid.Empty then
+                        match newGraceStatus.Index.TryGetValue directoryId with
+                        | true, localDirectoryVersion when
+                            localDirectoryVersion.DirectoryVersionId
+                            <> Guid.Empty
+                            ->
                             Some localDirectoryVersion
-                        else
-                            None)
+                        | _ -> None)
                     .Where(fun opt -> Option.isSome opt)
                     .Select(fun opt -> Option.get opt)
                     .ToList()
@@ -4313,6 +4300,13 @@ module Services =
         let newGraceIndex = GraceIndex(graceStatus.Index)
         let mutable dvForDeletions = LocalDirectoryVersion.Default
 
+        // Finds the entry for a RelativePath without searching the index. Each path has one entry, because the index comes from
+        //   the local database, where relative_path is the primary key, or from a scan that replaces the entry for a changed path.
+        let directoryVersionIdsByPath = Dictionary<RelativePath, DirectoryVersionId>()
+
+        for kvp in newGraceIndex do
+            directoryVersionIdsByPath[kvp.Value.RelativePath] <- kvp.Key
+
         if parseResult |> isOutputFormat "Verbose" then
             logToAnsiConsole
                 Colors.Verbose
@@ -4322,43 +4316,33 @@ module Services =
         for newDirectoryVersionDto in newDirectoryVersionDtos do
             let newDirectoryVersion = newDirectoryVersionDto.DirectoryVersion
 
-            logToAnsiConsole Colors.Verbose $"Processing new DirectoryVersion: {newDirectoryVersion.RelativePath}."
+            if parseResult |> isOutputFormat "Verbose" then
+                logToAnsiConsole Colors.Verbose $"Processing new DirectoryVersion: {newDirectoryVersion.RelativePath}."
 
-            let existingDirectoryVersion =
-                newGraceIndex.Values.FirstOrDefault((fun dv -> dv.RelativePath = newDirectoryVersion.RelativePath), LocalDirectoryVersion.Default)
-
-            if existingDirectoryVersion.DirectoryVersionId
-               <> LocalDirectoryVersion.Default.DirectoryVersionId then
-                // We already have an entry with the same RelativePath, so remove the old one and add the new one.
+            match directoryVersionIdsByPath.TryGetValue newDirectoryVersion.RelativePath with
+            | true, existingDirectoryVersionId ->
+                // We already have an entry with the same RelativePath, so remove the old one before adding the new one.
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Replacing existing DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
-                newGraceIndex.TryRemove(existingDirectoryVersion.DirectoryVersionId, &dvForDeletions)
+                newGraceIndex.TryRemove(existingDirectoryVersionId, &dvForDeletions)
                 |> ignore
 
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole Colors.Verbose $"Removed old DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
+            | _ -> ()
 
-                newGraceIndex.AddOrUpdate(
-                    newDirectoryVersion.DirectoryVersionId,
-                    (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
-                    (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
-                )
-                |> ignore
+            newGraceIndex.AddOrUpdate(
+                newDirectoryVersion.DirectoryVersionId,
+                (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
+                (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
+            )
+            |> ignore
 
-                if parseResult |> isOutputFormat "Verbose" then
-                    logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
-            else
-                // We didn't find the RelativePath, so it's a new DirectoryVersion.
-                newGraceIndex.AddOrUpdate(
-                    newDirectoryVersion.DirectoryVersionId,
-                    (fun _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow),
-                    (fun _ _ -> newDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
-                )
-                |> ignore
+            directoryVersionIdsByPath[newDirectoryVersion.RelativePath] <- newDirectoryVersion.DirectoryVersionId
 
-                if parseResult |> isOutputFormat "Verbose" then
-                    logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
+            if parseResult |> isOutputFormat "Verbose" then
+                logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
         // Finally, delete any that don't exist anymore.
         // Get the list of the all of the subdirectories referenced in the DirectoryVersions left after replacing existing ones and adding new ones.
@@ -4368,14 +4352,13 @@ module Services =
                 |> Seq.collect (fun dvs -> dvs)
             )
 
-        let allSubdirectoriesDistinct = allSubdirectories |> Seq.distinct
         // Now check every DirectoryVersion in newGraceIndex to see if it's in the list of subdirectories.
         //   If it's no longer referenced by anyone, that means we can delete it.
         for directoryVersion in newGraceIndex.Values do
             if not
                <| (directoryVersion.RelativePath = Constants.RootDirectoryPath)
                && not
-                  <| allSubdirectoriesDistinct.Contains(directoryVersion.DirectoryVersionId) then
+                  <| allSubdirectories.Contains(directoryVersion.DirectoryVersionId) then
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole
                         Colors.Verbose
