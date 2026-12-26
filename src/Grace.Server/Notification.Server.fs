@@ -1242,6 +1242,31 @@ module Notification =
                     return ()
             }
 
+        /// An Apply can give every step the same timestamp. Only this Promotion's BasedOn link identifies its predecessor.
+        let internal preparePromotionDiff
+            (readReference: ReferenceId -> Task<ReferenceDto>)
+            (compareVersions: DirectoryVersionId -> DirectoryVersionId -> Task<unit>)
+            directoryId
+            links
+            =
+            task {
+                let basedOn =
+                    links
+                    |> Seq.tryPick (function
+                        | ReferenceLinkType.BasedOn id when id <> ReferenceId.Empty -> Some id
+                        | _ -> None)
+
+                match basedOn with
+                | None -> ()
+                | Some id ->
+                    let! previous = readReference id
+
+                    if previous.ReferenceId = id
+                       && previous.ReferenceType = ReferenceType.Promotion
+                       && previous.DirectoryId <> DirectoryVersionId.Empty then
+                        do! compareVersions previous.DirectoryId directoryId
+            }
+
         /// Gets try get repository id from metadata data needed by the server flow.
         let tryGetRepositoryIdFromMetadata (metadata: EventMetadata) =
             match metadata.Properties.TryGetValue(nameof RepositoryId) with
@@ -2248,8 +2273,6 @@ module Notification =
 
                         match referenceType with
                         | ReferenceType.Promotion ->
-                            let! branchDto = getBranchDto branchId repositoryId correlationId
-
                             let isTerminalPromotion =
                                 links
                                 |> Seq.exists (fun link ->
@@ -2265,16 +2288,12 @@ module Notification =
                                         $"Target branch advanced to terminal promotion {referenceId}."
                                         correlationId
 
-                            // Create the diff between the new promotion and previous promotion.
-                            let! latestTwoPromotions = getPromotions repositoryId branchId 2 correlationId
-
-                            if latestTwoPromotions.Length = 2 then
-                                do!
-                                    diffTwoDirectoryVersions
-                                        latestTwoPromotions[0].DirectoryId
-                                        latestTwoPromotions[1].DirectoryId
-                                        branchDto.RepositoryId
-                                        correlationId
+                            do!
+                                preparePromotionDiff
+                                    (fun id -> getReferenceDto id repositoryId correlationId)
+                                    (fun before after -> diffTwoDirectoryVersions before after repositoryId correlationId)
+                                    directoryId
+                                    links
 
                         | ReferenceType.Commit ->
                             let! branchDto = getBranchDto branchId repositoryId correlationId
