@@ -415,6 +415,65 @@ module LibraryBaselineTests =
                 Assert.That(File.ReadAllBytes(target fixture), Is.EqualTo(box [| 98uy |]))
         }
 
+    /// Changes one saved Library row as another process would, after a file is downloaded and before it is published. The
+    /// unprepared case damages the file's row earlier, while its parent folder is being installed, because preparing the
+    /// file rewrites that row. Damage to a row the file doesn't use may be noticed later, but always before the boundary
+    /// is saved.
+    [<TestCase("missingParent", true)>]
+    [<TestCase("missingOperation", true)>]
+    [<TestCase("damagedOperation", true)>]
+    [<TestCase("unpreparedDamagedOperation", true)>]
+    [<TestCase("otherDamagedOperation", false)>]
+    let ``saved rows changed during installation stop the baseline before its boundary`` change beforePublication =
+        task {
+            let! fixture = fixture ()
+            do! LibraryBaseline.startWith ignore fixture.Remote fixture.Configuration
+            let mutable changed = 0
+
+            /// Changes the selected row once, at the point its case describes.
+            let observe point =
+                if changed = 0
+                   && point = "beforePublish"
+                   && (change = "unpreparedDamagedOperation"
+                       || Directory.Exists(Path.GetDirectoryName(target fixture))) then
+                    let named name =
+                        operations fixture
+                        |> Array.find (fun operation ->
+                            operation.BaselineItem.Value.Namespace
+                            |> Option.exists (fun value -> value.Name = name))
+
+                    let sql, id =
+                        match change with
+                        | "missingParent" -> "DELETE FROM library_items WHERE item_id=$id;", (named "two").BaselineItem.Value.ItemId
+                        | "missingOperation" -> "DELETE FROM library_operations WHERE operation_id=$id;", (named "selected.bin").OperationId
+                        | "damagedOperation"
+                        | "unpreparedDamagedOperation" ->
+                            "UPDATE library_operations SET created_at_ticks=created_at_ticks+1 WHERE operation_id=$id;", (named "selected.bin").OperationId
+                        | _ -> "UPDATE library_operations SET created_at_ticks=created_at_ticks+1 WHERE operation_id=$id;", (named "one").OperationId
+
+                    use connection = openConnection fixture.Configuration.GraceStatusFile
+                    use command = connection.CreateCommand()
+                    command.CommandText <- sql
+
+                    command.Parameters.AddWithValue("$id", id.ToString("D"))
+                    |> ignore
+
+                    changed <- command.ExecuteNonQuery()
+
+            let mutable stopped = false
+
+            try
+                do! resume observe fixture
+            with
+            | _ -> stopped <- true
+
+            Assert.That(changed, Is.EqualTo(1))
+            Assert.That(stopped, Is.True, "The baseline must stop when its saved rows change.")
+            Assert.That((state fixture).AppliedCursor, Is.Empty)
+
+            if beforePublication then Assert.That(File.Exists(target fixture), Is.False)
+        }
+
     /// Keeps coincidentally identical bytes and directories outside unprepared baseline work.
     [<TestCase(false)>]
     [<TestCase(true)>]

@@ -306,29 +306,32 @@ module internal LibraryBaseline =
            <> expectedFingerprint item then
             invalidOp "Installed baseline content changed before completion."
 
-    /// Captures the already installed parent records used to publish one selected live item.
+    /// Captures the already installed parent records used to publish one selected live item. Reads them from the database
+    /// on every call, so a later check sees what another process changed.
     let private materializedParents (configuration: GraceConfiguration) (item: LibraryItemDto) =
-        let items = readItems configuration.GraceStatusFile configuration.RepositoryId
-
         /// Walks only the live chain required by this item, retaining each exact installed parent record.
-        let rec parents (parent: LibraryParentDto) =
+        let rec parents connection (parent: LibraryParentDto) =
             match parent.ItemId with
             | None -> []
             | Some id ->
                 let ancestor =
-                    items
-                    |> Array.find (fun value ->
+                    tryReadItemWith connection configuration.RepositoryId id
+                    |> Option.filter (fun value ->
                         value.ItemId = id
                         && value.ItemKind = ItemKind.Directory
                         && value.Tombstone.IsNone)
+                    |> Option.defaultWith (fun () -> invalidOp "Baseline parent is not an installed live directory.")
 
                 ancestor
-                :: parents ancestor.Namespace.Value.Parent
+                :: parents connection ancestor.Namespace.Value.Parent
 
-        if item.Tombstone.IsSome then
+        if item.Tombstone.IsSome
+           || item.Namespace.Value.Parent.ItemId.IsNone then
             [||]
         else
-            parents item.Namespace.Value.Parent
+            use connection = openConnection configuration.GraceStatusFile
+
+            parents connection item.Namespace.Value.Parent
             |> List.toArray
 
     /// Installs one prepared item; publication residue is reusable only when it matches the exact selected result.
@@ -357,6 +360,11 @@ module internal LibraryBaseline =
                         ExpectedAncestry = materializedParents configuration item
                     }
 
+                // Saving the preparation rewrites this row's routing columns, which would hide a row that was already damaged.
+                if tryReadOperation configuration.GraceStatusFile configuration.RepositoryId operation.OperationId
+                   <> Some operation then
+                    invalidOp "Baseline selected work changed before preparation."
+
                 let prepared = LibraryOperation.prepare preparation operation
 
                 updateOperation configuration.GraceStatusFile configuration.RepositoryId operation prepared
@@ -368,8 +376,7 @@ module internal LibraryBaseline =
                 if current configuration <> expected
                    || materializedParents configuration item
                       <> operation.ExpectedAncestry
-                   || (readOperations configuration.GraceStatusFile configuration.RepositoryId
-                       |> Array.tryFind (fun op -> op.OperationId = operation.OperationId))
+                   || tryReadOperation configuration.GraceStatusFile configuration.RepositoryId operation.OperationId
                       <> Some operation then
                     invalidOp "Baseline prepared work changed before publication."
 
