@@ -144,6 +144,7 @@
     <Compile Include="WorkItem.SummaryRetry.Silo.Tests.fs" />
     <Compile Include="WorkItem.CreateRace.Silo.Tests.fs" />
     <Compile Include="Artifact.DeletionRetry.Silo.Tests.fs" />
+    <Compile Include="ArtifactSizeDiagnosis.Silo.Tests.fs" />
     <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
     <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />

@@ -20,6 +20,7 @@
     <Compile Include="AuthTokenBundle.Tests.fs" />
     <Compile Include="Branch.CLI.Parsing.Tests.fs" />
     <Compile Include="Branch.CLI.Tests.fs" />
+    <Compile Include="Rebase.CLI.Tests.fs" />
     <Compile Include="Connect.CLI.Parsing.Tests.fs" />
     <Compile Include="ConnectCache.CLI.Tests.fs" />
     <Compile Include="Connect.CLI.Tests.fs" />

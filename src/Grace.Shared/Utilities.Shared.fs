@@ -269,24 +269,6 @@ module Utilities =
         | PlatformID.WinCE -> true
         | _ -> false
 
-    /// Returns true if Grace is running on a MacOS machine.
-    let runningOnMacOS =
-        match Environment.OSVersion.Platform with
-        | PlatformID.MacOSX -> true
-        | _ -> false
-
-    /// Returns true if Grace is running on a Unix or Linux machine.
-    let runningOnLinux =
-        match Environment.OSVersion.Platform with
-        | PlatformID.Unix -> true
-        | _ -> false
-
-    /// Returns true if Grace is running in a browser.
-    let runningOnBrowser =
-        match Environment.OSVersion.Platform with
-        | PlatformID.Other -> true
-        | _ -> false
-
     /// Returns the given path, replacing any Windows-style backslash characters (\) with forward-slash characters (/).
     let normalizedTimeSpan = TimeSpan.FromMinutes(1.0)
 
@@ -424,24 +406,6 @@ module Utilities =
         finally
             stringBuilderPool.Return(sb)
 
-    /// Converts a string of hexadecimal numbers to a byte array. For example, "ab1503" -> [0xab, 0x15, 0x03]
-    ///
-    /// The hex string must have an even number of digits; for this function, "1a8" will throw an ArgumentException, but "01a8" is valid and will be converted to a byte array.
-    ///
-    /// NOTE: This is different from Encoding.UTF8.GetBytes(), which interprets the string as UTF-8 characters.
-    let stringAsByteArray (s: ReadOnlySpan<char>) =
-        if s.Length % 2 <> 0 then
-            raise (ArgumentException("The hexadecimal string must have an even number of digits.", nameof s))
-
-        let byteArrayLength = int32 (s.Length / 2)
-        let bytes = Array.zeroCreate byteArrayLength
-
-        for index in [ 0..byteArrayLength ] do
-            let byteValue = s.Slice(index * 2, 2)
-            bytes[index] <- Byte.Parse(byteValue, NumberStyles.HexNumber, CultureInfo.InvariantCulture)
-
-        bytes
-
     /// Serializes any value to JSON using Grace's default JsonSerializerOptions, and then converts the JSON string to a byte array.
     let toByteArray<'T> (value: 'T) =
         let json = serialize value
@@ -478,13 +442,6 @@ module Utilities =
     //#else
     //        {|message = $"Internal server error, and, yes, it's been logged. The correlationId is in the X-Correlation-Id header."|}
     //#endif
-
-    /// Flattens a nested ValueTask so callers await a single asynchronous result.
-    let flattenValueTask (valueTask: ValueTask<ValueTask<'T>>) =
-        if valueTask.IsCompleted then
-            valueTask.Result
-        else
-            valueTask.GetAwaiter().GetResult()
 
     /// Calls Task.FromResult<'T>() with the provided value.
     let returnTask<'T> value = Task.FromResult<'T>(value)

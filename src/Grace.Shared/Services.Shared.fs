@@ -224,6 +224,9 @@ module Services =
             return sha256, blake3
         }
 
+    /// Returns a new temporary path next to a file, so that moving the finished file into place is a rename.
+    let getTemporarySiblingPath (filePath: string) = Path.Combine(Path.GetDirectoryName(filePath), $"{Guid.NewGuid():N}.tmp")
+
     /// The hash algorithm to use for a DirectoryVersion preimage.
     type DirectoryVersionHashAlgorithm =
         | Blake3
