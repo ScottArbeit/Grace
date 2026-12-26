@@ -151,14 +151,6 @@ module Reference =
     let private manifestContributionOperationId (referenceId: ReferenceId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
         RepositoryContentCounterOperationId $"reference:{referenceId:N}:{storagePoolId}:{manifestAddress}"
 
-    /// Coordinates repository content counter primary key logic for the Reference actor.
-    let private repositoryContentCounterPrimaryKey (repositoryId: RepositoryId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
-        $"{repositoryId:N}|{storagePoolId}|{manifestAddress}"
-
-    /// Coordinates manifest contribution workflow primary key logic for the Reference actor.
-    let private manifestContributionWorkflowPrimaryKey (repositoryId: RepositoryId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
-        $"{repositoryId:N}|{storagePoolId}|{manifestAddress}"
-
     /// Coordinates counter command direction logic for the Reference actor.
     let private counterCommandDirection command =
         match command with
@@ -497,20 +489,6 @@ module Reference =
     let tryCreateManifestContributionStartForCounterDecision plan (decision: RepositoryContentCounterDecision) _events =
         decision.Intents
         |> List.tryPick (tryCreateManifestContributionStart plan)
-
-    /// Builds repository content counter actor data needed by the Reference actor.
-    let private createRepositoryContentCounterActor repositoryId storagePoolId manifestAddress correlationId =
-        orleansClient.CreateActorProxyWithCorrelationId<IRepositoryContentCounterActor>(
-            repositoryContentCounterPrimaryKey repositoryId storagePoolId manifestAddress,
-            correlationId
-        )
-
-    /// Builds manifest contribution workflow actor data needed by the Reference actor.
-    let private createManifestContributionWorkflowActor repositoryId storagePoolId manifestAddress correlationId =
-        orleansClient.CreateActorProxyWithCorrelationId<IManifestContributionWorkflowActor>(
-            manifestContributionWorkflowPrimaryKey repositoryId storagePoolId manifestAddress,
-            correlationId
-        )
 
     /// Implements the Orleans grain for reference actor.
     type ReferenceActor
