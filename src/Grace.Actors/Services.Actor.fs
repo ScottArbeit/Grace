@@ -1788,27 +1788,27 @@ module Services =
                         | MongoDB -> return None
         }
 
-    /// Creates a CosmosDB SQL WHERE clause that includes or excludes deleted entities.
-    let includeDeletedEntitiesClause includeDeletedEntities =
+    /// Exclude children with more logical deletes than undeletes before Cosmos applies TOP.
+    let private childVisibilityClause (undeletedCondition: string) includeDeletedEntities =
         if includeDeletedEntities then
-            // If includeDeletedEntities is true, we don't need to filter out deleted entities.
             String.Empty
         else
-            // We're checking to see if:
-            //  (count of logicalDeletes) = (count of undeletes)
-            //
-            //  Usually, of course, both counts are 0, but it's not as simple as checking if there's a delete event.
-            //  We can tell if an entity is deleted by checking those counts.
-            """
+            $"""
             AND (
             (SELECT VALUE COUNT(1)
                 FROM c JOIN e in c.State
                 WHERE IS_DEFINED(e.Event.logicalDeleted)) <=
             (SELECT VALUE COUNT(1)
                 FROM c JOIN e in c.State
-                WHERE IS_DEFINED(e.Event.undeleted))
+                WHERE {undeletedCondition})
             )
             """
+
+    /// Preserve the existing Branch queries, including child discovery during Branch deletion.
+    let includeDeletedEntitiesClause includeDeletedEntities = childVisibilityClause "IS_DEFINED(e.Event.undeleted)" includeDeletedEntities
+
+    /// Organization and Repository store the fieldless Undeleted case as the string "undeleted".
+    let private organizationOrRepositoryClause includeDeletedEntities = childVisibilityClause "e.Event = 'undeleted'" includeDeletedEntities
 
     /// Gets a list of organizations for the specified owner.
     let getOrganizations (ownerId: OwnerId) (maxCount: int) includeDeleted =
@@ -1831,7 +1831,7 @@ module Services =
                                 WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
-                                    {includeDeletedEntitiesClause includeDeleted}
+                                    {organizationOrRepositoryClause includeDeleted}
                                 """
                             )
                                 .WithParameter("@maxCount", maxCount)
@@ -2051,7 +2051,7 @@ module Services =
                                 FROM c
                                 WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                    {includeDeletedEntitiesClause includeDeleted}
+                                    {organizationOrRepositoryClause includeDeleted}
                                     AND c.PartitionKey2 = @grainType
                                 """
                             )

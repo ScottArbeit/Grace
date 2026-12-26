@@ -114,6 +114,7 @@
     <Compile Include="Branch.ReferenceDestination.Actor.Tests.fs" />
     <Compile Include="Services.EffectivePromotion.Tests.fs" />
     <Compile Include="Services.RepositoryNameUniqueness.Tests.fs" />
+    <Compile Include="Services.LiveChildren.Tests.fs" />
     <Compile Include="NameCache.Server.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
     <Compile Include="Policy.Validation.Derived.Tests.fs" />
