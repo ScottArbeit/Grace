@@ -2294,6 +2294,170 @@ module HelpDoesNotReadConfigTests =
             File.Exists(Path.Combine(root, ".grace", "graceconfig.json"))
             |> should equal false)
 
+    /// Gives the action a function that replaces the handler of every leaf command below a command. Every original handler is
+    /// put back when the action ends, even if it throws. Each module builds its commands once per process, so a handler left
+    /// in place would also run in later tests.
+    let private withReplacedHandlers (handler: CommandLine.ParseResult -> int) (action: (CommandLine.Command -> unit) -> 'T) =
+        let originals = Stack<_>()
+
+        /// Saves and replaces the handler of every leaf command below the given command.
+        let rec replaceHandlers (command: CommandLine.Command) =
+            if command.Subcommands.Count = 0 then
+                originals.Push(struct (command, command.Action))
+                command.SetAction(fun (parseResult: CommandLine.ParseResult) -> handler parseResult)
+            else
+                command.Subcommands |> Seq.iter replaceHandlers
+
+        try
+            action replaceHandlers
+        finally
+            // The newest entry goes first, so a command replaced twice ends with its original handler.
+            for struct (command, original) in originals do
+                command.Action <- original
+
+    /// Verifies that the original handlers come back after the action returns or throws. The commands exist only in this test.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``replaced handlers are restored`` (throws: bool) =
+        let root = CommandLine.RootCommand()
+        let group = CommandLine.Command("group")
+        let withHandler = CommandLine.Command("with-handler")
+        let withoutHandler = CommandLine.Command("without-handler")
+        withHandler.SetAction(fun (_: CommandLine.ParseResult) -> 11)
+        group.Subcommands.Add withHandler
+        group.Subcommands.Add withoutHandler
+        root.Subcommands.Add group
+        let original = withHandler.Action
+
+        /// Runs a command from this test's own tree and returns its exit code.
+        let invoke (name: string) = root.Parse([| "group"; name |]).Invoke()
+
+        /// Replaces the handlers twice, checks that the replacements run, and then throws if asked to.
+        let replaceAndInvoke () =
+            withReplacedHandlers
+                (fun _ -> 22)
+                (fun replaceHandlers ->
+                    replaceHandlers root
+                    replaceHandlers root
+                    invoke "with-handler" |> should equal 22
+                    invoke "without-handler" |> should equal 22
+                    if throws then invalidOp "made-up failure")
+
+        if throws then
+            Assert.Throws<InvalidOperationException>(fun () -> replaceAndInvoke ())
+            |> ignore
+        else
+            replaceAndInvoke ()
+
+        Assert.That(withHandler.Action, Is.SameAs original)
+        Assert.That(withoutHandler.Action, Is.Null)
+        invoke "with-handler" |> should equal 11
+
+    /// Runs the CLI with every command handler replaced by a fake that counts its calls and renders the given result. No
+    /// real handler runs, no request is sent, and no user configuration or history is read. Returns the exit code, stdout,
+    /// stderr, and the number of fake handler calls.
+    let private runWithFakeHandlers (result: GraceResult<'T>) (args: string array) =
+        let mutable handlerCalls = 0
+
+        /// Counts the call and renders the given result.
+        let fakeHandler parseResult =
+            handlerCalls <- handlerCalls + 1
+            Common.renderOutput parseResult result
+
+        /// Builds the real command tree for the requested top-level command, then replaces its handlers.
+        let buildCommands replaceHandlers topLevelToken =
+            // Each test names a top-level command, so only that command's handlers need replacing.
+            topLevelToken
+            |> Option.isSome
+            |> should equal true
+
+            let rootCommand = GraceCommand.buildRootCommand topLevelToken
+            replaceHandlers rootCommand
+            rootCommand
+
+        let history: GraceCommand.InvocationHistory = { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> ()) }
+        let mutable exitCode = 0
+
+        let standardOut, standardError =
+            withReplacedHandlers fakeHandler (fun replaceHandlers ->
+                captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.runWithCommands (buildCommands replaceHandlers) history args))
+
+        exitCode, standardOut, standardError, handlerCalls
+
+    /// Verifies that a field missing from the command's declared result is refused before the command's handler runs.
+    [<TestCase("branch commit -m x", "NoSuchField")>]
+    [<TestCase("authenticate token create --name x", "NoSuchField")>]
+    [<TestCase("authenticate token create --name x", "Summary.NoSuchField")>]
+    [<TestCase("authenticate token create --name x", "summary")>]
+    [<TestCase("branch get", "BranchName.NoSuchField")>]
+    [<TestCase("branch get-commits", "BranchId")>]
+    [<TestCase("config write", "NoSuchField")>]
+    let ``unknown select field is refused before the command runs`` (command: string) (selector: string) =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let args =
+                [|
+                    yield! command.Split(' ')
+                    "--select"
+                    selector
+                |]
+
+            let exitCode, standardOut, standardError, handlerCalls = runWithFakeHandlers (Ok(GraceReturnValue.Create "done" "corr-fake-handler")) args
+
+            handlerCalls |> should equal 0
+            exitCode |> should equal -1
+
+            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+            |> should contain $"--select path '{selector}' was not found in ReturnValue.")
+
+    /// Verifies that a declared field still runs the command once and prints only that field.
+    [<TestCase("BranchName", "\"root\"")>]
+    [<TestCase("LatestPromotion.Class", "\"ReferenceDto\"")>]
+    let ``declared select field runs the command once and prints the field`` (selector: string) (expected: string) =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let exitCode, standardOut, standardError, handlerCalls =
+                runWithFakeHandlers
+                    (Ok(GraceReturnValue.Create Grace.Types.Branch.BranchDto.Default "corr-fake-handler"))
+                    [|
+                        "branch"
+                        "get"
+                        "--select"
+                        selector
+                    |]
+
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            standardOut.Trim() |> should equal expected)
+
+    /// Verifies that JSON output without a selection still runs the command once and prints the whole envelope.
+    [<Test>]
+    let ``json output without select runs the command once`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let exitCode, standardOut, _, handlerCalls =
+                runWithFakeHandlers
+                    (Ok(GraceReturnValue.Create Grace.Types.Branch.BranchDto.Default "corr-fake-handler"))
+                    [|
+                        "branch"
+                        "get"
+                        "--output"
+                        "Json"
+                    |]
+
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+
+            (assertGraceEnvelope standardOut)
+                .GetProperty("ReturnValue")
+                .GetProperty("BranchName")
+                .GetString()
+            |> should equal "root")
+
     /// Verifies that render output json error writes grace error envelope with shared field names.
     [<Test>]
     let ``renderOutput json error writes GraceError envelope with shared field names`` () =
