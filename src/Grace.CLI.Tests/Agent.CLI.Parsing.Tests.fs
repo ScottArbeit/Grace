@@ -2,6 +2,7 @@ namespace Grace.CLI.Tests
 
 open FsUnit
 open Grace.CLI
+open Grace.CLI.Command
 open NUnit.Framework
 open System
 
@@ -62,3 +63,33 @@ module AgentCommandParsingTests =
             )
 
         parseResult.Errors.Count |> should equal 0
+
+    /// Verifies which source a new work session gets. An empty explicitSource means --source is omitted.
+    [<TestCase("codex", "", "codex")>]
+    [<TestCase("codex", "example-agent", "example-agent")>]
+    [<TestCase("codex", "cli", "cli")>]
+    [<TestCase("", "example-agent", "example-agent")>]
+    [<TestCase("", "", "cli")>]
+    [<TestCase(null, "", "cli")>]
+    let ``agent work start selects the explicit source, then the bootstrap source, then cli``
+        (savedSource: string)
+        (explicitSource: string)
+        (expectedSource: string)
+        =
+        let args =
+            [|
+                "work"
+                "start"
+                "--work-item-id"
+                "42"
+                if explicitSource <> "" then
+                    "--source"
+                    explicitSource
+            |]
+
+        let parseResult = AgentCommand.Build.Parse(args)
+
+        parseResult.Errors.Count |> should equal 0
+
+        AgentCommand.selectWorkStartSource savedSource parseResult
+        |> should equal expectedSource
