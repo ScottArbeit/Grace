@@ -492,7 +492,11 @@ module LocalStateDbTests =
                         EventCursor = "branch-event-v1:4"
                     }
 
-                let! stored = LocalStateDb.establishRemoteReferenceBoundaryIfAbsent configuration.GraceStatusFile status boundary CancellationToken.None
+                // `grace branch create` passes only the root identity, so the saved root row must be checked by the insert.
+                let statusWithoutIndex = { status with Index = GraceIndex() }
+
+                let! stored =
+                    LocalStateDb.establishRemoteReferenceBoundaryIfAbsent configuration.GraceStatusFile statusWithoutIndex boundary CancellationToken.None
 
                 let! durable = LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
 

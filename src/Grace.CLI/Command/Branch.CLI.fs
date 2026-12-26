@@ -814,6 +814,100 @@ module Branch =
             CorrelationId = graceIds.CorrelationId
         )
 
+    /// The saved state and server call that selecting a newly created Branch uses, so tests can supply them in memory.
+    type internal CreatedBranchOperations =
+        {
+            SaveConfiguration: GraceConfiguration -> unit
+            ReadLocalStatus: unit -> Task<GraceStatus option>
+            ReadBoundary: RepositoryId -> BranchId -> Task<ReferenceMaterializationBoundaryDto option>
+            ResolveBoundary: ResolveReferenceEventBoundaryParameters -> Task<GraceResult<ReferenceMaterializationBoundaryDto>>
+            EstablishBoundary: GraceStatus -> ReferenceMaterializationBoundaryDto -> CancellationToken -> Task<ReferenceMaterializationBoundaryDto>
+        }
+
+    /// Selects a newly created Branch in the local configuration, then saves the remote-event boundary that Watch requires
+    /// for that Branch at startup. The boundary pairs the root already on disk with a cursor from the server, so working
+    /// files and local status don't change. A folder with no saved root has nothing to pair, and a Branch that already has a
+    /// boundary keeps it.
+    let internal selectCreatedBranch
+        (operations: CreatedBranchOperations)
+        (configuration: GraceConfiguration)
+        (branchId: BranchId)
+        (branchName: BranchName)
+        (correlationId: CorrelationId)
+        (cancellationToken: CancellationToken)
+        : Task<Result<unit, GraceError>>
+        =
+        task {
+            configuration.BranchId <- branchId
+            configuration.BranchName <- branchName
+            operations.SaveConfiguration configuration
+
+            try
+                match! operations.ReadLocalStatus() with
+                | Some status when status.RootDirectoryId <> DirectoryVersionId.Empty ->
+                    match! operations.ReadBoundary configuration.RepositoryId branchId with
+                    | Some _ -> return Ok()
+                    | None ->
+                        let parameters =
+                            ResolveReferenceEventBoundaryParameters(
+                                OwnerId = $"{configuration.OwnerId}",
+                                OwnerName = configuration.OwnerName,
+                                OrganizationId = $"{configuration.OrganizationId}",
+                                OrganizationName = configuration.OrganizationName,
+                                RepositoryId = $"{configuration.RepositoryId}",
+                                RepositoryName = configuration.RepositoryName,
+                                BranchId = $"{branchId}",
+                                BranchName = branchName,
+                                DirectoryVersionId = status.RootDirectoryId,
+                                Sha256Hash = status.RootDirectorySha256Hash,
+                                Blake3Hash = status.RootDirectoryBlake3Hash,
+                                CorrelationId = correlationId
+                            )
+
+                        match! operations.ResolveBoundary parameters with
+                        | Error error -> return invalidOp error.Error
+                        | Ok resolved ->
+                            let boundary = resolved.ReturnValue
+
+                            if boundary.RepositoryId
+                               <> configuration.RepositoryId
+                               || boundary.BranchId <> branchId then
+                                invalidOp "Grace Server returned a remote-event boundary for a different Branch."
+
+                            let! _ = operations.EstablishBoundary status boundary cancellationToken
+                            return Ok()
+                | _ -> return Ok()
+            with
+            | ex ->
+                return
+                    Error(
+                        GraceError.Create
+                            $"Branch {branchName} was created and selected, but its remote-event boundary could not be saved, so grace watch can't start on it yet: {ex.Message}"
+                            correlationId
+                    )
+        }
+
+    /// Selects a created Branch with the real configuration file, local state database, and Grace Server.
+    let private createdBranchOperations =
+        {
+            SaveConfiguration = updateConfigurationForCommand
+            ReadLocalStatus =
+                fun () ->
+                    task {
+                        // Reading a missing database would create it, so check first.
+                        if File.Exists(Current().GraceStatusFile) then
+                            let! status = readGraceStatusMeta ()
+                            return Some status
+                        else
+                            return None
+                    }
+            ReadBoundary = fun repositoryId branchId -> Grace.CLI.LocalStateDb.readRemoteReferenceBoundary (Current().GraceStatusFile) repositoryId branchId
+            ResolveBoundary = Grace.SDK.Branch.ResolveReferenceEventBoundary
+            EstablishBoundary =
+                fun status boundary cancellationToken ->
+                    Grace.CLI.LocalStateDb.establishRemoteReferenceBoundaryIfAbsent (Current().GraceStatusFile) status boundary cancellationToken
+        }
+
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
     type Create() =
@@ -926,13 +1020,24 @@ module Branch =
 
                         match result with
                         | Ok returnValue ->
-                            if not <| parseResult.GetValue(Options.doNotSwitch) then
-                                let newConfig = Current()
-                                newConfig.BranchId <- Guid.Parse($"{returnValue.Properties[nameof BranchId]}")
-                                newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
-                                updateConfigurationForCommand newConfig
+                            if parseResult.GetValue(Options.doNotSwitch) then
+                                return result |> renderOutput parseResult
+                            else
+                                let! selected =
+                                    selectCreatedBranch
+                                        createdBranchOperations
+                                        (Current())
+                                        (Guid.Parse($"{returnValue.Properties[nameof BranchId]}"))
+                                        $"{returnValue.Properties[nameof BranchName]}"
+                                        (getCorrelationId parseResult)
+                                        cancellationToken
 
-                            return result |> renderOutput parseResult
+                                match selected with
+                                | Ok () -> return result |> renderOutput parseResult
+                                | Error error ->
+                                    return
+                                        GraceResult.Error error
+                                        |> renderOutput parseResult
                         | Error _ -> return result |> renderOutput parseResult
                     | Error error ->
                         return
