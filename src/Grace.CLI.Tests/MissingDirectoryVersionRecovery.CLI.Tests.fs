@@ -579,6 +579,7 @@ module MissingDirectoryVersionRecoveryTests =
             RepositoryName = RepositoryName "repository"
             BranchId = BranchId.Empty
             BranchName = BranchName "main"
+            ConfigurationVersionId = Guid.Empty
             RootDirectory = "."
             HasPendingWatchWork = false
             IsWorkingTreeClean = true

@@ -490,6 +490,60 @@ type ManifestDownloadSdkTests() =
                     Assert.That(File.Exists localFileVersion.FullObjectPath, Is.False)
             })
 
+    /// A process can stop at any point in a manifest download. Until the file is complete, the object cache must not hold it under
+    /// the name that the next command looks for and trusts.
+    [<Test>]
+    member _.CliManifestDownloadPublishesOnlyCompleteFiles() =
+        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+            task {
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+
+                let plan =
+                    LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+
+                let manifest = ManifestDownloadSdkTests.ManifestFor plan
+                let fileVersion = ManifestDownloadSdkTests.CreateManifestFileVersion "cli-half-written.bin" payload manifest
+                let downloadFile = Services.objectStorageDownloadFileFromFileVersion fileVersion
+                let cachedPath = downloadFile.LocalFileVersion.FullObjectPath
+                let parameters = GetDownloadUriParameters(CorrelationId = "corr-cli-manifest-half-written")
+                let visibleHalfWay = ref true
+
+                /// Writes the file in two halves and looks at the cache between them.
+                let manifestDownload (request: ManifestDownload.ManifestDownloadRequest) =
+                    let output = request.OutputStream.Value
+                    let half = payload.Length / 2
+                    output.Write(payload, 0, half)
+                    output.Flush()
+                    visibleHalfWay.Value <- File.Exists cachedPath
+                    output.Write(payload, half, payload.Length - half)
+
+                    let result: ManifestDownload.ManifestDownloadResult =
+                        {
+                            FileVersion = request.FileVersion
+                            Manifest = Some manifest
+                            BytesWritten = payload.LongLength
+                            DownloadedBlockCount = manifest.Blocks.Count
+                            UsedManifestDownload = true
+                        }
+
+                    Task.FromResult(Ok(GraceReturnValue.Create result request.CorrelationId))
+
+                let! result =
+                    Services.downloadFilesFromObjectStorageWithClients
+                        manifestDownload
+                        Storage.GetFileFromObjectStorage
+                        parameters
+                        [| downloadFile |]
+                        parameters.CorrelationId
+
+                match result with
+                | Error error -> Assert.Fail error
+                | Ok () ->
+                    Assert.That(visibleHalfWay.Value, Is.False, "A half-written file was in the object cache under its final name.")
+                    Assert.That((File.ReadAllBytes cachedPath = payload), Is.True)
+                    Assert.That(Directory.GetFiles(Path.GetDirectoryName cachedPath), Is.EqualTo [| cachedPath |])
+            })
+
     /// Verifies that manifest download rejects out of order manifest ranges.
     [<Test>]
     member _.ManifestDownloadRejectsOutOfOrderManifestRanges() =
