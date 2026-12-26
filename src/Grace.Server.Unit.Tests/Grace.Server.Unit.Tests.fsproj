@@ -59,6 +59,7 @@
     <Compile Include="Notification.Server.Tests.fs" />
     <Compile Include="PromotionSet.CommandValidation.Tests.fs" />
     <Compile Include="PromotionSet.DirectoryHash.Tests.fs" />
+    <Compile Include="PromotionSet.OverrideContent.Tests.fs" />
     <Compile Include="Diff.Actor.Tests.fs" />
     <Compile Include="PersonalAccessToken.Actor.Tests.fs" />
     <Compile Include="UploadSession.Actor.Tests.fs" />

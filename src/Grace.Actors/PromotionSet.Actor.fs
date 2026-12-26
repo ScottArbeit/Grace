@@ -170,6 +170,26 @@ module PromotionSet =
         else
             DirectoryVersionId.Empty
 
+    /// Builds the FileVersion for override content and the payload to store for it. Both describe exactly the bytes supplied.
+    /// The bytes decide IsBinary by the same check the CLI uses, because Watch refuses a file whose flag disagrees with its bytes.
+    /// Text is stored as gzip and binary content is stored as is, which is what every reader expects.
+    let internal prepareOverrideContent (filePath: RelativePath) (content: byte array) =
+        task {
+            use contentStream = new MemoryStream(content)
+            let! sha256Hash, blake3Hash = computeHashesForFile contentStream filePath
+            let! isBinary = isBinaryFile contentStream
+            let fileVersion = FileVersion.CreateWithHashes filePath sha256Hash blake3Hash String.Empty isBinary content.LongLength
+
+            if isBinary then
+                return fileVersion, content
+            else
+                use compressed = new MemoryStream()
+                use gzipStream = new GZipStream(compressed, CompressionLevel.Optimal, leaveOpen = true)
+                gzipStream.Write(content, 0, content.Length)
+                gzipStream.Dispose()
+                return fileVersion, compressed.ToArray()
+        }
+
     type private StepConflictFile =
         {
             FilePath: RelativePath
@@ -930,8 +950,8 @@ module PromotionSet =
                             return sample, status, Some recovery
             }
 
-        /// Returns artifact text data from the PromotionSet actor state or related storage.
-        member private this.GetArtifactText(artifactId: ArtifactId, metadata: EventMetadata) =
+        /// Downloads the bytes of a manual override Artifact without decoding them.
+        member private this.GetArtifactContent(artifactId: ArtifactId, metadata: EventMetadata) =
             task {
                 let artifactActorProxy = Artifact.CreateActorProxy artifactId promotionSetDto.RepositoryId this.correlationId
                 let! artifact = artifactActorProxy.Get this.correlationId
@@ -953,7 +973,7 @@ module PromotionSet =
                         let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto artifactMetadata.BlobPath metadata.CorrelationId
                         let blobClient = BlobClient(downloadUri)
                         let! downloadResult = blobClient.DownloadContentAsync()
-                        return Ok(downloadResult.Value.Content.ToString())
+                        return Ok(downloadResult.Value.Content.ToArray())
                     with
                     | ex ->
                         let graceError = GraceError.CreateWithException ex "Failed while downloading manual override artifact payload." metadata.CorrelationId
@@ -981,12 +1001,13 @@ module PromotionSet =
                 while index < overrideArtifactIds.Length
                       && validationError.IsNone do
                     let artifactId = overrideArtifactIds[index]
-                    let! artifactTextResult = this.GetArtifactText(artifactId, metadata)
+                    let! artifactContentResult = this.GetArtifactContent(artifactId, metadata)
 
-                    match artifactTextResult with
+                    match artifactContentResult with
                     | Error graceError -> validationError <- Some graceError
-                    | Ok artifactText ->
-                        if String.IsNullOrWhiteSpace artifactText then
+                    | Ok artifactContent ->
+                        // Decoding here only finds blank content. The decoded text is never saved.
+                        if String.IsNullOrWhiteSpace(Encoding.UTF8.GetString artifactContent) then
                             let graceError = GraceError.Create "Manual override artifact content is empty." metadata.CorrelationId
 
                             graceError.enhance (nameof ArtifactId, artifactId)
@@ -1137,26 +1158,15 @@ module PromotionSet =
                             )
             }
 
-        /// Builds text override file version data needed by the PromotionSet actor.
-        member private this.CreateTextOverrideFileVersion(filePath: RelativePath, textContent: string, repositoryDto, metadata: EventMetadata) =
+        /// Uploads override content exactly as supplied and returns its FileVersion.
+        member private this.CreateOverrideFileVersion(filePath: RelativePath, content: byte array, repositoryDto, metadata: EventMetadata) =
             task {
                 try
-                    let payloadBytes = Encoding.UTF8.GetBytes(textContent)
-                    use hashStream = new MemoryStream(payloadBytes)
-                    let! sha256Hash, blake3Hash = computeHashesForFile hashStream filePath
-
-                    let fileVersion = FileVersion.CreateWithHashes filePath sha256Hash blake3Hash String.Empty false (int64 payloadBytes.Length)
+                    let! fileVersion, payload = prepareOverrideContent filePath content
 
                     let! writeUri = getUriWithWriteSharedAccessSignatureForFileVersion repositoryDto fileVersion metadata.CorrelationId
                     let blobClient = BlobClient(writeUri)
-                    use uploadStream = new MemoryStream()
-
-                    use gzipStream = new GZipStream(uploadStream, CompressionLevel.Optimal, leaveOpen = true)
-                    gzipStream.Write(payloadBytes, 0, payloadBytes.Length)
-                    gzipStream.Flush()
-                    gzipStream.Dispose()
-
-                    uploadStream.Position <- 0L
+                    use uploadStream = new MemoryStream(payload)
                     do! blobClient.UploadAsync(uploadStream, overwrite = true) :> Task
                     return Ok fileVersion
                 with
@@ -1255,7 +1265,12 @@ module PromotionSet =
                                     | Option.None -> return Error()
                                     | Some proposedContent ->
                                         let! overrideFileVersionResult =
-                                            this.CreateTextOverrideFileVersion(conflictFile.FilePath, proposedContent, repositoryDto, metadata)
+                                            this.CreateOverrideFileVersion(
+                                                conflictFile.FilePath,
+                                                Encoding.UTF8.GetBytes proposedContent,
+                                                repositoryDto,
+                                                metadata
+                                            )
 
                                         match overrideFileVersionResult with
                                         | Error _ -> return Error()
@@ -1702,13 +1717,13 @@ module PromotionSet =
                                     if acceptedDecisionsByPath.TryGetValue(normalizedFilePath, &acceptedDecision) then
                                         match acceptedDecision.OverrideContentArtifactId with
                                         | Option.Some artifactId ->
-                                            let! artifactTextResult = this.GetArtifactText(artifactId, metadata)
+                                            let! artifactContentResult = this.GetArtifactContent(artifactId, metadata)
 
-                                            match artifactTextResult with
+                                            match artifactContentResult with
                                             | Error graceError -> resolutionError <- Option.Some graceError
-                                            | Ok artifactText ->
+                                            | Ok artifactContent ->
                                                 let! overrideFileVersionResult =
-                                                    this.CreateTextOverrideFileVersion(conflictFile.FilePath, artifactText, repositoryDto, metadata)
+                                                    this.CreateOverrideFileVersion(conflictFile.FilePath, artifactContent, repositoryDto, metadata)
 
                                                 match overrideFileVersionResult with
                                                 | Error graceError -> resolutionError <- Option.Some graceError
