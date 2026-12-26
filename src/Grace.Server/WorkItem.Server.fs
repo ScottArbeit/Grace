@@ -2494,7 +2494,7 @@ module WorkItem =
                             ValueTask<Result<unit, WorkItemError>>(
                                 task {
                                     match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                                    // validateLinkArtifactParameters reports a malformed identifier first, so callers see this only for an unused number.
+                                    // validateLinkArtifactParameters reports a malformed identifier first, so callers see this only for a missing WorkItem.
                                     | Error _ -> return Error WorkItemError.WorkItemDoesNotExist
                                     | Ok workItemId ->
                                         let artifactId = Guid.Parse parameters.ArtifactId
