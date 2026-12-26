@@ -824,6 +824,25 @@ type RetireOnFailedSaveSiloTests() =
                             let! answered = case.Read()
                             assertSame [ "first"; "fourth"; "second"; "third" ] answered "All four grants are there."
 
+                            // Removing the last grant clears the record. Cosmos then keeps an empty document with a new ETag.
+                            let revoking = accessControl silo revoke
+
+                            for name in [ "first"; "second"; "third" ] do
+                                let! revoked = revoking.Send name
+                                assertSucceeded "The removal must be saved." revoked
+
+                            container.Next <- LoseReplyOnce
+                            let writes = container.Writes
+                            let! lostClear = revoking.Send "fourth"
+                            assertFailed "lost clear reply" lostClear
+                            Assert.That(container.Writes - writes, Is.EqualTo 2, "The second try learns that the document changed.")
+                            let! answered = case.Read()
+                            assertSame [] answered "The actor must answer from the empty document."
+                            let! fifth = case.Send "fifth"
+                            assertSucceeded "The next grant must replace the empty document." fifth
+                            let! answered = case.Read()
+                            assertSame [ "fifth" ] answered "Only the new grant is there."
+
                             Assert.That(container.Keys.Length, Is.EqualTo 1)
 
                             Assert.That(
