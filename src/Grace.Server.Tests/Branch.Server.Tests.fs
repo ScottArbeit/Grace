@@ -6168,6 +6168,55 @@ type BranchServer() =
                 Assert.That(after.PromotionMode, Is.EqualTo(promotionMode))
         }
 
+    /// Verifies that an invalid, empty or null promotion mode leaves a GroupOnly Branch unchanged and stores no event (Issue #1705).
+    [<Test>]
+    member _.RefusedPromotionModesLeaveAGroupOnlyBranchUnchanged() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! mainBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId mainBranch $"RefusedPromotionMode{Guid.NewGuid():N}"
+            let branchId = $"{branch.BranchId}"
+
+            /// Posts one promotion mode. A dictionary keeps a null value in the JSON, which a parameters object would leave out.
+            let postPromotionModeAsync (promotionMode: string) =
+                task {
+                    let body = Dictionary<string, string>()
+                    body["OwnerId"] <- ownerId
+                    body["OrganizationId"] <- organizationId
+                    body["RepositoryId"] <- repositoryId
+                    body["BranchId"] <- branchId
+                    body["PromotionMode"] <- promotionMode
+                    body["CorrelationId"] <- generateCorrelationId ()
+
+                    use! response = Client.PostAsync("/branch/setPromotionMode", createJsonContent body)
+                    let! responseBody = response.Content.ReadAsStringAsync()
+                    return response.StatusCode, responseBody
+                }
+
+            let! setStatus, setBody = postPromotionModeAsync (nameof BranchPromotionMode.GroupOnly)
+            Assert.That(setStatus, Is.EqualTo(HttpStatusCode.OK), setBody)
+
+            let! before = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            Assert.That(before.PromotionMode, Is.EqualTo(BranchPromotionMode.GroupOnly))
+            let! eventsBefore = BranchServerTestHelpers.getBranchEventsAsync repositoryId branch.BranchId
+
+            for description, promotionMode in
+                [
+                    "invalid", "Group"
+                    "empty", String.Empty
+                    "null", null
+                ] do
+                let! status, responseBody = postPromotionModeAsync promotionMode
+                Assert.That(status, Is.EqualTo(HttpStatusCode.BadRequest), $"{description}: {responseBody}")
+                let error = deserialize<GraceError> responseBody
+                Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.InvalidPromotionMode), description)
+
+                let! after = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                Assert.That(after.PromotionMode, Is.EqualTo(BranchPromotionMode.GroupOnly), description)
+                let! eventsAfter = BranchServerTestHelpers.getBranchEventsAsync repositoryId branch.BranchId
+                Assert.That(eventsAfter.Length, Is.EqualTo(eventsBefore.Length), description)
+        }
+
     /// Verifies that a Branch moved to a new parent records that parent and can rebase on the new parent's promotion.
     [<Test>]
     member _.UpdateParentBranchRecordsTheNewParentAndRebaseUsesItsPromotion() =
