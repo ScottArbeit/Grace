@@ -12,12 +12,14 @@
     <RuntimeHostConfigurationOption Include="Grace.Tests.RepositorySearchRoot" Value="none" />
   </ItemGroup>
 
-  <!-- Selects a new throwaway .grace directory for each project that dotnet test runs, before its test process starts. A
-       RunConfiguration setting for this variable on the command line replaces it. The tests refuse any path that isn't built exactly
-       like this one. It creates no files. -->
-  <Target Name="SelectTestUserDirectory" BeforeTargets="VSTest" Condition="!$(VSTestCLIRunSettings.Contains('GRACE_CLI_TESTS_USER_DIRECTORY'))">
-    <PropertyGroup>
-      <TestUserDirectory>$([System.IO.Path]::Combine($([System.IO.Path]::GetTempPath()), 'grace-tests-user-$([System.Guid]::NewGuid().ToString("N"))', '.grace'))</TestUserDirectory>
+  <!-- Selects a new throwaway .grace directory for each project that dotnet test runs, before its test process starts. It is in the
+       temporary directory that scripts/dotnet-test.ps1 chose before MSBuild started. Without that script MSBuild could already have
+       used an unsafe one, so the tests don't start. A RunConfiguration setting for this variable on the command line replaces the
+       selection. The tests refuse any path that isn't built exactly like this one. It creates no files. -->
+  <Target Name="SelectTestUserDirectory" BeforeTargets="VSTest">
+    <Error Condition="'$(GRACE_TEST_TEMPORARY_DIRECTORY)' == ''" Text="Refusing to run Grace tests: dotnet test was started directly, so it could use the developer's real .grace directory. Run pwsh ./scripts/dotnet-test.ps1 with the same arguments." />
+    <PropertyGroup Condition="!$(VSTestCLIRunSettings.Contains('GRACE_CLI_TESTS_USER_DIRECTORY'))">
+      <TestUserDirectory>$([System.IO.Path]::Combine($(GRACE_TEST_TEMPORARY_DIRECTORY), 'grace-tests-user-$([System.Guid]::NewGuid().ToString("N"))', '.grace'))</TestUserDirectory>
       <VSTestCLIRunSettings>$(VSTestCLIRunSettings);RunConfiguration.EnvironmentVariables.GRACE_CLI_TESTS_USER_DIRECTORY=$([MSBuild]::Escape('$(TestUserDirectory)'))</VSTestCLIRunSettings>
     </PropertyGroup>
   </Target>

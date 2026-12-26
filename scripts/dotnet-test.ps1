@@ -1,0 +1,100 @@
+<#
+.SYNOPSIS
+Runs dotnet test with a temporary directory that was chosen before dotnet starts. Use it for every Grace test run.
+
+.DESCRIPTION
+Takes the same arguments as dotnet test and exits with its exit code. When a PowerShell script or prompt calls it, put quotes
+around '--', because PowerShell removes a plain one.
+
+dotnet, MSBuild and the test host all use the temporary directory before any test code can check it, so a check inside the
+tests is too late. This script doesn't use the caller's temporary directory. On Windows it creates a new one in this checkout's
+TestResults directory. Elsewhere it uses /tmp itself, because a longer path would exceed the limit on Unix socket paths.
+
+UserDirectoryIsolation.targets then names a throwaway user directory in it for each project, and refuses to start the tests
+without this script. The real HOME and USERPROFILE stay, so dotnet, NuGet and user secrets work as usual.
+
+On Windows the directory is removed when dotnet returns, unless a test run kept its user directory there.
+
+.EXAMPLE
+pwsh ./scripts/dotnet-test.ps1 src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj -c Release --no-build --filter "Name~Watch"
+#>
+
+# There is no param block on purpose: PowerShell would bind dotnet's arguments, such as -c, to this script's parameters.
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+
+# Returns the arguments as they were written. PowerShell splits one such as -p:Name=Value in two.
+function Get-WrittenArguments([object[]]$Received, [bool]$StartedByProcess) {
+    if ($StartedByProcess) {
+        # pwsh started this script, so the process still has the arguments after the script's path.
+        $all = [Environment]::GetCommandLineArgs()
+        for ($i = 1; $i -lt $all.Count; $i++) {
+            if ($all[$i].EndsWith('.ps1') -and [IO.Path]::GetFullPath($all[$i], $PWD.Path) -eq $PSCommandPath) {
+                return @($all | Select-Object -Skip ($i + 1))
+            }
+        }
+    }
+
+    for ($i = 0; $i -lt $Received.Count; $i++) {
+        if ($Received[$i] -match '^-[^:]+:$' -and $i + 1 -lt $Received.Count) {
+            "$($Received[$i])$($Received[++$i])"
+        } else {
+            "$($Received[$i])"
+        }
+    }
+}
+
+# A script that calls this one has a name. A prompt or pwsh itself doesn't.
+$arguments = @(Get-WrittenArguments $args (-not $MyInvocation.ScriptName))
+
+if ($IsWindows) {
+    $results = & (Join-Path $PSScriptRoot 'test-directory.ps1') -Path ([IO.Path]::Combine((Split-Path $PSScriptRoot), 'TestResults'))
+    # The name is short because some tests create long paths. New-Item fails if the directory already exists.
+    $directory = [IO.Path]::Combine($results, [guid]::NewGuid().ToString('N').Substring(0, 8))
+    New-Item -ItemType Directory -Path $directory | Out-Null
+} else {
+    $directory = '/tmp'
+}
+
+$settings = @{
+    TMP = $directory
+    TEMP = $directory
+    TMPDIR = $directory
+    # UserDirectoryIsolation.targets reads this one.
+    GRACE_TEST_TEMPORARY_DIRECTORY = $directory
+    # An MSBuild process left by an earlier command would still have that command's temporary directory.
+    MSBUILDDISABLENODEREUSE = '1'
+    DOTNET_CLI_USE_MSBUILD_SERVER = 'false'
+}
+
+$previous = @{}
+foreach ($name in $settings.Keys) { $previous[$name] = [Environment]::GetEnvironmentVariable($name) }
+try {
+    foreach ($name in $settings.Keys) { [Environment]::SetEnvironmentVariable($name, $settings[$name]) }
+    & dotnet test @arguments
+    $exitCode = $LASTEXITCODE
+} finally {
+    # Remove a variable that was absent: PowerShell passes $null to a .NET string as "", which would set it empty.
+    foreach ($name in $previous.Keys) {
+        if ($null -eq $previous[$name]) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $previous[$name])
+        }
+    }
+}
+
+if ($IsWindows) {
+    if (Test-Path -Path (Join-Path $directory 'grace-tests-user-*')) {
+        Write-Host "Kept this test run's temporary directory: $directory"
+    } else {
+        try {
+            Remove-Item -LiteralPath $directory -Recurse -Force
+        } catch {
+            Write-Warning "Could not remove this test run's temporary directory, ${directory}: $($_.Exception.Message)"
+        }
+    }
+}
+
+exit $exitCode

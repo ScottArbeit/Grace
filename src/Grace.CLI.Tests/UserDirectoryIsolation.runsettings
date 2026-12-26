@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- For IDE test runs, which can't choose a new directory for each run. It lets the test process choose a throwaway .grace
-     directory before the first test. dotnet test uses UserDirectoryIsolation.targets instead. -->
+     directory before the first test. scripts/dotnet-test.ps1 uses UserDirectoryIsolation.targets instead. -->
 <RunSettings>
   <RunConfiguration>
     <EnvironmentVariables>

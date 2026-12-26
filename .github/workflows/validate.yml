@@ -326,7 +326,7 @@ jobs:
       - name: Run Grace.CLI.Tests with no skips and test storage diagnostic scripts on Windows
         run: |
           $results = Join-Path $env:RUNNER_TEMP "windows-cli"
-          dotnet test src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release --no-build `
+          ./scripts/dotnet-test.ps1 src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj --configuration Release --no-build `
             --filter "TestCategory!=NonWindows" `
             --logger "trx;LogFileName=windows-cli.trx" --results-directory $results
           $testExit = $LASTEXITCODE
@@ -396,7 +396,7 @@ jobs:
         shell: pwsh
         run: |
           # The same projects as the unit part of a pull request.
-          dotnet test (./scripts/test-part.ps1 -Part unit).Target -c Release --no-build --no-restore
+          ./scripts/dotnet-test.ps1 (./scripts/test-part.ps1 -Part unit).Target -c Release --no-build --no-restore
           exit $LASTEXITCODE
 
   # Main only: after its own fast and windows-cli jobs pass, a commit that is still the tip of main joins main-hosted,

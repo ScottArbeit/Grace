@@ -391,7 +391,7 @@ module internal TestUserDirectory =
             Path.GetDirectoryName directory
         | _ ->
             invalidOp
-                "Refusing to run Grace from a test: the test launcher didn't select a throwaway user directory. Run dotnet test on the project or solution, not on the DLL. In an IDE, select src/Grace.CLI.Tests/UserDirectoryIsolation.runsettings."
+                "Refusing to run Grace from a test: the test launcher didn't select a throwaway user directory. Run pwsh ./scripts/dotnet-test.ps1 on the project or solution, not on the DLL. In an IDE, select src/Grace.CLI.Tests/UserDirectoryIsolation.runsettings."
 
     /// Returns the profile and user directory that a test run gave this child process, or fails. A child whose real profile
     /// differs from the test run's is refused, because HOME changed and it could no longer tell which directory is real. It

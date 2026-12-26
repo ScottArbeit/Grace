@@ -366,10 +366,10 @@ function Invoke-FullSolutionTests([string]$Configuration) {
         if ($testPart.Filter) { $hangArguments += @("--filter", $testPart.Filter, "--", "RunConfiguration.TreatNoTestsAsError=true") }
     }
 
-    Write-Host ("Running: dotnet test `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
+    Write-Host ("Running: ./scripts/dotnet-test.ps1 `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
     # The exit code is read here, never through an exception, whatever the caller's preference.
     $PSNativeCommandUseErrorActionPreference = $false
-    dotnet test $target -c $Configuration --no-build --no-restore @hangArguments
+    & (Join-Path $PSScriptRoot "dotnet-test.ps1") $target -c $Configuration --no-build --no-restore @hangArguments
     $testExitCode = $LASTEXITCODE
     if ($ReportHostedTestNames) {
         try {
@@ -416,9 +416,9 @@ function Invoke-SolutionTests([string]$Configuration, [bool]$UseFastFilter) {
 
     try {
         if ($UseFastFilter) {
-            Write-Host ("Running: dotnet test `"src/Grace.slnx`" -c {0} --no-build --no-restore --filter `"{1}`"" -f $Configuration, $testFilter)
+            Write-Host ("Running: ./scripts/dotnet-test.ps1 `"src/Grace.slnx`" -c {0} --no-build --no-restore --filter `"{1}`"" -f $Configuration, $testFilter)
             Invoke-External "Grace solution tests" {
-                dotnet test "src/Grace.slnx" -c $Configuration --no-build --no-restore --filter $testFilter
+                & (Join-Path $PSScriptRoot "dotnet-test.ps1") "src/Grace.slnx" -c $Configuration --no-build --no-restore --filter $testFilter
             }
         } else {
             Invoke-FullSolutionTests $Configuration

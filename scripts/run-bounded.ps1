@@ -44,7 +44,7 @@ Run it as its own process with "pwsh -File", with the command after "--". The sc
 arguments, so arguments such as -p:Name=Value, empty arguments, and arguments with spaces reach the command unchanged.
 
 .EXAMPLE
-pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 3600 -- dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build
+pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 3600 -- pwsh -NoProfile -File ./scripts/dotnet-test.ps1 src/Grace.Server.Tests/Grace.Server.Tests.fsproj -c Release --no-build
 
 .EXAMPLE
 pwsh -NoProfile -File ./scripts/run-bounded.ps1 -TimeoutSeconds 600 -GraceSeconds 30 -- pwsh -NoProfile -File ./scripts/start-debuglocal.ps1 -Isolated -Validation

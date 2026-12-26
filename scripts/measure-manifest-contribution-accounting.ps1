@@ -493,8 +493,8 @@ function Invoke-McaCommand {
     if ($LASTEXITCODE -ne 0) { Throw-McaFailure 'docker-unavailable' 'docker-version' }
     $started = [DateTimeOffset]::UtcNow.ToString('O')
     $actualCommand = Get-McaInvocationCommand $RequestedOutput
-    $hostedCommand = 'dotnet test src/Grace.Server.Tests/Grace.Server.Tests.fsproj --configuration Release --no-build --filter FullyQualifiedName~ManifestContributionGroupedMeasurementTests'
-    $evidenceRoot = Join-Path ([IO.Path]::GetTempPath()) ('grace-mca-752-' + [guid]::NewGuid().ToString('N'))
+    $hostedCommand = 'pwsh ./scripts/dotnet-test.ps1 src/Grace.Server.Tests/Grace.Server.Tests.fsproj --configuration Release --no-build --filter FullyQualifiedName~ManifestContributionGroupedMeasurementTests'
+    $evidenceRoot = Join-Path (& (Join-Path $PSScriptRoot 'test-directory.ps1')) ('grace-mca-752-' + [guid]::NewGuid().ToString('N'))
     $execution = @{
         RepositoryRoot = $repositoryRoot; SourceGitSha = $sha; SourceGitBranch = $branch
         Command = $actualCommand; StartedAtUtc = $started
@@ -512,7 +512,7 @@ function Invoke-McaCommand {
         try {
             $env:GRACE_MCA_WORKTREE = $repositoryRoot; $env:GRACE_MCA_HOSTED_COMMAND = $hostedCommand
             $env:GRACE_MCA_EVIDENCE_ROOT = $evidenceRoot; $env:GRACE_MCA_EXPECTED_SHA = $sha
-            & dotnet test (Join-Path $repositoryRoot 'src/Grace.Server.Tests/Grace.Server.Tests.fsproj') --configuration Release --no-build --filter 'FullyQualifiedName~ManifestContributionGroupedMeasurementTests'
+            & (Join-Path $PSScriptRoot 'dotnet-test.ps1') (Join-Path $repositoryRoot 'src/Grace.Server.Tests/Grace.Server.Tests.fsproj') --configuration Release --no-build --filter 'FullyQualifiedName~ManifestContributionGroupedMeasurementTests'
             if ($LASTEXITCODE -ne 0) { Throw-McaFailure 'grouped-runtime-failed' 'ManifestContributionGroupedMeasurementTests' }
         }
         finally { foreach ($name in $prior.Keys) { [Environment]::SetEnvironmentVariable($name, $prior[$name]) } }

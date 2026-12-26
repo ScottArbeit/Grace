@@ -102,7 +102,7 @@ if ($LASTEXITCODE -ne 0) {
 $stamp = (Get-Date -Format "yyyyMMdd-HHmmss") + '-' + [guid]::NewGuid().ToString('N')
 $createdWorktree = $false
 $resultLease = $null
-$workRoot = Join-Path ([System.IO.Path]::GetTempPath()) "grace-windows-hosted"
+$workRoot = Join-Path (& (Join-Path $PSScriptRoot "test-directory.ps1")) "grace-windows-hosted"
 $worktree = Join-Path $workRoot ("{0}-{1}" -f $commitSha.Substring(0, 12), $stamp)
 $resultsDirectory = Join-Path $workRoot "results/$stamp"
 $trxName = "{0}-{1}.trx" -f $commitSha.Substring(0, 12), $stamp
@@ -131,28 +131,12 @@ try {
 
     Write-Host ""
     Write-Host "== Test ($testFilter) =="
-    # The tests' temp files (working copies, client state, tool scratch) go inside the worktree, so its removal below
-    # takes them and -KeepWorktree keeps them. Creating the folder fails if the commit already has that path.
-    $testTemp = Join-Path $worktree ".hosted-test-temp"
-    New-Item -ItemType Directory -Path $testTemp -ErrorAction Stop | Out-Null
-    $tempVariables = "TEMP", "TMP", "TMPDIR"
-    $originalTemp = @{}
-    foreach ($name in $tempVariables) { $originalTemp[$name] = [Environment]::GetEnvironmentVariable($name) }
-    try {
-        foreach ($name in $tempVariables) { [Environment]::SetEnvironmentVariable($name, $testTemp) }
-        & dotnet test $project --configuration Release --no-build --filter $testFilter `
-            --logger "trx;LogFileName=$trxName" --results-directory $resultsDirectory | Out-Host
-        $testExit = $LASTEXITCODE
-    } finally {
-        # Remove a variable that was absent: PowerShell passes $null to a .NET string as "", which would set it empty.
-        foreach ($name in $tempVariables) {
-            if ($null -eq $originalTemp[$name]) {
-                Remove-Item -LiteralPath "Env:$name" -ErrorAction Ignore
-            } else {
-                [Environment]::SetEnvironmentVariable($name, $originalTemp[$name])
-            }
-        }
-    }
+    # The worktree's own launcher puts the tests' temp files (working copies, client state, tool scratch) inside the
+    # worktree, so its removal below takes them and -KeepWorktree keeps what the launcher didn't remove. A commit without
+    # the launcher can't run its tests safely, so it fails here.
+    & (Join-Path $worktree "scripts/dotnet-test.ps1") $project --configuration Release --no-build --filter $testFilter `
+        --logger "trx;LogFileName=$trxName" --results-directory $resultsDirectory | Out-Host
+    $testExit = $LASTEXITCODE
 
     if (-not (Test-Path -LiteralPath $trxPath)) {
         throw "dotnet test exited with $testExit and wrote no results file."
