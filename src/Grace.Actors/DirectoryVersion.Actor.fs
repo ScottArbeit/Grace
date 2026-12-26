@@ -1613,20 +1613,24 @@ module DirectoryVersion =
                         // Check if the subdirectory versions have already been generated and cached.
                         let cachedSubdirectoryVersions =
                             task {
-                                if forceRegenerate then
-                                    return None
+                                let! isCached =
+                                    task {
+                                        if forceRegenerate then
+                                            return false
+                                        else
+                                            let! exists = directoryVersionBlobClient.ExistsAsync()
+                                            return exists.Value
+                                    }
+
+                                if isCached then
+                                    use! blobStream = directoryVersionBlobClient.OpenReadAsync()
+
+                                    let! directoryVersions =
+                                        MessagePackSerializer.DeserializeAsync<DirectoryVersionDto array>(blobStream, messagePackSerializerOptions)
+
+                                    return Some directoryVersions
                                 else
-                                    let! exists = directoryVersionBlobClient.ExistsAsync()
-
-                                    if exists.Value then
-                                        use! blobStream = directoryVersionBlobClient.OpenReadAsync()
-
-                                        let! directoryVersions =
-                                            MessagePackSerializer.DeserializeAsync<DirectoryVersionDto array>(blobStream, messagePackSerializerOptions)
-
-                                        return Some directoryVersions
-                                    else
-                                        return None
+                                    return None
                             }
 
                         // If they have already been generated, return them.
@@ -1674,7 +1678,7 @@ module DirectoryVersion =
                             do!
                                 Parallel.ForEachAsync(
                                     directoryVersionDto.DirectoryVersion.Directories,
-                                    Constants.ServerStorageParallelOptions,
+                                    Constants.NestedServerStorageParallelOptions,
                                     (fun subdirectoryVersionId ct ->
                                         ValueTask(
                                             task {
@@ -2220,7 +2224,7 @@ module DirectoryVersion =
                         do!
                             Parallel.ForEachAsync(
                                 directoryVersion.Directories,
-                                Constants.ServerStorageParallelOptions,
+                                Constants.NestedServerStorageParallelOptions,
                                 fun child _ ->
                                     ValueTask(
                                         task {

@@ -1913,7 +1913,7 @@ module Notification =
                     do!
                         Parallel.ForEachAsync(
                             steps,
-                            Constants.ServerStorageParallelOptions,
+                            Constants.ParallelOptions,
                             (fun (referenceId, step) _ ->
                                 ValueTask(
                                     task {
@@ -2029,7 +2029,7 @@ module Notification =
                 do!
                     Parallel.ForEachAsync(
                         eligibleReferenceIds,
-                        Constants.ServerStorageParallelOptions,
+                        Constants.ParallelOptions,
                         (fun referenceId _ ->
                             ValueTask(
                                 task {

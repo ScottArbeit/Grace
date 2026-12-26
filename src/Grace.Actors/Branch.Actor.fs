@@ -2080,7 +2080,7 @@ module Branch =
                                                 do!
                                                     Parallel.ForEachAsync(
                                                         childBranches,
-                                                        Constants.ServerStorageParallelOptions,
+                                                        Constants.ParallelOptions,
                                                         (fun childBranch ct ->
                                                             ValueTask(
                                                                 task {
@@ -2138,7 +2138,7 @@ module Branch =
                                                 do!
                                                     Parallel.ForEachAsync(
                                                         childBranchesToReassign,
-                                                        Constants.ServerStorageParallelOptions,
+                                                        Constants.ParallelOptions,
                                                         (fun childBranch ct ->
                                                             ValueTask(
                                                                 task {
