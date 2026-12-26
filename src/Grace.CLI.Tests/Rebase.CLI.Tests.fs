@@ -102,7 +102,7 @@ module RebaseTests =
         try
             Console.SetOut writer
             setAnsiConsoleOutput writer
-            let exitCode = GraceCommand.main arguments
+            let exitCode = TestUserDirectory.runMain arguments
             exitCode, writer.ToString()
         finally
             Console.SetOut originalOut
