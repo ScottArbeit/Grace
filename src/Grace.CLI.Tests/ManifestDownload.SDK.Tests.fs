@@ -13,7 +13,9 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.IO
+open System.IO.Compression
 open System.Security.Cryptography
+open System.Text
 open System.Threading.Tasks
 
 /// Exercises manifest download sdk behavior.
@@ -488,6 +490,142 @@ type ManifestDownloadSdkTests() =
                 | Error error ->
                     Assert.That(error, Does.Contain("simulated manifest reconstruction failure"))
                     Assert.That(File.Exists localFileVersion.FullObjectPath, Is.False)
+            })
+
+    /// Runs the CLI's object cache download for one file with stand-in downloads.
+    static member private DownloadToObjectCache manifestDownload wholeFileDownload fileVersion =
+        Services.downloadFilesFromObjectStorageWithClients
+            manifestDownload
+            wholeFileDownload
+            (GetDownloadUriParameters(CorrelationId = "corr-cli-object-cache"))
+            [|
+                Services.objectStorageDownloadFileFromFileVersion fileVersion
+            |]
+            "corr-cli-object-cache"
+
+    /// Verifies that a manifest download has nothing at the object cache path until it is complete. A process killed
+    /// partway runs no cleanup, so whatever is at that path during the download is what the next command would find.
+    [<Test>]
+    member _.CliManifestDownloadPublishesOnlyTheCompleteFile() =
+        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+            task {
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+                payload[0] <- 10uy
+
+                let plan =
+                    LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+
+                let manifest = ManifestDownloadSdkTests.ManifestFor plan
+                let fileVersion = ManifestDownloadSdkTests.CreateManifestFileVersion "cli-interrupted.bin" payload manifest
+                let cachePath = Services.getLocalObjectCachePathForFileVersion fileVersion
+                /// Records whether the object cache path held a file while the download was half done.
+                let existedPartway = ref true
+
+                /// Writes the file in two halves and looks at the object cache path between them.
+                let manifestDownload (request: ManifestDownload.ManifestDownloadRequest) =
+                    let outputStream = request.OutputStream.Value
+                    outputStream.Write(payload, 0, 4096)
+                    outputStream.Flush()
+                    existedPartway.Value <- File.Exists cachePath
+                    outputStream.Write(payload, 4096, payload.Length - 4096)
+
+                    let result: ManifestDownload.ManifestDownloadResult =
+                        {
+                            FileVersion = request.FileVersion
+                            Manifest = Some manifest
+                            BytesWritten = payload.LongLength
+                            DownloadedBlockCount = manifest.Blocks.Count
+                            UsedManifestDownload = true
+                        }
+
+                    Task.FromResult(Ok(GraceReturnValue.Create result request.CorrelationId))
+
+                /// Stands in for a whole-file download that the test doesn't expect.
+                let wholeFileDownload _ _ correlationId = Task.FromResult(Error(GraceError.Create "unexpected whole-file download" correlationId))
+
+                match! ManifestDownloadSdkTests.DownloadToObjectCache manifestDownload wholeFileDownload fileVersion with
+                | Error error -> Assert.Fail(error)
+                | Ok () ->
+                    Assert.That(existedPartway.Value, Is.False)
+                    Assert.That(File.ReadAllBytes(cachePath) = payload, Is.True)
+                    Assert.That(Directory.GetFiles(Path.GetDirectoryName(cachePath)).Length, Is.EqualTo(1))
+            })
+
+    /// Verifies that an interrupted whole-file download leaves nothing in the object cache, and that the next one works.
+    /// An older file may have only a SHA-256 hash.
+    [<TestCase(true, true)>]
+    [<TestCase(false, true)>]
+    [<TestCase(true, false)>]
+    member _.InterruptedWholeFileDownloadLeavesNothingAndCanBeRepeated(isBinary: bool, hasBlake3Hash: bool) =
+        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+            task {
+                let payload =
+                    if isBinary then
+                        ManifestDownloadSdkTests.PseudoRandomBytes 100000
+                    else
+                        Encoding.UTF8.GetBytes(String.Join("\n", [| 1..10000 |]))
+
+                let fileVersion =
+                    FileVersion.CreateWithHashes
+                        (if isBinary then "interrupted.bin" else "interrupted.txt")
+                        (ManifestDownloadSdkTests.ComputeSha256Hash payload)
+                        (Blake3Hash(if hasBlake3Hash then ContentAddress.computeBlake3Hex payload else String.Empty))
+                        String.Empty
+                        isBinary
+                        (int64 payload.Length)
+
+                let cachePath = Services.getLocalObjectCachePathForFileVersion fileVersion
+                let cacheDirectory = Path.GetDirectoryName cachePath
+
+                Directory.CreateDirectory cacheDirectory |> ignore
+
+                /// Stands in for the Azure SDK's parallel download by writing the second half of the file first.
+                let downloadBinaryFile isComplete (path: string) =
+                    task {
+                        use output = File.Create path
+                        let half = payload.Length / 2
+                        output.Position <- int64 half
+                        output.Write(payload, half, payload.Length - half)
+
+                        if isComplete then
+                            output.Position <- 0L
+                            output.Write(payload, 0, half)
+                    }
+                    :> Task
+
+                /// Saves the whole download, or only half of it.
+                let save isComplete =
+                    task {
+                        if isBinary then
+                            return! Storage.saveDownloadedBinaryFile fileVersion (downloadBinaryFile isComplete) cachePath
+                        else
+                            use compressed = new MemoryStream()
+                            let gzStream = new GZipStream(compressed, CompressionLevel.Fastest, leaveOpen = true)
+                            gzStream.Write(payload, 0, payload.Length)
+                            gzStream.Dispose()
+
+                            if not isComplete then compressed.SetLength(compressed.Length / 2L)
+                            compressed.Position <- 0L
+                            return! Storage.saveDownloadedTextFile fileVersion compressed cachePath
+                    }
+
+                // Decompressing half a blob may either throw or end early. Neither may count as a finished download.
+                let! savedPartial =
+                    task {
+                        try
+                            return! save false
+                        with
+                        | :? InvalidDataException -> return false
+                    }
+
+                Assert.That(savedPartial, Is.False)
+                Assert.That(Directory.GetFiles(cacheDirectory), Is.Empty)
+
+                let! savedComplete = save true
+
+                Assert.That(savedComplete, Is.True)
+                Assert.That(File.ReadAllBytes(cachePath) = payload, Is.True)
+                Assert.That(Directory.GetFiles(cacheDirectory).Length, Is.EqualTo(1))
             })
 
     /// Verifies that manifest download rejects out of order manifest ranges.

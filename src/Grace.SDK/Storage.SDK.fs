@@ -5,6 +5,7 @@ open Azure.Storage
 open Azure.Storage.Blobs
 open Azure.Storage.Blobs.Models
 open Azure.Storage.Blobs.Specialized
+open Blake3
 open FSharpPlus
 open Grace.SDK.Common
 open Grace.Shared
@@ -25,6 +26,7 @@ open System.Linq
 open System.Net
 open System.Net.Http
 open System.Net.Http.Json
+open System.Security.Cryptography
 open System.Threading.Tasks
 open System.Text
 open Grace.Shared.Parameters.Storage
@@ -179,6 +181,66 @@ module Storage =
                 return! readStringResponseWithLifecycle response correlationId (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage)
         }
 
+    /// Returns true when a FileVersion has a BLAKE3 hash. An older one may have only a SHA-256 hash.
+    let private hasBlake3Hash (fileVersion: FileVersion) = not (String.IsNullOrWhiteSpace fileVersion.Blake3Hash)
+
+    /// Writes a download to a temporary file, and moves it to its object cache path only if its hash is right.
+    /// The function passed in writes and closes the temporary file, and returns the hash of its content: BLAKE3 when the
+    /// FileVersion has one, and SHA-256 otherwise. Returns false when the hash is wrong.
+    let private saveIfHashMatches (fileVersion: FileVersion) (objectFilePath: string) (writeTemporaryFile: string -> Task<string>) =
+        task {
+            let temporaryPath = getTemporarySiblingPath objectFilePath
+
+            let expectedHash =
+                if hasBlake3Hash fileVersion then
+                    string fileVersion.Blake3Hash
+                else
+                    string fileVersion.Sha256Hash
+
+            try
+                let! actualHash = writeTemporaryFile temporaryPath
+                let isMatch = String.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase)
+                if isMatch then File.Move(temporaryPath, objectFilePath, overwrite = true)
+                return isMatch
+            finally
+                File.Delete(temporaryPath)
+        }
+
+    /// Saves a binary file to the object cache if its hash is right. The Azure SDK downloads ranges of a large blob in
+    /// parallel and doesn't promise to write them in order, so the finished temporary file is read once to hash it.
+    let internal saveDownloadedBinaryFile (fileVersion: FileVersion) (downloadToPath: string -> Task) (objectFilePath: string) =
+        saveIfHashMatches fileVersion objectFilePath (fun temporaryPath ->
+            task {
+                do! downloadToPath temporaryPath
+                use fileReader = File.Open(temporaryPath, fileStreamOptionsRead)
+
+                if hasBlake3Hash fileVersion then
+                    let! blake3Hash = computeBlake3ForFile fileReader
+                    return string blake3Hash
+                else
+                    let! sha256Hash = computeSha256ForFile fileReader fileVersion.RelativePath
+                    return string sha256Hash
+            })
+
+    /// Decompresses a text file into the object cache if its hash is right. The bytes are written in order, so they are
+    /// hashed as they are written and the finished file isn't read back.
+    let internal saveDownloadedTextFile (fileVersion: FileVersion) (blobStream: Stream) (objectFilePath: string) =
+        saveIfHashMatches fileVersion objectFilePath (fun temporaryPath ->
+            task {
+                use hashAlgorithm =
+                    if hasBlake3Hash fileVersion then
+                        new Blake3HashAlgorithm() :> HashAlgorithm
+                    else
+                        SHA256.Create() :> HashAlgorithm
+
+                use fileWriter = File.Open(temporaryPath, fileStreamOptionsWrite)
+                use hashingWriter = new CryptoStream(fileWriter, hashAlgorithm, CryptoStreamMode.Write)
+                use gzStream = new GZipStream(blobStream, CompressionMode.Decompress, leaveOpen = true)
+                do! gzStream.CopyToAsync(hashingWriter)
+                do! hashingWriter.FlushFinalBlockAsync()
+                return byteArrayToString (hashAlgorithm.Hash.AsSpan())
+            })
+
     /// Gets a file from object storage and saves it to the local object directory.
     let GetFileFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId =
         task {
@@ -197,63 +259,34 @@ module Storage =
                         let blobUriWithSasToken = downloadUriReturnValue.ReturnValue
                         //logToConsole $"response.StatusCode: {response.StatusCode}; blobUriWithSasToken: {blobUriWithSasToken}"
 
-                        let relativeDirectory =
-                            if fileVersion.RelativeDirectory = Constants.RootDirectoryPath then
-                                String.Empty
-                            else
-                                getNativeFilePath fileVersion.RelativeDirectory
-
                         let localObjectCacheFileName = getLocalObjectCacheFileName fileVersion
-
-                        let tempFilePath = Path.Combine(Path.GetTempPath(), relativeDirectory, localObjectCacheFileName)
 
                         let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, localObjectCacheFileName)
 
-                        let tempFileInfo = FileInfo(tempFilePath)
-                        let objectFileInfo = FileInfo(objectFilePath)
-
-                        Directory.CreateDirectory(tempFileInfo.Directory.FullName)
+                        Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath))
                         |> ignore
 
-                        Directory.CreateDirectory(objectFileInfo.Directory.FullName)
-                        |> ignore
-                        //logToConsole $"tempFilePath: {tempFilePath}; objectFilePath: {objectFilePath}"
-
-                        // Download the file from object storage.
+                        // Download the file from object storage. The Azure SDK throws an exception if the download fails.
                         let blobClient = BlobClient(Uri(blobUriWithSasToken))
-                        let! azureResponse = blobClient.DownloadToAsync(tempFilePath)
 
-                        if not <| azureResponse.IsError then
-                            //File.Move(tempFilePath, objectFilePath, overwrite = true)
+                        let! isSaved =
                             if fileVersion.IsBinary then
-                                File.Move(tempFilePath, objectFilePath, overwrite = true)
+                                saveDownloadedBinaryFile fileVersion (fun temporaryPath -> blobClient.DownloadToAsync(temporaryPath) :> Task) objectFilePath
                             else
-                                use tempFileStream = tempFileInfo.OpenRead()
-                                use gzStream = new GZipStream(tempFileStream, CompressionMode.Decompress, leaveOpen = false)
-                                use fileWriter = objectFileInfo.OpenWrite()
+                                task {
+                                    let! download = blobClient.DownloadStreamingAsync()
+                                    use blobStream = download.Value.Content
+                                    return! saveDownloadedTextFile fileVersion blobStream objectFilePath
+                                }
 
-                                do! gzStream.CopyToAsync(fileWriter)
-                                //logToConsole $"In GetFileFromObjectStorage: After CopyToAsync(). {fileVersion.RelativePath}"
-
-                                do! fileWriter.FlushAsync()
-                            //logToConsole $"In GetFileFromObjectStorage: After FlushAsync(). {fileVersion.RelativePath}"
-
-                            //logToConsole $"After tempFileInfo.Delete(). {fileVersion.RelativePath}"
-
-                            tempFileInfo.Delete()
-
+                        if isSaved then
                             return
                                 GraceReturnValue.Create "Retrieved all files from object storage." correlationId
                                 |> fun value ->
                                     value.enhance downloadUriReturnValue.Properties
                                     |> Ok
                         else
-                            tempFileInfo.Delete()
-
-                            let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
-
-                            error.Properties.Add("StatusCode", $"HTTP {azureResponse.Status}")
-                            error.Properties.Add("ReasonPhrase", $"Reason: {azureResponse.ReasonPhrase}")
+                            let error = GraceError.Create $"The downloaded content of {fileVersion.RelativePath} does not match its hash." correlationId
 
                             return
                                 error.enhance downloadUriReturnValue.Properties

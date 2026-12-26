@@ -1935,7 +1935,8 @@ module Services =
         | Some fileVersion -> fileVersion
         | None -> downloadFile.LocalFileVersion.ToFileVersion
 
-    /// Reads download files from object storage with clients data needed by the command workflow without changing remote state.
+    /// Downloads the files that are missing from the object cache. Each download is written to a temporary file and moved
+    /// into the cache only when it is complete. A file already in the cache is kept without reading it.
     let internal downloadFilesFromObjectStorageWithClients
         (manifestDownload: ManifestDownload.ManifestDownloadRequest -> Task<GraceResult<ManifestDownload.ManifestDownloadResult>>)
         (wholeFileDownload: GetDownloadUriParameters -> FileVersion -> string -> Task<GraceResult<string>>)
@@ -1971,24 +1972,23 @@ module Services =
 
                             if fileVersion.ContentReference.ReferenceType = FileContentReferenceType.FileManifest then
                                 let objectFilePath = localFileVersion.FullObjectPath
+                                let temporaryPath = getTemporarySiblingPath objectFilePath
 
-                                /// Coordinates delete partial manifest cache file behavior for this CLI command path.
-                                let deletePartialManifestCacheFile () =
+                                /// Deletes the temporary file after a failed manifest download.
+                                let deleteTemporaryFile () =
                                     try
-                                        if File.Exists objectFilePath then File.Delete objectFilePath
+                                        File.Delete temporaryPath
                                     with
                                     | ex ->
                                         logToAnsiConsole
                                             Colors.Verbose
-                                            $"Failed to delete partial manifest cache file {objectFilePath}: {ExceptionResponse.Create ex}"
+                                            $"Failed to delete temporary manifest download {temporaryPath}: {ExceptionResponse.Create ex}"
 
                                 try
-                                    let objectFileInfo = FileInfo(objectFilePath)
-
-                                    Directory.CreateDirectory(objectFileInfo.Directory.FullName)
+                                    Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath))
                                     |> ignore
 
-                                    use outputStream = File.Open(objectFileInfo.FullName, fileStreamOptionsWrite)
+                                    use outputStream = File.Open(temporaryPath, fileStreamOptionsWrite)
 
                                     let manifestRequest: ManifestDownload.ManifestDownloadRequest =
                                         {
@@ -2008,17 +2008,38 @@ module Services =
                                     match! manifestDownload manifestRequest with
                                     | Error error ->
                                         outputStream.Dispose()
-                                        deletePartialManifestCacheFile ()
+                                        deleteTemporaryFile ()
                                         return Error error
                                     | Ok returnValue when returnValue.ReturnValue.UsedManifestDownload ->
-                                        return Ok(GraceReturnValue.Create "Retrieved manifest-backed file from object storage." correlationId)
+                                        outputStream.Dispose()
+
+                                        // The manifest download has already checked the bytes it wrote against the manifest's hash, so they don't
+                                        // need to be read again. That covers this file when the FileVersion records the same hash.
+                                        let isExpectedContent =
+                                            match fileVersion.ContentReference.Manifest with
+                                            | Some manifest ->
+                                                String.Equals(manifest.FileContentHash, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)
+                                            | None -> false
+
+                                        if isExpectedContent then
+                                            File.Move(temporaryPath, objectFilePath, overwrite = true)
+                                            return Ok(GraceReturnValue.Create "Retrieved manifest-backed file from object storage." correlationId)
+                                        else
+                                            deleteTemporaryFile ()
+
+                                            return
+                                                Error(
+                                                    GraceError.Create
+                                                        $"The downloaded content of {fileVersion.RelativePath} does not match its hash."
+                                                        correlationId
+                                                )
                                     | Ok _ ->
                                         outputStream.Dispose()
-                                        deletePartialManifestCacheFile ()
+                                        deleteTemporaryFile ()
                                         return! wholeFileDownload parameters fileVersion correlationId
                                 with
                                 | ex ->
-                                    deletePartialManifestCacheFile ()
+                                    deleteTemporaryFile ()
 
                                     return
                                         Error(
