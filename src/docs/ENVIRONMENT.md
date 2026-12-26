@@ -406,7 +406,8 @@ counter/workflow snapshots remain responsible for correctness.
 
 ### Metrics
 
-- `grace__metrics__allow_anonymous`: when `true`, allows anonymous access to `/metrics` (default `false`).
+`/metrics` needs a signed-in caller with SystemAdmin at system scope. Grace Server returns 401 without a sign-in and 403
+to a caller without SystemAdmin. No setting allows anonymous access.
 
 ### CLI / Client
 

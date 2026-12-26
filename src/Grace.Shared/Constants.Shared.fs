@@ -447,10 +447,6 @@ module Constants =
         [<Literal>]
         let GracePubSubSystem = "grace__pubsub__system"
 
-        /// Allows anonymous access to the Prometheus scraping endpoint when set to true.
-        [<Literal>]
-        let GraceMetricsAllowAnonymous = "grace__metrics__allow_anonymous"
-
         /// Azure Service Bus connection string
         [<Literal>]
         let AzureServiceBusConnectionString = "grace__azure_service_bus__connectionstring"
@@ -659,6 +655,17 @@ module Constants =
     // I'm choosing a higher-than-usual number here because these parallel loops are used in code where most of the time is spent on network
     //   and disk traffic - and therefore Task<'T> - and we can run lots of them simultaneously.
     let ParallelOptions = ParallelOptions(MaxDegreeOfParallelism = Environment.ProcessorCount * 1)
+
+    /// Limits how many items a Grace Server loop processes at once when each item mostly waits on Azure Storage.
+    // The number is fixed because the server's container has less than one CPU, which .NET reports as one processor, and
+    //   ProcessorCount would then run these loops one item at a time. Loops that mostly use CPU, or hold a lot of memory for
+    //   each item, use ParallelOptions instead.
+    let ServerStorageParallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 16)
+
+    /// Limits how many child DirectoryVersions the recursive read processes at once. Each child runs the same loop on its own children.
+    // The limit multiplies at every level, so it stays small on every machine: four at a time in a tree five levels deep would
+    //   allow 1,024 DirectoryVersions at once, enough to use up a small Cosmos DB database's throughput and the SDK's retries.
+    let NestedServerStorageParallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 2)
 
     /// Default directory size magic value.
     let InitialDirectorySize = int64 -1

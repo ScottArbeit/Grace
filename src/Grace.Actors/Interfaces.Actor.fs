@@ -228,7 +228,8 @@ module Interfaces =
         /// Returns the total size of files contained in this directory. This does not include files in subdirectories; for that, use GetSizeRecursive().
         abstract member GetSize: correlationId: CorrelationId -> Task<int64>
 
-        /// Returns this DirectoryVersion and all of its descendants.
+        /// Returns this DirectoryVersion and all of its descendants, and raises when any of them can't be read. A child
+        /// that doesn't exist is left out, while its parent still names it.
         ///
         /// Orleans doesn't copy an Immutable result, so the array can hold the objects other DirectoryVersion actors use
         /// as their state. Callers must not change the array, the DTOs, or any list inside them.
@@ -792,10 +793,10 @@ module Interfaces =
         /// Allocates and persists the next WorkItemNumber for a repository.
         abstract member AllocateNext: correlationId: CorrelationId -> Task<WorkItemNumber>
 
-    /// Defines the operations for the WorkItem actor.
+    /// Defines the operations for the WorkItem actor. Its key is the WorkItemId plus the RepositoryId that owns the record.
     [<Interface>]
     type IWorkItemActor =
-        inherit IGrainWithGuidKey
+        inherit IGrainWithGuidCompoundKey
 
         /// Returns true if this work item already exists in the database.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>

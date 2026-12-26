@@ -4424,6 +4424,49 @@ type BranchProjectionRebuildTests() =
             Assert.That(promotionSetCalls, Is.EqualTo(0))
         }
 
+    /// A latest-Promotion read returns the newest Promotion that qualifies wherever it sits: on the first page, on either
+    /// side of the first page's end, or many pages on, including when a whole second of Promotions spans that end.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LatestReadFindsTheNewestQualifyingPromotionOnAnyPage() =
+        task {
+            // Three Promotions in each second, a tenth of a second apart, newest first.
+            let newestFirst =
+                [|
+                    for index in 0..149 ->
+                        let created = promotion (int64 (index / 3)) []
+                        { created with CreatedAt = created.CreatedAt.Plus(Duration.FromMilliseconds(int64 (index % 3) * 100L)) }
+                |]
+                |> Array.rev
+
+            let positions =
+                [|
+                    yield! [| 0..32 |]
+                    yield! [| 98..102 |]
+                    149
+                |]
+
+            for position in positions do
+                let expected = newestFirst[position]
+
+                let! latest, _ =
+                    RecordedReferenceStorage.withStoredReferences newestFirst (fun () ->
+                        Grace.Actors.Services.getLatestPromotionByPredicate repositoryId branchId (fun referenceDto ->
+                            referenceDto.CreatedAt <= expected.CreatedAt))
+
+                Assert.That(
+                    latest
+                    |> Option.map (fun referenceDto -> referenceDto.ReferenceId),
+                    Is.EqualTo(Some expected.ReferenceId),
+                    $"Newest qualifying Promotion at position {position}"
+                )
+
+            let! none, _ =
+                RecordedReferenceStorage.withStoredReferences newestFirst (fun () ->
+                    Grace.Actors.Services.getLatestPromotionByPredicate repositoryId branchId (fun _ -> false))
+
+            Assert.That(none.IsNone, Is.True, "No Promotion qualifies.")
+        }
+
     /// A main branch whose permissions are all off, with auto-rebase disabled and empty Commit, Checkpoint and Save slots,
     /// still has historical Promotions. Its latest-by-type read has no type to read, so it opens no query; Get after
     /// reactivation finds the newest Promotion through the paged Promotion query, which runs whatever the permissions.
@@ -5058,7 +5101,7 @@ type FreshRepositoryDefaultConnectTests() =
                         queries,
                         Is.EqualTo(
                             [|
-                                ({ ReferenceType = "Rebase"; PageSize = 0; Pages = 1 }: RecordedReferenceStorage.QueryRead)
+                                ({ ReferenceType = "Rebase"; PageSize = 10; Pages = 1 }: RecordedReferenceStorage.QueryRead)
                             |]
                         ),
                         "Default Connect opens exactly one Rebase query and no other query."
