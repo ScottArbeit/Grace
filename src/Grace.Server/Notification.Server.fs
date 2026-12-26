@@ -2506,6 +2506,14 @@ module Notification =
 
                 match EventingPublisher.tryCreateEnvelopeWithCurrentVisibility currentProjectionAllows graceEvent with
                 | Some envelope ->
+                    // Read before notifying clients. A failed read fails this event, and its retry would notify them again.
+                    let! webhookRules =
+                        WebhookDispatch.readRulesForEvent
+                            WebhookCommon.readSavedRules
+                            currentProjectionAllows
+                            (getProjectionCorrelationId graceEvent)
+                            graceEvent
+
                     // The terminal Reference supplies Watch's PromotionSetApplied payload. Keep Applied for webhook dispatch and validation.
                     match graceEvent with
                     | PromotionSetEvent { Event = PromotionSet.PromotionSetEventType.Applied _ } -> ()
@@ -2523,6 +2531,7 @@ module Notification =
                             (transport :> WebhookDispatch.IOutboundWebhookTransport)
                             WebhookDispatch.recheckDeliverySourceAsync
                             currentProjectionAllows
+                            webhookRules
                             graceEvent
                             CancellationToken.None
 

@@ -2,6 +2,7 @@ WebhookRuleParameters:
   allOf:
     - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CommonParameters'
     - type: object
+      required: [RepositoryId]
       properties:
         OwnerId:
           type: string

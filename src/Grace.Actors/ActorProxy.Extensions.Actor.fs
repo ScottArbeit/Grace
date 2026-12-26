@@ -260,6 +260,12 @@ module ActorProxy =
             RequestContext.Set(nameof RepositoryId, scope.RepositoryId)
             orleansClient.CreateActorProxyWithCorrelationId<IApprovalRequestIndexActor>(scopeKey scope, correlationId)
 
+    /// Creates proxies for the grain that holds a Repository's webhook rules.
+    module WebhookRules =
+        /// Creates the proxy for one Repository's webhook rules.
+        let CreateActorProxy (repositoryId: RepositoryId) (correlationId: string) =
+            orleansClient.CreateActorProxyWithCorrelationId<IWebhookRulesActor>(repositoryId, correlationId)
+
     /// Groups Orleans actor helpers for upload session keys, proxies, state, or workflow transitions.
     module UploadSession =
         open Grace.Types.UploadSession
