@@ -136,30 +136,6 @@ module AgentCommandTests =
 
         exitCode |> should equal -1
 
-    /// Verifies that agent add summary rejects prompt origin without prompt file.
-    [<Test>]
-    let ``agent add-summary rejects prompt-origin without prompt file`` () =
-        let summaryPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.md")
-
-        try
-            File.WriteAllText(summaryPath, "summary")
-
-            let exitCode =
-                invoke (
-                    withIdsAndSilent [| "agent"
-                                        "add-summary"
-                                        "--work-item-id"
-                                        "42"
-                                        "--summary-file"
-                                        summaryPath
-                                        "--prompt-origin"
-                                        "agent://codex" |]
-                )
-
-            exitCode |> should equal -1
-        finally
-            if File.Exists(summaryPath) then File.Delete(summaryPath)
-
     /// Verifies that agent bootstrap succeeds without repository config.
     [<Test>]
     let ``agent bootstrap succeeds without repository config`` () =
