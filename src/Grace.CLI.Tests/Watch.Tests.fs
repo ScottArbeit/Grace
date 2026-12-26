@@ -6299,11 +6299,110 @@ module WatchTests =
 
             use lockedIpc = new FileStream(branchAIpc, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
-            recordCompletedUpdateMarkerDeletion (Services.updateInProgressFileName ()) DateTime.UtcNow
+            try
+                // Unix can delete a file that another program has open, so the failed deletion must be simulated there.
+                if not (OperatingSystem.IsWindows()) then
+                    Watch.setRetirePreviousBranchWatchIpcForTransitionCompletionForWatchTests (fun _ -> raise (IOException("The Watch status file is in use.")))
 
-            lockedIpc.Dispose()
+                Watch.setSignalRSubscriptionRefreshForWatchTests (fun () -> true)
 
-            Current().BranchId |> should equal branchAId
+                recordCompletedUpdateMarkerDeletion (Services.updateInProgressFileName ()) DateTime.UtcNow
+
+                lockedIpc.Dispose()
+
+                Current().BranchId |> should equal branchAId
+
+                Watch.currentGraceWatchRuntimeModeForWatchTests ()
+                |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
+
+                Watch.hasPendingTransitionConfigurationReloadForWatchTests ()
+                |> should equal true
+
+                // A command loads the saved configuration, which now selects the new Branch. The old Branch's status is still
+                // healthy, and its Watch is running, but its ConfigurationVersionId no longer matches.
+                let watchConfiguration = Current()
+                resetConfiguration ()
+                Current().BranchId |> should equal branchBId
+                let commandInspection = Services.inspectGraceWatchStatus().Result
+
+                commandInspection.WatchIsRunning
+                |> should equal true
+
+                commandInspection.Status.Value.ConfigurationVersionId
+                |> should equal watchConfiguration.ConfigurationVersionId
+
+                commandInspection.IsFromCurrentWatchAndConfiguration
+                |> should equal false
+
+                Services.getGraceWatchStatus().Result
+                |> should equal None
+
+                // The next timer tick moves Watch to the new Branch.
+                let readStatus () = Task.FromResult(statusB)
+
+                (Watch.processChangedFilesWithClients
+                    readStatus
+                    readStatus
+                    (fun _ _ -> Task.FromResult(()))
+                    (fun status _ -> Task.FromResult(Some status))
+                    (fun _ -> Task.FromResult(List<FileSystemDifference>()))
+                    (fun status _ _ -> Task.FromResult(Some status))
+                    (fun _ _ _ -> Task.FromResult(()))
+                    Services.updateGraceWatchInterprocessFile)
+                    .GetAwaiter()
+                    .GetResult()
+
+                Watch.hasPendingTransitionConfigurationReloadForWatchTests ()
+                |> should equal false
+
+                Services.getGraceWatchStatus().Result
+                |> Option.map (fun status -> status.BranchId, status.RootDirectoryId)
+                |> should equal (Some(branchBId, statusB.RootDirectoryId))
+            finally
+                Watch.resetRetirePreviousBranchWatchIpcForTransitionCompletionForWatchTests ()
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
+
+    /// Verifies that transition completion cannot claim healthy incremental mode after an unverified branch IPC publish.
+    [<Test>]
+    let ``update marker deletion requests resync when new branch ipc publication is not verified`` () =
+        withTempRepo (fun root ->
+            let repositoryId = Guid.NewGuid()
+            let branchAId = Guid.NewGuid()
+            let branchBId = Guid.NewGuid()
+            let repositoryName = "transition-unverified-repo"
+
+            writeRepositoryConfiguration root repositoryId repositoryName branchAId "branch-a"
+            resetConfiguration ()
+            Current() |> ignore
+
+            Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
+
+            let statusA = graceStatusTracking Array.empty<string> Array.empty<string>
+            let statusB = graceStatusTracking Array.empty<string> Array.empty<string>
+
+            (Services.updateGraceWatchInterprocessFile statusA (Some(HashSet<DirectoryVersionId>(statusA.Index.Keys))))
+                .GetAwaiter()
+                .GetResult()
+
+            writeRepositoryConfiguration root repositoryId repositoryName branchBId "branch-b"
+            Watch.setReadGraceStatusFileForTransitionCompletionForWatchTests (fun () -> Task.FromResult(statusB))
+
+            let mutable lockedIpc: FileStream option = None
+
+            try
+                // Another program opens the status file after Watch deletes the old one and before it writes the new one.
+                Watch.setBranchTransitionCompletionAfterRetireProbeForWatchTests (fun () ->
+                    lockedIpc <- Some(new FileStream(Services.IpcFileName(), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)))
+
+                recordCompletedUpdateMarkerDeletion (Services.updateInProgressFileName ()) DateTime.UtcNow
+                lockedIpc.IsSome |> should equal true
+            finally
+                lockedIpc
+                |> Option.iter (fun file -> file.Dispose())
+
+                Watch.resetBranchTransitionCompletionAfterRetireProbeForWatchTests ()
+
+            Current().BranchId |> should equal branchBId
 
             Watch.currentGraceWatchRuntimeModeForWatchTests ()
             |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
@@ -17503,7 +17602,10 @@ module WatchTests =
                 |> should equal true
 
                 Services.getGraceWatchStatus().Result
-                |> should equal None)
+                |> should equal None
+
+                // Stop this Watch, so the next status is one that a stopped Watch left behind.
+                Services.releaseGraceWatchLock ())
 
     /// Verifies that watch startup claim replaces malformed stale ipc file.
     [<Test>]

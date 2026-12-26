@@ -5,6 +5,8 @@ open Grace.CLI.Command
 open NUnit.Framework
 open NUnit.Framework.Interfaces
 open System
+open System.Collections.Concurrent
+open System.Collections.Generic
 open System.IO
 
 /// Replaces the Watch lock with an in-memory one, so no test in this assembly opens a real lock file.
@@ -13,12 +15,16 @@ module SyntheticWatchLock =
     /// Makes the lock look held by another Watch until the current test ends.
     let mutable anotherWatchIsRunning = false
 
-    /// Reports a running Watch when its status file is present and closed. A starting Watch keeps that file open, so its own
-    /// check sees a free lock.
+    /// The locks that claims in the current test hold, by path. The value identifies the claim that took the lock.
+    let private taken = ConcurrentDictionary<string, obj>()
+
+    /// Reports a running Watch when a claim holds the lock. Many tests write a Watch status without a claim, so a status file
+    /// that is present and closed also counts. A starting Watch keeps that file open, so its own check sees a free lock.
     let private observe (lockPath: string) =
         let statusPath = Path.Combine(Path.GetDirectoryName(lockPath), Grace.Shared.Constants.IpcFileName)
 
-        if anotherWatchIsRunning then
+        if anotherWatchIsRunning
+           || taken.ContainsKey lockPath then
             WatchSession.Held
         else
             try
@@ -27,16 +33,24 @@ module SyntheticWatchLock =
             with
             | :? IOException -> WatchSession.Free
 
-    /// Gives the lock to every caller without opening a file.
-    let private tryTake (_: string) =
-        Some
-            { new IDisposable with
-                member _.Dispose() = ()
-            }
+    /// Gives the lock to one caller at a time without opening a file. Disposing the result releases only that caller's lock.
+    let private tryTake (lockPath: string) =
+        let owner = obj ()
 
-    /// Installs the in-memory lock before each test.
+        if taken.TryAdd(lockPath, owner) then
+            Some
+                { new IDisposable with
+                    member _.Dispose() =
+                        taken.TryRemove(KeyValuePair(lockPath, owner))
+                        |> ignore
+                }
+        else
+            None
+
+    /// Installs the in-memory lock, with nothing held, before each test.
     let internal install () =
         anotherWatchIsRunning <- false
+        taken.Clear()
         Services.setWatchLockOperationsForTests { Observe = observe; TryTake = tryTake }
 
 /// Installs the in-memory Watch lock around every test in the assembly.
