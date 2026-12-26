@@ -4,6 +4,7 @@ open Grace.Actors.Services
 open Grace.Actors.Extensions
 open Grace.Server
 open Grace.Types.Common
+open NodaTime
 open NUnit.Framework
 open Orleans.Runtime
 open System
@@ -134,3 +135,41 @@ type DiffActorTests() =
                         && difference.RelativePath = relativePath)
             )
         }
+
+    /// Verifies that each hash keeps its own file's date, older version first, whichever version is passed first.
+    [<TestCase(false); TestCase(true)>]
+    member _.FileDiffPairsEachHashWithItsOwnDateInEitherOrder(newerFirst: bool) =
+        /// Creates one version of the same file with its own hash and date.
+        let createFile (sha256Hash: string) createdAt =
+            let file = FileVersion.CreateWithHashes (RelativePath "readme.txt") (Sha256Hash sha256Hash) (Blake3Hash String.Empty) String.Empty false 12L
+            file.CreatedAt <- createdAt
+            file
+
+        // The files' dates differ from the DirectoryVersions' dates, so using the wrong kind of date fails too.
+        let olderFileDate = Instant.FromUtc(2026, 1, 1, 0, 0)
+        let olderRootDate = Instant.FromUtc(2026, 1, 2, 0, 0)
+        let newerFileDate = Instant.FromUtc(2026, 1, 3, 0, 0)
+        let newerRootDate = Instant.FromUtc(2026, 1, 4, 0, 0)
+        let olderFile = createFile "older-hash" olderFileDate
+        let newerFile = createFile "newer-hash" newerFileDate
+
+        let create root1 file1 root2 file2 = DiffActorImplementation.createFileDiff root1 file1 root2 file2 false (List()) (List()) (List())
+
+        let fileDiff =
+            if newerFirst then
+                create newerRootDate newerFile olderRootDate olderFile
+            else
+                create olderRootDate olderFile newerRootDate newerFile
+
+        Assert.That(
+            [|
+                struct (fileDiff.FileSha1, fileDiff.CreatedAt1)
+                struct (fileDiff.FileSha2, fileDiff.CreatedAt2)
+            |],
+            Is.EqualTo(
+                [|
+                    struct (Sha256Hash "older-hash", olderFileDate)
+                    struct (Sha256Hash "newer-hash", newerFileDate)
+                |]
+            )
+        )

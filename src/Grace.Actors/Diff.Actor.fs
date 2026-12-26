@@ -96,6 +96,35 @@ module Diff =
             return differences
         }
 
+    /// Creates the FileDiff for a file that changed between two DirectoryVersions, with the older DirectoryVersion's file first.
+    /// The DirectoryVersions' own creation times decide the order, as they do for the line diff.
+    let internal createFileDiff
+        (createdAt1: Instant)
+        (fileVersion1: FileVersion)
+        (createdAt2: Instant)
+        (fileVersion2: FileVersion)
+        isBinary
+        inlineDiff
+        sideBySideOld
+        sideBySideNew
+        =
+        let olderFile, newerFile =
+            if createdAt1.CompareTo(createdAt2) < 0 then
+                fileVersion1, fileVersion2
+            else
+                fileVersion2, fileVersion1
+
+        FileDiff.Create
+            olderFile.RelativePath
+            olderFile.Sha256Hash
+            olderFile.CreatedAt
+            newerFile.Sha256Hash
+            newerFile.CreatedAt
+            isBinary
+            inlineDiff
+            sideBySideOld
+            sideBySideNew
+
     /// Implements the Orleans grain for diff actor.
     type DiffActor([<PersistentState(StateName.Diff, Constants.GraceDiffStorage)>] state: IPersistentState<DiffDto>) =
         inherit Grain()
@@ -315,28 +344,15 @@ module Diff =
 
                                                                 // Create a FileDiff with the DiffPlex results and corresponding Sha256Hash values.
                                                                 let fileDiff =
-                                                                    if createdAt1.CompareTo(createdAt2) < 0 then
-                                                                        FileDiff.Create
-                                                                            fileVersion1.RelativePath
-                                                                            fileVersion1.Sha256Hash
-                                                                            fileVersion1.CreatedAt
-                                                                            fileVersion2.Sha256Hash
-                                                                            fileVersion2.CreatedAt
-                                                                            isBinary
-                                                                            inlineDiff
-                                                                            sideBySideOld
-                                                                            sideBySideNew
-                                                                    else
-                                                                        FileDiff.Create
-                                                                            fileVersion1.RelativePath
-                                                                            fileVersion2.Sha256Hash
-                                                                            fileVersion1.CreatedAt
-                                                                            fileVersion1.Sha256Hash
-                                                                            fileVersion2.CreatedAt
-                                                                            isBinary
-                                                                            inlineDiff
-                                                                            sideBySideOld
-                                                                            sideBySideNew
+                                                                    createFileDiff
+                                                                        createdAt1
+                                                                        fileVersion1
+                                                                        createdAt2
+                                                                        fileVersion2
+                                                                        isBinary
+                                                                        inlineDiff
+                                                                        sideBySideOld
+                                                                        sideBySideNew
 
                                                                 fileDiffs.Add(fileDiff)
                                                         | Add -> ()
