@@ -443,6 +443,173 @@ module DoctorCliTests =
                     Configuration.resetConfiguration ()
                     SqliteConnection.ClearAllPools()))
 
+    /// Runs repair in a working directory with `edited.txt` and `unchanged.txt`, against a loopback server that knows exactly that tree. Then
+    /// runs the action with the working directory, the exit code and the output.
+    let private withExactRepair (action: string -> int -> string -> unit) =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                let repositoryRoot = Path.Combine(root, "repository")
+
+                Directory.CreateDirectory(repositoryRoot)
+                |> ignore
+
+                Environment.CurrentDirectory <- repositoryRoot
+                File.WriteAllText(Path.Combine(repositoryRoot, "edited.txt"), "first")
+                File.WriteAllText(Path.Combine(repositoryRoot, "unchanged.txt"), "unchanged")
+
+                use port = new Sockets.TcpListener(IPAddress.Loopback, 0)
+                port.Start()
+                let uri = $"http://127.0.0.1:{(port.LocalEndpoint :?> IPEndPoint).Port}"
+                port.Stop()
+                writeGraceConfig repositoryRoot uri |> ignore
+                Configuration.resetConfiguration ()
+                let configuration = Configuration.Current()
+
+                let serverRoot =
+                    (Services.createNewGraceStatusFile GraceStatus.Default (GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)))
+                        .GetAwaiter()
+                        .GetResult()
+                        .Index
+                        .Values
+                    |> Seq.exactlyOne
+                    |> fun directory -> directory.ToDirectoryVersion
+
+                let boundary =
+                    { Reference.ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = serverRoot.DirectoryVersionId
+                        Sha256Hash = serverRoot.Sha256Hash
+                        Blake3Hash = serverRoot.Blake3Hash
+                        EventCursor = "branch-event-v1:1201"
+                    }
+
+                let reference =
+                    { Reference.ReferenceDto.Default with
+                        ReferenceId = ReferenceId.NewGuid()
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = serverRoot.DirectoryVersionId
+                        Sha256Hash = serverRoot.Sha256Hash
+                        Blake3Hash = serverRoot.Blake3Hash
+                    }
+
+                use listener = new HttpListener()
+                listener.Prefixes.Add(uri + "/")
+                listener.Start()
+                use stop = new CancellationTokenSource()
+
+                let server =
+                    task {
+                        try
+                            while not stop.IsCancellationRequested do
+                                let! context = listener.GetContextAsync().WaitAsync(stop.Token)
+                                use response = context.Response
+                                response.KeepAlive <- false
+                                do! context.Request.InputStream.CopyToAsync(Stream.Null)
+                                response.ContentType <- "application/json"
+
+                                /// Serializes one successful SDK response.
+                                let envelope value = Encoding.UTF8.GetBytes(Utilities.serialize (GraceReturnValue.Create value "loopback"))
+
+                                let body =
+                                    match context.Request.Url.AbsolutePath.ToLowerInvariant() with
+                                    | "/directory/getbysha256hash" -> envelope serverRoot
+                                    | "/branch/getreferences" -> envelope [| reference |]
+                                    | "/branch/resolvereferenceeventboundary" -> envelope boundary
+                                    | "/directory/getdirectoryversionsrecursive" ->
+                                        envelope [| { DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = serverRoot } |]
+                                    | _ ->
+                                        response.StatusCode <- 404
+                                        Array.empty
+
+                                response.ContentLength64 <- int64 body.Length
+                                do! response.OutputStream.WriteAsync(body, 0, body.Length)
+                        with
+                        | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                    }
+
+                let token = PersonalAccessToken.formatToken "reader" (Guid.NewGuid()) (Array.zeroCreate 32)
+
+                try
+                    withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
+                        let exitCode, standardOut, _ =
+                            runWithCapturedStdoutAndStderr [| "--output"
+                                                              "Json"
+                                                              "doctor"
+                                                              "--repair-local-state" |]
+
+                        action repositoryRoot exitCode standardOut)
+                finally
+                    Configuration.resetConfiguration ()
+                    SqliteConnection.ClearAllPools()
+                    stop.Cancel()
+                    server.GetAwaiter().GetResult()))
+
+    /// After a repair, a scan opens no unchanged file, and still finds an edit made later that keeps the size.
+    [<Test>]
+    let ``scan after doctor repair reads no unchanged file and finds a later edit`` () =
+        withExactRepair (fun root exitCode output ->
+            Assert.That(exitCode, Is.Zero, output)
+            Configuration.resetConfiguration ()
+
+            let scan () =
+                let configuration = Configuration.Current()
+
+                let status =
+                    (Services.readGraceStatusFile ())
+                        .GetAwaiter()
+                        .GetResult()
+
+                let scanInput: Services.WorkingTreeScanInput =
+                    {
+                        RootDirectory = root
+                        GraceDirectory = configuration.GraceDirectory
+                        GraceStatusFile = configuration.GraceStatusFile
+                        DirectoryIgnoreEntries = Array.empty
+                        FileIgnoreEntries = Array.empty
+                        Libraries = Array.empty
+                    }
+
+                match (Services.scanWorkingTreeForDifferencesReadOnly scanInput status)
+                    .GetAwaiter()
+                    .GetResult()
+                    with
+                | Ok differences ->
+                    differences
+                    |> Seq.map (fun difference -> string difference.RelativePath)
+                    |> Seq.toArray
+                | Error error -> failwith $"The scan read a file: {error}"
+
+            let edited = Path.Combine(root, "edited.txt")
+
+            let whileLocked =
+                use _edited = new FileStream(edited, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                use _unchanged = new FileStream(Path.Combine(root, "unchanged.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                scan ()
+
+            Assert.That(whileLocked, Is.Empty)
+            File.WriteAllText(edited, "later")
+            Assert.That(scan (), Is.EqualTo<_ array>([| "edited.txt" |])))
+
+    /// Repair reads every file again just before it saves local status, so it refuses even an edit that keeps the size and the write time.
+    [<Test>]
+    let ``doctor repair refuses an edit made during the repair that keeps size and write time`` () =
+        Doctor.setBeforeRepairFinalValidationForTests (fun () ->
+            let path = Path.Combine(Configuration.Current().RootDirectory, "edited.txt")
+            let lastWriteTimeUtc = File.GetLastWriteTimeUtc path
+            File.WriteAllText(path, "other")
+            File.SetLastWriteTimeUtc(path, lastWriteTimeUtc))
+
+        try
+            withExactRepair (fun root exitCode output ->
+                Assert.That(exitCode, Is.Not.Zero, output)
+                Assert.That(output, Does.Contain "changed before local-state repair could commit")
+
+                Assert.That(File.Exists(localStateDbPath root), Is.False))
+        finally
+            Doctor.resetBeforeRepairFinalValidationForTests ()
+
     /// Verifies repair rejects a persisted rewrite after cached configuration acquisition before server or SQLite work.
     [<Test; Category("OperationalConfigurationSnapshotRace")>]
     let ``doctor repair rejects cached and first persisted configuration mismatch before side effects`` () =

@@ -1293,6 +1293,63 @@ module ConnectTests =
                         Assert.That(File.Exists path, Is.EqualTo retrieve)
                         if retrieve then Assert.That(File.ReadAllBytes path, Is.EqualTo server.Bytes)))
 
+    /// After Connect, a scan opens none of the files Connect wrote, and still finds an edit made later that keeps the size.
+    [<Test>]
+    let ``scan after Connect reads no unchanged file and finds a later edit`` () =
+        withTempDir (fun root ->
+            withConnectServer
+                false
+                (fun _ _ -> None)
+                (fun server ->
+                    let exitCode, output = runWithCapturedOutput (connectArguments server)
+                    Assert.That(exitCode, Is.Zero, output)
+
+                    let scan () =
+                        let configuration = Current()
+
+                        let status =
+                            (Services.readGraceStatusFile ())
+                                .GetAwaiter()
+                                .GetResult()
+
+                        let scanInput: Services.WorkingTreeScanInput =
+                            {
+                                RootDirectory = root
+                                GraceDirectory = configuration.GraceDirectory
+                                GraceStatusFile = configuration.GraceStatusFile
+                                DirectoryIgnoreEntries = Array.empty
+                                FileIgnoreEntries = Array.empty
+                                Libraries = Array.empty
+                            }
+
+                        match (Services.scanWorkingTreeForDifferencesReadOnly scanInput status)
+                            .GetAwaiter()
+                            .GetResult()
+                            with
+                        | Ok differences ->
+                            differences
+                            |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
+                            |> Seq.toArray
+                        | Error error -> failwith $"The scan read a file: {error}"
+
+                    let whileLocked =
+                        use _one = new FileStream(Path.Combine(root, "one.bin"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                        use _two = new FileStream(Path.Combine(root, "two.bin"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                        scan ()
+
+                    Assert.That(whileLocked, Is.Empty)
+
+                    File.WriteAllBytes(Path.Combine(root, "two.bin"), Array.rev server.Bytes)
+
+                    Assert.That(
+                        scan (),
+                        Is.EqualTo<_ array>(
+                            [|
+                                DifferenceType.Change, RelativePath "two.bin"
+                            |]
+                        )
+                    )))
+
     /// A filtered Connect that fails before its second selection check writes nothing, and the same command then succeeds.
     /// An untracked file that blocks the update is found after that check, so only the user's file is compared.
     [<TestCase("permission outage", false)>]
