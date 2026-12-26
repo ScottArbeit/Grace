@@ -92,7 +92,7 @@ export function validateFileManifest(
   let expectedOffset = 0n;
   const normalizedBlocks = manifest.blocks.map((block, index) => {
     assertAddress(block.address, `blocks[${index}].address`, "InvalidContentBlockAddress");
-    const offset = normalizeNonNegativeInteger(block.offset, `blocks[${index}].offset`);
+    const offset = normalizeInteger(block.offset, `blocks[${index}].offset`, "BlockRangeOutOfOrder");
     const blockSize = normalizePositiveInteger(block.size, `blocks[${index}].size`, "BlockRangeNotPositive");
 
     if (offset !== expectedOffset) {
@@ -181,18 +181,22 @@ function assertAddress(address: string, fieldName: string, kind: GraceManifestVa
   }
 }
 
+/** Converts a non-negative safe integer to a bigint, or throws a GraceManifestValidationError of the given kind. */
+function normalizeInteger(value: number | bigint, fieldName: string, kind: GraceManifestValidationErrorKind): bigint {
+  try {
+    return normalizeNonNegativeInteger(value, fieldName);
+  } catch (error) {
+    throw new GraceManifestValidationError(kind, error instanceof Error ? error.message : `${fieldName} is invalid.`);
+  }
+}
+
+/** Converts a positive safe integer to a bigint, or throws a GraceManifestValidationError of the given kind. */
 function normalizePositiveInteger(
   value: number | bigint,
   fieldName: string,
   kind: GraceManifestValidationErrorKind,
 ): bigint {
-  let normalized: bigint;
-
-  try {
-    normalized = normalizeNonNegativeInteger(value, fieldName);
-  } catch (error) {
-    throw new GraceManifestValidationError(kind, error instanceof Error ? error.message : `${fieldName} is invalid.`);
-  }
+  const normalized = normalizeInteger(value, fieldName, kind);
 
   if (normalized <= 0n) {
     throw new GraceManifestValidationError(kind, `${fieldName} must be positive.`);

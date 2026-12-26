@@ -201,6 +201,72 @@ test("Tier 2 upload requests a server-issued URI and uploads local bytes without
   }
 });
 
+/**
+ * Uploads one temporary file through a fake Grace and fake storage. When replacement is given, the fake Grace rewrites
+ * the file while it answers getUploadUri. Returns the FileVersion Grace received, the bytes storage received, and the result.
+ */
+async function uploadThroughFakes({ content, replacement }) {
+  const temp = await mkdtemp(join(tmpdir(), "grace-upload-integrity-"));
+  const sourcePath = join(temp, "sample.txt");
+  await writeFile(sourcePath, content);
+
+  let requestedFileVersion;
+  let uploadedBytes;
+  const client = new GraceClient({
+    fetch: async (url, init) => {
+      if (url.toString() === "http://localhost:5000/storage/getUploadUri") {
+        requestedFileVersion = JSON.parse(init.body).FileVersions[0];
+
+        if (replacement !== undefined) {
+          await writeFile(sourcePath, replacement);
+        }
+
+        return jsonResponse({ "docs/sample.txt": "https://storage.example.test/upload?sig=hidden" });
+      }
+
+      assert.equal(url.toString(), "https://storage.example.test/upload?sig=hidden");
+      uploadedBytes = Buffer.from(await init.body.arrayBuffer());
+      return new Response(undefined, { status: 201 });
+    },
+  });
+
+  try {
+    const result = await client.uploadFile({
+      filePath: sourcePath,
+      relativePath: "docs/sample.txt",
+      repositoryName: "repo",
+    });
+
+    return { requestedFileVersion, result, uploadedBytes };
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
+test("Tier 2 upload sends and returns the whole file's BLAKE3 hash", async () => {
+  const vectorPath = new URL("../../../../test-vectors/protocol/content-addresses.v1.json", import.meta.url);
+  const { vectors } = JSON.parse(await readFile(vectorPath, "utf8"));
+
+  for (const vector of vectors.blake3) {
+    const { requestedFileVersion, result } = await uploadThroughFakes({ content: vector.utf8 });
+
+    assert.equal(requestedFileVersion.Blake3Hash, vector.hash, vector.name);
+    assert.equal(result.fileVersion.Blake3Hash, vector.hash, vector.name);
+  }
+});
+
+test("Tier 2 upload sends the bytes it hashed when the file changes on disk during the upload", async () => {
+  const { requestedFileVersion, result, uploadedBytes } = await uploadThroughFakes({
+    content: "original bytes",
+    replacement: "different and longer bytes",
+  });
+
+  assert.equal(uploadedBytes.toString("utf8"), "original bytes");
+  assert.equal(requestedFileVersion.Sha256Hash, sha256Hex(uploadedBytes));
+  assert.equal(requestedFileVersion.Size, uploadedBytes.byteLength);
+  assert.equal(result.size, uploadedBytes.byteLength);
+});
+
 test("Tier 4 local progress for upload reports sanitized milestones only", async () => {
   const temp = await mkdtemp(join(tmpdir(), "grace-upload-progress-"));
   const sourcePath = join(temp, "secret-local-file.txt");
