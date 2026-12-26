@@ -71,6 +71,43 @@ type PromotionSetConflictModelTypesTests() =
                 Environment.SetEnvironmentVariable(apiKeyEnvVarName, previousApiKeyValue)
         }
 
+    /// Verifies that one version over the limit is an error that names the file, the version and its length, and says how to continue.
+    [<TestCase("base")>]
+    [<TestCase("ours")>]
+    [<TestCase("theirs")>]
+    member _.LengthCheckRefusesAnyVersionOverTheLimit(version: string) =
+        let tooLong = Some(String('x', 12001))
+
+        let request =
+            match version with
+            | "base" -> { sampleRequest with BaseContent = tooLong }
+            | "ours" -> { sampleRequest with OursContent = tooLong }
+            | _ -> { sampleRequest with TheirsContent = tooLong }
+
+        match tryGetLengthError request with
+        | None -> Assert.Fail("Expected a version over the limit to be refused.")
+        | Some errorText ->
+            Assert.That(errorText, Does.Contain(sampleRequest.FilePath))
+            Assert.That(errorText, Does.Contain($"{version} version"))
+            Assert.That(errorText, Does.Contain("12001"))
+            Assert.That(errorText, Does.Contain("override content"))
+
+    /// Verifies that versions exactly at the limit pass the length check.
+    [<Test>]
+    member _.LengthCheckAcceptsVersionsAtTheLimit() =
+        let atLimit = Some(String('x', 12000))
+        let request = { sampleRequest with BaseContent = atLimit; OursContent = atLimit; TheirsContent = atLimit }
+        Assert.That(tryGetLengthError request, Is.EqualTo(None))
+
+    /// Verifies that a version that doesn't exist passes the length check and doesn't hide another version that is over the limit.
+    [<Test>]
+    member _.LengthCheckHandlesAbsentVersions() =
+        let absent = { sampleRequest with BaseContent = None; OursContent = None; TheirsContent = None }
+        Assert.That(tryGetLengthError absent, Is.EqualTo(None))
+
+        let onlyTheirs = { absent with TheirsContent = Some(String('x', 12001)) }
+        Assert.That((tryGetLengthError onlyTheirs).IsSome, Is.True)
+
     /// Verifies that parse model response rejects missing confidence.
     [<Test>]
     member _.ParseModelResponseRejectsMissingConfidence() =

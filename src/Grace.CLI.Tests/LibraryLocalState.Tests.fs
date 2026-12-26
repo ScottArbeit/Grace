@@ -11,7 +11,9 @@ open System.Threading.Tasks
 open Grace.Types.Library
 open Microsoft.Data.Sqlite
 open NUnit.Framework
+open NUnit.Framework.Interfaces
 open System
+open System.Collections.Generic
 open System.IO
 open System.Runtime.InteropServices
 open Microsoft.Win32.SafeHandles
@@ -90,14 +92,403 @@ module internal Junction =
             "The junction exists."
         )
 
+/// Creates temporary directories inside one new root, and deletes only the directories it created. A path alone doesn't
+/// show that, because another directory can take the same name. So each directory gets a marker file with a random ID that
+/// only this instance knows. Without the right marker, cleanup reports an error and deletes nothing.
+type internal OwnedTemporaryDirectories(parent: string) =
+    let root = Path.Combine(Path.GetFullPath parent, $"grace-cli-tests-{Guid.NewGuid():N}")
+
+    /// The ID in the marker of each directory that this instance created and hasn't deleted, the root included.
+    let markers = Dictionary<string, string>(StringComparer.Ordinal)
+    let mutable created = 0
+
+    /// The path of the marker inside a directory.
+    let markerPath directory = Path.Combine(directory, ".grace-cli-tests-owner")
+
+    /// Creates and marks a directory whose name must be unused. A link counts as a use, even if what it points to is gone.
+    let createMarked directory =
+        if Path.Exists directory then
+            invalidOp $"Refusing to use '{directory}': it already exists, and this test run didn't create it."
+
+        Directory.CreateDirectory directory |> ignore
+        let id = Guid.NewGuid().ToString("N")
+        use marker = new StreamWriter(new FileStream(markerPath directory, FileMode.CreateNew, FileAccess.Write))
+        marker.Write id
+        markers.Add(directory, id)
+
+    /// Refuses a directory unless it is the one this instance created: present, not a link, and holding its own marker.
+    let verify (directory: string) =
+        let refuse reason = invalidOp $"Refusing to delete '{directory}': {reason}"
+        let info = DirectoryInfo directory
+        if not info.Exists then refuse "it's missing, so its owner can't be checked."
+
+        if info.Attributes.HasFlag FileAttributes.ReparsePoint then
+            refuse "a link has taken its place."
+
+        let marker = markerPath directory
+
+        if
+            not (File.Exists marker)
+            || File.ReadAllText marker <> markers[directory]
+        then
+            refuse "it doesn't have the marker this test run wrote, so it may be a different directory."
+
+    /// Deletes a verified directory that holds only its marker. This isn't recursive, so anything else keeps the directory.
+    let deleteMarked directory =
+        if Directory.GetFileSystemEntries(directory).Length
+           <> 1 then
+            invalidOp $"Refusing to delete '{directory}': it holds something this test run didn't record."
+
+        File.Delete(markerPath directory)
+        Directory.Delete directory
+        markers.Remove directory |> ignore
+
+    /// Closes the idle pooled connections of one database. Windows won't delete an open file. Clearing every pool would
+    /// also affect databases that belong to other tests. The text must match LocalStateDb.openConnection, because SQLite
+    /// finds a pool by its connection string.
+    let closePool databasePath =
+        let builder = SqliteConnectionStringBuilder()
+        builder.DataSource <- databasePath
+        builder.Mode <- SqliteOpenMode.ReadWriteCreate
+        builder.Pooling <- true
+        builder.DefaultTimeout <- 30
+        use connection = new SqliteConnection(builder.ToString())
+        SqliteConnection.ClearPool connection
+
+    /// The directory that holds everything this instance creates. It exists only while it holds something.
+    member _.Root = root
+
+    /// Creates a directory and records that this instance owns it. The names are short because some tests need long paths.
+    member _.Create() =
+        lock markers (fun () ->
+            if markers.ContainsKey root then verify root else createMarked root
+            created <- created + 1
+            let path = Path.Combine(root, string created)
+            createMarked path
+            path)
+
+    /// Deletes a directory that Create returned, and the root once nothing is left in it. Any other path, and any
+    /// directory that isn't provably the one Create made, is refused before anything is deleted. The marker goes last, so
+    /// the caller can try again if a file couldn't be deleted.
+    member _.Delete(path: string) =
+        lock markers (fun () ->
+            if path = root
+               || not (markers.ContainsKey path)
+               || Path.GetDirectoryName path <> root then
+                invalidOp $"Refusing to delete '{path}': this test run didn't create it in '{root}'."
+
+            verify root
+            verify path
+
+            let withoutLinks = EnumerationOptions(RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint)
+
+            Directory.EnumerateFiles(path, "*.db", withoutLinks)
+            |> Seq.iter closePool
+
+            // Deleting a link here removes the link and leaves what it points to. On Linux, DirectoryInfo.Delete can't
+            // remove a link once its destination is gone, which happens when this loop deletes the destination first.
+            // File.Delete removes any link there. Windows needs the directory delete for a junction.
+            for entry in DirectoryInfo(path).GetFileSystemInfos() do
+                match entry with
+                | link when
+                    link.Attributes.HasFlag FileAttributes.ReparsePoint
+                    && not (OperatingSystem.IsWindows())
+                    ->
+                    File.Delete link.FullName
+                | :? DirectoryInfo as directory -> directory.Delete true
+                | file when file.FullName = markerPath path -> ()
+                | file -> file.Delete()
+
+            deleteMarked path
+            if markers.Count = 1 then deleteMarked root)
+
+/// Gives each test in a module its own temp directory, and deletes that directory when the test ends, even if it failed.
+/// Grace's own temp files, such as the update leases under Grace/repositories, go there too. If the delete fails, NUnit
+/// adds that error after the test's own error. It changes the temp directory of the whole process, so the module must also
+/// be NonParallelizable.
+[<AttributeUsage(AttributeTargets.Class)>]
+type internal OwnTempDirectoryAttribute() =
+    inherit NUnitAttribute()
+
+    /// The variables that choose the temp directory on Windows and Linux.
+    static let variables = [| "TMP"; "TEMP"; "TMPDIR" |]
+
+    /// Shared by every test in the run, so they all use one root in the original temp directory.
+    static let directories = lazy (OwnedTemporaryDirectories(Path.GetTempPath()))
+
+    let mutable current = None
+
+    interface ITestAction with
+        member _.Targets = ActionTargets.Test
+
+        member _.BeforeTest _ =
+            let directory = directories.Value.Create()
+
+            let previous =
+                variables
+                |> Array.map (fun name -> name, Environment.GetEnvironmentVariable name)
+
+            current <- Some(directory, previous)
+
+            for name in variables do
+                Environment.SetEnvironmentVariable(name, directory)
+
+        member _.AfterTest _ =
+            match current with
+            | None -> ()
+            | Some (directory, previous) ->
+                current <- None
+
+                for name, value in previous do
+                    Environment.SetEnvironmentVariable(name, value)
+
+                directories.Value.Delete directory
+
+/// Checks that cleanup deletes what a test run created and nothing else. Every path is inside the test's own temp directory.
+[<NonParallelizable; OwnTempDirectory>]
+module OwnedTemporaryDirectoriesTests =
+
+    /// Creates a directory with one file in it, as if it had been there before the test run.
+    let private existing path =
+        Directory.CreateDirectory path |> ignore
+        File.WriteAllText(Path.Combine(path, "keep.txt"), "keep")
+
+    /// Makes a directory link without needing a privilege on Windows.
+    let private linkTo (link: string) outside =
+        if OperatingSystem.IsWindows() then
+            Junction.create link outside
+        else
+            Directory.CreateSymbolicLink(link, outside)
+            |> ignore
+
+    /// Checks that cleanup refused instead of deleting.
+    let private refuses (action: unit -> unit) =
+        Assert.Throws<InvalidOperationException>(Action action)
+        |> ignore
+
+    /// Checks that a directory made by `existing` still has its file.
+    let private kept path = Assert.That(File.Exists(Path.Combine(path, "keep.txt")), Is.True, $"'{path}' was kept.")
+
+    /// The right path isn't enough. If another directory has taken the name, both it and the moved original stay.
+    [<TestCase("directory"); TestCase("root"); TestCase("swapped"); TestCase("link to directory"); TestCase("link to root")>]
+    let ``delete refuses a replacement with the same name`` (kind: string) =
+        let parent = Path.GetTempPath()
+        let directories = OwnedTemporaryDirectories parent
+        let mine, second = directories.Create(), directories.Create()
+        let aside = Path.Combine(parent, "aside")
+        existing mine
+        existing second
+
+        match kind with
+        | "directory" ->
+            Directory.Move(mine, aside)
+            existing mine
+        | "root" ->
+            Directory.Move(directories.Root, aside)
+            existing directories.Root
+            existing mine
+            existing second
+        | "link to directory" ->
+            Directory.Move(mine, aside)
+            linkTo mine aside
+        | "link to root" ->
+            Directory.Move(directories.Root, aside)
+            linkTo directories.Root aside
+        | _ ->
+            Directory.Move(mine, aside)
+            Directory.Move(second, mine)
+            Directory.Move(aside, second)
+
+        refuses (fun () -> directories.Delete mine)
+        kept mine
+        kept second
+
+        if kind.EndsWith "directory" then kept aside
+        if kind.EndsWith "root" then kept (Path.Combine(aside, Path.GetFileName mine))
+
+    /// The root must be new. One that was already there, or that appeared after this run deleted its own, is left alone.
+    [<TestCase("before"); TestCase("after"); TestCase("link")>]
+    let ``create refuses a root it did not create`` kind =
+        let parent = Path.GetTempPath()
+        let directories = OwnedTemporaryDirectories parent
+        let outside = Path.Combine(parent, "outside")
+        existing outside
+
+        if kind = "after" then directories.Create() |> directories.Delete
+
+        if kind = "link" then
+            linkTo directories.Root outside
+        else
+            existing directories.Root
+
+        refuses (fun () -> directories.Create() |> ignore)
+        kept directories.Root
+        kept outside
+        Assert.That(Directory.GetFileSystemEntries outside, Has.Length.EqualTo 1)
+        Assert.That(Directory.GetFileSystemEntries directories.Root, Has.Length.EqualTo 1)
+
+    /// Cleanup can't check a recorded directory that is gone, so it says so and leaves the root, or the link in its place.
+    [<TestCase(false); TestCase(true)>]
+    let ``delete refuses a missing directory`` rootIsLink =
+        let parent = Path.GetTempPath()
+        let directories = OwnedTemporaryDirectories parent
+        let mine = directories.Create()
+        let outside, aside = Path.Combine(parent, "outside"), Path.Combine(parent, "aside")
+        existing outside
+
+        if rootIsLink then
+            Directory.Move(directories.Root, aside)
+            linkTo directories.Root outside
+        else
+            Directory.Move(mine, aside)
+
+        refuses (fun () -> directories.Delete mine)
+        kept outside
+        Assert.That(Directory.Exists directories.Root, Is.True)
+        Assert.That(Directory.Exists aside, Is.True)
+
+    /// Something in the root that this run didn't record keeps the root, and the error says so.
+    [<Test>]
+    let ``delete keeps a root that holds something else`` () =
+        let directories = OwnedTemporaryDirectories(Path.GetTempPath())
+        let mine = directories.Create()
+        existing directories.Root
+        refuses (fun () -> directories.Delete mine)
+        Assert.That(Directory.Exists mine, Is.False)
+        kept directories.Root
+
+    /// Deleting one directory leaves the others, and deleting the last one removes the root too.
+    [<Test>]
+    let ``delete removes only the created directory and then the empty root`` () =
+        let parent = Path.GetTempPath()
+        let before = Path.Combine(parent, "grace-library-local-before")
+        existing before
+        let directories = OwnedTemporaryDirectories parent
+        let first, second = directories.Create(), directories.Create()
+        existing (Path.Combine(first, "nested"))
+        existing second
+
+        directories.Delete first
+        Assert.That(Directory.Exists first, Is.False)
+        Assert.That(File.Exists(Path.Combine(second, "keep.txt")), Is.True)
+
+        directories.Delete second
+        Assert.That(Directory.Exists directories.Root, Is.False)
+        Assert.That(File.Exists(Path.Combine(before, "keep.txt")), Is.True)
+
+    /// A path that Create didn't return is refused, wherever it is, and nothing is deleted.
+    [<TestCase("outside"); TestCase("root"); TestCase("nested"); TestCase("unrecorded"); TestCase("respelled"); TestCase("another run")>]
+    let ``delete refuses a path it did not create`` kind =
+        let parent = Path.GetTempPath()
+        let directories = OwnedTemporaryDirectories parent
+        let mine = directories.Create()
+        existing mine
+
+        let path =
+            match kind with
+            | "outside" -> Path.Combine(parent, "outside")
+            | "root" -> directories.Root
+            | "nested" -> Path.Combine(mine, "nested")
+            | "unrecorded" -> Path.Combine(directories.Root, "unrecorded")
+            | "respelled" -> Path.Combine(mine, "..", Path.GetFileName mine)
+            | _ -> OwnedTemporaryDirectories(parent).Create()
+
+        existing path
+
+        refuses (fun () -> directories.Delete path)
+        kept path
+        kept mine
+
+    /// Cleanup never deletes through a link, whether the link is inside a created directory or has replaced it.
+    [<TestCase(true); TestCase(false)>]
+    let ``delete never follows a link`` replaced =
+        let parent = Path.GetTempPath()
+        let outside = Path.Combine(parent, "outside")
+        existing outside
+        let directories = OwnedTemporaryDirectories parent
+        let mine = directories.Create()
+        let link = if replaced then mine else Path.Combine(mine, "link")
+        if replaced then Directory.Delete(mine, true)
+        linkTo link outside
+
+        if replaced then
+            refuses (fun () -> directories.Delete mine)
+        else
+            directories.Delete mine
+            Assert.That(Directory.Exists mine, Is.False)
+
+        Assert.That(File.Exists(Path.Combine(outside, "keep.txt")), Is.True)
+
+    /// Cleanup can delete a directory before the links that point to it. Windows lists names in order, so "z" comes after
+    /// the directory. Linux lists them in any order, so many links make it all but certain that some come after it.
+    [<Test>]
+    let ``delete removes links whose destination was deleted first`` () =
+        let parent = Path.GetTempPath()
+        let outside = Path.Combine(parent, "outside")
+        existing outside
+        let directories = OwnedTemporaryDirectories parent
+        let mine = directories.Create()
+        let destination = Path.Combine(mine, "m")
+        existing destination
+        linkTo (Path.Combine(mine, "outside-link")) outside
+
+        for name in (if OperatingSystem.IsWindows() then [ "a"; "z" ] else List.init 30 string) do
+            linkTo (Path.Combine(mine, name)) destination
+
+        directories.Delete mine
+        Assert.That(Directory.Exists directories.Root, Is.False)
+        kept outside
+
+    /// An open file makes the delete fail visibly. The directory stays recorded, so a later delete works.
+    [<Test>]
+    let ``failed delete is reported and can be tried again`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Linux deletes open files.")
+
+        let directories = OwnedTemporaryDirectories(Path.GetTempPath())
+        let mine = directories.Create()
+        let held = File.Create(Path.Combine(mine, "held.txt"))
+
+        try
+            Assert.Throws<IOException>(Action(fun () -> directories.Delete mine))
+            |> ignore
+        finally
+            held.Dispose()
+
+        directories.Delete mine
+        Assert.That(Directory.Exists directories.Root, Is.False)
+
+    /// Cleanup closes the pooled connections of the database it deletes, and leaves another database's pool open.
+    [<Test>]
+    let ``delete closes only its own database pool`` () =
+        task {
+            if not (OperatingSystem.IsWindows()) then
+                Assert.Ignore("Linux deletes open files.")
+
+            let directories = OwnedTemporaryDirectories(Path.GetTempPath())
+            let mine, other = directories.Create(), directories.Create()
+            let otherDatabase = Path.Combine(other, "grace-local.db")
+            do! LocalStateDb.ensureDbInitialized (Path.Combine(mine, "grace-local.db"))
+            do! LocalStateDb.ensureDbInitialized otherDatabase
+
+            directories.Delete mine
+            Assert.That(Directory.Exists mine, Is.False)
+
+            Assert.Throws<IOException>(Action(fun () -> File.Delete otherDatabase), "The other pool is still open.")
+            |> ignore
+
+            directories.Delete other
+            Assert.That(Directory.Exists directories.Root, Is.False)
+        }
+
 /// Exercises the real Library SQLite completion boundary and Windows filesystem guards.
-[<NonParallelizable>]
+[<NonParallelizable; OwnTempDirectory>]
 module LibraryLocalStateTests =
 
     /// Selects the NUnit Action overload without the deprecated TestDelegate conversion.
     let private throws<'T when 'T :> exn> action = Assert.Throws<'T>(Action action) |> ignore
 
-    /// Allocates a disposable existing-database location for one focused scenario.
+    /// Creates a directory for one database. OwnTempDirectory deletes it when the test ends.
     let private location () =
         let root = Path.Combine(Path.GetTempPath(), $"grace-library-local-{Guid.NewGuid():N}")
         Directory.CreateDirectory(root) |> ignore

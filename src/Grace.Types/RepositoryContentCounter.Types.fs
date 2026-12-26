@@ -87,7 +87,7 @@ module RepositoryContentCounter =
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<RepositoryContentCounterCommand>()
 
-    /// Carries one repair-only positive logical count replacement guarded by an exact actor revision.
+    /// Carries one repair-only logical count increase guarded by an exact actor revision.
     [<GenerateSerializer>]
     type RepositoryContentCounterRepairCommand =
         {

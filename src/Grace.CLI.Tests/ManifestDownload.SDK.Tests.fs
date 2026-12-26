@@ -117,7 +117,6 @@ type ManifestDownloadSdkTests() =
         task {
             let root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-manifest-download-{Guid.NewGuid():N}")
             let previousDirectory = Environment.CurrentDirectory
-            let previousConfiguration = if configurationFileExists () then Some(Current()) else None
 
             try
                 System.IO.Directory.CreateDirectory(root)
@@ -132,9 +131,7 @@ type ManifestDownloadSdkTests() =
             finally
                 Environment.CurrentDirectory <- previousDirectory
 
-                match previousConfiguration with
-                | Some configuration -> updateConfiguration configuration
-                | None -> resetConfiguration ()
+                resetConfiguration ()
 
                 if System.IO.Directory.Exists(root) then
                     try

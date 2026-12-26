@@ -79,6 +79,35 @@ module Common =
                 return Error(GraceError.Create (serialize exceptionResponse) parameters.CorrelationId)
         }
 
+    /// Turns Grace Server's answer to a POST into a GraceResult, keeping the server's own message for a refused command.
+    let internal readPostResponse<'U> (correlationId: string) (route: string) (elapsed: Duration) (response: HttpResponseMessage) : Task<GraceResult<'U>> =
+        task {
+            if response.IsSuccessStatusCode then
+                let! graceReturnValue = response.Content.ReadFromJsonAsync<GraceReturnValue<'U>>(Constants.JsonSerializerOptions)
+                //let! blah = response.Content.ReadAsStringAsync()
+                //logToConsole $"blah: {blah}"
+                //let graceReturnValue = JsonSerializer.Deserialize<GraceReturnValue<'U>>(blah, Constants.JsonSerializerOptions)
+
+                return
+                    Ok graceReturnValue
+                    |> enhance "ServerResponseTime" $"{elapsed.TotalMilliseconds:F3} ms"
+                    |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+            else if response.StatusCode = HttpStatusCode.NotFound then
+                let! responseBody = response.Content.ReadAsStringAsync()
+
+                return
+                    Error(ResponseErrors.fromNotFoundBody correlationId route responseBody)
+                    |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+            else
+                let! graceError = ResponseErrors.fromResponse correlationId route response
+
+                return
+                    Error graceError
+                    |> enhance "ServerResponseTime" $"{elapsed.TotalMilliseconds:F3} ms"
+                    |> enhance "StatusCode" $"{response.StatusCode}"
+                    |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+        }
+
     /// <summary>
     /// Sends POST commands to Grace Server.
     /// </summary>
@@ -99,38 +128,7 @@ module Common =
 
                 let endTime = getCurrentInstant ()
 
-                if response.IsSuccessStatusCode then
-                    let! graceReturnValue = response.Content.ReadFromJsonAsync<GraceReturnValue<'U>>(Constants.JsonSerializerOptions)
-                    //let! blah = response.Content.ReadAsStringAsync()
-                    //logToConsole $"blah: {blah}"
-                    //let graceReturnValue = JsonSerializer.Deserialize<GraceReturnValue<'U>>(blah, Constants.JsonSerializerOptions)
-
-                    return
-                        Ok graceReturnValue
-                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                else if response.StatusCode = HttpStatusCode.NotFound then
-                    let! responseBody = response.Content.ReadAsStringAsync()
-
-                    return
-                        Error(ResponseErrors.fromNotFoundBody parameters.CorrelationId route responseBody)
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                elif response.StatusCode = HttpStatusCode.BadRequest then
-                    let! errorMessage = response.Content.ReadAsStringAsync()
-
-                    return
-                        Error(GraceError.Create $"{errorMessage}" parameters.CorrelationId)
-                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                        |> enhance "StatusCode" $"{response.StatusCode}"
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                else
-                    let! graceError = ResponseErrors.fromResponse parameters.CorrelationId route response
-
-                    return
-                        Error graceError
-                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                        |> enhance "StatusCode" $"{response.StatusCode}"
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+                return! readPostResponse<'U> parameters.CorrelationId route (endTime - startTime) response
             with
             | ex ->
                 let exceptionResponse = Utilities.ExceptionResponse.Create ex

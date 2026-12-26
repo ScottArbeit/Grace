@@ -2,8 +2,6 @@ namespace Grace.Actors
 
 open Grace.Actors.Constants
 open Grace.Actors.Context
-open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -15,7 +13,6 @@ open Grace.Types.Events
 open Grace.Types.Common
 open Grace.Types.WorkItem
 open Microsoft.Extensions.Logging
-open NodaTime
 open Orleans
 open Orleans.Runtime
 open System
@@ -138,16 +135,9 @@ module WorkItem =
     type WorkItemActor([<PersistentState(StateName.WorkItem, Constants.GraceActorStorage)>] state: IPersistentState<List<WorkItemEvent>>) =
         inherit Grain()
 
-        static let actorName = ActorName.WorkItem
-
         let log = loggerFactory.CreateLogger("WorkItem.Actor")
 
-        let mutable currentCommand = String.Empty
-
         let workItemProjection = WorkItemProjection()
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
@@ -225,33 +215,23 @@ module WorkItem =
         interface IWorkItemActor with
             /// Reports whether this WorkItem actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
                 not
                 <| workItemProjection.Current.WorkItem.WorkItemId.Equals(WorkItemDto.Default.WorkItemId)
                 |> returnTask
 
             /// Returns the current WorkItem actor state snapshot.
-            member this.Get correlationId =
-                this.correlationId <- correlationId
-                workItemProjection.Current.WorkItem |> returnTask
+            member this.Get correlationId = workItemProjection.Current.WorkItem |> returnTask
 
             /// Returns the actor-only description reference for server hydration without exposing storage facts publicly.
-            member this.GetState correlationId =
-                this.correlationId <- correlationId
-                workItemProjection.Current |> returnTask
+            member this.GetState correlationId = workItemProjection.Current |> returnTask
 
             /// Returns the persisted WorkItem event stream for replay or audit.
             member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
                 state.State :> IReadOnlyList<WorkItemEvent>
                 |> returnTask
 
             /// Returns description replay evidence from this turn's projection and event stream so no append can land between them.
             member this.GetDescriptionReplayEvidence correlationId =
-                this.correlationId <- correlationId
-
                 (workItemProjection.Current, tryFindWorkItemEventByCorrelationId state.State correlationId)
                 |> returnTask
 
@@ -347,8 +327,6 @@ module WorkItem =
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
-                    this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
                     match command with

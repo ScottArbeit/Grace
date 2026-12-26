@@ -20,7 +20,7 @@ module Log =
     /// Configures CLI logging so command output stays separate from diagnostic events.
     let Log (level: LogLevel) (message: string) =
         let pattern = "uuuu'-'MM'-'dd'T'HH':'mm':'ss.fff"
-        printfn $"({getCurrentInstantExtended ()} {Utilities.getDiscriminatedUnionFullName level} {message}"
+        printfn $"({getCurrentInstantExtended ()} {Utilities.getDiscriminatedUnionFullName level}) {message}"
         ()
 
     /// Configures CLI logging so command output stays separate from diagnostic events.
