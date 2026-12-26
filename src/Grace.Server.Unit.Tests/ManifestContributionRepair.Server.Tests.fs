@@ -402,7 +402,7 @@ type ManifestContributionRepairServerTests() =
                 }
 
             let! error =
-                Assert.ThrowsAsync<InvalidOperationException>(fun () ->
+                Assert.ThrowsAsync<InvalidOperationException> (fun () ->
                     repairMissingRelationshipWith repairDependencies report action CancellationToken.None :> Task)
 
             Assert.That(error.Message, Does.Contain "Save retry")
@@ -457,8 +457,7 @@ type ManifestContributionRepairServerTests() =
                                 finalizedManifest.Size
                             )
 
-                        match!
-                            RepositoryContentCounterActor.handleWithRecentResult withoutRedis persist None counter command metadata CancellationToken.None
+                        match! RepositoryContentCounterActor.handleWithRecentResult withoutRedis persist None counter command metadata CancellationToken.None
                             with
                         | Ok _ -> ()
                         | Error error -> invalidOp error.Error
@@ -709,7 +708,13 @@ type ManifestContributionRepairServerTests() =
 
             let selector = DiagnosisSelector.DirectoryVersionId(rootDirectoryVersionId, None)
             let! signed = diagnose diagnosisDeps selector
-            Assert.That((expectPlan signed |> Array.exactlyOne).Action.Kind, Is.EqualTo "ReconcileRepositoryContentCount")
+
+            Assert.That(
+                (expectPlan signed |> Array.exactlyOne)
+                    .Action
+                    .Kind,
+                Is.EqualTo "ReconcileRepositoryContentCount"
+            )
 
             let mutable diagnosisCalls = 0
             let mutable writes = 0
