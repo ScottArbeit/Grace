@@ -202,8 +202,7 @@ type ArtifactReminderActorTests() =
     /// as a retry it can continue, or if a new ArtifactId is refused too.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.CreateAfterCleanupNeedsNewArtifactId() =
-        let repository =
-            { RepositoryDto.Default with OwnerId = Guid.NewGuid(); OrganizationId = Guid.NewGuid(); RepositoryId = Guid.NewGuid() }
+        let repository = { RepositoryDto.Default with OwnerId = Guid.NewGuid(); OrganizationId = Guid.NewGuid(); RepositoryId = Guid.NewGuid() }
 
         let workItemId = Guid.NewGuid()
         let cleanedId, newId = Guid.NewGuid(), Guid.NewGuid()
