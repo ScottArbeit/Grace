@@ -5240,9 +5240,9 @@ module Branch =
                             | Ok _ -> return 0
                             | Error error ->
                                 if parseResult |> verbose then
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{error}[/]")
+                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
                                 else
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error}[/]")
+                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
 
                                 return -1
                         }
@@ -5781,6 +5781,10 @@ module Branch =
                                         )
 
                                     match! downloadFilesFromObjectStorage getDownloadUriParameters fileVersionsToDownload graceIds.CorrelationId with
+                                    | Error error ->
+                                        // Rebase hasn't applied the parent's changes, updated Grace Status or created a Reference, so the user can run it again.
+                                        logToAnsiConsole Colors.Error error
+                                        return -1
                                     | Ok _ ->
                                         //logToAnsiConsole Colors.Verbose $"Succeeded in downloadFilesFromObjectStorage."
                                         fileVersionsToDownload
@@ -5790,168 +5794,170 @@ module Branch =
                                             // Copy the version from the object cache to the working directory.
                                             File.Copy(file.FullObjectPath, file.FullName))
 
-                                    //logToAnsiConsole Colors.Verbose $"Copied files into place."
-                                    | Error error -> AnsiConsole.WriteLine($"[{Colors.Error}]{Markup.Escape(error)}[/]")
+                                        //logToAnsiConsole Colors.Verbose $"Copied files into place."
 
-                                    // If a file has changed in the second diff, but not in the first diff, cool, we can keep those changes, nothing to be done.
+                                        // If a file has changed in the second diff, but not in the first diff, cool, we can keep those changes, nothing to be done.
 
-                                    // If a file has changed in both, we have to check the two diffs at the line-level to see if there are any conflicts.
-                                    let mutable potentialPromotionConflicts = false
+                                        // If a file has changed in both, we have to check the two diffs at the line-level to see if there are any conflicts.
+                                        let mutable potentialPromotionConflicts = false
 
-                                    for diff1Difference in diff1.Differences do
-                                        let diff2DifferenceQuery =
-                                            diff2.Differences.Where (fun d ->
-                                                d.RelativePath = diff1Difference.RelativePath
-                                                && d.FileSystemEntryType = FileSystemEntryType.File
-                                                && d.DifferenceType = DifferenceType.Change)
+                                        for diff1Difference in diff1.Differences do
+                                            let diff2DifferenceQuery =
+                                                diff2.Differences.Where (fun d ->
+                                                    d.RelativePath = diff1Difference.RelativePath
+                                                    && d.FileSystemEntryType = FileSystemEntryType.File
+                                                    && d.DifferenceType = DifferenceType.Change)
 
-                                        if diff2DifferenceQuery.Count() = 1 then
-                                            // We have a file that's changed in both diffs.
-                                            let diff2Difference = diff2DifferenceQuery.First()
+                                            if diff2DifferenceQuery.Count() = 1 then
+                                                // We have a file that's changed in both diffs.
+                                                let diff2Difference = diff2DifferenceQuery.First()
 
-                                            // Check the paired file hashes; if they're identical, ignore the file.
-                                            //let fileVersion1 = parentLatestPromotionLookup[$"{diff1Difference.RelativePath}"]
-                                            let fileVersion1 =
-                                                parentLatestPromotionLookup.FirstOrDefault(fun kvp -> kvp.Key = $"{diff1Difference.RelativePath}")
-                                            //let fileVersion2 = latestReferenceLookup[$"{diff2Difference.RelativePath}"]
-                                            let fileVersion2 = latestReferenceLookup.FirstOrDefault(fun kvp -> kvp.Key = $"{diff2Difference.RelativePath}")
+                                                // Check the paired file hashes; if they're identical, ignore the file.
+                                                //let fileVersion1 = parentLatestPromotionLookup[$"{diff1Difference.RelativePath}"]
+                                                let fileVersion1 =
+                                                    parentLatestPromotionLookup.FirstOrDefault(fun kvp -> kvp.Key = $"{diff1Difference.RelativePath}")
+                                                //let fileVersion2 = latestReferenceLookup[$"{diff2Difference.RelativePath}"]
+                                                let fileVersion2 = latestReferenceLookup.FirstOrDefault(fun kvp -> kvp.Key = $"{diff2Difference.RelativePath}")
 
-                                            if not (fileContentHashesMatch fileVersion1.Value fileVersion2.Value) then
-                                                // Compare them at a line level; if there are no overlapping lines, we can just modify the working-directory version.
-                                                // ...
-                                                // For now, we're just going to show a message.
-                                                AnsiConsole.MarkupLine(
-                                                    $"[{Colors.Important}]Potential promotion conflict: file {diff1Difference.RelativePath} has been changed in both the latest promotion, and in the current branch.[/]"
-                                                )
+                                                if not (fileContentHashesMatch fileVersion1.Value fileVersion2.Value) then
+                                                    // Compare them at a line level; if there are no overlapping lines, we can just modify the working-directory version.
+                                                    // ...
+                                                    // For now, we're just going to show a message.
+                                                    AnsiConsole.MarkupLine(
+                                                        $"[{Colors.Important}]Potential promotion conflict: file {diff1Difference.RelativePath} has been changed in both the latest promotion, and in the current branch.[/]"
+                                                    )
 
-                                                AnsiConsole.MarkupLine(
-                                                    $"[{Colors.Important}]fileVersion1.Sha256Hash: {fileVersion1.Value.Sha256Hash}; fileVersion1.LastWriteTimeUTC: {fileVersion1.Value.LastWriteTimeUtc}.[/]"
-                                                )
+                                                    AnsiConsole.MarkupLine(
+                                                        $"[{Colors.Important}]fileVersion1.Sha256Hash: {fileVersion1.Value.Sha256Hash}; fileVersion1.LastWriteTimeUTC: {fileVersion1.Value.LastWriteTimeUtc}.[/]"
+                                                    )
 
-                                                AnsiConsole.MarkupLine(
-                                                    $"[{Colors.Important}]fileVersion2.Sha256Hash: {fileVersion2.Value.Sha256Hash}; fileVersion2.LastWriteTimeUTC: {fileVersion2.Value.LastWriteTimeUtc}.[/]"
-                                                )
+                                                    AnsiConsole.MarkupLine(
+                                                        $"[{Colors.Important}]fileVersion2.Sha256Hash: {fileVersion2.Value.Sha256Hash}; fileVersion2.LastWriteTimeUTC: {fileVersion2.Value.LastWriteTimeUtc}.[/]"
+                                                    )
 
-                                                potentialPromotionConflicts <- true
+                                                    potentialPromotionConflicts <- true
 
-                                    /// Create new directory versions and updates Grace Status with them.
-                                    let getNewGraceStatusAndDirectoryVersions
-                                        (
-                                            showOutput,
-                                            graceStatus,
-                                            currentBranch: BranchDto,
-                                            differences: IEnumerable<FileSystemDifference>
-                                        )
-                                        =
-                                        task {
-                                            if differences.Count() > 0 then
-                                                let! (updatedGraceStatus, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions graceStatus differences
-
-                                                return Ok(updatedGraceStatus, newDirectoryVersions)
-                                            else
-                                                return Ok(graceStatus, List<LocalDirectoryVersion>())
-                                        }
-
-                                    /// Upload new DirectoryVersion records to the server.
-                                    let uploadNewDirectoryVersions (currentBranch: BranchDto) (newDirectoryVersions: List<LocalDirectoryVersion>) =
-                                        task {
-                                            if currentBranch.SaveEnabled
-                                               && newDirectoryVersions.Any() then
-                                                let saveParameters = SaveDirectoryVersionsParameters(BranchId = string currentBranch.BranchId)
-                                                saveParameters.OwnerId <- graceIds.OwnerIdString
-                                                saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                                                saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                                                saveParameters.CorrelationId <- graceIds.CorrelationId
-
-                                                saveParameters.DirectoryVersions <-
-                                                    newDirectoryVersions
-                                                        .Select(fun dv -> dv.ToDirectoryVersion)
-                                                        .ToList()
-
-                                                match! DirectoryVersion.SaveDirectoryVersions saveParameters with
-                                                | Ok returnValue -> return Ok()
-                                                | Error error -> return Error error
-                                            else
-                                                return Ok()
-                                        }
-
-                                    if not <| potentialPromotionConflicts then
-                                        // Yay! No promotion conflicts.
-                                        let mutable newGraceStatus = graceStatus
-
-                                        // Update the GraceStatus file with the new file versions (and therefore new LocalDirectoryVersion's) we just put in place.
-                                        // filesToDownload is, conveniently, the list of files we're changing in the rebase.
-                                        match! getNewGraceStatusAndDirectoryVersions (true, graceStatus, branchDto, filesToDownload) with
-                                        | Ok (updatedGraceStatus, newDirectoryVersions) ->
-                                            // Ensure that previous DirectoryVersions for a given path are deleted from GraceStatus.
-                                            newDirectoryVersions
-                                            |> Seq.iter (fun localDirectoryVersion ->
-                                                let directoryVersionsWithSameRelativePath =
-                                                    updatedGraceStatus.Index.Values.Where(fun dv -> dv.RelativePath = localDirectoryVersion.RelativePath)
-
-                                                if directoryVersionsWithSameRelativePath.Count() > 1 then
-                                                    // Delete all but the most recent DirectoryVersion for this path.
-                                                    directoryVersionsWithSameRelativePath
-                                                    |> Seq.where (fun dv ->
-                                                        dv.DirectoryVersionId
-                                                        <> localDirectoryVersion.DirectoryVersionId)
-                                                    |> Seq.iter (fun dv ->
-                                                        let mutable localDirectoryVersion = LocalDirectoryVersion.Default
-
-                                                        updatedGraceStatus.Index.Remove(dv.DirectoryVersionId, &localDirectoryVersion)
-                                                        |> ignore))
-
-                                            let! result = uploadNewDirectoryVersions branchDto newDirectoryVersions
-                                            do! writeGraceStatusFile updatedGraceStatus
-                                            do! updateGraceWatchInterprocessFilePreservingLiveWorkState updatedGraceStatus None
-                                            newGraceStatus <- updatedGraceStatus
-
-                                        | Error error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-
-                                        // Create a save reference to mark the state of the branch after rebase.
-                                        let rootDirectoryVersion = getRootDirectoryVersion newGraceStatus
-
-                                        let saveReferenceParameters =
-                                            Parameters.Branch.CreateReferenceParameters(
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                RepositoryId = graceIds.RepositoryIdString,
-                                                BranchId = graceIds.BranchIdString,
-                                                ReferenceId = ReferenceId.NewGuid(),
-                                                Sha256Hash = rootDirectoryVersion.Sha256Hash,
-                                                Blake3Hash = rootDirectoryVersion.Blake3Hash,
-                                                DirectoryVersionId = rootDirectoryVersion.DirectoryVersionId,
-                                                Message =
-                                                    $"Save after rebase from {parentBranchDto.BranchName}; {getShortSha256Hash parentLatestPromotion.Sha256Hash} - {parentLatestPromotion.ReferenceText}."
+                                        /// Create new directory versions and updates Grace Status with them.
+                                        let getNewGraceStatusAndDirectoryVersions
+                                            (
+                                                showOutput,
+                                                graceStatus,
+                                                currentBranch: BranchDto,
+                                                differences: IEnumerable<FileSystemDifference>
                                             )
+                                            =
+                                            task {
+                                                if differences.Count() > 0 then
+                                                    let! (updatedGraceStatus, newDirectoryVersions) =
+                                                        getNewGraceStatusAndDirectoryVersions graceStatus differences
 
-                                        match! Branch.Save(saveReferenceParameters) with
-                                        | Ok returnValue ->
-                                            // Add a rebase event to the branch.
-                                            let rebaseParameters =
-                                                Parameters.Branch.RebaseParameters(
+                                                    return Ok(updatedGraceStatus, newDirectoryVersions)
+                                                else
+                                                    return Ok(graceStatus, List<LocalDirectoryVersion>())
+                                            }
+
+                                        /// Upload new DirectoryVersion records to the server.
+                                        let uploadNewDirectoryVersions (currentBranch: BranchDto) (newDirectoryVersions: List<LocalDirectoryVersion>) =
+                                            task {
+                                                if currentBranch.SaveEnabled
+                                                   && newDirectoryVersions.Any() then
+                                                    let saveParameters = SaveDirectoryVersionsParameters(BranchId = string currentBranch.BranchId)
+                                                    saveParameters.OwnerId <- graceIds.OwnerIdString
+                                                    saveParameters.OrganizationId <- graceIds.OrganizationIdString
+                                                    saveParameters.RepositoryId <- graceIds.RepositoryIdString
+                                                    saveParameters.CorrelationId <- graceIds.CorrelationId
+
+                                                    saveParameters.DirectoryVersions <-
+                                                        newDirectoryVersions
+                                                            .Select(fun dv -> dv.ToDirectoryVersion)
+                                                            .ToList()
+
+                                                    match! DirectoryVersion.SaveDirectoryVersions saveParameters with
+                                                    | Ok returnValue -> return Ok()
+                                                    | Error error -> return Error error
+                                                else
+                                                    return Ok()
+                                            }
+
+                                        if not <| potentialPromotionConflicts then
+                                            // Yay! No promotion conflicts.
+                                            let mutable newGraceStatus = graceStatus
+
+                                            // Update the GraceStatus file with the new file versions (and therefore new LocalDirectoryVersion's) we just put in place.
+                                            // filesToDownload is, conveniently, the list of files we're changing in the rebase.
+                                            match! getNewGraceStatusAndDirectoryVersions (true, graceStatus, branchDto, filesToDownload) with
+                                            | Ok (updatedGraceStatus, newDirectoryVersions) ->
+                                                // Ensure that previous DirectoryVersions for a given path are deleted from GraceStatus.
+                                                newDirectoryVersions
+                                                |> Seq.iter (fun localDirectoryVersion ->
+                                                    let directoryVersionsWithSameRelativePath =
+                                                        updatedGraceStatus.Index.Values.Where(fun dv -> dv.RelativePath = localDirectoryVersion.RelativePath)
+
+                                                    if directoryVersionsWithSameRelativePath.Count() > 1 then
+                                                        // Delete all but the most recent DirectoryVersion for this path.
+                                                        directoryVersionsWithSameRelativePath
+                                                        |> Seq.where (fun dv ->
+                                                            dv.DirectoryVersionId
+                                                            <> localDirectoryVersion.DirectoryVersionId)
+                                                        |> Seq.iter (fun dv ->
+                                                            let mutable localDirectoryVersion = LocalDirectoryVersion.Default
+
+                                                            updatedGraceStatus.Index.Remove(dv.DirectoryVersionId, &localDirectoryVersion)
+                                                            |> ignore))
+
+                                                let! result = uploadNewDirectoryVersions branchDto newDirectoryVersions
+                                                do! writeGraceStatusFile updatedGraceStatus
+                                                do! updateGraceWatchInterprocessFilePreservingLiveWorkState updatedGraceStatus None
+                                                newGraceStatus <- updatedGraceStatus
+
+                                            | Error error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+
+                                            // Create a save reference to mark the state of the branch after rebase.
+                                            let rootDirectoryVersion = getRootDirectoryVersion newGraceStatus
+
+                                            let saveReferenceParameters =
+                                                Parameters.Branch.CreateReferenceParameters(
                                                     OwnerId = graceIds.OwnerIdString,
                                                     OrganizationId = graceIds.OrganizationIdString,
                                                     RepositoryId = graceIds.RepositoryIdString,
                                                     BranchId = graceIds.BranchIdString,
-                                                    ReferenceId = referenceId,
-                                                    BasedOn = parentLatestPromotion.ReferenceId
+                                                    ReferenceId = ReferenceId.NewGuid(),
+                                                    Sha256Hash = rootDirectoryVersion.Sha256Hash,
+                                                    Blake3Hash = rootDirectoryVersion.Blake3Hash,
+                                                    DirectoryVersionId = rootDirectoryVersion.DirectoryVersionId,
+                                                    Message =
+                                                        $"Save after rebase from {parentBranchDto.BranchName}; {getShortSha256Hash parentLatestPromotion.Sha256Hash} - {parentLatestPromotion.ReferenceText}."
                                                 )
 
-                                            match! Branch.Rebase(rebaseParameters) with
+                                            match! Branch.Save(saveReferenceParameters) with
                                             | Ok returnValue ->
-                                                AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")
-                                                return 0
+                                                // Add a rebase event to the branch.
+                                                let rebaseParameters =
+                                                    Parameters.Branch.RebaseParameters(
+                                                        OwnerId = graceIds.OwnerIdString,
+                                                        OrganizationId = graceIds.OrganizationIdString,
+                                                        RepositoryId = graceIds.RepositoryIdString,
+                                                        BranchId = graceIds.BranchIdString,
+                                                        ReferenceId = referenceId,
+                                                        BasedOn = parentLatestPromotion.ReferenceId
+                                                    )
+
+                                                match! Branch.Rebase(rebaseParameters) with
+                                                | Ok returnValue ->
+                                                    AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")
+                                                    return 0
+                                                | Error error ->
+                                                    logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                                                    return -1
                                             | Error error ->
                                                 logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
                                                 return -1
-                                        | Error error ->
-                                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                                            return -1
-                                    else
-                                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]A potential promotion conflict was detected. Rebase not successful.[/]")
+                                        else
+                                            AnsiConsole.MarkupLine(
+                                                $"[{Colors.Highlighted}]A potential promotion conflict was detected. Rebase not successful.[/]"
+                                            )
 
-                                        return -1
+                                            return -1
                                 else
                                     logToAnsiConsole Colors.Error (Markup.Escape($"{errors.First()}"))
                                     return -1
