@@ -69,6 +69,11 @@ module Configuration =
         member val public ServerUri = @"http://127.0.0.1:5000" with get, set
         /// This version of Grace.
         member val public ProgramVersion = Constants.CurrentConfigurationVersion with get, set
+
+        /// Identifies one saved version of this file. Every save creates a new value, so a Grace Watch status that carries
+        /// the same value describes the repository and Branch that this configuration selects.
+        member val public ConfigurationVersionId = Guid.Empty with get, set
+
         /// The current format of configuration.
         member val public ConfigurationVersion = String.Empty with get, set
 
@@ -94,8 +99,9 @@ module Configuration =
 
     let mutable private graceConfiguration = GraceConfiguration()
 
-    /// Writes the repository Grace configuration JSON to the specified config file path.
+    /// Writes the repository Grace configuration JSON to the specified config file path with a new ConfigurationVersionId.
     let saveConfigFile graceConfigurationFilePath (graceConfiguration: GraceConfiguration) =
+        graceConfiguration.ConfigurationVersionId <- Guid.NewGuid()
         let json = serialize graceConfiguration
         File.WriteAllText(graceConfigurationFilePath, json)
 

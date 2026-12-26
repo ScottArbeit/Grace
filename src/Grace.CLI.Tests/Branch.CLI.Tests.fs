@@ -1116,6 +1116,7 @@ module BranchCommandTests =
                         RepositoryName = RepositoryName configuration.RepositoryName
                         BranchId = configuration.BranchId
                         BranchName = BranchName configuration.BranchName
+                        ConfigurationVersionId = configuration.ConfigurationVersionId
                         RootDirectory = configuration.RootDirectory
                         HasPendingWatchWork = false
                         IsWorkingTreeClean = true
@@ -1527,6 +1528,7 @@ module BranchCommandTests =
                         RepositoryName = RepositoryName configuration.RepositoryName
                         BranchId = configuration.BranchId
                         BranchName = BranchName configuration.BranchName
+                        ConfigurationVersionId = configuration.ConfigurationVersionId
                         RootDirectory = configuration.RootDirectory
                         HasPendingWatchWork = false
                         IsWorkingTreeClean = true
@@ -1647,6 +1649,7 @@ module BranchCommandTests =
             RepositoryName = RepositoryName current.RepositoryName
             BranchId = current.BranchId
             BranchName = BranchName current.BranchName
+            ConfigurationVersionId = current.ConfigurationVersionId
             RootDirectory = current.RootDirectory
             HasPendingWatchWork = false
             IsWorkingTreeClean = true
@@ -1660,7 +1663,7 @@ module BranchCommandTests =
 
     /// Wraps a status snapshot in the inspection shape consumed by branch switch preflight.
     let private branchSwitchWatchInspection persistedMode status =
-        { Exists = true; Status = Some status; PersistedMode = persistedMode; SafetyFlags = status.SafetyFlags; ReadError = None }
+        { Exists = true; Status = Some status; PersistedMode = persistedMode; SafetyFlags = status.SafetyFlags; ReadError = None; WatchIsRunning = true }
 
     /// Builds clean durable journal evidence for branch switch preflight tests.
     let private cleanPendingJournalSummary () : LocalStateDb.WatchJournalPendingWorkSummary =
@@ -2420,7 +2423,7 @@ module BranchCommandTests =
             let currentIpcFile = Services.IpcFileName()
             let foreignRoot = Path.Combine(Path.GetTempPath(), $"grace-branch-switch-foreign-ipc-{Guid.NewGuid():N}")
 
-            let foreignIpcFile = Services.IpcFileNameForIdentity (Guid.NewGuid()) current.RepositoryName foreignRoot (Guid.NewGuid()) current.BranchName
+            let foreignIpcFile = Services.IpcFileNameForRootDirectory foreignRoot
 
             try
                 let foreignStatus =
@@ -2647,6 +2650,7 @@ module BranchCommandTests =
                             "requiresExplicitResync"
                         |]
                     ReadError = None
+                    WatchIsRunning = false
                 }
 
             let unreadableStatus: GraceWatchStatusInspection =
@@ -2660,6 +2664,7 @@ module BranchCommandTests =
                             "requiresExplicitResync"
                         |]
                     ReadError = Some "The Grace Watch status file exists but could not be read."
+                    WatchIsRunning = true
                 }
 
             let staleStatus =

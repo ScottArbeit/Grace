@@ -302,6 +302,8 @@ module Services =
             RepositoryName: RepositoryName
             BranchId: BranchId
             BranchName: BranchName
+            /// The saved configuration that was current before Grace Status was read for this snapshot.
+            ConfigurationVersionId: Guid
             RootDirectory: string
             HasPendingWatchWork: bool
             IsWorkingTreeClean: bool
@@ -394,6 +396,7 @@ module Services =
                 RepositoryName = RepositoryName String.Empty
                 BranchId = BranchId.Empty
                 BranchName = BranchName String.Empty
+                ConfigurationVersionId = Guid.Empty
                 RootDirectory = String.Empty
                 HasPendingWatchWork = false
                 IsWorkingTreeClean = true
@@ -414,6 +417,8 @@ module Services =
             RepositoryName: RepositoryName
             BranchId: BranchId
             BranchName: BranchName
+            /// The saved configuration that was current before Grace Status was read for this snapshot.
+            ConfigurationVersionId: Guid
             RootDirectory: string
             HasPendingWatchWork: bool
             IsWorkingTreeClean: bool
@@ -435,6 +440,8 @@ module Services =
             PersistedMode: GraceWatchRuntimeMode option
             SafetyFlags: string array
             ReadError: string option
+            /// True when a running Watch held its lock just before the status was read.
+            WatchIsRunning: bool
         }
 
         /// Reports the best runtime mode available from persisted IPC metadata or derived status facts.
@@ -510,8 +517,14 @@ module Services =
                     && this.HasLegacyLiveWatchStateIdentity)
             | _ -> false
 
-        /// Reports whether the IPC snapshot can serve trusted incremental shortcuts.
-        member this.IsUsable =
+        /// Reports whether the status belongs to a running Watch and to the configuration this process selected.
+        member this.IsFromCurrentWatchAndConfiguration =
+            this.Status
+            |> Option.exists (fun status -> WatchSession.mayUseStatus this.WatchIsRunning (Current().ConfigurationVersionId) status.ConfigurationVersionId)
+
+        /// Reports whether the status is fresh, healthy, and clean for the current repository. It does not check the Watch lock
+        /// or the configuration version, so callers must add the check that fits them.
+        member private this.IsHealthyAndClean =
             match this.Status, this.EffectiveMode with
             | Some status, Some GraceWatchRuntimeMode.HealthyIncremental ->
                 this.IsFresh
@@ -521,6 +534,19 @@ module Services =
                 && not status.HasPendingWatchWork
                 && this.HasCurrentRepositoryIdentity
             | _ -> false
+
+        /// Reports whether the IPC snapshot can serve trusted incremental shortcuts.
+        member this.IsUsable =
+            this.IsHealthyAndClean
+            && this.IsFromCurrentWatchAndConfiguration
+
+        /// Reports whether the running Watch can confirm its own clean status. Only Watch may use this. It accepts a
+        /// configuration without a version, which IsUsable refuses.
+        member this.IsConfirmedByWatch =
+            this.IsHealthyAndClean
+            && this.Status
+               |> Option.exists (fun status ->
+                   WatchSession.mayConfirmOwnStatus this.WatchIsRunning (Current().ConfigurationVersionId) status.ConfigurationVersionId)
 
         /// Reports whether a fresh Watch process appears to own the IPC file even when shortcuts are unavailable.
         member this.IsLiveProcess =
@@ -812,6 +838,7 @@ module Services =
             RepositoryName = status.RepositoryName
             BranchId = status.BranchId
             BranchName = status.BranchName
+            ConfigurationVersionId = status.ConfigurationVersionId
             RootDirectory = status.RootDirectory
             HasPendingWatchWork = status.HasPendingWatchWork
             IsWorkingTreeClean = status.IsWorkingTreeClean
@@ -866,6 +893,50 @@ module Services =
     let mutable graceWatchStatusUpdateTime = Instant.MinValue
     let mutable private graceWatchHasPendingWorkForStatus = 0
     let private graceWatchStatusWriteGate = new SemaphoreSlim(1, 1)
+    /// The ConfigurationVersionId in the last Watch status this process wrote.
+    let mutable private publishedConfigurationVersionId: Guid option = None
+
+    let private configurationVersionHold = WatchSession.ConfigurationVersionHold()
+    let mutable private watchLockOperations = WatchSession.fileLockOperations
+    /// The lock this process holds while it runs as `grace watch`. The process keeps it open until it exits.
+    let mutable private heldWatchLock: IDisposable option = None
+
+    /// Replaces the lock file operations so tests never open a real Watch lock.
+    let internal setWatchLockOperationsForTests operations = watchLockOperations <- operations
+
+    /// Releases the Watch lock. Call this after deleting the status, so a command never sees the lock without a current status.
+    let internal releaseGraceWatchLock () =
+        heldWatchLock
+        |> Option.iter (fun watchLock -> watchLock.Dispose())
+
+        heldWatchLock <- None
+
+    /// Uses the current ConfigurationVersionId for every Watch status this flow writes, until the result is disposed.
+    /// Call it before reading Grace Status.
+    let internal holdConfigurationVersionForWatchStatus () = configurationVersionHold.Start(Current().ConfigurationVersionId)
+
+    /// Moves an existing hold to the configuration that Watch just loaded. The caller reads Grace Status again afterward.
+    let internal renewHeldConfigurationVersion () = configurationVersionHold.Renew(Current().ConfigurationVersionId)
+
+    /// Lets a running Watch follow a configuration save that kept the same repository, Branch, and root directory.
+    /// A save that selected another Branch reaches Watch through the branch transition instead.
+    let internal adoptSavedConfigurationVersion () =
+        let current = Current()
+
+        match tryInspectCurrentDirectoryConfiguration () with
+        | Ok inspection when
+            inspection.Configuration.RepositoryId = current.RepositoryId
+            && inspection.Configuration.BranchId = current.BranchId
+            && inspection.Configuration.RootDirectory = current.RootDirectory
+            ->
+            current.ConfigurationVersionId <- inspection.Configuration.ConfigurationVersionId
+        | _ -> ()
+
+    /// Reports whether the last status this process wrote names an older configuration, so commands no longer use it.
+    let internal publishedConfigurationVersionIsOutdated () =
+        publishedConfigurationVersionId
+        |> Option.exists (fun published -> published <> Current().ConfigurationVersionId)
+
     let mutable parseResult: ParseResult = null
     let mutable private invocationCorrelationId: CorrelationId option = None
 
@@ -3884,20 +3955,23 @@ module Services =
         else
             Path.Combine(Path.GetTempPath(), "Grace", "repositories", repositoryId.ToString("N"), localRootScope, "working-directory-update")
 
-    /// Gets the repository-scoped Watch IPC path for a specific local repository identity.
-    let internal IpcFileNameForIdentity (repositoryId: Guid) (repositoryName: string) (rootDirectory: string) (branchId: Guid) (branchName: string) =
-        getNativeFilePath (
-            Path.Combine(localRepositoryBranchTempDirectoryForIdentity repositoryId repositoryName rootDirectory branchId branchName, Constants.IpcFileName)
-        )
+    /// Gets the Watch status path for one working directory. Every Branch uses the same file, and its contents name the Branch.
+    let internal IpcFileNameForRootDirectory (rootDirectory: string) =
+        let rootScope =
+            rootDirectory
+            |> localRepositoryRootScope
+            |> localRepositoryScopeSegment
+
+        getNativeFilePath (Path.Combine(Path.GetTempPath(), "Grace", "working-directories", rootScope, Constants.IpcFileName))
+
+    /// Gets the path of the lock that a running Watch holds open, next to the status file that it covers.
+    let private watchLockFileName (ipcFileName: string) = Path.Combine(Path.GetDirectoryName(ipcFileName), Constants.WatchLockFileName)
 
     /// The full path of the inter-process communication file that grace watch uses to communicate with other invocations of Grace.
-    let IpcFileName () =
-        let current = Current()
+    let IpcFileName () = IpcFileNameForRootDirectory(Current().RootDirectory)
 
-        IpcFileNameForIdentity current.RepositoryId current.RepositoryName current.RootDirectory current.BranchId current.BranchName
-
-    /// Reads one explicit Watch IPC path without consulting mutable process configuration.
-    let private inspectGraceWatchStatusAtPath ipcFileName =
+    /// Reads the status at one Watch IPC path. The caller sets WatchIsRunning from the lock check that came first.
+    let private readGraceWatchStatusAtPath ipcFileName =
         task {
             if System.IO.File.Exists(ipcFileName) then
                 try
@@ -3905,16 +3979,15 @@ module Services =
 
                     let status = deserializeNormalizedGraceWatchStatus json
 
-                    let inspection =
+                    return
                         {
                             Exists = true
                             Status = Some status
                             PersistedMode = tryReadGraceWatchPersistedMode json
                             SafetyFlags = status.SafetyFlags
                             ReadError = None
+                            WatchIsRunning = false
                         }
-
-                    return { inspection with SafetyFlags = safetyFlagsForGraceWatchStatusInspection inspection }
                 with
                 | _ ->
                     return
@@ -3928,6 +4001,7 @@ module Services =
                                     "requiresExplicitResync"
                                 |]
                             ReadError = Some "The Grace Watch status file exists but could not be read."
+                            WatchIsRunning = false
                         }
             else
                 return
@@ -3941,12 +4015,29 @@ module Services =
                                 "requiresExplicitResync"
                             |]
                         ReadError = None
+                        WatchIsRunning = false
                     }
+        }
+
+    /// Checks the Watch lock, then reads the status. The caller has already loaded its configuration.
+    let private inspectGraceWatchStatusAtPath ipcFileName =
+        task {
+            let! watchIsRunning, read =
+                WatchSession.readStatusAfterLock
+                    (fun () -> watchLockOperations.Observe(watchLockFileName ipcFileName))
+                    (fun () -> readGraceWatchStatusAtPath ipcFileName)
+
+            let inspection = { read with WatchIsRunning = watchIsRunning }
+
+            if inspection.Status.IsSome then
+                return { inspection with SafetyFlags = safetyFlagsForGraceWatchStatusInspection inspection }
+            else
+                return inspection
         }
 
     /// Reads Watch IPC status for an immutable operational repository identity.
     let internal inspectGraceWatchStatusForOperationalConfiguration (snapshot: OperationalConfigurationSnapshot) =
-        IpcFileNameForIdentity snapshot.RepositoryId snapshot.RepositoryName snapshot.RootDirectory snapshot.BranchId snapshot.BranchName
+        IpcFileNameForRootDirectory snapshot.RootDirectory
         |> inspectGraceWatchStatusAtPath
 
     /// Reads Watch IPC status for diagnostics without logging file paths, stack traces, or raw JSON.
@@ -3986,6 +4077,9 @@ module Services =
             RepositoryName = current.RepositoryName
             BranchId = current.BranchId
             BranchName = current.BranchName
+            ConfigurationVersionId =
+                configurationVersionHold.Held
+                |> Option.defaultValue current.ConfigurationVersionId
             RootDirectory = current.RootDirectory
             HasPendingWatchWork = hasPendingWatchWork
             IsWorkingTreeClean = not hasPendingWatchWork
@@ -4011,6 +4105,7 @@ module Services =
             RepositoryName = current.RepositoryName
             BranchId = current.BranchId
             BranchName = current.BranchName
+            ConfigurationVersionId = current.ConfigurationVersionId
             RootDirectory = current.RootDirectory
         }
 
@@ -4038,6 +4133,7 @@ module Services =
             | None -> do! writeGraceWatchStatusContractToStream fileStream graceWatchStatus
 
             graceWatchStatusUpdateTime <- graceWatchStatus.UpdatedAt
+            publishedConfigurationVersionId <- Some graceWatchStatus.ConfigurationVersionId
         }
 
     /// Writes grace watch status data through the CLI output contract with an optional runtime-mode override.
@@ -4050,9 +4146,6 @@ module Services =
             finally
                 graceWatchStatusWriteGate.Release() |> ignore
         }
-
-    /// Writes Grace Watch IPC status without forcing a compact runtime mode override.
-    let private writeGraceWatchStatus fileMode graceWatchStatus = writeGraceWatchStatusWithPersistedMode None fileMode graceWatchStatus
 
     /// Writes Grace Watch IPC content after converting the current Grace status snapshot.
     let private writeGraceWatchInterprocessFileSnapshotUnderGate
@@ -4202,84 +4295,92 @@ module Services =
         task {
             let! inspection = inspectGraceWatchStatus ()
 
-            // `grace watch` updates the file at least every five minutes to indicate that it's still alive.
-            // When `grace watch` exits, the status file is deleted in a try...finally (Program.CLI.fs), so the only
-            // circumstance where it would be on-disk without `grace watch` running is if the process were killed.
-            // Just to be safe, only return fresh status that contains real root data. A startup claim is only a
-            // duplicate-start guard and must not be consumed as a usable repository snapshot.
-            if inspection.IsUsable then return inspection.Status else return None // The file is stale, a startup claim, unreadable, or does not contain usable root data.
+            // A killed `grace watch` leaves its status file behind, but the operating system closes its lock. A status is
+            // usable only while a running Watch holds the lock and the status names the configuration this process loaded.
+            // Otherwise the command scans the working directory.
+            if inspection.IsUsable then return inspection.Status else return None
         }
 
-    /// Carries the previous clean root snapshot across the atomic Watch startup claim.
+    /// Carries the previous clean root snapshot across the Watch startup claim.
     type GraceWatchInterprocessClaim = { Claimed: bool; RetainedStatus: GraceWatchStatus option }
 
-    /// Atomically claims Watch IPC while retaining a stopped process's clean root for pre-scan boundary recovery.
-    let claimGraceWatchInterprocessFile () =
+    /// Reads the clean root that a stopped Watch left for the current repository identity, if there is one.
+    let private readRetainedGraceWatchStatus (fileStream: FileStream) =
         task {
-            let claimStatus = createGraceWatchStartupClaim ()
-
-            /// Writes claim to existing file data through the CLI output contract.
-            let writeClaimToExistingFile (fileStream: FileStream) =
-                task {
-                    fileStream.SetLength(0L)
-                    fileStream.Position <- 0L
-                    do! writeGraceWatchStatusContractToStream fileStream claimStatus
-                    graceWatchStatusUpdateTime <- claimStatus.UpdatedAt
-                }
+            use reader = new StreamReader(fileStream, Encoding.UTF8, detectEncodingFromByteOrderMarks = true, bufferSize = 4096, leaveOpen = true)
+            let! json = reader.ReadToEndAsync()
 
             try
-                do! writeGraceWatchStatus FileMode.CreateNew claimStatus
-                return { Claimed = true; RetainedStatus = None }
+                let status = deserializeNormalizedGraceWatchStatus json
+
+                let inspection =
+                    {
+                        Exists = true
+                        Status = Some status
+                        PersistedMode = tryReadGraceWatchPersistedMode json
+                        SafetyFlags = status.SafetyFlags
+                        ReadError = None
+                        WatchIsRunning = false
+                    }
+
+                if
+                    inspection.HasCurrentRepositoryIdentity
+                    && not status.IsStartupClaim
+                    && status.Mode = GraceWatchRuntimeMode.HealthyIncremental
+                    && status.IsWorkingTreeClean
+                    && not status.HasPendingWatchWork
+                    && status.RootDirectoryId <> DirectoryVersionId.Empty
+                    && not (String.IsNullOrWhiteSpace(string status.RootDirectorySha256Hash))
+                    && not (String.IsNullOrWhiteSpace(string status.RootDirectoryBlake3Hash))
+                then
+                    return Some status
+                else
+                    return None
             with
-            | :? IOException ->
-                try
-                    use fileStream = new FileStream(IpcFileName(), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+            // A new file is empty, and a killed Watch can leave a partial one. Neither has a root to keep.
+            | _ -> return None
+        }
 
-                    try
-                        use reader = new StreamReader(fileStream, Encoding.UTF8, detectEncodingFromByteOrderMarks = true, bufferSize = 4096, leaveOpen = true)
-                        let! json = reader.ReadToEndAsync()
-                        fileStream.Position <- 0L
+    /// Claims the working directory for this Watch and holds its lock, or reports that another Watch owns it.
+    /// Keeps a stopped Watch's clean root for recovery before the first scan.
+    let claimGraceWatchInterprocessFile () =
+        task {
+            let ipcFileName = IpcFileName()
+            let lockFileName = watchLockFileName ipcFileName
+            let claimStatus = createGraceWatchStartupClaim ()
 
-                        let existingGraceWatchStatus = deserializeNormalizedGraceWatchStatus json
+            Directory.CreateDirectory(Path.GetDirectoryName(ipcFileName))
+            |> ignore
 
-                        let existingGraceWatchInspection =
-                            {
-                                Exists = true
-                                Status = Some existingGraceWatchStatus
-                                PersistedMode = tryReadGraceWatchPersistedMode json
-                                SafetyFlags = existingGraceWatchStatus.SafetyFlags
-                                ReadError = None
+            let operations: WatchSession.StartupOperations<FileStream, GraceWatchStatus option> =
+                {
+                    TryOpenStatus =
+                        fun () ->
+                            try
+                                Some(new FileStream(ipcFileName, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                            with
+                            | :? IOException -> None
+                    ObserveLock = fun () -> watchLockOperations.Observe lockFileName
+                    WriteClaim =
+                        fun fileStream ->
+                            task {
+                                let! retainedStatus = readRetainedGraceWatchStatus fileStream
+                                fileStream.SetLength(0L)
+                                fileStream.Position <- 0L
+                                do! writeGraceWatchStatusContractToStream fileStream claimStatus
+                                return retainedStatus
                             }
+                    TryTakeLock = fun () -> watchLockOperations.TryTake lockFileName
+                    Pause = fun () -> task { do! Task.Delay(TimeSpan.FromMilliseconds(50.0)) }
+                }
 
-                        if isGraceWatchStatusFresh existingGraceWatchStatus
-                           && existingGraceWatchInspection.HasCurrentRepositoryIdentity then
-                            return { Claimed = false; RetainedStatus = None }
-                        else
-                            let retainedStatus =
-                                if
-                                    existingGraceWatchInspection.HasCurrentRepositoryIdentity
-                                    && not existingGraceWatchStatus.IsStartupClaim
-                                    && existingGraceWatchStatus.Mode = GraceWatchRuntimeMode.HealthyIncremental
-                                    && existingGraceWatchStatus.IsWorkingTreeClean
-                                    && not existingGraceWatchStatus.HasPendingWatchWork
-                                    && existingGraceWatchStatus.RootDirectoryId
-                                       <> DirectoryVersionId.Empty
-                                    && not (String.IsNullOrWhiteSpace(string existingGraceWatchStatus.RootDirectorySha256Hash))
-                                    && not (String.IsNullOrWhiteSpace(string existingGraceWatchStatus.RootDirectoryBlake3Hash))
-                                then
-                                    Some existingGraceWatchStatus
-                                else
-                                    None
-
-                            do! writeClaimToExistingFile fileStream
-                            return { Claimed = true; RetainedStatus = retainedStatus }
-                    with
-                    | _ ->
-                        do! writeClaimToExistingFile fileStream
-                        return { Claimed = true; RetainedStatus = None }
-                with
-                | :? IOException -> return { Claimed = false; RetainedStatus = None }
-
+            match! WatchSession.start 20 operations with
+            | None -> return { Claimed = false; RetainedStatus = None }
+            | Some (watchLock, retainedStatus) ->
+                heldWatchLock <- Some watchLock
+                graceWatchStatusUpdateTime <- claimStatus.UpdatedAt
+                publishedConfigurationVersionId <- Some claimStatus.ConfigurationVersionId
+                return { Claimed = true; RetainedStatus = retainedStatus }
         }
 
     /// Preserves the existing boolean claim contract for callers that do not perform startup recovery.

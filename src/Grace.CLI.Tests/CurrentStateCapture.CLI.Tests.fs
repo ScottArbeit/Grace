@@ -1138,6 +1138,7 @@ module CurrentStateCaptureCliTests =
                 RepositoryName = RepositoryName String.Empty
                 BranchId = BranchId.Empty
                 BranchName = BranchName String.Empty
+                ConfigurationVersionId = Guid.Empty
                 RootDirectory = Environment.CurrentDirectory
                 HasPendingWatchWork = false
                 IsWorkingTreeClean = true
