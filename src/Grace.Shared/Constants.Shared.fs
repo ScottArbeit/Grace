@@ -447,10 +447,6 @@ module Constants =
         [<Literal>]
         let GracePubSubSystem = "grace__pubsub__system"
 
-        /// Allows anonymous access to the Prometheus scraping endpoint when set to true.
-        [<Literal>]
-        let GraceMetricsAllowAnonymous = "grace__metrics__allow_anonymous"
-
         /// Azure Service Bus connection string
         [<Literal>]
         let AzureServiceBusConnectionString = "grace__azure_service_bus__connectionstring"
