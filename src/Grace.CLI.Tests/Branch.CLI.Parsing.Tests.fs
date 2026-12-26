@@ -6,7 +6,6 @@ open Grace.CLI.Command
 open Grace.Types.Common
 open NUnit.Framework
 open System
-open System.CommandLine
 
 /// Groups branch command parsing coverage for the CLI test project.
 [<Parallelizable(ParallelScope.All)>]
@@ -50,17 +49,6 @@ module BranchCommandParsingTests =
                 repositoryId.ToString()
             |]
 
-    let private referenceSourceRoot =
-        let rootCommand = RootCommand("Reference source-only parser")
-        rootCommand.Options.Add(Common.Options.correlationId)
-        rootCommand.Options.Add(Common.Options.source)
-        rootCommand.Options.Add(Common.Options.output)
-        rootCommand.Options.Add(Common.Options.schema)
-        rootCommand.Options.Add(Common.Options.examples)
-        rootCommand.Options.Add(Common.Options.select)
-        rootCommand.Subcommands.Add(Reference.Build)
-        rootCommand
-
     /// Asserts that parses matches the expected contract.
     let private assertParses args =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds args)
@@ -82,18 +70,6 @@ module BranchCommandParsingTests =
     /// Asserts that repository command does not parse matches the expected contract.
     let private assertRepositoryCommandDoesNotParse args =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse(withRepositoryIds args)
-        Assert.That(parseResult.Errors.Count, Is.GreaterThan(0))
-        parseResult
-
-    /// Asserts that reference source parses matches the expected contract.
-    let private assertReferenceSourceParses args =
-        let parseResult = referenceSourceRoot.Parse(withIds args)
-        parseResult.Errors.Count |> should equal 0
-        parseResult
-
-    /// Asserts that reference source does not parse matches the expected contract.
-    let private assertReferenceSourceDoesNotParse args =
-        let parseResult = referenceSourceRoot.Parse(withIds args)
         Assert.That(parseResult.Errors.Count, Is.GreaterThan(0))
         parseResult
 
@@ -350,19 +326,12 @@ module BranchCommandParsingTests =
             parseResult.GetValue<Guid>("--reference-id")
             |> should equal referenceId
 
-    /// Verifies both CLI implementations allocate a non-empty identity when callers omit the retry option.
+    /// Verifies the branch command allocates a non-empty identity when callers omit the retry option.
     [<Test>]
-    let ``reference producer CLI helpers allocate non-empty identity by default`` () =
+    let ``branch reference producer helper allocates non-empty identity by default`` () =
         let branchParseResult = assertParses [| "branch"; "save" |]
 
-        let referenceParseResult =
-            assertReferenceSourceParses [| "reference"
-                                           "save" |]
-
         Branch.getOrCreateReferenceId branchParseResult
-        |> should not' (equal Guid.Empty)
-
-        Reference.getOrCreateReferenceId referenceParseResult
         |> should not' (equal Guid.Empty)
 
     /// Verifies that branch switch keeps branch name precedence options available beside blake3 locator.
@@ -477,85 +446,6 @@ module BranchCommandParsingTests =
         Branch.fileContentHashesMatch first matching
         |> should equal true
 
-    /// Verifies that reference assign parses blake3 hash option.
-    [<Test>]
-    let ``reference assign parses BLAKE3 hash option`` () =
-        let parseResult =
-            assertReferenceSourceParses [| "reference"
-                                           "assign"
-                                           "--blake3-hash"
-                                           blake3Hash |]
-
-        parseResult.GetValue<string>("--blake3-hash")
-        |> should equal blake3Hash
-
-        Common.HashOptions.bindVersionHashLookupMode parseResult
-        |> should equal (Common.HashOptions.Blake3VersionHashLookup blake3Hash)
-
-    /// Verifies that reference assign preserves sha 256 and blake3 locator evidence.
-    [<Test>]
-    let ``reference assign preserves SHA-256 and BLAKE3 locator evidence`` () =
-        let parseResult =
-            assertReferenceSourceParses [| "reference"
-                                           "assign"
-                                           "--sha256-hash"
-                                           sha256Hash
-                                           "--blake3-hash"
-                                           blake3Hash |]
-
-        parseResult.GetValue<string>("--sha256-hash")
-        |> should equal sha256Hash
-
-        parseResult.GetValue<string>("--blake3-hash")
-        |> should equal blake3Hash
-
-        Common.HashOptions.bindVersionHashLookupMode parseResult
-        |> should equal (Common.HashOptions.PairedVersionHashLookup(sha256Hash, blake3Hash))
-
-    /// Verifies that reference assign preserves message in assign parameters.
-    [<Test>]
-    let ``reference assign preserves message in assign parameters`` () =
-        let message = "Promote CLI candidate"
-
-        let parseResult =
-            assertReferenceSourceParses [| "reference"
-                                           "assign"
-                                           "--sha256-hash"
-                                           sha256Hash
-                                           "--message"
-                                           message |]
-
-        let parameters = Reference.buildAssignParameters parseResult
-
-        parameters.Sha256Hash |> should equal sha256Hash
-        parameters.Message |> should equal message
-
-    /// Verifies that reference assign normalizes hash option values in parameters.
-    [<Test>]
-    let ``reference assign normalizes hash option values in parameters`` () =
-        let parseResult =
-            assertReferenceSourceParses [| "reference"
-                                           "assign"
-                                           "--sha256-hash"
-                                           uppercaseSha256Hash
-                                           "--message"
-                                           "Promote CLI candidate" |]
-
-        let parameters = Reference.buildAssignParameters parseResult
-
-        parameters.Sha256Hash |> should equal sha256Hash
-
-    /// Verifies that reference assign rejects malformed blake3 option values.
-    [<Test>]
-    let ``reference assign rejects malformed BLAKE3 option values`` () =
-        assertReferenceSourceDoesNotParse [| "reference"
-                                             "assign"
-                                             "--blake3-hash"
-                                             "not-blake3"
-                                             "--message"
-                                             "Promote CLI candidate" |]
-        |> ignore
-
     /// Verifies that diff hash commands parse validated sha 256 and blake3 prefixes.
     [<Test>]
     let ``diff hash commands parse validated SHA-256 and BLAKE3 prefixes`` () =
@@ -596,29 +486,6 @@ module BranchCommandParsingTests =
                                                "--sha256-hash"
                                                "not-sha" |]
         |> ignore
-
-    /// Verifies that source only reference commands are not exposed from root command.
-    [<Test>]
-    let ``source-only reference commands are not exposed from root command`` () =
-        for commandName in
-            [|
-                "assign"
-                "checkpoint"
-                "commit"
-                "create-external"
-                "delete"
-                "get"
-                "promote"
-                "save"
-                "tag"
-            |] do
-            let parseResult =
-                assertDoesNotParse [| "reference"
-                                      commandName |]
-
-            parseResult.Errors
-            |> Seq.exists (fun error -> error.Message.Contains("Unrecognized command or argument 'reference'", StringComparison.OrdinalIgnoreCase))
-            |> should equal true
 
     /// Verifies that forbidden branch annotate v1 options are unavailable.
     [<Test>]

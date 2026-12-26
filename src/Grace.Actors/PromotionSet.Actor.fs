@@ -1117,13 +1117,38 @@ module PromotionSet =
         member private this.FileVersionEquivalent(left: FileVersion option, right: FileVersion option) = fileVersionEquivalent left right
 
         /// Returns the tree under a root DirectoryVersion: the one in `treesInMemory` with exactly that DirectoryVersionId, or
-        /// else the one the DirectoryVersion actors return.
-        member private this.LoadDirectorySnapshot(treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>, directoryVersionId: DirectoryVersionId) =
+        /// else the one the DirectoryVersion actors return. A tree that can't be read completely is an Error, so the recompute
+        /// fails and can be retried: a short tree would look like deleted files, and an exception would leave the steps
+        /// Computing forever.
+        member private this.LoadDirectorySnapshot
+            (
+                treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>,
+                directoryVersionId: DirectoryVersionId
+            ) : Task<Result<DirectorySnapshot, GraceError>> =
             task {
-                match treesInMemory.TryGetValue directoryVersionId with
-                | true, snapshot -> return Ok snapshot
-                | _ when directoryVersionId = DirectoryVersionId.Empty -> return Ok(snapshotOf Seq.empty)
-                | _ ->
+                try
+                    match treesInMemory.TryGetValue directoryVersionId with
+                    | true, snapshot -> return Ok snapshot
+                    | _ -> return! this.LoadCompleteDirectorySnapshot directoryVersionId
+                with
+                | ex ->
+                    log.LogError(
+                        ex,
+                        "Failed to read DirectoryVersionId {DirectoryVersionId} for PromotionSetId {PromotionSetId}; CorrelationId: {CorrelationId}.",
+                        directoryVersionId,
+                        promotionSetDto.PromotionSetId,
+                        this.correlationId
+                    )
+
+                    return Error(GraceError.Create $"DirectoryVersion {directoryVersionId} could not be read completely. Try again." this.correlationId)
+            }
+
+        /// Reads one side's tree. It raises when a DirectoryVersion can't be read, and returns an Error when one doesn't exist.
+        member private this.LoadCompleteDirectorySnapshot(directoryVersionId: DirectoryVersionId) : Task<Result<DirectorySnapshot, GraceError>> =
+            task {
+                if directoryVersionId = DirectoryVersionId.Empty then
+                    return Ok(snapshotOf Seq.empty)
+                else
                     let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryVersionId promotionSetDto.RepositoryId this.correlationId
                     let! rootDirectoryVersion = directoryVersionActorProxy.Get this.correlationId
 
@@ -1140,11 +1165,13 @@ module PromotionSet =
                     else
                         let! recursiveResult = directoryVersionActorProxy.GetRecursiveDirectoryVersions false this.correlationId
 
+                        // Check the tree before it becomes a snapshot, because a missing DirectoryVersion looks like deleted files.
                         return
-                            recursiveResult.Value
-                            |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion)
-                            |> snapshotOf
-                            |> Ok
+                            Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete directoryVersionId recursiveResult.Value this.correlationId
+                            |> Result.map (
+                                Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion)
+                                >> snapshotOf
+                            )
             }
 
         /// Reads read text file version content required by the PromotionSet actor workflow.

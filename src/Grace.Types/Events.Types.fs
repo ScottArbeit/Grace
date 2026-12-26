@@ -1,19 +1,9 @@
 namespace Grace.Types
 
-open Grace.Types
 open Grace.Types.Common
 open Grace.Shared.Utilities
-open NodaTime
 open Orleans
 open System.Runtime.Serialization
-open Grace.Types.WorkItem
-open Grace.Types.Policy
-open Grace.Types.Review
-open Grace.Types.Queue
-open Grace.Types.PromotionSet
-open Grace.Types.Validation
-open Grace.Types.Artifact
-open Grace.Types.Webhooks
 open Grace.Types.Library
 
 /// Contains events helpers.
