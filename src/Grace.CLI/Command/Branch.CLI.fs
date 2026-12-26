@@ -5240,9 +5240,9 @@ module Branch =
                             | Ok _ -> return 0
                             | Error error ->
                                 if parseResult |> verbose then
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{error}[/]")
+                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
                                 else
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error}[/]")
+                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
 
                                 return -1
                         }
@@ -5782,7 +5782,7 @@ module Branch =
 
                                     match! downloadFilesFromObjectStorage getDownloadUriParameters fileVersionsToDownload graceIds.CorrelationId with
                                     | Error error ->
-                                        // Nothing has changed yet: not the working directory, Grace Status or any Reference. So the user can run rebase again.
+                                        // Rebase hasn't applied the parent's changes, updated Grace Status or created a Reference, so the user can run it again.
                                         logToAnsiConsole Colors.Error error
                                         return -1
                                     | Ok _ ->

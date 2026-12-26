@@ -2057,6 +2057,8 @@ module Services =
             | AzureBlobStorage ->
                 let missingFiles =
                     files.ToArray()
+                    // A folder replaced by a file with the same name lists that file twice. Two downloads must not save to one path.
+                    |> Array.distinctBy (fun f -> f.LocalFileVersion.FullObjectPath)
                     |> Array.where (fun f ->
                         not
                         <| File.Exists(f.LocalFileVersion.FullObjectPath))

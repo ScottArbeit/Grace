@@ -114,6 +114,82 @@ module RebaseTests =
         |> Array.map (fun path -> Path.GetFileName path, File.ReadAllBytes path)
         |> Map.ofArray
 
+    /// Reads one HTTP request and returns its path and body, or None when the client sent nothing.
+    /// Latin-1 keeps one character for each byte while lengths are counted.
+    let private readRequest (stream: Stream) (cancellationToken: CancellationToken) =
+        task {
+            use reader = new StreamReader(stream, Encoding.Latin1, false, 4096, leaveOpen = true)
+            let! requestLine = reader.ReadLineAsync cancellationToken
+            let headers = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            let! firstHeader = reader.ReadLineAsync cancellationToken
+            let mutable header = firstHeader
+
+            while not (String.IsNullOrEmpty header) do
+                let separator = header.IndexOf ':'
+                headers[header.Substring(0, separator)] <- header.Substring(separator + 1).Trim()
+                let! nextHeader = reader.ReadLineAsync cancellationToken
+                header <- nextHeader
+
+            let body = List<char>()
+
+            /// Appends the given number of bytes to the body.
+            let readBody length =
+                task {
+                    let buffer = Array.zeroCreate<char> length
+                    let! read = reader.ReadBlockAsync(Memory(buffer), cancellationToken)
+                    if read < length then invalidOp "The request ended early."
+                    body.AddRange buffer
+                }
+
+            if headers.ContainsKey "Transfer-Encoding" then
+                let mutable remaining = true
+
+                while remaining do
+                    let! size = reader.ReadLineAsync cancellationToken
+                    let length = Convert.ToInt32(size, 16)
+                    do! readBody length
+                    let! _ = reader.ReadLineAsync cancellationToken
+                    remaining <- length > 0
+            elif headers.ContainsKey "Content-Length" then
+                do! readBody (Int32.Parse headers["Content-Length"])
+
+            if isNull requestLine then
+                return None
+            else
+                let path = requestLine.Split(' ', '?')[1]
+                return Some(path, Encoding.UTF8.GetString(Encoding.Latin1.GetBytes(body.ToArray())))
+        }
+
+    /// Writes one HTTP response and tells the client to close the connection. A blob gets the headers that the Azure client needs.
+    let private writeResponse (stream: Stream) isBlob (status: HttpStatusCode) (content: byte array) =
+        task {
+            let status =
+                if isBlob && status = HttpStatusCode.OK then
+                    HttpStatusCode.PartialContent
+                else
+                    status
+
+            let headers =
+                [
+                    $"HTTP/1.1 {int status} {status}"
+                    $"Content-Length: {content.Length}"
+                    "Connection: close"
+                    if isBlob then
+                        "Content-Type: application/octet-stream"
+                        "ETag: \"rebase\""
+                        "Last-Modified: Tue, 01 Jan 2030 00:00:00 GMT"
+                        "x-ms-blob-type: BlockBlob"
+
+                        if status = HttpStatusCode.PartialContent then
+                            $"Content-Range: bytes 0-{content.Length - 1}/{content.Length}"
+                    else
+                        "Content-Type: application/json"
+                ]
+
+            do! stream.WriteAsync(ReadOnlyMemory(Encoding.ASCII.GetBytes(String.Join("\r\n", headers) + "\r\n\r\n")))
+            do! stream.WriteAsync(ReadOnlyMemory content)
+        }
+
     /// Describes one Repository whose parent branch has moved on, and the requests its stand-in server received.
     type private RebaseFixture =
         {
@@ -138,13 +214,9 @@ module RebaseTests =
         let savedToken = Environment.GetEnvironmentVariable("GRACE_TOKEN")
         let savedServer = Environment.GetEnvironmentVariable("GRACE_SERVER_URI")
 
-        use port = new TcpListener(IPAddress.Loopback, 0)
-        port.Start()
-        let uri = $"http://127.0.0.1:{(port.LocalEndpoint :?> IPEndPoint).Port}"
-        port.Stop()
-        use listener = new HttpListener()
-        listener.Prefixes.Add(uri + "/")
+        use listener = new TcpListener(IPAddress.Loopback, 0)
         listener.Start()
+        let uri = $"http://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}"
         use stop = new CancellationTokenSource()
         let mutable server = Task.CompletedTask
 
@@ -270,50 +342,40 @@ module RebaseTests =
             server <-
                 task {
                     try
-                        while not stop.IsCancellationRequested do
-                            let! context = listener.GetContextAsync().WaitAsync stop.Token
-                            use response = context.Response
-                            response.KeepAlive <- false
-                            let route = context.Request.Url.AbsolutePath
-                            requests.Enqueue(route.ToLowerInvariant())
-                            use reader = new StreamReader(context.Request.InputStream)
-                            let! body = reader.ReadToEndAsync()
-                            let status, content = answer route body
+                        try
+                            while not stop.IsCancellationRequested do
+                                use! client = listener.AcceptTcpClientAsync stop.Token
+                                use stream = client.GetStream()
 
-                            if route.StartsWith("/blob/", StringComparison.Ordinal) then
-                                response.ContentType <- "application/octet-stream"
-                                response.Headers[ "ETag" ] <- "\"rebase\""
-                                response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
-                                response.Headers[ "x-ms-blob-type" ] <- "BlockBlob"
-
-                                if status = HttpStatusCode.OK then
-                                    response.StatusCode <- int HttpStatusCode.PartialContent
-                                    response.Headers[ "Content-Range" ] <- $"bytes 0-{content.Length - 1}/{content.Length}"
-                                else
-                                    response.StatusCode <- int status
-                            else
-                                response.ContentType <- "application/json"
-                                response.StatusCode <- int status
-
-                            response.ContentLength64 <- int64 content.Length
-                            do! response.OutputStream.WriteAsync(content, 0, content.Length)
-                    with
-                    | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                                match! readRequest stream stop.Token with
+                                | None -> ()
+                                | Some (route, body) ->
+                                    requests.Enqueue(route.ToLowerInvariant())
+                                    let status, content = answer route body
+                                    do! writeResponse stream (route.StartsWith("/blob/", StringComparison.Ordinal)) status content
+                        with
+                        | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                    finally
+                        // If the server fails, the command under test gets a refused connection instead of waiting for an answer.
+                        listener.Stop()
                 }
 
             Environment.SetEnvironmentVariable("GRACE_TOKEN", Grace.Types.PersonalAccessToken.formatToken "rebase" (Guid.NewGuid()) (Array.zeroCreate 32))
             Environment.SetEnvironmentVariable("GRACE_SERVER_URI", uri)
             action { Configuration = configuration; Before = before; After = after; Requests = requests }
         finally
-            stop.Cancel()
-            server.GetAwaiter().GetResult()
-            Environment.SetEnvironmentVariable("GRACE_TOKEN", savedToken)
-            Environment.SetEnvironmentVariable("GRACE_SERVER_URI", savedServer)
-            Services.parseResult <- originalParseResult
-            Environment.CurrentDirectory <- originalDirectory
-            resetConfiguration ()
-            SqliteConnection.ClearAllPools()
-            if Directory.Exists root then Directory.Delete(root, true)
+            try
+                // This rethrows a fault in the stand-in server, so that it fails the test.
+                stop.Cancel()
+                server.GetAwaiter().GetResult()
+            finally
+                Environment.SetEnvironmentVariable("GRACE_TOKEN", savedToken)
+                Environment.SetEnvironmentVariable("GRACE_SERVER_URI", savedServer)
+                Services.parseResult <- originalParseResult
+                Environment.CurrentDirectory <- originalDirectory
+                resetConfiguration ()
+                SqliteConnection.ClearAllPools()
+                if Directory.Exists root then Directory.Delete(root, true)
 
     /// Reads the root DirectoryVersion recorded in Grace Status.
     let private readStatusRoot () =
