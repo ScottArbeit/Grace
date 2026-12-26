@@ -1019,3 +1019,118 @@ module WorkItemAttachmentRequestTests =
     let ``workitem attachments add reports a missing file before any request`` () =
         let missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.md")
         assertAddRejectedLocally [| "--file"; missingFile |] $"File does not exist: {missingFile}"
+
+/// Checks what `grace workitem create` prints, using a stand-in for the server call.
+[<NonParallelizable>]
+module WorkItemCreateOutputTests =
+    open Grace.CLI.Command
+    open Grace.Shared
+    open Grace.Types.Common
+    open Spectre.Console
+
+    /// Runs create against a stand-in server answer. Returns the WorkItemId in the request and everything the command printed.
+    let private create (outputFormat: string) (extraArgs: string array) (answer: GraceResult<string>) =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "--output"
+                    outputFormat
+                    "workitem"
+                    "create"
+                    "--title"
+                    "Synthetic WorkItem"
+                    "--owner-id"
+                    Guid.NewGuid().ToString()
+                    "--organization-id"
+                    Guid.NewGuid().ToString()
+                    "--repository-id"
+                    Guid.NewGuid().ToString()
+                    yield! extraArgs
+                |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+
+        // The shared progress display keeps the console it was created with, so create it before redirecting output.
+        Common.progress |> ignore
+
+        use writer = new StringWriter()
+        let originalOut = Console.Out
+        let originalAnsiConsole = AnsiConsole.Console
+        let settings = AnsiConsoleSettings(Ansi = AnsiSupport.No, ColorSystem = ColorSystemSupport.NoColors, Out = AnsiConsoleOutput(writer))
+        let mutable requestedId = String.Empty
+
+        /// Records the WorkItemId in the request and returns the chosen answer.
+        let createWorkItem (parameters: Parameters.WorkItem.CreateWorkItemParameters) =
+            requestedId <- parameters.WorkItemId
+            Task.FromResult answer
+
+        try
+            Console.SetOut(writer)
+            AnsiConsole.Console <- AnsiConsole.Create(settings)
+
+            let result =
+                (WorkItemCommand.createHandlerWith createWorkItem parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Common.renderOutput parseResult result |> ignore
+        finally
+            Console.SetOut(originalOut)
+            AnsiConsole.Console <- originalAnsiConsole
+
+        requestedId, writer.ToString()
+
+    /// The server's answer to a successful create.
+    let private created: GraceResult<string> = Ok(GraceReturnValue.Create "Synthetic success" "synthetic-correlation-id")
+
+    /// Counts the lines that tell the user which WorkItemId was generated.
+    let private countIdLines (workItemId: string) (output: string) =
+        output.Split('\n')
+        |> Array.filter (fun line -> line.Trim() = $"WorkItemId: {workItemId}")
+        |> Array.length
+
+    /// Verifies that the user sees the same generated WorkItemId that was sent to the server.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``create without an ID prints the generated WorkItemId once`` (outputFormat: string) =
+        let requestedId, output = create outputFormat [||] created
+
+        Guid.Parse(requestedId)
+        |> should not' (equal Guid.Empty)
+
+        Assert.That(countIdLines requestedId output, Is.EqualTo(1), output)
+
+    /// Verifies that JSON output is still one document holding the server's answer.
+    [<Test>]
+    let ``create without an ID keeps JSON output to one document`` () =
+        let _, output = create "Json" [||] created
+        use document = JsonDocument.Parse(output)
+
+        document
+            .RootElement
+            .GetProperty("ReturnValue")
+            .GetString()
+        |> should equal "Synthetic success"
+
+    /// Verifies that Silent output stays empty.
+    [<Test>]
+    let ``create without an ID prints nothing in Silent output`` () =
+        let _, output = create "Silent" [||] created
+        output |> should equal String.Empty
+
+    /// Verifies that a failed create doesn't show an ID for a WorkItem that may not exist.
+    [<Test>]
+    let ``failed create does not print a WorkItemId`` () =
+        let requestedId, output = create "Minimal" [||] (Error(GraceError.Create "Synthetic failure" "synthetic-correlation-id"))
+        output |> should haveSubstring "Synthetic failure"
+        output |> should not' (haveSubstring requestedId)
+
+    /// Verifies that Minimal output doesn't repeat an ID the user supplied.
+    [<Test>]
+    let ``create with an ID does not repeat it`` () =
+        let suppliedId = Guid.NewGuid().ToString()
+        let requestedId, output = create "Minimal" [| "--work-item-id"; suppliedId |] created
+        requestedId |> should equal suppliedId
+        output |> should equal String.Empty
