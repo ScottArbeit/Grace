@@ -512,54 +512,6 @@ module Reference =
             correlationId
         )
 
-    /// Applies manifest contribution boundary changes to the Reference actor state.
-    let private applyManifestContributionBoundary (plans: ManifestSaveContributionPlan list) (metadata: EventMetadata) =
-        task {
-            let planArray = plans |> List.toArray
-            let mutable planIndex = 0
-            let mutable error: GraceError option = None
-
-            while planIndex < planArray.Length && error.IsNone do
-                let plan = planArray[planIndex]
-
-                let counterActor =
-                    createRepositoryContentCounterActor plan.RepositoryId plan.Manifest.StoragePoolId plan.Manifest.ManifestAddress metadata.CorrelationId
-
-                match! counterActor.Handle plan.CounterCommand metadata with
-                | Error graceError -> error <- Some graceError
-                | Ok counterReturnValue ->
-                    let! counterEvents = counterActor.GetEvents metadata.CorrelationId
-
-                    match tryCreateManifestContributionStartForCounterDecision plan counterReturnValue.ReturnValue counterEvents with
-                    | None -> ()
-                    | Some startCommand ->
-                        let workflowActor =
-                            createManifestContributionWorkflowActor
-                                plan.RepositoryId
-                                plan.Manifest.StoragePoolId
-                                plan.Manifest.ManifestAddress
-                                metadata.CorrelationId
-
-                        match startCommand with
-                        | ManifestContributionWorkflowCommand.Start (operationId,
-                                                                     repositoryId,
-                                                                     storagePoolId,
-                                                                     manifestAddress,
-                                                                     direction,
-                                                                     ranges,
-                                                                     counterRevision) ->
-                            match! workflowActor.Start operationId repositoryId storagePoolId manifestAddress direction ranges counterRevision metadata with
-                            | Ok _ -> ()
-                            | Error graceError -> error <- Some graceError
-                        | _ -> error <- Some(GraceError.Create "Manifest contribution save boundary expected a workflow start command." metadata.CorrelationId)
-
-                planIndex <- planIndex + 1
-
-            match error with
-            | Some graceError -> return Error graceError
-            | None -> return Ok()
-        }
-
     /// Implements the Orleans grain for reference actor.
     type ReferenceActor
         (
