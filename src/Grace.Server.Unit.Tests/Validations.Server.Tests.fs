@@ -275,6 +275,37 @@ type Validations() =
         Assert.That(Result.isError empty, Is.True)
         Assert.That(Result.isError short, Is.True)
 
+    /// Verifies that valid names and hashes are rejected once a final newline is added, which .NET's `$` would let through (#1788).
+    [<Test>]
+    member this.``final newline makes a valid name or hash invalid``() =
+        let sha256 = "67a1790dca55b8803ad024ee28f616a284df5dd7b8ba5f68b4b252a5e925af79"
+        let blake3 = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+
+        let cases =
+            [
+                "name", "acme", String.isValidGraceName
+                "64-character name", String('a', 64), String.isValidGraceName
+                "SHA-256 prefix", "67", String.isValidSha256HashPrefix
+                "optional SHA-256 prefix", "67", String.isEmptyOrValidSha256HashPrefix
+                "64-character SHA-256 prefix", sha256, String.isValidSha256HashPrefix
+                "full SHA-256", sha256, String.isValidSha256VersionHash
+                "BLAKE3 prefix", "af", String.isValidBlake3HashPrefix
+                "optional BLAKE3 prefix", "af", String.isEmptyOrValidBlake3HashPrefix
+                "64-character BLAKE3 prefix", blake3, String.isValidBlake3HashPrefix
+                "full BLAKE3", blake3, String.isValidBlake3VersionHash
+            ]
+
+        Assert.Multiple (fun () ->
+            for caseName, value, validate in cases do
+                Assert.That((validate value TestError.TestFailed).Result, Is.EqualTo(Common.okResult), caseName)
+
+                Assert.That(
+                    (validate (value + "\n") TestError.TestFailed)
+                        .Result,
+                    Is.EqualTo(Common.errorResult),
+                    $"{caseName} and a newline"
+                ))
+
     /// Verifies that string length less than max length returns Ok.
     [<Test>]
     member this.``string length less than max length returns Ok``() =
@@ -301,6 +332,30 @@ type Validations() =
                 .Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
+
+    /// Verifies that a null string returns the supplied error instead of throwing (#1762).
+    [<Test>]
+    member this.``null string for max length returns Error``() =
+        let result =
+            (String.maxLength null 10 TestError.TestFailed)
+                .Result
+
+        Assert.That(result, Is.EqualTo(Common.errorResult))
+
+    /// Verifies that a null description is reported as missing, although building the array also runs the length check (#1762).
+    [<Test>]
+    member this.``null description is reported as required``() =
+        task {
+            let validations =
+                [|
+                    String.isNotEmpty null RepositoryError.DescriptionIsRequired
+                    String.maxLength null 2048 RepositoryError.DescriptionIsTooLong
+                |]
+
+            let! firstError = Grace.Shared.Validation.Utilities.getFirstError validations
+
+            Assert.That(firstError, Is.EqualTo(Some RepositoryError.DescriptionIsRequired))
+        }
 
     /// Verifies that string is member of discriminated union returns Ok.
     [<Test>]
@@ -361,6 +416,15 @@ type Validations() =
     member this.``empty list returns Error``() =
         let result =
             (Input.listIsNonEmpty [] TestError.TestFailed)
+                .Result
+
+        Assert.That(result, Is.EqualTo(Common.errorResult))
+
+    /// Verifies that a null list returns the supplied error instead of throwing (#1762).
+    [<Test>]
+    member this.``null list returns Error``() =
+        let result =
+            (Input.listIsNonEmpty<Guid, TestError> null TestError.TestFailed)
                 .Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))

@@ -392,7 +392,11 @@ public partial class Program
                 // =========================
 
                 // Common settings for local debugging
-                var otlpEndpoint = configuration["grace:otlp_endpoint"] ?? "http://localhost:18889";
+                // Grace.Server sends traces to grace:otlp_endpoint, or else to the endpoint Aspire picks for its dashboard.
+                // A hosted test run has no dashboard, and Aspire's test host would pick port 4317, where a developer's own
+                // collector may listen, so a hosted run keeps a different port.
+                var fixedOtlpEndpoint = configuration["grace:otlp_endpoint"] ?? (testRunId is null ? null : "http://localhost:18889");
+                var otlpEndpoint = fixedOtlpEndpoint ?? "chosen by Aspire for its dashboard";
                 var stateRoot = LocalStateRoot;
                 var logDirectory =
                     testRunId is null ? Path.Combine(stateRoot, "logs") : GetTestRunLogDirectory(testRunId);
@@ -439,7 +443,6 @@ public partial class Program
                     .WithParentRelationship(redis)
                     .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
                     .WithEnvironment("DOTNET_ENVIRONMENT", "Development")
-                    .WithEnvironment("OTLP_ENDPOINT_URL", otlpEndpoint)
                     .WithEnvironment(EnvironmentVariables.ApplicationInsightsConnectionString, configuration[getConfigKey(EnvironmentVariables.ApplicationInsightsConnectionString)] ?? string.Empty)
                     .WithEnvironment(EnvironmentVariables.DirectoryVersionContainerName, "directoryversions")
                     .WithEnvironment(EnvironmentVariables.DiffContainerName, "diffs")
@@ -448,7 +451,14 @@ public partial class Program
                     .WithEnvironment(EnvironmentVariables.OrleansServiceId, orleansServiceId)
                     .WithEnvironment(EnvironmentVariables.GracePubSubSystem, pubSubSystem)
                     .AsHttp2Service()
-                    .WithOtlpExporter();
+                    .WithOtlpExporter()
+                    .WithEnvironment(context =>
+                    {
+                        // Grace.Server reads its trace endpoint from OTLP_ENDPOINT_URL. WithOtlpExporter, above, has
+                        // already set the dashboard's endpoint, whose port the launch profile chooses.
+                        context.EnvironmentVariables["OTLP_ENDPOINT_URL"] =
+                            fixedOtlpEndpoint ?? context.EnvironmentVariables["OTEL_EXPORTER_OTLP_ENDPOINT"];
+                    });
 
                 if (isTestRun && !useFixedTestPorts && runSuffix is not null)
                 {

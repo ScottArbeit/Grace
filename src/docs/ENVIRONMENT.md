@@ -12,8 +12,8 @@ Local Aspire runs containers and emulators for:
 - Azure Cosmos DB emulator
 - Redis
 
-The Aspire dashboard defaults to <http://localhost:18888> and OTLP export defaults to
-`http://localhost:18889` unless overridden.
+The Aspire dashboard defaults to <http://localhost:18888>. Grace Server sends its traces to the dashboard's OTLP endpoint,
+whose port the launch profile sets. To send them elsewhere, set `grace__otlp_endpoint`.
 
 ## Aspire Run Modes
 
@@ -38,7 +38,9 @@ pattern.
 ## Test Toggles
 
 - `GRACE_TESTING`: enables test mode in Aspire and local TestAuth paths.
-- `GRACE_TEST_CLEANUP`: set to `1` or `true` to enable cleanup in server tests.
+- `GRACE_TEST_SERVER_CLEANUP`: whether `Grace.Server.Tests` deletes its shared test Repositories, Organization, and
+  Owner when the run ends. `1`, `true`, or `yes` turns this on, and any other value turns it off. If it is unset or
+  blank, a plain `dotnet test` deletes them and `scripts/validate.ps1 -Full` doesn't.
 - `GRACE_LISTEN_ADDRESS_FILE`: a file where `Grace.Server` or `Grace.Cache` writes the HTTP addresses it bound, one
   per line, once it starts. Hosted test runs start `Grace.Server`, and their own `Grace.Cache` processes, on port `0`
   and read the port back from this file, so no other process can take the port between choosing it and binding it.
@@ -295,6 +297,9 @@ Every `GraceEvent` goes to the topic as one JSON message, so other subscriptions
 `directoryVersionEvent` whose event is `created` carries only `DirectoryVersionId`, `OwnerId`, `OrganizationId`, and
 `RepositoryId`, along with the event metadata. A subscriber that needs the DirectoryVersion's files or child
 DirectoryVersions gets them from the Grace API with those IDs.
+
+`/directory/get` answers `DirectoryDoesNotExist` (HTTP 400, "The directory was not found.") until a Reference makes the
+DirectoryVersion visible to the caller, so a subscriber may need to wait and retry.
 
 Older servers put the complete DirectoryVersion in `created`. Before you deploy a server that sends the shorter message,
 update every external subscriber that reads the file or child DirectoryVersion lists from it. The updated Grace server

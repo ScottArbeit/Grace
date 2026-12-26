@@ -88,7 +88,6 @@ module Artifact =
         static let actorName = ActorName.Artifact
         let log = loggerFactory.CreateLogger("Artifact.Actor")
 
-        let mutable currentCommand = String.Empty
         let mutable artifact = ArtifactMetadata.Default
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
@@ -504,7 +503,6 @@ module Artifact =
                     }
 
                 task {
-                    currentCommand <- command.Command
                     this.correlationId <- metadata.CorrelationId
 
                     match! isValid command metadata with

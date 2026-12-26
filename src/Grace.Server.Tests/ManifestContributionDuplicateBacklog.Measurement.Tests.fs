@@ -17,9 +17,7 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.IO
-open System.Text
 open System.Text.Json
-open System.Threading
 open System.Threading.Tasks
 
 /// Captures the five independently authoritative durable projections compared across duplicate replay.
@@ -341,10 +339,9 @@ type ManifestContributionDuplicateBacklogMeasurementTests() =
                         "--untracked-files=all"
                     |]
 
-            let worktreeState = if String.IsNullOrWhiteSpace status then "clean" else status
             use writer = new EvidenceWriter(evidenceDirectory, BaselineRuntime.MaximumRecordBytes)
             let plan = [| DuplicateBacklogRuntime.ScenarioId |]
-            writer.Append(MeasurementRun.Create(runId, commitSha, worktree, worktreeState, command, evidenceDirectory, plan))
+            writer.Append(MeasurementRun.Create(runId, commitSha, worktree, status, command, evidenceDirectory, plan))
             let assertions = ResizeArray<MeasurementAssertion>()
             let failures = ResizeArray<string>()
             let mutable host: TestHostState option = None

@@ -2406,9 +2406,9 @@ type BranchServer() =
                     ()
 
             // Each of them also gets past the visibility check on every other command route and gets that route's own answer to
-            // a body that names only the Branch; Delete is left for last. A settings command succeeds and stores one event
-            // (SetPromotionMode reads an empty mode as IndividualOnly). Any other command fails its first input validation and
-            // stores nothing.
+            // a body that names only the Branch; Delete is left for last. A settings command succeeds and stores one event,
+            // and any other command, SetPromotionMode without a mode included, fails its first input validation and stores
+            // nothing.
             let commandSucceeded = Some "Branch command succeeded."
 
             let expectedAnswers =
@@ -2428,7 +2428,7 @@ type BranchServer() =
                              "/branch/rebase", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/revealReference", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/save", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/setPromotionMode", Ok commandSucceeded
+                             "/branch/setPromotionMode", Error(BranchError.getErrorMessage BranchError.InvalidPromotionMode)
                              "/branch/tag", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/updateParentBranch", Error(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired) ]
 
@@ -4216,19 +4216,18 @@ type BranchServer() =
                         match! Grace.SDK.Branch.GetVersion rejectedParameters with
                         | Ok _ -> Assert.Fail("GetVersion without BranchId or BranchName must be rejected.")
                         | Error error ->
-                            // A ValidateIds 400 carries the server's GraceError as the response body; the SDK records the
-                            // status and wraps that body, so compare the deserialized inner error.
+                            // A ValidateIds 400 carries the server's GraceError as the response body. The SDK returns that error
+                            // and records the status.
                             let statusCode =
                                 match error.Properties.TryGetValue "StatusCode" with
                                 | true, value -> $"{value}"
                                 | _ -> String.Empty
 
                             Assert.That(statusCode, Is.EqualTo($"{HttpStatusCode.BadRequest}"), error.Error)
-                            let serverError = deserialize<GraceError> error.Error
-                            Assert.That(serverError.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
+                            Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
 
                             writeReceipt
-                                $"GetVersion branch-required rejection passed: SDK Error with recorded status {statusCode}; inner server error equals EitherBranchIdOrBranchNameRequired."
+                                $"GetVersion branch-required rejection passed: SDK Error with recorded status {statusCode}; its message equals EitherBranchIdOrBranchNameRequired."
 
                         writeReceipt
                             "fixture matrix completed: GetVersion, ListContents, and GetRecursiveSize passed for sha256, blake3, and paired, and the branch-required rejection passed."
@@ -4928,8 +4927,7 @@ type BranchServer() =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
                     })
 
-            // Normal output is the issue's reproduction. Quiet output (Json, Minimal, Silent) takes a separate save path that
-            // never copies new files into the local object cache or records local status, a defect apart from #1142.
+            // Normal output is the issue's reproduction.
             do! runFirstSave "Normal"
         }
 
@@ -5805,12 +5803,7 @@ type BranchServer() =
                         match malformedResult with
                         | Ok _ -> Assert.Fail("Expected malformed replay cursor rejection through the SDK.")
                         | Error error ->
-                            let projectedError = deserialize<GraceError> error.Error
-
-                            Assert.That(
-                                projectedError.Error,
-                                Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch.")
-                            )
+                            Assert.That(error.Error, Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch."))
 
                         replayParameters.EventCursor <- baseline.ScannedThroughCursor
                         replayParameters.CursorRepositoryId <- $"{Guid.NewGuid()}"
@@ -5820,12 +5813,7 @@ type BranchServer() =
                         match crossScopeResult with
                         | Ok _ -> Assert.Fail("Expected cross-repository replay cursor rejection through the SDK.")
                         | Error error ->
-                            let projectedError = deserialize<GraceError> error.Error
-
-                            Assert.That(
-                                projectedError.Error,
-                                Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch.")
-                            )
+                            Assert.That(error.Error, Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch."))
                     })
         }
 

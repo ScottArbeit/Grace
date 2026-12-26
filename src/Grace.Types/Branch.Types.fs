@@ -430,7 +430,7 @@ module Branch =
                 | ReferenceRemoved _ -> currentBranchDto
                 | ParentBranchUpdated newParentBranchId -> { currentBranchDto with ParentBranchId = newParentBranchId }
                 | LogicalDeleted (force, deleteReason, reassignedChildBranches, childrenReassignedTo) ->
-                    { currentBranchDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }
+                    { currentBranchDto with DeletedAt = Some branchEvent.Metadata.Timestamp; DeleteReason = deleteReason }
 
                 | PhysicalDeleted -> currentBranchDto // Do nothing because it's about to be deleted anyway.
                 | Undeleted -> { currentBranchDto with DeletedAt = None; DeleteReason = String.Empty }
