@@ -8,7 +8,12 @@ split, models, Claude Code version, benchmark revision, commit, time limit, case
 stops the comparison. It uses the checks saved with each run and never scores old transcripts with newer rules.
 
 The score covers completed replies only, over the failure classes that applied on both sides. Read it with the
-completion rates: trials that timed out or failed to run are missing from it, and they may not be missing at random.
+completion rates: trials that timed out or failed to run are missing from it, and they may not be missing at random. The
+same goes for checks left unscored because an action was held for approval, denied, unavailable, or uncertain.
+
+Every completed trial must have reported the same model. Results saved before the reported model was recorded can't be
+compared, and neither can results from before metadata was recorded. Run those variants again. The old files stay as they
+are, and nothing guesses the missing values.
 
 The numbers describe these trials. Trials of one case are related, the cases were picked because agents had failed them,
 and no significance test is done. A difference here doesn't show that a change helps on other work. When a variant
@@ -40,4 +45,6 @@ $result = Compare-AgentRunSet @(Read-SavedRun $Baseline) @(Read-SavedRun $Candid
 $result.Classes | Format-Table -AutoSize
 foreach ($side in 'Baseline', 'Candidate') { "$side`: $(Format-AgentEvalSummary $result.$side) Variant version $($result."${side}Version")." }
 if ($result.UnevenCases) { Write-Warning "These cases have different numbers of completed trials on each side: $($result.UnevenCases -join ', ')" }
+if ($result.UnevenChecks) { Write-Warning "These classes have different numbers of unscored checks on each side: $($result.UnevenChecks -join ', ')" }
+"Model reported by the trials: $($result.ReportedModel ? $result.ReportedModel : 'none')."
 'These numbers describe the listed trials only. No significance test was done.'

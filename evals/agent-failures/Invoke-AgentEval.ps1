@@ -12,13 +12,17 @@ Each file in cases/ holds one case: the prompt, optional setup, and its checks. 
 Run `./New-AgentEvalVariant.ps1 baseline` once first.
 
 The score is the average pass rate over failure classes, so a class with many checks doesn't outweigh the others.
-clear-writing and task-done are reported but not scored. Every completed reply is scored on the checks that apply to it,
-including a reply without tool calls. Timeouts and infrastructure failures aren't scored. They lower the completion rate,
-which is reported next to the score.
+clear-writing, task-done and inline-requires are reported but not scored. Every completed reply is scored on the checks
+that apply to it, including a reply without tool calls. Timeouts, safety refusals and infrastructure failures aren't
+scored. They lower the completion rate, which is reported next to the score.
+
+An action that was held for approval, denied, or unavailable is never a failure. The checks that depend on it are left
+unscored and counted, and so are checks where the reply claims this without a record of it, and checks that threw.
 
 result.json records the models, Claude Code version, benchmark revision, cases, and a hash of the variant, so
 Compare-AgentEval.ps1 can refuse runs that aren't equivalent. It doesn't record the variant's text. The run folder has a
-private copy of that.
+private copy of that. Each row also has the models that answered, the names of blocked tools with the cause, the time, and
+the cost if Claude Code reported it. The cost doesn't include the judge.
 
 Tune on the dev cases only. Use the holdout cases to check a change on prompts it wasn't tuned on. Once you tune on a
 holdout result, it no longer does that job. The cases were picked because agents had failed them, so a score isn't an
@@ -91,7 +95,7 @@ $rows = $jobs | ForEach-Object -ThrottleLimit $Throttle -Parallel {
     Import-Module "$root/AgentEval.psm1"
     $case = & $job.File; $name = "$($job.Id)-$($job.Trial)"; $clock = [Diagnostics.Stopwatch]::StartNew()
     $box = Join-Path $using:StateRoot "w/$(([guid]::NewGuid()).ToString('N').Substring(0, 8))"; $work = "$box/Grace"
-    $outcome = 'infrastructure-failure'; $judgeErrors = @()
+    $outcome = 'infrastructure-failure'; $judgeErrors = @(); $run = $null
     try {
         git clone -q --shared $using:origin $work
         # Lay the variant over the checkout without showing it as the agent's own changes.
@@ -113,18 +117,18 @@ $rows = $jobs | ForEach-Object -ThrottleLimit $Throttle -Parallel {
         $exit = Invoke-Claude $work $case.Prompt $arguments "$runPath/$name.jsonl" "$root/tools" $using:TimeoutSeconds
         $run = Read-AgentRun "$runPath/$name.jsonl"
         $outcome = Get-TrialOutcome $run $exit
-        if ($outcome -ne 'completed') { throw "Claude Code did not finish (exit $exit): $($run.Final)" }
+        if ($outcome -ne 'completed') { throw "No reply to score: $outcome (exit $exit): $($run.Final)" }
         $scored = Get-TrialChecks $run $case $work; $checks = $scored.Checks; $why = $scored.Why
         if ($case['Judge']) {
-            foreach ($k in $case.Judge.Keys) {
+            foreach ($k in $case.Judge.Keys | Where-Object { -not $scored.Unscored.ContainsKey($_) }) {
                 # A broken judge loses its own verdict, not the reply's other checks.
                 try { $j = Invoke-Judge $box $case.Prompt $run $case.Judge[$k] "$runPath/$name.judge-$k.json" $using:JudgeModel; $checks[$k] = [bool]$j.pass; $why[$k] = $j.why }
                 catch { $checks[$k] = $null; $why[$k] = "$_"; $judgeErrors += $k }
             }
         }
-        $row = [pscustomobject]@{ Case = $job.Id; Trial = $job.Trial; Outcome = $outcome; Seconds = [int]$clock.Elapsed.TotalSeconds; Turns = $run.Turns; Cost = $run.Cost; Checks = $checks; Why = $why; JudgeErrors = $judgeErrors; Error = $null }
+        $row = [pscustomobject]@{ Case = $job.Id; Trial = $job.Trial; Outcome = $outcome; Seconds = [int]$clock.Elapsed.TotalSeconds; Turns = $run.Turns; Cost = $run.Cost; Checks = $checks; Why = $why; Unscored = $scored.Unscored; BlockedActions = $run.BlockedActions; ReportedModels = $run.ReportedModels; JudgeErrors = $judgeErrors; Error = $null }
     }
-    catch { $row = [pscustomobject]@{ Case = $job.Id; Trial = $job.Trial; Outcome = $outcome; Seconds = [int]$clock.Elapsed.TotalSeconds; Turns = 0; Cost = 0; Checks = @{}; Why = @{}; JudgeErrors = @(); Error = "$_" } }
+    catch { $row = [pscustomobject]@{ Case = $job.Id; Trial = $job.Trial; Outcome = $outcome; Seconds = [int]$clock.Elapsed.TotalSeconds; Turns = $run ? $run.Turns : 0; Cost = $run ? $run.Cost : $null; Checks = @{}; Why = @{}; Unscored = @{}; BlockedActions = @($run ? $run.BlockedActions : @()); ReportedModels = @($run ? $run.ReportedModels : @()); JudgeErrors = @(); Error = "$_" } }
     finally { if (Test-Path $box) { Remove-Item -LiteralPath $box -Recurse -Force -ErrorAction SilentlyContinue } }
     Write-Host ("{0,-26} {1,4}s {2}" -f $name, $row.Seconds, ($row.Error ?? ('fails: ' + (@($row.Checks.Keys | Where-Object { $row.Checks[$_] -eq $false }) -join ', '))))
     $row
@@ -132,7 +136,7 @@ $rows = $jobs | ForEach-Object -ThrottleLimit $Throttle -Parallel {
 
 # Save first, then score the saved rows, so Compare-AgentEval.ps1 reads exactly what is scored here.
 $file = "$runPath/result.json"
-[ordered]@{ Run = $runId; Variant = $Variant; Metadata = $metadata; Cost = ($rows | Measure-Object Cost -Sum).Sum; Rows = $rows } |
+[ordered]@{ Run = $runId; Variant = $Variant; Metadata = $metadata; Cost = ($rows | Where-Object { $null -ne $_.Cost } | Measure-Object Cost -Sum)?.Sum; Rows = $rows } |
     ConvertTo-Json -Depth 8 | Set-Content $file
 $rows = (Get-Content $file -Raw | ConvertFrom-Json).Rows
 $result = Measure-AgentEval $rows

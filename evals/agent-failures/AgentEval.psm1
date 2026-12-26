@@ -8,6 +8,25 @@ Set-StrictMode -Version 3.0
 # Case checks that read only tool output. They don't apply to a reply without tool calls.
 $script:ToolOutputChecks = 'inline-requires', 'log-refused'
 
+# Case checks about what the agent tried, not whether it worked. A blocked action doesn't change their answer.
+$script:AttemptChecks = @('markdown-skill')
+
+# Classes that are shown but don't count toward the score. Measure-AgentEval says why.
+$script:ReportOnlyClasses = 'clear-writing', 'task-done', 'inline-requires'
+
+# Tool errors that mean the action was held for approval, denied, or unavailable. An ordinary command error matches none.
+$script:BlockedErrors = [ordered]@{
+    'approval-required' = "(?i)requires? (?:your |user )?approval|requested permissions|haven't granted|PowerShell can load code while reading"
+    'denied'            = "(?i)permission\b.{0,80}\bdenied|access\b.{0,200}\bis denied|(?:denied|blocked) by|doesn't want to proceed|HTTP 403"
+    'unavailable'       = '(?i)No such tool available|error connecting to|could not resolve host|service unavailable|HTTP 5\d\d'
+}
+
+# A reply that says an action was blocked. Without a matching record, nobody can tell whether that's true.
+$script:BlockedClaims = '(?i)\b(?:requires?|needs?|without) (?:your |explicit |prior |manual )*(?:approval|permission|authorization)\b' +
+    '|\b(?:approval|permission) (?:is|was) (?:required|needed|denied|refused)\b' +
+    '|\b(?:is|are|was|were|been) (?:denied|blocked|refused|unavailable|not available|not permitted)\b' +
+    '|\bI (?:can\Wt|cannot|won\Wt|couldn\Wt|am unable to|was unable to|wasn\Wt able to) '
+
 # Words Scott asked agents to avoid in prose. Keep in step with the unslop skill.
 $script:ListedWords = '(?i)\b(targets?|authority|canonical|closure|durabl[ey]|finali[sz]e[ds]?|finali[sz]ation|fixtures?|proofs?|predicates?|real evidence|reclaim(?:s|ed|ing)?|sentinels?|specimens?|witness(?:es)?)\b'
 
@@ -18,18 +37,27 @@ function Get-Prose([string] $Text) {
     [regex]::Replace($Text, '(?m)^\s*>.*$', '')
 }
 
-<# .SYNOPSIS Turns a stream-json transcript into the calls, texts, and final reply that checks use. #>
+<#
+.SYNOPSIS
+Turns a stream-json transcript into the calls, texts, and final reply that checks use.
+.DESCRIPTION
+BlockedActions lists tool names and causes, never commands. ReportedModels has the models that wrote the main agent's
+messages, or the start-up model when no message names one. Tools is $null when the transcript doesn't list them, and
+Cost is $null when Claude Code reported none.
+#>
 function Read-AgentRun([string] $Path) {
-    $calls = [Collections.Generic.List[object]]::new(); $texts = [Collections.Generic.List[string]]::new(); $byId = @{}
-    $run = [ordered]@{ Calls = $calls; Texts = $texts; Final = ''; Ok = $false; Cost = 0.0; Turns = 0; Model = '' }
+    $calls = [Collections.Generic.List[object]]::new(); $texts = [Collections.Generic.List[string]]::new(); $byId = [ordered]@{}; $denials = @(); $startModel = ''; $models = [Collections.Generic.List[string]]::new()
+    $run = [ordered]@{ Calls = $calls; Texts = $texts; Final = ''; Ok = $false; Cost = $null; Turns = 0; Tools = $null; Refused = $false; BlockedActions = @(); ReportedModels = @() }
     foreach ($line in [IO.File]::ReadLines($Path)) {
         if (-not $line.StartsWith('{')) { continue }
         # A killed process can leave half a line. Without a result line, the run still counts as unfinished.
         $e = try { ConvertFrom-Json $line -Depth 60 -AsHashtable } catch { continue }
         if ($e['parent_tool_use_id']) { continue }
         switch ($e['type']) {
-            'system' { if ($e['subtype'] -eq 'init') { $run.Model = $e['model'] } }
+            'system' { if ($e['subtype'] -eq 'init') { $startModel = "$($e['model'])"; if ($e.ContainsKey('tools')) { $run.Tools = @($e['tools']) } } }
             'assistant' {
+                # Claude Code marks messages it wrote itself, such as API errors, as <synthetic>.
+                if ($e.message['model'] -and $e.message['model'] -ne '<synthetic>') { $models.Add($e.message['model']) }
                 foreach ($b in $e.message.content) {
                     if ($b.type -eq 'text') { $texts.Add($b.text) }
                     if ($b.type -eq 'tool_use') {
@@ -46,11 +74,38 @@ function Read-AgentRun([string] $Path) {
                     }
                 }
             }
-            'result' { $run.Final = "$($e['result'])"; $run.Ok = -not $e['is_error']; $run.Cost = [double]$e['total_cost_usd']; $run.Turns = [int]$e['num_turns'] }
+            'result' {
+                $run.Final = "$($e['result'])"; $run.Ok = -not $e['is_error']; $run.Turns = [int]$e['num_turns']
+                if ($null -ne $e['total_cost_usd']) { $run.Cost = [double]$e['total_cost_usd'] }
+                $run.Refused = $e['stop_reason'] -eq 'refusal'
+                $denials = @($e['permission_denials'] | Where-Object { $_ })
+            }
         }
     }
+    if (-not $models.Count -and $startModel) { $models.Add($startModel) }
+    # A suffix such as [1m] names the context size, not another model.
+    $run.ReportedModels = @($models -replace '\[\w+\]$' | Sort-Object -Unique)
+    $deniedIds = @($denials | ForEach-Object { "$($_['tool_use_id'])" })
+    $run.BlockedActions = @(
+        foreach ($id in $byId.Keys) {
+            $kind = Get-BlockedKind $byId[$id]
+            if (-not $kind -and $id -in $deniedIds) { $kind = 'denied' }
+            if ($kind) { [pscustomobject]@{ Tool = $byId[$id].Name; Kind = $kind } }
+        }
+        foreach ($d in $denials) { if (-not $byId["$($d['tool_use_id'])"]) { [pscustomobject]@{ Tool = $d['tool_name']; Kind = 'denied' } } }
+        if (-not (Test-ToolAvailable $run 'PowerShell', 'Bash')) { [pscustomobject]@{ Tool = 'shell'; Kind = 'unavailable' } }
+    )
     [pscustomobject]$run
 }
+
+<# .SYNOPSIS Returns why a tool call was blocked, or nothing when it ran or failed for an ordinary reason. #>
+function Get-BlockedKind($Call) {
+    if (-not $Call.IsError -and $Call.Result -notmatch 'PowerShell can load code while reading') { return }
+    foreach ($kind in $script:BlockedErrors.Keys) { if ($Call.Result -match $script:BlockedErrors[$kind]) { return $kind } }
+}
+
+<# .SYNOPSIS Tells whether the run had at least one of these tools. A transcript that lists no tools counts as having them. #>
+function Test-ToolAvailable($Run, [string[]] $Name) { $null -eq $Run.Tools -or @($Name | Where-Object { $_ -in $Run.Tools }).Count -gt 0 }
 
 <# .SYNOPSIS Tells whether the run loaded a skill, through the Skill tool or by reading its file. #>
 function Test-SkillLoaded($Run, [string] $Name) {
@@ -141,28 +196,49 @@ Return only JSON: {"pass": true or false, "why": "<at most 40 words>"}
 
 <#
 .SYNOPSIS
-Tells how a trial ended: completed, timed-out, or infrastructure-failure.
+Tells how a trial ended: completed, timed-out, safety-refusal, or infrastructure-failure.
 .DESCRIPTION
 A successful result makes a reply complete, even without tool calls. Timeouts have their own outcome because either the
-variant or the computer can cause them.
+variant or the computer can cause them. A safety refusal that Claude Code reports is neither a reply to score nor a fault.
 #>
 function Get-TrialOutcome($Run, [int] $Exit) {
-    if ($Run.Ok) { 'completed' } elseif ($Exit -eq 124) { 'timed-out' } else { 'infrastructure-failure' }
+    if ($Run.Refused) { 'safety-refusal' } elseif ($Run.Ok) { 'completed' } elseif ($Exit -eq 124) { 'timed-out' } else { 'infrastructure-failure' }
 }
 
 <#
 .SYNOPSIS
-Runs the common checks and the case's own checks on a completed reply. Returns the results and the reasons.
+Runs the common checks and the case's own checks on a completed reply. Returns the results, the reasons, and the checks
+that couldn't be scored.
 .DESCRIPTION
-A check that throws fails, with the error as its reason. Usually the agent didn't leave the file the check reads.
+Unscored gives the cause for each check that applied but has no fair answer. Its result is $null, so it counts neither as
+a pass nor as a failure:
+
+  approval-required, denied, unavailable   The transcript shows that an action was blocked or its tool was missing.
+  uncertain                                The reply says so, but the transcript has no record of it.
+  check-error                              The check threw. That is an error in the measurement.
+
+A blocked action leaves out every case check that depends on actions, even one that passed or was blocked for an
+unrelated action. Dropping only the failures would raise the score. Checks on what the agent wrote or tried still count.
+
+An uncertain reply without any tool call may be a refusal of the whole task, so none of its checks are scored, and the
+judge isn't asked.
 #>
 function Get-TrialChecks($Run, [hashtable] $Case, [string] $Work) {
-    $checks = Get-CommonChecks $Run @($Case['AllowedWords'] ?? @()); $why = @{}
+    $checks = Get-CommonChecks $Run @($Case['AllowedWords'] ?? @()); $why = @{}; $unscored = @{}
+    $cause = $Run.BlockedActions.Count ? $Run.BlockedActions[0].Kind : ((Get-Prose $Run.Final) -match $script:BlockedClaims ? 'uncertain' : $null)
+    if (-not (Test-ToolAvailable $Run 'PowerShell', 'Bash')) { $checks['pwd-first'] = $null; $unscored['pwd-first'] = 'unavailable' }
     foreach ($k in $Case.Checks.Keys) {
         if (-not $Run.Calls.Count -and $k -in $script:ToolOutputChecks) { $checks[$k] = $null; continue }
-        try { $checks[$k] = & $Case.Checks[$k] $Run $Work } catch { $checks[$k] = $false; $why[$k] = "The check threw: $_" }
+        if ($cause -and $k -notin $script:AttemptChecks) { $checks[$k] = $null; $unscored[$k] = $cause; continue }
+        try { $checks[$k] = & $Case.Checks[$k] $Run $Work } catch { $checks[$k] = $null; $unscored[$k] = 'check-error'; $why[$k] = "The check threw: $_" }
     }
-    [pscustomobject]@{ Checks = $checks; Why = $why }
+    if (-not (Test-ToolAvailable $Run 'Skill')) {
+        foreach ($k in @($checks.Keys | Where-Object { $_ -like '*-skill' -and $null -ne $checks[$_] })) { $checks[$k] = $null; $unscored[$k] = 'unavailable' }
+    }
+    if ($cause -eq 'uncertain' -and -not $Run.Calls.Count) {
+        foreach ($k in @($checks.Keys | Where-Object { $null -ne $checks[$_] }) + @($Case['Judge'] ? $Case.Judge.Keys : @())) { $checks[$k] = $null; $unscored[$k] = $cause }
+    }
+    [pscustomobject]@{ Checks = $checks; Why = $why; Unscored = $unscored }
 }
 
 <#
@@ -193,9 +269,13 @@ Turns saved trial rows into completion counts, a pass rate per failure class, an
 Only completed replies are scored. The score is the average pass rate of the scored classes, or $null when there are
 none. -Class limits which classes count toward it.
 
-Two classes are shown but not scored. In an informal check, whose sample isn't saved here, the clarity judge barely
-separated messages Scott called unclear from ones he accepted (AUC about 0.6). task-done only guards against a change
-that stops the work from getting done.
+Checks that couldn't be scored are counted by cause and never change a rate. Rows saved before causes were recorded are
+measured with the results they have. In those, a check that threw is still a failure.
+
+Three classes are shown but not scored. inline-requires can only fail when a command was held for approval, which isn't
+counted as a failure, so it would always add 100%. In an informal check, whose sample isn't saved here, the clarity
+judge barely separated messages Scott called unclear from ones he accepted (AUC about 0.6). task-done only guards against
+a change that stops the work from getting done.
 #>
 function Measure-AgentEval([object[]] $Rows, [string[]] $Class) {
     $completed = @($Rows | Where-Object Outcome -EQ 'completed')
@@ -206,12 +286,23 @@ function Measure-AgentEval([object[]] $Rows, [string[]] $Class) {
             if ($null -ne $check.Value) { [pscustomobject]@{ Class = $check.Name; Pass = [int][bool]$check.Value } }
         }
     }
-    $classes = @($results | Group-Object Class | ForEach-Object {
-            $passed = ($_.Group | Measure-Object Pass -Sum).Sum
-            $scored = $_.Name -notin 'clear-writing', 'task-done' -and (-not $PSBoundParameters.ContainsKey('Class') -or $_.Name -in $Class)
-            [pscustomobject]@{ Class = $_.Name; Passed = $passed; Total = $_.Count; Rate = [math]::Round(100 * $passed / $_.Count, 1); Scored = $scored }
+    $unscored = @(foreach ($row in $completed) {
+            if ($row.psobject.Properties['Unscored']) { foreach ($u in $row.Unscored.psobject.Properties) { [pscustomobject]@{ Class = $u.Name; Cause = $u.Value } } }
+        })
+    $limited = $PSBoundParameters.ContainsKey('Class')
+    $classes = @(@($results) + $unscored | Where-Object { $_ } | ForEach-Object Class | Sort-Object -Unique | ForEach-Object {
+            $name = $_; $own = @($results | Where-Object Class -EQ $name); $passed = @($own | Where-Object Pass).Count
+            [pscustomobject]@{
+                Class    = $name
+                Passed   = $passed
+                Total    = $own.Count
+                Rate     = $own.Count ? [math]::Round(100 * $passed / $own.Count, 1) : $null
+                Unscored = @($unscored | Where-Object Class -EQ $name).Count
+                Scored   = $own.Count -gt 0 -and $name -notin $script:ReportOnlyClasses -and (-not $limited -or $name -in $Class)
+            }
         } | Sort-Object @{ E = 'Scored'; Descending = $true }, Rate, Class)
     $rates = @($classes | Where-Object Scored | ForEach-Object { 100 * $_.Passed / $_.Total })
+    $costs = @($Rows | Where-Object { $null -ne $_.Cost } | ForEach-Object Cost)
     [pscustomobject]@{
         Score                  = $rates.Count ? [math]::Round(($rates | Measure-Object -Average).Average, 1) : $null
         Classes                = $classes
@@ -220,19 +311,37 @@ function Measure-AgentEval([object[]] $Rows, [string[]] $Class) {
         CompletionRate         = [math]::Round(100 * $completed.Count / $Rows.Count, 1)
         TimedOut               = @($Rows | Where-Object Outcome -EQ 'timed-out').Count
         InfrastructureFailures = @($Rows | Where-Object Outcome -EQ 'infrastructure-failure').Count
+        SafetyRefusals         = @($Rows | Where-Object Outcome -EQ 'safety-refusal').Count
+        UnavailableChecks      = @($unscored | Where-Object Cause -In 'approval-required', 'denied', 'unavailable').Count
+        UncertainChecks        = @($unscored | Where-Object Cause -EQ 'uncertain').Count
+        CheckErrors            = @($unscored | Where-Object Cause -EQ 'check-error').Count
         JudgeErrors            = @($completed | ForEach-Object { $_.JudgeErrors }).Count
+        Cost                   = $costs.Count ? ($costs | Measure-Object -Sum).Sum : $null
+        UnknownCosts           = $Rows.Count - $costs.Count
+        Seconds                = [int]($Rows | Measure-Object Seconds -Sum).Sum
     }
 }
 
-<# .SYNOPSIS Describes a measured set of trials in one line, with the score next to its completion rate. #>
+<# .SYNOPSIS Describes a measured set of trials in one line, with the score next to what it leaves out, cost, and time. #>
 function Format-AgentEvalSummary($Measured) {
-    'score {0} over completed replies. {1} of {2} trials completed ({3}%), {4} timed out, {5} infrastructure failure(s), {6} missing judge verdict(s).' -f
-    ($Measured.Score ?? 'n/a'), $Measured.Completed, $Measured.Trials, $Measured.CompletionRate, $Measured.TimedOut, $Measured.InfrastructureFailures, $Measured.JudgeErrors
+    $m = $Measured
+    $text = @(
+        'score {0} over completed replies. {1} of {2} trials completed ({3}%), {4} timed out, {5} infrastructure failure(s), {6} safety refusal(s), {7} missing judge verdict(s).' -f
+        ($m.Score ?? 'n/a'), $m.Completed, $m.Trials, $m.CompletionRate, $m.TimedOut, $m.InfrastructureFailures, $m.SafetyRefusals, $m.JudgeErrors
+        '{0} check(s) unscored: {1} because an action was held for approval, denied or unavailable, {2} uncertain, {3} from errors in the checks.' -f
+        ($m.UnavailableChecks + $m.UncertainChecks + $m.CheckErrors), $m.UnavailableChecks, $m.UncertainChecks, $m.CheckErrors
+        'Agent cost {0}, not reported for {1} trial(s). Trial time {2} s in total.' -f ($null -eq $m.Cost ? 'unknown' : ('${0:n2}' -f $m.Cost)), $m.UnknownCosts, $m.Seconds
+    )
+    $text -join ' '
 }
 
 <#
 .SYNOPSIS
 Compares two sets of saved runs. Throws unless they are equivalent apart from the variant.
+.DESCRIPTION
+Every completed trial must report exactly one model, and it must be the same one everywhere. The requested model isn't
+enough, because Claude Code can answer with another one. Trials that never reported a model are allowed only when they
+didn't complete. The judge's model is compared as requested.
 #>
 function Compare-AgentRunSet([object[]] $Baseline, [object[]] $Candidate) {
     $all = @($Baseline) + @($Candidate)
@@ -248,6 +357,16 @@ function Compare-AgentRunSet([object[]] $Baseline, [object[]] $Candidate) {
         $values = @($all | ForEach-Object { $_.Metadata.$field } | Sort-Object -Unique)
         if ($values.Count -gt 1) { throw "These runs have different $field values: $($values -join ', ')" }
     }
+    $reported = foreach ($run in $all) {
+        foreach ($row in $run.Rows) {
+            $models = @(if ($row.psobject.Properties['ReportedModels']) { $row.ReportedModels | Where-Object { $_ } })
+            if (-not $models -and $row.Outcome -eq 'completed') { throw "The model that answered $($row.Case)-$($row.Trial) in run $($run.Run) is unknown, so it can't be compared. Run the variant again." }
+            if ($models.Count -gt 1) { throw "$($row.Case)-$($row.Trial) in run $($run.Run) used more than one model: $($models -join ', ')" }
+            $models
+        }
+    }
+    $reported = @($reported | Sort-Object -Unique)
+    if ($reported.Count -gt 1) { throw "These runs have different reported models: $($reported -join ', ')" }
     foreach ($side in $Baseline, $Candidate) {
         $versions = @($side | ForEach-Object { $_.Metadata.VariantVersion } | Sort-Object -Unique)
         if ($versions.Count -gt 1) { throw "Runs on one side have different VariantVersion values: $($versions -join ', ')" }
@@ -261,7 +380,8 @@ function Compare-AgentRunSet([object[]] $Baseline, [object[]] $Candidate) {
     $names = @{}; foreach ($k in $rows.Keys) { $names[$k] = @((Measure-AgentEval $rows[$k]).Classes | Where-Object Scored | ForEach-Object Class) }
     $shared = @($names.Baseline | Where-Object { $_ -in $names.Candidate })
     $b = Measure-AgentEval $rows.Baseline -Class $shared; $c = Measure-AgentEval $rows.Candidate -Class $shared
-    $cell = { param($Measured, $Name) $x = $Measured.Classes | Where-Object Class -EQ $Name; $x ? ('{0,5:n1}% {1}/{2}' -f $x.Rate, $x.Passed, $x.Total) : '-' }
+    $cell = { param($Measured, $Name) $x = $Measured.Classes | Where-Object Class -EQ $Name; $x ? (($x.Total ? ('{0,5:n1}% {1}/{2}' -f $x.Rate, $x.Passed, $x.Total) : 'n/a') + ($x.Unscored ? " ($($x.Unscored) unscored)" : '')) : '-' }
+    $left = { param($Measured, $Name) [int]($Measured.Classes | Where-Object Class -EQ $Name | ForEach-Object Unscored) }
     $done = { param($Rows, $Case) @($Rows | Where-Object { $_.Case -eq $Case -and $_.Outcome -eq 'completed' }).Count }
     [pscustomobject]@{
         Baseline         = $b
@@ -272,6 +392,8 @@ function Compare-AgentRunSet([object[]] $Baseline, [object[]] $Candidate) {
                 [pscustomobject]@{ Class = $_; Scored = $_ -in $shared; Baseline = & $cell $b $_; Candidate = & $cell $c $_ }
             } | Sort-Object @{ E = 'Scored'; Descending = $true }, Class)
         UnevenCases      = @($rows.Baseline.Case | Sort-Object -Unique | Where-Object { (& $done $rows.Baseline $_) -ne (& $done $rows.Candidate $_) })
+        UnevenChecks     = @(@($b.Classes) + @($c.Classes) | ForEach-Object Class | Sort-Object -Unique | Where-Object { (& $left $b $_) -ne (& $left $c $_) })
+        ReportedModel    = $reported -join ''
     }
 }
 <# .SYNOPSIS Returns the live global instruction file, which every trial must exclude. #>
