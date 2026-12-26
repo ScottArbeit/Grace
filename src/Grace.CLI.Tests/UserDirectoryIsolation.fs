@@ -16,7 +16,7 @@ module internal TestUserDirectory =
     [<Literal>]
     let VariableName = "GRACE_CLI_TESTS_USER_DIRECTORY"
 
-    /// Returns a throwaway directory, or fails when there is none, it isn't a full path, or it is the real .grace
+    /// Returns a throwaway directory, or fails when there is none, either path isn't a full path, or it is the real .grace
     /// directory, inside it or above it. It compares paths only, so it never opens either directory.
     let verifyOutside (real: string) (directory: string option) =
         /// Normalizes a path and ends it with one separator, so a name that only starts like another doesn't match it.
@@ -33,17 +33,25 @@ module internal TestUserDirectory =
 
         match directory with
         | Some directory when
-            Path.IsPathFullyQualified directory
+            Path.IsPathFullyQualified real
+            && Path.IsPathFullyQualified directory
             && not (isWithin (normalize directory) (normalize real))
             && not (isWithin (normalize real) (normalize directory))
             ->
             directory
         | _ -> invalidOp "Refusing to run Grace from a test: no throwaway user directory is set, so it could use the developer's real .grace directory."
 
-    /// Returns a throwaway directory, or fails when it could hold or belong to the developer's real .grace directory.
-    let verify (directory: string option) =
-        let real = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Constants.GraceConfigDirectory)
-        verifyOutside real directory
+    /// Reads the real profile's location once, and returns a check that keeps using it.
+    let createVerify (readProfile: unit -> string) : string option -> string =
+        let real = Path.Combine(readProfile (), Constants.GraceConfigDirectory)
+        verifyOutside real
+
+    /// Returns a throwaway directory, or fails when it could hold or belong to the developer's real .grace directory. This is
+    /// a value, so it finds the real directory once, when UserDirectorySetUp first uses it, before any test changes HOME. On
+    /// Linux, .NET follows HOME, so a later lookup would mistake a test's throwaway profile for the real one. DoNotVerify
+    /// returns the path without checking that it exists.
+    let verify: string option -> string =
+        createVerify (fun () -> Environment.GetFolderPath(Environment.SpecialFolder.UserProfile, Environment.SpecialFolderOption.DoNotVerify))
 
     /// Uses a directory as the user's .grace directory while the action runs, then goes back to the previous one. It fails
     /// before the action runs when the directory isn't a throwaway one. A caller that creates the directory must call

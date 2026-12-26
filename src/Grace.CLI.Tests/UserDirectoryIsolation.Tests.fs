@@ -64,6 +64,60 @@ module UserDirectoryIsolationTests =
             TestUserDirectory.verify (Some realDirectory)
             |> ignore)
 
+    /// Runs an action with HOME and USERPROFILE set to a made-up profile, then restores both.
+    let private withProfileVariables (profile: string) (action: unit -> unit) =
+        let previous =
+            [ "HOME"; "USERPROFILE" ]
+            |> List.map (fun name -> name, Environment.GetEnvironmentVariable name)
+
+        try
+            for name, _ in previous do
+                Environment.SetEnvironmentVariable(name, profile)
+
+            action ()
+        finally
+            for name, value in previous do
+                Environment.SetEnvironmentVariable(name, value)
+
+    /// Verifies that switching HOME after the check is created doesn't change which directory it treats as real. Windows
+    /// ignores HOME when .NET looks up the profile, so this reads HOME itself to act like Linux on every platform.
+    [<Test>]
+    let ``switching HOME does not change which directory is real`` () =
+        let originalProfile = Path.Combine(fictional, "original")
+        let throwawayProfile = Path.Combine(fictional, "throwaway")
+        let original = Path.Combine(originalProfile, Constants.GraceConfigDirectory)
+        let throwaway = Path.Combine(throwawayProfile, Constants.GraceConfigDirectory)
+
+        withProfileVariables originalProfile (fun () ->
+            let verify = TestUserDirectory.createVerify (fun () -> Environment.GetEnvironmentVariable "HOME")
+
+            withProfileVariables throwawayProfile (fun () ->
+                Assert.That(verify (Some throwaway), Is.EqualTo(throwaway))
+                assertRefused (fun () -> verify (Some original) |> ignore)))
+
+    /// Verifies the same for the check the tests really use. On Linux, .NET follows HOME, so this fails there if the check
+    /// looks up the profile again. It passes the real path as text and opens nothing.
+    [<Test>]
+    let ``the developer's own directory is refused after HOME is switched`` () =
+        let realDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Constants.GraceConfigDirectory)
+        let throwawayProfile = Path.Combine(fictional, "throwaway")
+        let throwaway = Path.Combine(throwawayProfile, Constants.GraceConfigDirectory)
+
+        withProfileVariables throwawayProfile (fun () ->
+            Assert.That(TestUserDirectory.verify (Some throwaway), Is.EqualTo(throwaway))
+
+            assertRefused (fun () ->
+                TestUserDirectory.verify (Some realDirectory)
+                |> ignore))
+
+    /// Verifies that nothing is accepted when the real profile's location is unknown.
+    [<Test>]
+    let ``every directory is refused when the real profile is unknown`` () =
+        for unknown in [ ""; "relative" ] do
+            assertRefused (fun () ->
+                TestUserDirectory.createVerify (fun () -> unknown) (Some(Path.Combine(fictional, "run", ".grace")))
+                |> ignore)
+
     /// Verifies that a refused directory reaches no create, cleanup, action or CLI callback, and leaves the redirect alone.
     /// The callbacks only record, so a broken check fails this test without touching any files.
     [<Test>]
