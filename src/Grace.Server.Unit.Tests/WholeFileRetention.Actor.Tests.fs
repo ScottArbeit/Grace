@@ -24,13 +24,19 @@ open System.Threading.Tasks
 //  7. A stop before or after any storage call loses or repeats a change after redelivery.
 //  8. A DirectoryVersion saved, retained or marked deleted while another is released is missed, or leaks a count.
 //  9. The release query still shows the released DirectoryVersion as unmarked, so it holds its own files forever.
-// 10. A file outside its DirectoryVersion's path starts a count that its release query can't end, or ends one it shares.
+// 10. A file outside its DirectoryVersion's RelativePath isn't counted, isn't held, or starts a count that nothing ends.
 // 11. A root saved as "." doesn't see one saved as "/".
 // 12. A missing length counts as zero bytes, or a release subtracts bytes that were never added.
 // 13. An unreadable or failed page reads as "no other DirectoryVersion holds this file".
-// 14. A holder is missed because its RelativePath is spelled with other casing, or doesn't share the released one's turn.
+// 14. A holder is missed because a RelativePath is spelled with other casing, or doesn't share the released one's turn.
 // 15. A file is never counted because its own directory and its DirectoryVersion are spelled with different casing.
 // 16. Two spellings of one file, which are two stored objects, share a count, so one of them is never released.
+// 17. DirectoryVersions at two RelativePaths list one file but don't take turns, so a release ends a count that an
+//     overlapping retain relied on.
+// 18. A stop between two turns of one DirectoryVersion loses or repeats a change, or a later turn trusts an earlier turn's
+//     look at the deletion mark.
+// 19. An ordinary DirectoryVersion needs more storage calls than before, or one file listed twice is counted twice.
+// 20. The stored JSON has no RelativeDirectory for the release query to match.
 
 /// Stops a modeled process at one storage call.
 exception private Stopped
@@ -41,7 +47,51 @@ type private RetentionStore() =
     /// The roots a Reference still retains.
     let references = HashSet<DirectoryVersionId>()
     let states = Dictionary<struct (RepositoryId * string), WholeFileRetention.State>()
+    /// The caller's own copy of each DirectoryVersion, whose file list never changes.
+    let loaded = Dictionary<DirectoryVersionId, DirectoryVersion>()
+    /// The turns in use, each with the work waiting for it.
+    let turns = Dictionary<string, Queue<TaskCompletionSource>>()
     let mutable steps = 0
+
+    /// Whether a RelativeDirectory names the root.
+    let isRoot path = path = "" || path = "/" || path = "."
+
+    /// Whether a DirectoryVersion lists a file at this RelativeDirectory. It works from the file's path alone, so it doesn't
+    /// repeat a mistake in the code under test.
+    let listsFileAt (relativeDirectory: string) (directoryVersion: DirectoryVersion) =
+        directoryVersion.Files
+        |> Seq.exists (fun file ->
+            let path = $"{file.RelativePath}"
+            let own = path.Substring(0, max 0 (path.LastIndexOf '/'))
+
+            (isRoot own && isRoot relativeDirectory)
+            || String.Equals(own, relativeDirectory, StringComparison.OrdinalIgnoreCase))
+
+    /// Runs work alone in one turn. Waiting work resumes in order on the thread that ends the turn, so every run is the same.
+    let inTurn key (work: unit -> Task) =
+        task {
+            match turns.TryGetValue key with
+            | true, waiting ->
+                let turn = TaskCompletionSource()
+                waiting.Enqueue turn
+                do! turn.Task
+            | _ -> turns[key] <- Queue()
+
+            try
+                do! work ()
+            finally
+                match turns[ key ].TryDequeue() with
+                | true, next -> next.SetResult()
+                | _ -> turns.Remove key |> ignore
+        }
+
+    /// Runs work in each turn that a DirectoryVersion needs, one after another.
+    let inEachTurn (directoryVersion: DirectoryVersion) (work: RelativePath -> Task) =
+        task {
+            for path in WholeFileRetention.turnPaths directoryVersion do
+                do! inTurn (WholeFileRetention.turnKey directoryVersion.RepositoryId path) (fun () -> work path)
+        }
+        :> Task
 
     member val Now = Instant.FromUtc(2026, 12, 25, 0, 0) with get, set
     member val Reads = 0 with get, set
@@ -93,7 +143,7 @@ type private RetentionStore() =
                         | true, dto when dto.DirectoryVersion.RepositoryId = repositoryId -> Some dto
                         | _ -> None)
             VisitStoredDirectoryVersions =
-                fun repositoryId relativePath visit _ ->
+                fun repositoryId relativeDirectory visit _ ->
                     this.Queries <- this.Queries + 1
 
                     task {
@@ -102,9 +152,7 @@ type private RetentionStore() =
                                 directoryVersions.Values
                                 |> Seq.filter (fun dto ->
                                     dto.DirectoryVersion.RepositoryId = repositoryId
-                                    && WholeFileRetention.turnKey repositoryId dto.DirectoryVersion.RelativePath = WholeFileRetention.turnKey
-                                                                                                                       repositoryId
-                                                                                                                       relativePath)
+                                    && listsFileAt relativeDirectory dto.DirectoryVersion)
                                 |> Seq.map (fun dto ->
                                     if this.StaleInQuery = Some dto.DirectoryVersion.DirectoryVersionId then
                                         { dto with DeletedAt = None }
@@ -149,6 +197,7 @@ type private RetentionStore() =
                 (List<FileVersion>(files))
                 (files |> List.sumBy (fun file -> file.Size))
 
+        loaded[id] <- directoryVersion
         directoryVersions[id] <- { DirectoryVersionDto.Default with DirectoryVersion = directoryVersion }
         id
 
@@ -156,7 +205,12 @@ type private RetentionStore() =
     member _.Reference id = references.Add id |> ignore
 
     /// Counts the files of a retained root.
-    member this.Retain(repositoryId, id) = WholeFileRetention.retainWith this.Dependencies repositoryId id CancellationToken.None
+    member this.Retain(repositoryId, id) =
+        inEachTurn loaded[id] (fun path -> WholeFileRetention.retainWith this.Dependencies repositoryId id path CancellationToken.None)
+
+    /// Releases the files of a DirectoryVersion as this copy of it describes them.
+    member this.ReleaseFiles(dto: DirectoryVersionDto) =
+        inEachTurn dto.DirectoryVersion (fun path -> WholeFileRetention.releaseWith this.Dependencies dto path CancellationToken.None)
 
     /// Removes the Reference, as its physical deletion does.
     member _.DeleteReference id = references.Remove id |> ignore
@@ -197,7 +251,7 @@ type private RetentionStore() =
                         CancellationToken.None
 
                 if outcome.Disposition = DirectoryVersion.ReadyToClear then
-                    do! WholeFileRetention.releaseWith this.Dependencies directoryVersions[id] CancellationToken.None
+                    do! this.ReleaseFiles directoryVersions[id]
                     let! _ = this.Call(fun () -> directoryVersions.Remove id)
                     ()
         }
@@ -282,7 +336,7 @@ type WholeFileRetentionTests() =
             do! release store second
             store.Now <- start.Plus(Duration.FromHours 18)
             do! store.Reclaim second
-            do! WholeFileRetention.releaseWith store.Dependencies { stored with DeletedAt = Some lastRelease } CancellationToken.None
+            do! store.ReleaseFiles { stored with DeletedAt = Some lastRelease }
 
             let changes =
                 store.Changes repositoryId
@@ -303,20 +357,28 @@ type WholeFileRetentionTests() =
             Assert.That((store.Changes repositoryId |> List.last).Revision, Is.EqualTo 3L)
         }
 
-    /// The calls that a 100-file DirectoryVersion adds, with one file changed in the second. Each starts from storage.
-    [<Test>]
-    member _.UnchangedFilesNeedNoWriteAndOneQueryCoversARelease() =
+    /// The calls that a 100-file DirectoryVersion adds, with one file changed in the second. Each starts from storage. In an
+    /// ordinary DirectoryVersion every file is at its own RelativePath. Each further RelativeDirectory costs one read to
+    /// retain and one query to release. Failure 19.
+    [<TestCase("src", 1)>]
+    [<TestCase(".", 1)>]
+    [<TestCase(".", 10)>]
+    member _.UnchangedFilesNeedNoWriteAndOneQueryCoversEachRelativeDirectory(path: string, relativeDirectories: int) =
         task {
             let store = RetentionStore()
 
             let files version =
                 [
-                    yield wholeFile "file000.txt" $"{version}"
-                    for index in 1..99 do
-                        yield wholeFile $"file{index:D3}.txt" "same"
+                    for index in 0..99 do
+                        let prefix =
+                            if relativeDirectories > 1 then $"other{index % relativeDirectories}/"
+                            elif path = "." then ""
+                            else $"{path}/"
+
+                        wholeFile $"{prefix}file{index:D3}.txt" (if index = 0 then $"{version}" else "same")
                 ]
 
-            let first, second = store.Save repositoryId "." (files 1), store.Save repositoryId "." (files 2)
+            let first, second = store.Save repositoryId path (files 1), store.Save repositoryId path (files 2)
 
             let calls (operation: unit -> Task) =
                 task {
@@ -329,7 +391,7 @@ type WholeFileRetentionTests() =
 
             let releaseFiles id () =
                 store.Mark id
-                WholeFileRetention.releaseWith store.Dependencies store.DirectoryVersions[id] CancellationToken.None
+                store.ReleaseFiles store.DirectoryVersions[id]
 
             let! firstHolder = calls (retain first)
             let! secondHolder = calls (retain second)
@@ -337,12 +399,35 @@ type WholeFileRetentionTests() =
             let! oneRelease = calls (releaseFiles first)
             let! lastRelease = calls (releaseFiles second)
 
-            // Each retain reads the DirectoryVersion once, then one state per file.
-            Assert.That(firstHolder, Is.EqualTo((101, 0, 100)))
-            Assert.That(secondHolder, Is.EqualTo((101, 0, 1)))
-            Assert.That(again, Is.EqualTo((101, 0, 0)))
-            Assert.That(oneRelease, Is.EqualTo((1, 1, 1)))
-            Assert.That(lastRelease, Is.EqualTo((100, 1, 100)))
+            // Each turn of a retain reads the DirectoryVersion once, then one state per file.
+            let actual =
+                [
+                    firstHolder
+                    secondHolder
+                    again
+                    oneRelease
+                    lastRelease
+                ]
+
+            let expected =
+                if relativeDirectories = 1 then
+                    [
+                        (101, 0, 100)
+                        (101, 0, 1)
+                        (101, 0, 0)
+                        (1, 1, 1)
+                        (100, 1, 100)
+                    ]
+                else
+                    [
+                        (110, 0, 100)
+                        (110, 0, 1)
+                        (110, 0, 0)
+                        (1, 10, 1)
+                        (100, 10, 100)
+                    ]
+
+            Assert.That(actual, Is.EqualTo expected)
             Assert.That(store.Bytes repositoryId, Is.Zero)
         }
 
@@ -389,13 +474,13 @@ type WholeFileRetentionTests() =
             do! release store whole
             Assert.That(store.Bytes repositoryId, Is.Zero)
             store.Mark holder
-            do! WholeFileRetention.releaseWith store.Dependencies store.DirectoryVersions[holder] CancellationToken.None
+            do! store.ReleaseFiles store.DirectoryVersions[holder]
             Assert.That(store.Changes repositoryId, Has.Length.EqualTo 2)
         }
 
-    /// Failures 10 and 11: the key contains the path, so only DirectoryVersions at the file's own directory hold it.
+    /// Failures 10 and 11: every DirectoryVersion that lists a file counts and holds it, wherever that DirectoryVersion is.
     [<Test>]
-    member _.PathDecidesWhichDirectoryVersionsHoldAFile() =
+    member _.EveryDirectoryVersionThatListsAFileHoldsIt() =
         task {
             let store = RetentionStore()
 
@@ -411,25 +496,206 @@ type WholeFileRetentionTests() =
             let! atRoot = retainAt "." (shared ())
             Assert.That(store.Bytes repositoryId, Is.EqualTo 200L, "The same content at two paths is two Blobs.")
 
-            // The root lists a file that belongs to `src`. It neither starts, holds nor ends that file's count.
-            let! outside = retainAt "." (wholeFile "src/shared.bin" "shared")
-            do! release store outside
+            // A root that lists a file at `src` shares that file's count.
+            let! released = retainAt "." (wholeFile "src/shared.bin" "shared")
+            do! release store released
             Assert.That(store.Bytes repositoryId, Is.EqualTo 200L)
-            let! _ = retainAt "." (wholeFile "src/shared.bin" "shared")
-            let! _ = retainAt "." (wholeFile "src/outside-only.bin" "outside")
+            let! outside = retainAt "." (wholeFile "src/shared.bin" "shared")
+            let! outsideOnly = retainAt "." (wholeFile "src/outside-only.bin" "outside")
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 300L, "A file that only the root lists starts its own count.")
             do! release store atSource
-            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 300L, "The root still holds the file that `src` released.")
 
             let! slashRoot = retainAt "/" (shared ())
             do! release store atRoot
-            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L, "A root saved as '/' holds the same file.")
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 300L, "A root saved as '/' holds the same file.")
             do! release store slashRoot
-            Assert.That(store.Bytes repositoryId, Is.Zero)
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 200L)
 
             let! leadingSlash = retainAt "/" (wholeFile "/shared.bin" "shared")
-            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 300L)
             do! release store leadingSlash
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 200L)
+
+            do! release store outside
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
+            do! release store outsideOnly
             Assert.That(store.Bytes repositoryId, Is.Zero)
+        }
+
+    /// Failures 6, 10, 16 and 19 in one DirectoryVersion: files at three RelativeDirectories, one listed twice, one path in
+    /// two casings and one file backed by a manifest.
+    [<Test>]
+    member _.MixedRelativeDirectoriesCountEachStorageKeyOnce([<Values>] mixedReleasedFirst: bool) =
+        task {
+            let store = RetentionStore()
+            let manifestBacked = wholeFile "manifest/large.bin" "large"
+
+            manifestBacked.ContentReference <-
+                FileContentReference.FileManifest(
+                    FileManifest.Create(ManifestAddress "manifest", ChunkingSuiteId "suite", FileContentHash "hash", 100L, StoragePoolId "pool", [])
+                )
+
+            let counted =
+                [
+                    wholeFile "Docs/a.txt" "a"
+                    wholeFile "docs/a.txt" "a"
+                    wholeFile "src/shared.bin" "shared"
+                    wholeFile "root.txt" "root"
+                ]
+
+            let mixed =
+                store.Save
+                    repositoryId
+                    "."
+                    (counted
+                     @ [
+                         wholeFile "docs/a.txt" "a"
+                         manifestBacked
+                     ])
+
+            let source = store.Save repositoryId "SRC" [ wholeFile "src/shared.bin" "shared" ]
+
+            Assert.That(
+                WholeFileRetention.turnPaths store.DirectoryVersions[mixed].DirectoryVersion
+                |> List.map string,
+                Is.EqualTo [ "Docs"; "src"; "." ],
+                "One turn for each RelativeDirectory, with its first spelling."
+            )
+
+            store.Reference mixed
+            store.Reference source
+            do! store.Retain(repositoryId, mixed)
+            Assert.That((store.Reads, store.Writes), Is.EqualTo((3 + 4, 4)), "Three turns and four storage keys.")
+            do! store.Retain(repositoryId, source)
+            do! store.Retain(repositoryId, mixed)
+
+            let storedKeys =
+                store.States.Keys
+                |> Seq.map (fun struct (_, key) -> key)
+                |> Set.ofSeq
+
+            let expectedKeys =
+                counted
+                |> List.map StorageKeys.wholeFileContentObjectKey
+                |> Set.ofList
+
+            Assert.That((storedKeys = expectedKeys), Is.True)
+            Assert.That(store.Bytes repositoryId, Is.EqualTo 400L)
+
+            let first, last, left = if mixedReleasedFirst then mixed, source, 100L else source, mixed, 400L
+            // Reclaim itself would reject this made-up manifest, so only the release of the files runs here.
+            let releaseFiles id =
+                store.Mark id
+                store.ReleaseFiles store.DirectoryVersions[id]
+
+            do! releaseFiles first
+            Assert.That(store.Bytes repositoryId, Is.EqualTo left)
+            do! releaseFiles last
+            Assert.That(store.Bytes repositoryId, Is.Zero)
+            Assert.That(store.Changes repositoryId, Has.Length.EqualTo 8, "One start and one end for each storage key.")
+        }
+
+    /// Failures 17 and 18: another DirectoryVersion's work begins before every storage call of a retain or a release, waits
+    /// for the turns it needs, and finishes when it gets them. The two are at different RelativePaths and share one file.
+    [<Test>]
+    member _.OverlappingWorkOnOneFileAtTwoRelativePathsTakesTurns([<Values>] sourceFirst: bool) =
+        task {
+            let sharedFile () = wholeFile "src/shared.bin" "shared"
+
+            let several () =
+                [
+                    wholeFile "docs/a.txt" "a"
+                    sharedFile ()
+                    wholeFile "root.txt" "root"
+                ]
+
+            for case in 0..4 do
+                let mutable at = 0
+                let mutable ran = true
+
+                while ran do
+                    let store = RetentionStore()
+
+                    let save source =
+                        let id =
+                            if source then
+                                store.Save repositoryId "src" [ sharedFile () ]
+                            else
+                                store.Save repositoryId "." (several ())
+
+                        store.Reference id
+                        id
+
+                    let bytes source = if source then 100L else 300L
+                    let first = save sourceFirst
+                    let mutable second = Guid.Empty
+
+                    let saveAndRetainSecond () =
+                        second <- save (not sourceFirst)
+                        store.Retain(repositoryId, second)
+
+                    let releaseSecond () = release store second :> Task
+                    let retainFirst () = store.Retain(repositoryId, first)
+                    let releaseFirst () = release store first :> Task
+
+                    /// Runs `work`, with `other` beginning before its storage call `at`.
+                    let overlap (work: unit -> Task) (other: unit -> Task) =
+                        task {
+                            let mutable begun = Task.CompletedTask
+                            store.Begin()
+                            ran <- false
+
+                            store.RunAt <-
+                                Some(
+                                    at,
+                                    fun () ->
+                                        ran <- true
+                                        begun <- other ()
+                                )
+
+                            do! work ()
+                            store.RunAt <- None
+                            do! if ran then begun else other ()
+                        }
+
+                    let! expected =
+                        task {
+                            match case with
+                            | 0 ->
+                                do! overlap retainFirst saveAndRetainSecond
+                                return 300L
+                            | 1 ->
+                                do! retainFirst ()
+                                do! overlap releaseFirst saveAndRetainSecond
+                                return bytes (not sourceFirst)
+                            | 2 ->
+                                do! retainFirst ()
+                                second <- save (not sourceFirst)
+                                do! overlap (fun () -> store.Retain(repositoryId, second)) releaseFirst
+                                return bytes (not sourceFirst)
+                            | 3 ->
+                                do! retainFirst ()
+                                do! saveAndRetainSecond ()
+                                do! overlap releaseFirst releaseSecond
+                                return 0L
+                            | _ ->
+                                // A late retain of the DirectoryVersion being released.
+                                do! retainFirst ()
+                                do! overlap releaseFirst retainFirst
+                                return 0L
+                        }
+
+                    Assert.That(store.Bytes repositoryId, Is.EqualTo expected, $"Case {case}, call {at}.")
+
+                    // Whatever is left can still be released, and nothing stays counted.
+                    for id in Seq.toArray store.DirectoryVersions.Keys do
+                        do! release store id
+
+                    Assert.That(store.Bytes repositoryId, Is.Zero, $"Case {case}, call {at}, at the end.")
+                    at <- at + 1
+
+                Assert.That(at, Is.GreaterThan 1, $"Case {case} never ran the other work.")
         }
 
     /// Failures 14 and 15, decision 1364R2B: RelativePaths match as they do in PromotionSetActor, which can put a file
@@ -501,15 +767,27 @@ type WholeFileRetentionTests() =
             Assert.That(store.Bytes repositoryId, Is.Zero)
         }
 
-    /// Failure 7: stop before and after every storage call, optionally let the other DirectoryVersion's work run, then
+    /// Failures 7 and 18: stop before and after every storage call, optionally let the other DirectoryVersion's work run, then
     /// deliver again.
     [<Test>]
-    member _.RedeliveryAfterAStopAtAnyStorageCallRecordsEachChangeOnce([<Values>] afterEffect: bool, [<Values>] otherRunsFirst: bool) =
+    member _.RedeliveryAfterAStopAtAnyStorageCallRecordsEachChangeOnce
+        (
+            [<Values>] afterEffect: bool,
+            [<Values>] otherRunsFirst: bool,
+            [<Values>] severalTurns: bool
+        ) =
         task {
+            // With several turns, neither DirectoryVersion is at the RelativeDirectory of both files.
+            let firstPath, sharedPath, secondPath =
+                if severalTurns then
+                    "src", "src/shared.bin", "docs/second.bin"
+                else
+                    ".", "shared.bin", "second.bin"
+
             let files () =
                 [
-                    shared ()
-                    wholeFile "second.bin" "second"
+                    wholeFile sharedPath "shared"
+                    wholeFile secondPath "second"
                 ]
 
             for phase in 0..3 do
@@ -518,7 +796,7 @@ type WholeFileRetentionTests() =
 
                 while stopped do
                     let store = RetentionStore()
-                    let first, second = store.Save repositoryId "." (files ()), store.Save repositoryId "." (files ())
+                    let first, second = store.Save repositoryId firstPath (files ()), store.Save repositoryId "." (files ())
                     store.Reference first
                     store.Reference second
 
@@ -690,8 +968,7 @@ type WholeFileRetentionTests() =
             let store = RetentionStore()
             let! only = retained store repositoryId [ shared () ]
 
-            Assert.ThrowsAsync<ArgumentException> (fun () ->
-                WholeFileRetention.releaseWith store.Dependencies store.DirectoryVersions[only] CancellationToken.None)
+            Assert.ThrowsAsync<ArgumentException>(fun () -> store.ReleaseFiles store.DirectoryVersions[only])
             |> ignore
 
             Assert.That(store.Bytes repositoryId, Is.EqualTo 100L)
@@ -797,7 +1074,7 @@ type WholeFileRetentionTests() =
                 |> Seq.map (fun struct (_, value) -> $"{value}")
                 |> Set.ofSeq
 
-            Assert.That(Set.isSubset (set [ "."; "/"; $"{repositoryId}" ]) (parameters container), Is.True)
+            Assert.That(Set.isSubset (set [ "."; "/"; ""; $"{repositoryId}" ]) (parameters container), Is.True)
             let! nested = visit [] "src" (fun _ -> true)
             Assert.That(parameters nested |> Set.contains "src", Is.True)
             Assert.That(parameters nested |> Set.contains ".", Is.False)
@@ -814,3 +1091,51 @@ type WholeFileRetentionTests() =
                 WholeFileRetention.visitStoredDirectoryVersions null repositoryId "." (fun _ -> true) CancellationToken.None)
             |> ignore
         }
+
+    /// Failure 20: the release query reads RelativeDirectory from the JSON that Grace's Cosmos client writes. That JSON is
+    /// checked here with made-up files. No query is evaluated.
+    [<Test>]
+    member _.StoredCreatedEventHasTheRelativeDirectoryThatTheReleaseQueryReads() =
+        let store = RetentionStore()
+
+        let id =
+            store.Save
+                repositoryId
+                "."
+                [
+                    wholeFile "Src/École/a.txt" "a"
+                    wholeFile "root.txt" "b"
+                    wholeFile "/slash.txt" "c"
+                ]
+
+        let events =
+            [|
+                {
+                    Event = DirectoryVersionEventType.Created store.DirectoryVersions[id].DirectoryVersion
+                    Metadata = EventMetadata.New "whole-file-json" "unit-test"
+                }
+            |]
+
+        let serializer =
+            Microsoft
+                .Azure
+                .Cosmos
+                .CosmosClientOptions(
+                    UseSystemTextJsonSerializerWithOptions = Constants.JsonSerializerOptions
+                )
+                .Serializer
+
+        use stream = serializer.ToStream events
+        use document = Text.Json.JsonDocument.Parse stream
+
+        let stored =
+            document
+                .RootElement[ 0 ]
+                .GetProperty("Event")
+                .GetProperty("created")
+                .GetProperty("Files")
+                .EnumerateArray()
+            |> Seq.map (fun file -> file.GetProperty("RelativeDirectory").GetString())
+            |> Seq.toList
+
+        Assert.That(stored, Is.EqualTo [ "Src/École"; "."; "" ])

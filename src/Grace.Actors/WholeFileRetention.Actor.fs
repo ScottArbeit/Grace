@@ -14,19 +14,24 @@ open System.Threading
 open System.Threading.Tasks
 
 /// Decides when a Repository starts and stops counting one stored whole file (Issue #1364, decision 1364C). No holder is
-/// recorded: a release queries the other stored DirectoryVersions of the same RelativePath instead.
+/// recorded: a release queries the other stored DirectoryVersions that list a file at the same RelativeDirectory instead.
 ///
-/// RelativePaths match ignoring case, as in PromotionSetActor (decision 1364R2B). Object keys keep their original spelling
-/// and match exactly, because storage keeps `Src/a.fs` and `src/a.fs` as two objects.
+/// A DirectoryVersion holds every whole file it lists, even one outside its own RelativePath, because Save accepts that.
+/// So the file's RelativeDirectory, not the DirectoryVersion's RelativePath, decides which turn and which query cover it.
+///
+/// RelativeDirectories match ignoring case, as in PromotionSetActor (decision 1364R2B). Object keys keep their original
+/// spelling and match exactly, because storage keeps `Src/a.fs` and `src/a.fs` as two objects.
 ///
 /// Nothing calls this module yet. How `State` is saved, and which grain serializes the calls, still need approval.
 ///
 /// Whoever connects it must keep these rules:
-/// - Run `retainWith` and `releaseWith` for one `turnKey` one at a time.
-/// - Call `retainWith` for a DirectoryVersion that a retained Reference reaches, before its incoming ParentChild
+/// - Call `retainWith` and `releaseWith` once for each of the DirectoryVersion's `turnPaths`. An already loaded copy will
+///   do for finding them, because a DirectoryVersion's file list never changes.
+/// - Run the calls for one `turnKey` one at a time, and finish one turn before waiting for the next.
+/// - Retain a DirectoryVersion that a retained Reference reaches, and finish all its turns before its incoming ParentChild
 ///   relationship is written. A redelivery skips a child that already has that relationship.
-/// - Call `releaseWith` after reclaim has marked the DirectoryVersion deleted and before its state is cleared, so an
-///   interrupted release still has the file list to retry with.
+/// - Release it after reclaim has marked the DirectoryVersion deleted, and finish all its turns before its state is
+///   cleared, so an interrupted release still has the file list to retry with.
 /// - Never delete a saved `State`. Its revision must keep rising for a change's identity to stay unique.
 module WholeFileRetention =
 
@@ -53,43 +58,48 @@ module WholeFileRetention =
         {
             /// Reads one DirectoryVersion from storage, not from its grain: that grain can be waiting for this turn.
             ReadDirectoryVersion: RepositoryId -> DirectoryVersionId -> CancellationToken -> Task<DirectoryVersionDto option>
-            /// Passes each page of stored DirectoryVersions with this RelativePath, ignoring case, to the visitor until it
-            /// answers false.
+            /// Passes each page of stored DirectoryVersions that list a file at this RelativeDirectory, ignoring case, to the
+            /// visitor until it answers false. Extra DirectoryVersions do no harm, but a missing one ends a count too early.
             VisitStoredDirectoryVersions: RepositoryId -> RelativePath -> (DirectoryVersionDto array -> bool) -> CancellationToken -> Task
             ReadState: RepositoryId -> string -> CancellationToken -> Task<State>
             WriteState: RepositoryId -> string -> State -> CancellationToken -> Task
             GetCurrentInstant: unit -> Instant
         }
 
-    /// The RelativePath a DirectoryVersion's holders are matched by. A root is stored as "." or "/", and the
-    /// RelativeDirectory of a file whose path starts with "/" is empty.
-    let private holderPath (relativePath: RelativePath) =
-        if String.IsNullOrEmpty relativePath
-           || relativePath = RelativePath "/" then
+    /// The RelativeDirectory that a file's holders are matched by. A file directly in the root has ".", and one whose path
+    /// starts with "/" has an empty RelativeDirectory.
+    let private holderPath (relativeDirectory: RelativePath) =
+        if String.IsNullOrEmpty relativeDirectory
+           || relativeDirectory = RelativePath "/" then
             RelativePath Constants.RootDirectoryPath
         else
-            relativePath
+            relativeDirectory
 
-    /// Names the turn that every retain and release for one DirectoryVersion path shares, however the path is cased. It is
+    /// The form in which two RelativeDirectories are equal when they differ only by case.
+    let private foldedPath relativeDirectory = (holderPath relativeDirectory).ToUpperInvariant()
+
+    /// Names the turn that every retain and release of the files at one RelativeDirectory shares, however it is cased. It is
     /// not a storage key.
-    let turnKey (repositoryId: RepositoryId) (relativePath: RelativePath) =
-        let path = (holderPath relativePath).ToUpperInvariant()
-        $"{repositoryId:N}|{path}"
+    let turnKey (repositoryId: RepositoryId) (relativeDirectory: RelativePath) = $"{repositoryId:N}|{foldedPath relativeDirectory}"
 
-    /// The DirectoryVersion's distinct whole files by object key. A manifest-backed file is counted by its manifest.
-    ///
-    /// The object key contains the file's path, so a release looks for holders only among DirectoryVersions at the file's
-    /// own directory. Save doesn't require that match, so a file listed anywhere else is left out here. It is never
-    /// counted, rather than counted with no way to know when to stop.
-    let countedFiles (directoryVersion: DirectoryVersion) : IReadOnlyDictionary<string, FileVersion> =
+    /// The RelativeDirectories of the DirectoryVersion's whole files, one for each turn it needs, in listed order and with
+    /// the first spelling listed. Usually that is only its own RelativePath.
+    let turnPaths (directoryVersion: DirectoryVersion) : RelativePath list =
+        directoryVersion.Files
+        |> Seq.filter DirectoryVersion.isWholeFileContentReference
+        |> Seq.map (fun file -> RelativePath file.RelativeDirectory)
+        |> Seq.distinctBy foldedPath
+        |> Seq.toList
+
+    /// The DirectoryVersion's distinct whole files at one RelativeDirectory, by object key. A manifest-backed file is counted
+    /// by its manifest.
+    let countedFiles (relativeDirectory: RelativePath) (directoryVersion: DirectoryVersion) : IReadOnlyDictionary<string, FileVersion> =
         let files = Dictionary<string, FileVersion>(StringComparer.Ordinal)
-        let directoryPath = holderPath directoryVersion.RelativePath
+        let path = foldedPath relativeDirectory
 
         for file in directoryVersion.Files do
-            if
-                DirectoryVersion.isWholeFileContentReference file
-                && String.Equals(holderPath file.RelativeDirectory, directoryPath, StringComparison.OrdinalIgnoreCase)
-            then
+            if DirectoryVersion.isWholeFileContentReference file
+               && foldedPath file.RelativeDirectory = path then
                 files[StorageKeys.wholeFileContentObjectKey file] <- file
 
         files
@@ -153,36 +163,52 @@ module WholeFileRetention =
         }
         :> Task
 
-    /// Starts counting each whole file of a DirectoryVersion that a retained Reference reaches. A repeat changes nothing.
+    /// Starts counting the whole files at one RelativeDirectory of a DirectoryVersion that a retained Reference reaches. A
+    /// repeat changes nothing.
     ///
-    /// The deletion mark is read inside the turn. A DirectoryVersion marked before that read starts no count, and one
+    /// Every turn reads the deletion mark again. A DirectoryVersion marked before that read starts no count, and one
     /// marked after it is released in a later turn, which ends what this turn started.
     let retainWith
         (dependencies: Dependencies)
         (repositoryId: RepositoryId)
         (directoryVersionId: DirectoryVersionId)
+        (relativeDirectory: RelativePath)
         (cancellationToken: CancellationToken)
         : Task
         =
         task {
             match! dependencies.ReadDirectoryVersion repositoryId directoryVersionId cancellationToken with
             | Some dto when dto.DeletedAt.IsNone ->
-                do! updateStates dependencies repositoryId retain (countedFiles dto.DirectoryVersion |> Seq.toArray) cancellationToken
+                do!
+                    updateStates
+                        dependencies
+                        repositoryId
+                        retain
+                        (countedFiles relativeDirectory dto.DirectoryVersion
+                         |> Seq.toArray)
+                        cancellationToken
             | _ -> ()
         }
 
-    /// Stops counting each whole file that no other stored DirectoryVersion holds. A repeat changes nothing.
+    /// Stops counting each whole file at one RelativeDirectory that no other stored DirectoryVersion lists. A repeat changes
+    /// nothing.
     ///
     /// Any other DirectoryVersion not marked deleted is a holder, whether or not a Reference has reached it. So one from
     /// an abandoned upload keeps an existing count going (decision 1364C).
-    let releaseWith (dependencies: Dependencies) (directoryVersionDto: DirectoryVersionDto) (cancellationToken: CancellationToken) : Task =
+    let releaseWith
+        (dependencies: Dependencies)
+        (directoryVersionDto: DirectoryVersionDto)
+        (relativeDirectory: RelativePath)
+        (cancellationToken: CancellationToken)
+        : Task
+        =
         task {
             let directoryVersion = directoryVersionDto.DirectoryVersion
 
             if directoryVersionDto.DeletedAt.IsNone then
                 invalidArg (nameof directoryVersionDto) "Only a DirectoryVersion marked deleted can release its whole files."
 
-            let unheld = Dictionary<string, FileVersion>(countedFiles directoryVersion, StringComparer.Ordinal)
+            let unheld = Dictionary<string, FileVersion>(countedFiles relativeDirectory directoryVersion, StringComparer.Ordinal)
 
             /// Removes the files these DirectoryVersions hold, and asks for more pages only while some file has no holder.
             let removeHeld (stored: DirectoryVersionDto array) =
@@ -191,22 +217,25 @@ module WholeFileRetention =
                     if other.DeletedAt.IsNone
                        && other.DirectoryVersion.DirectoryVersionId
                           <> directoryVersion.DirectoryVersionId then
-                        for key in (countedFiles other.DirectoryVersion).Keys do
+                        for key in
+                            (countedFiles relativeDirectory other.DirectoryVersion)
+                                .Keys do
                             unheld.Remove key |> ignore
 
                 unheld.Count > 0
 
             if unheld.Count > 0 then
-                do! dependencies.VisitStoredDirectoryVersions directoryVersion.RepositoryId directoryVersion.RelativePath removeHeld cancellationToken
+                do! dependencies.VisitStoredDirectoryVersions directoryVersion.RepositoryId relativeDirectory removeHeld cancellationToken
                 do! updateStates dependencies directoryVersion.RepositoryId release (Seq.toArray unheld) cancellationToken
         }
 
-    /// Reads the stored DirectoryVersions with one RelativePath, ignoring case, a page at a time, until `visit` answers
-    /// false. A page or document that can't be read throws, because "could not read" must not pass for "nothing holds this file".
+    /// Reads the stored DirectoryVersions that list a file at one RelativeDirectory, ignoring case, a page at a time, until
+    /// `visit` answers false. A page or document that can't be read throws, because "could not read" must not pass for
+    /// "nothing holds this file". For the same reason, a stored file without a RelativeDirectory matches every query.
     let visitStoredDirectoryVersions
         (container: Container)
         (repositoryId: RepositoryId)
-        (relativePath: RelativePath)
+        (relativeDirectory: RelativePath)
         (visit: DirectoryVersionDto array -> bool)
         (cancellationToken: CancellationToken)
         : Task
@@ -215,22 +244,24 @@ module WholeFileRetention =
             if isNull container then
                 invalidOp "Stored DirectoryVersions cannot be queried: the Cosmos container is not initialized."
 
-            let path = holderPath relativePath
+            let path = holderPath relativeDirectory
 
-            let otherPath =
+            // The other two ways that a file directly in the root can be stored.
+            let slashPath, emptyPath =
                 if path = RelativePath Constants.RootDirectoryPath then
-                    RelativePath "/"
+                    RelativePath "/", RelativePath String.Empty
                 else
-                    path
+                    path, path
 
             let query =
                 QueryDefinition(
-                    "SELECT c.State FROM c WHERE c.PartitionKey = @partitionKey AND c.PartitionKey2 = @grainType AND (STRINGEQUALS(c.State[0].Event.created.RelativePath, @path, true) OR STRINGEQUALS(c.State[0].Event.created.RelativePath, @otherPath, true))"
+                    "SELECT c.State FROM c WHERE c.PartitionKey = @partitionKey AND c.PartitionKey2 = @grainType AND EXISTS(SELECT VALUE f FROM f IN c.State[0].Event.created.Files WHERE NOT IS_DEFINED(f.RelativeDirectory) OR STRINGEQUALS(f.RelativeDirectory, @path, true) OR STRINGEQUALS(f.RelativeDirectory, @slashPath, true) OR STRINGEQUALS(f.RelativeDirectory, @emptyPath, true))"
                 )
                     .WithParameter("@partitionKey", repositoryId)
                     .WithParameter("@grainType", StateName.DirectoryVersion)
                     .WithParameter("@path", path)
-                    .WithParameter("@otherPath", otherPath)
+                    .WithParameter("@slashPath", slashPath)
+                    .WithParameter("@emptyPath", emptyPath)
 
             /// Rebuilds one DirectoryVersion from its events.
             let toDto (row: DirectoryVersionEventValue) =
