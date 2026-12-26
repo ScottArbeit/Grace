@@ -305,9 +305,7 @@ export class GraceClient {
     }
 
     const transferredBytes = transfer.bytes ?? new Uint8Array();
-    const bytes = isFileManifestReference(normalizedFileVersion.ContentReference)
-      ? await decodeAssembledFile(request.fileVersion.IsBinary === true, normalizedFileVersion.Sha256Hash, transferredBytes, response.headers)
-      : transferredBytes;
+    const bytes = await decodeDownloadedFile(normalizedFileVersion, transferredBytes, response.headers);
     await writeFile(request.outputPath, bytes);
     await emitProgress(request.onProgress, {
       bytesTransferred: bytes.byteLength,
@@ -449,6 +447,7 @@ async function readWholeFile(
   };
 }
 
+/** Checks a FileVersion's required fields and fills in the ones Grace omits. Grace omits IsBinary when it is false. */
 function normalizeFileVersion(fileVersion: GraceFileVersion): GraceFileVersion {
   if (!fileVersion.RelativePath || fileVersion.RelativePath.trim() === "") {
     throw new Error("FileVersion.RelativePath is required.");
@@ -467,7 +466,7 @@ function normalizeFileVersion(fileVersion: GraceFileVersion): GraceFileVersion {
       ReferenceType: "WholeFileContent",
     },
     CreatedAt: fileVersion.CreatedAt,
-    IsBinary: fileVersion.IsBinary ?? true,
+    IsBinary: fileVersion.IsBinary ?? false,
     Blake3Hash: fileVersion.Blake3Hash,
     RelativePath: normalizeRelativePath(fileVersion.RelativePath),
     Sha256Hash: fileVersion.Sha256Hash,
@@ -476,32 +475,24 @@ function normalizeFileVersion(fileVersion: GraceFileVersion): GraceFileVersion {
 }
 
 /**
- * Reports whether a FileVersion's bytes come from a FileManifest. Grace serializes ReferenceType in camelCase
- * ("fileManifest"), so the comparison ignores case.
+ * Turns the stored bytes of a normalized FileVersion into the file's own bytes. Grace stores text gzip-compressed and
+ * binary files as they are, both for whole files and for files assembled from ContentBlocks. When storage sends
+ * Content-Encoding: gzip, the HTTP stack has already decompressed the text. Not every stored text file has that header,
+ * so text without it is decompressed here. The result must match the FileVersion's SHA-256 hash before anything is written.
  */
-function isFileManifestReference(reference: GraceFileContentReference | undefined): boolean {
-  return (reference?.ReferenceType ?? "").toLowerCase() === "filemanifest";
-}
-
-/**
- * Turns the file Grace assembled from a manifest-backed FileVersion into the file's own bytes. Grace stores a text
- * file's assembled object gzip-compressed without a Content-Encoding header, so it is decompressed here unless the
- * HTTP stack already decoded it. Grace omits IsBinary when it is false, so only an explicit true marks a binary file.
- * The result must match the FileVersion's SHA-256 hash before anything is written.
- */
-async function decodeAssembledFile(isBinary: boolean, sha256Hash: string, transferred: Uint8Array, headers: Headers): Promise<Uint8Array> {
+async function decodeDownloadedFile(fileVersion: GraceFileVersion, transferred: Uint8Array, headers: Headers): Promise<Uint8Array> {
   const alreadyDecoded = (headers.get("Content-Encoding") ?? "").toLowerCase().includes("gzip");
   let bytes = transferred;
 
-  if (!isBinary && !alreadyDecoded) {
+  if (!fileVersion.IsBinary && !alreadyDecoded) {
     try {
       bytes = new Uint8Array(await gunzipAsync(transferred));
     } catch {
-      throw new Error("Grace's assembled text file could not be decompressed.");
+      throw new Error("The downloaded text file could not be decompressed.");
     }
   }
 
-  if (createHash("sha256").update(bytes).digest("hex") !== sha256Hash.toLowerCase()) {
+  if (createHash("sha256").update(bytes).digest("hex") !== fileVersion.Sha256Hash.toLowerCase()) {
     throw new Error("The downloaded file does not match its SHA-256 hash.");
   }
 
