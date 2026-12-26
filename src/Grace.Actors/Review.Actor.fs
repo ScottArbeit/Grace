@@ -29,18 +29,11 @@ module Review =
     type ReviewActor([<PersistentState(StateName.Review, Constants.GraceActorStorage)>] state: IPersistentState<List<ReviewEvent>>) =
         inherit Grain()
 
-        static let actorName = ActorName.Review
-
         let log = loggerFactory.CreateLogger("Review.Actor")
-
-        let mutable currentCommand = String.Empty
 
         let mutable reviewNotes: ReviewNotes option = None
 
         let mutable checkpoints: ReviewCheckpoint list = []
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -173,14 +166,10 @@ module Review =
 
         interface IReviewActor with
             /// Returns notes data from the Review actor state or related storage.
-            member this.GetNotes correlationId =
-                this.correlationId <- correlationId
-                reviewNotes |> returnTask
+            member this.GetNotes correlationId = reviewNotes |> returnTask
 
             /// Returns checkpoints data from the Review actor state or related storage.
             member this.GetCheckpoints correlationId =
-                this.correlationId <- correlationId
-
                 (checkpoints :> IReadOnlyList<ReviewCheckpoint>)
                 |> returnTask
 
@@ -227,8 +216,6 @@ module Review =
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
-                    this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
                     match! isValid command metadata with

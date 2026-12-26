@@ -49,7 +49,7 @@ module DirectoryVersion =
     type Validations<'T when 'T :> DirectoryVersionParameters> = 'T -> ValueTask<Result<unit, DirectoryVersionError>> array
     //type QueryResult<'T, 'U when 'T :> DirectoryParameters> = 'T -> int -> IDirectoryVersionActor ->Task<'U>
 
-    let activitySource = new ActivitySource("Branch")
+    let activitySource = new ActivitySource("DirectoryVersion")
 
     /// Checks whether a version hash matches a caller-supplied prefix.
     let private hashMatchesPrefix (hashPrefix: string) (candidateHash: string) =
@@ -1052,7 +1052,7 @@ module DirectoryVersion =
                     task {
                         let! directoryVersionDtos = actorProxy.GetRecursiveDirectoryVersions false (getCorrelationId context)
 
-                        return directoryVersionDtos :> IEnumerable<DirectoryVersionDto>
+                        return directoryVersionDtos.Value :> IEnumerable<DirectoryVersionDto>
                     }
 
 

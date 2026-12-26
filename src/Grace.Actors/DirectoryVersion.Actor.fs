@@ -1,5 +1,6 @@
 namespace Grace.Actors
 
+open Azure
 open Azure.Storage.Blobs
 open Azure.Storage.Blobs.Models
 open Azure.Storage.Blobs.Specialized
@@ -28,6 +29,7 @@ open Microsoft.Extensions.Logging
 open Microsoft.Extensions.ObjectPool
 open NodaTime
 open Orleans
+open Orleans.Concurrency
 open Orleans.Runtime
 open System
 open System.Buffers
@@ -188,7 +190,7 @@ module DirectoryVersion =
                     )
         }
 
-    /// Validates both hashes and the decoded size using one storage stream.
+    /// Validates both hashes and the decoded size using one storage request, whose answer also reports missing content.
     /// Note: Non-binary files are stored as GZip-compressed streams, so we need to decompress them first.
     let validateFileSha256 (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
         task {
@@ -196,13 +198,27 @@ module DirectoryVersion =
 
             try
                 let! blobClient = getReadableAzureBlobClientForFileVersion repositoryDto fileVersion correlationId
-                let! existsResponse = blobClient.ExistsAsync()
 
-                if not existsResponse.Value then
+                // Only the first answer can say the content is missing. A later failure, while reading, is a validation error.
+                let! download =
+                    task {
+                        try
+                            let! response = blobClient.DownloadStreamingAsync(BlobDownloadOptions(), CancellationToken.None)
+                            return Some response.Value
+                        with
+                        | :? RequestFailedException as ex when
+                            ex.ErrorCode = BlobErrorCode.BlobNotFound.ToString()
+                            || ex.ErrorCode = BlobErrorCode.ContainerNotFound.ToString()
+                            ->
+                            return None
+                    }
+
+                match download with
+                | None ->
                     stopwatch.Stop()
                     return MissingInStorage(fileVersion, stopwatch.Elapsed.TotalMilliseconds)
-                else
-                    use! blobStream = blobClient.OpenReadAsync(position = 0, bufferSize = (64 * 1024))
+                | Some download ->
+                    use blobStream = download.Content
                     return! validateWholeFileStream fileVersion blobStream stopwatch
             with
             | ex ->
@@ -313,15 +329,10 @@ module DirectoryVersion =
 
         computeSha256ForDirectoryEntries relativePath entries, computeBlake3ForDirectory relativePath entries
 
-    let validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-        correlationId
-        (directoryVersion: DirectoryVersion)
-        (childDirectoryVersions: seq<DirectoryVersion>)
-        (previouslyValidatedFiles: FileVersion seq)
-        =
+    /// Validates directory version hashes with children before the operation continues.
+    let validateDirectoryVersionHashesWithChildren correlationId (directoryVersion: DirectoryVersion) (childDirectoryVersions: seq<DirectoryVersion>) =
         let mutable error: GraceError option = None
         let childDirectoryVersions = childDirectoryVersions |> Seq.toArray
-        let previouslyValidatedFiles = previouslyValidatedFiles |> Seq.toArray
 
         if hasMissingHash directoryVersion.Sha256Hash then
             error <- Some(directoryVersionHashError correlationId directoryVersion "must include DirectoryVersion.Sha256Hash before Save.")
@@ -389,10 +400,6 @@ module DirectoryVersion =
                 )
             else
                 Ok()
-
-    /// Validates directory version hashes with children before the operation continues.
-    let validateDirectoryVersionHashesWithChildren correlationId (directoryVersion: DirectoryVersion) (childDirectoryVersions: seq<DirectoryVersion>) =
-        validateDirectoryVersionHashesWithChildrenAndPreviousFiles correlationId directoryVersion childDirectoryVersions Array.empty<FileVersion>
 
     /// Reads each child a new DirectoryVersion names, through `tryGetChild`, for save-boundary validation.
     ///
@@ -1633,7 +1640,7 @@ module DirectoryVersion =
                                 this.IdentityString
                             )
 
-                            return subdirectoryVersionDtos
+                            return Immutable subdirectoryVersionDtos
                         // If they haven't, generate them by calling each subdirectory in parallel.
                         | None ->
                             log.LogTrace(
@@ -1660,6 +1667,9 @@ module DirectoryVersion =
                             subdirectoryVersionDtos.TryAdd(directoryVersionDto.DirectoryVersion.RelativePath, directoryVersionDto)
                             |> ignore
 
+                            // The trace arguments serialize whole subtrees, so build them only when Trace is on.
+                            let traceEnabled = log.IsEnabled LogLevel.Trace
+
                             // Then, get the subdirectory versions in parallel and add them to the dictionary.
                             do!
                                 Parallel.ForEachAsync(
@@ -1678,44 +1688,48 @@ module DirectoryVersion =
                                                     // Get the contents of the subdirectory itself.
                                                     let! subdirectoryVersion = subdirectoryActor.Get correlationId
 
-                                                    log.LogTrace(
-                                                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}): subdirectoryVersionId: {subdirectoryVersionId}. RelativePath: {relativePath}\n{directoryVersion}",
-                                                        getCurrentInstantExtended (),
-                                                        getMachineName,
-                                                        correlationId,
-                                                        directoryVersionDto.DirectoryVersion.DirectoryVersionId,
-                                                        subdirectoryVersionId,
-                                                        subdirectoryVersion.DirectoryVersion.RelativePath,
-                                                        serialize subdirectoryVersion
-                                                    )
+                                                    if traceEnabled then
+                                                        log.LogTrace(
+                                                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}): subdirectoryVersionId: {subdirectoryVersionId}. RelativePath: {relativePath}\n{directoryVersion}",
+                                                            getCurrentInstantExtended (),
+                                                            getMachineName,
+                                                            correlationId,
+                                                            directoryVersionDto.DirectoryVersion.DirectoryVersionId,
+                                                            subdirectoryVersionId,
+                                                            subdirectoryVersion.DirectoryVersion.RelativePath,
+                                                            serialize subdirectoryVersion
+                                                        )
 
                                                     // Get the full recursive contents of the subdirectory.
-                                                    let! subdirectoryContents = subdirectoryActor.GetRecursiveDirectoryVersions forceRegenerate correlationId
+                                                    let! subdirectoryResult = subdirectoryActor.GetRecursiveDirectoryVersions forceRegenerate correlationId
+                                                    let subdirectoryContents = subdirectoryResult.Value
 
-                                                    log.LogTrace(
-                                                        "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}): subdirectoryVersionId: {subdirectoryVersionId}; Retrieved {count} subdirectory versions for RelativePath: {relativePath}\n{subdirectoryContents}",
-                                                        getCurrentInstantExtended (),
-                                                        getMachineName,
-                                                        correlationId,
-                                                        directoryVersionDto.DirectoryVersion.DirectoryVersionId,
-                                                        subdirectoryVersionId,
-                                                        subdirectoryContents.Length,
-                                                        subdirectoryVersion.DirectoryVersion.RelativePath,
-                                                        serialize subdirectoryContents
-                                                    )
+                                                    if traceEnabled then
+                                                        log.LogTrace(
+                                                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}): subdirectoryVersionId: {subdirectoryVersionId}; Retrieved {count} subdirectory versions for RelativePath: {relativePath}\n{subdirectoryContents}",
+                                                            getCurrentInstantExtended (),
+                                                            getMachineName,
+                                                            correlationId,
+                                                            directoryVersionDto.DirectoryVersion.DirectoryVersionId,
+                                                            subdirectoryVersionId,
+                                                            subdirectoryContents.Length,
+                                                            subdirectoryVersion.DirectoryVersion.RelativePath,
+                                                            serialize subdirectoryContents
+                                                        )
 
                                                     for directoryVersionDto in subdirectoryContents do
                                                         let directoryVersion = directoryVersionDto.DirectoryVersion
 
-                                                        log.LogTrace(
-                                                            "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}): subdirectoryVersionId: {subdirectoryVersionId}; Adding subdirectories. RelativePath: {relativePath}",
-                                                            getCurrentInstantExtended (),
-                                                            getMachineName,
-                                                            correlationId,
-                                                            directoryVersion.DirectoryVersionId,
-                                                            subdirectoryVersionId,
-                                                            directoryVersion.RelativePath
-                                                        )
+                                                        if traceEnabled then
+                                                            log.LogTrace(
+                                                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {correlationId}; In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}): subdirectoryVersionId: {subdirectoryVersionId}; Adding subdirectories. RelativePath: {relativePath}",
+                                                                getCurrentInstantExtended (),
+                                                                getMachineName,
+                                                                correlationId,
+                                                                directoryVersion.DirectoryVersionId,
+                                                                subdirectoryVersionId,
+                                                                directoryVersion.RelativePath
+                                                            )
 
                                                         subdirectoryVersionDtos.AddOrUpdate(
                                                             directoryVersion.RelativePath,
@@ -1828,7 +1842,7 @@ module DirectoryVersion =
                                     this.GetPrimaryKey()
                                 )
 
-                            return subdirectoryVersionsList
+                            return Immutable subdirectoryVersionsList
                     with
                     | ex ->
                         log.LogError(
@@ -1838,7 +1852,7 @@ module DirectoryVersion =
                             ExceptionResponse.Create ex
                         )
 
-                        return Array.Empty<DirectoryVersionDto>()
+                        return Immutable(Array.Empty<DirectoryVersionDto>())
                 }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
@@ -1863,24 +1877,7 @@ module DirectoryVersion =
                                 match! getChildDirectoryVersionsForValidation repositoryDto.RepositoryId metadata.CorrelationId directoryVersion with
                                 | Error graceError -> return Error graceError
                                 | Ok childDirectoryVersions ->
-                                    let! mostRecentDirectoryVersion =
-                                        getMostRecentDirectoryVersionByRelativePath
-                                            repositoryDto.RepositoryId
-                                            directoryVersion.RelativePath
-                                            metadata.CorrelationId
-
-                                    let previouslyValidatedFiles =
-                                        match mostRecentDirectoryVersion with
-                                        | Some previousDirectoryVersion -> previousDirectoryVersion.Files :> seq<FileVersion>
-                                        | None -> Seq.empty
-
-                                    match
-                                        validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-                                            metadata.CorrelationId
-                                            directoryVersion
-                                            childDirectoryVersions
-                                            previouslyValidatedFiles
-                                        with
+                                    match validateDirectoryVersionHashesWithChildren metadata.CorrelationId directoryVersion childDirectoryVersions with
                                     | Error graceError -> return Error graceError
                                     | Ok () -> return Ok command
 
@@ -2202,7 +2199,7 @@ module DirectoryVersion =
                                 correlationId
 
                         let recursiveSize =
-                            directoryVersions
+                            directoryVersions.Value
                             |> Seq.sumBy (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.Size)
 
                         match! (this :> IDirectoryVersionActor).Handle (SetRecursiveSize recursiveSize) (EventMetadata.New correlationId "GraceSystem") with

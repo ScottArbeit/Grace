@@ -75,6 +75,12 @@ jobs:
           fi
         env:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      # If this fails, run src/OpenAPI/generate-openapi-projections.ps1 and then
+      # sdk/scripts/generate-sdk-clients.ps1 -Mode Generate, and commit what they change.
+      - name: Check that the OpenAPI bundle and projection match their source files
+        run: |
+          pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check Freshness
+          pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check Projections
       - name: Check OpenAPI generated SDK metadata proof
         run: pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check GeneratedSdkMetadata
       # The SDK checks below run on the pull request head commit rather than the merge commit; other events keep the
@@ -346,6 +352,22 @@ jobs:
           name: test-durations-windows
           path: ${{ runner.temp }}/test-durations-windows.json
           retention-days: 7
+
+  # Every other job builds Release, and some F# errors (such as FS3511) appear only in Debug. This job runs the README's
+  # build command as written, from a fresh checkout. Keep the command the same as the one in README.md.
+  readme-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Build the solution the way the README says to
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
+        run: dotnet build ./src/Grace.slnx
 
   # Main only: every push, nightly run, and manual run gets its own quick result for its exact commit: a Release build
   # and every non-hosted test project, with no Docker, Aspire, or Azure credentials.

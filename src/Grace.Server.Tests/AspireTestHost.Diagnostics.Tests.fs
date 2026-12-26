@@ -10,6 +10,7 @@ open Microsoft.Extensions.Configuration
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.IO
 open System.Linq
 open System.Threading.Tasks
 
@@ -410,6 +411,709 @@ type AspireTestHostDiagnosticsTests() =
                 Assert.That(diagnostics, Does.Not.Contain("unrelated_secret"))
                 Assert.That(diagnostics, Does.Not.Contain("must-not-appear")))
         )
+
+/// Covers the report on an Aspire start that doesn't finish. The resources and their states are Aspire's own, but
+/// nothing is launched: the start, the logs and Docker's answer are supplied.
+[<TestFixture>]
+type UnfinishedStartReportTests() =
+
+    /// The password Aspire's SQL Server resource would generate. It has no "Password=" beside it in the log.
+    let sqlPassword = "synthetic;sql'password"
+
+    let serviceBusKey = "synthetic-service-bus-key"
+
+    let serviceBusConnection = $"Endpoint=sb://grace-validation.servicebus.windows.net/;SharedAccessKeyName=validation-policy;SharedAccessKey={serviceBusKey}"
+
+    /// Starts a synthetic application whose start is `start`, and returns every line it reported. SQL Server has one
+    /// failed health report, and `readLogs` supplies each resource's log.
+    let startWithAsync (health: HealthReportSnapshot) readLogs reportAfter (runDocker: string -> Task<AspireTestHost.ProcessResult>) (start: unit -> Task) =
+        task {
+            let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
+
+            let withState (state: string) (resource: IResourceBuilder<ContainerResource>) =
+                let snapshot =
+                    CustomResourceSnapshot(
+                        ResourceType = "Container",
+                        Properties =
+                            Collections.Immutable.ImmutableArray<ResourcePropertySnapshot>
+                                .Empty,
+                        State = ResourceStateSnapshot(state, null)
+                    )
+
+                // Only Aspire can set health reports through its API.
+                typeof<CustomResourceSnapshot>
+                    .GetProperty("HealthReports")
+                    .SetValue(snapshot, Collections.Immutable.ImmutableArray.Create health)
+
+                resource.WithInitialState(snapshot).Resource
+
+            let sql =
+                builder.AddContainer("operations-sql", "synthetic")
+                |> withState "Running"
+
+            let server =
+                builder.AddContainer("grace-server", "synthetic")
+                |> withState "Waiting"
+
+            builder.AddParameter("operations-sql-password", sqlPassword, secret = true)
+            |> ignore
+
+            use services = builder.Build()
+
+            let notifications =
+                Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<ResourceNotificationService>(services.Services)
+
+            for resource in [ sql; server ] do
+                do! notifications.PublishUpdateAsync(resource, Func<_, _>(id))
+
+            let host =
+                { new Microsoft.Extensions.Hosting.IHost with
+                    member _.Services = services.Services
+                    member _.StartAsync _ = Task.CompletedTask
+                    member _.StopAsync _ = Task.CompletedTask
+                    member _.Dispose() = ()
+                }
+
+            let run: TestRun = { Id = "synthetic-run"; RemoveContainersByName = false }
+
+            let operations: AspireTestHost.RunOperations =
+                {
+                    CreateTopicAsync = fun _ _ _ _ -> Task.FromException<unit>(InvalidOperationException "The report must not create a topic.")
+                    RunDockerAsync = runDocker
+                    DeleteTopicAsync = fun _ _ -> Task.FromException<unit>(InvalidOperationException "The report must not delete a topic.")
+                }
+
+            let reported = Collections.Concurrent.ConcurrentQueue<string>()
+            // Aspire's own start needs its orchestrator, so this stands in for it.
+            let app =
+                { new DistributedApplication(host) with
+                    override _.StartAsync _ = start ()
+                }
+
+            let started =
+                AspireTestHost.startApplicationAsync operations (fun _ name -> readLogs name) run serviceBusConnection reportAfter reported.Enqueue app
+
+            let! finished = Task.WhenAny(started, Task.Delay(TimeSpan.FromSeconds 30.0))
+            Assert.That(obj.ReferenceEquals(finished, started), Is.True, "The start did not finish.")
+            return started, String.Join(Environment.NewLine, reported)
+        }
+
+    /// Starts a synthetic application with a plain failed health check and a log that repeats two secrets.
+    let startAsync reportAfter runDocker start =
+        startWithAsync
+            (HealthReportSnapshot("sql", Nullable(), "not ready", null))
+            // Aspire reads a container's log through its orchestrator, so the log is supplied.
+            (fun _ -> Task.FromResult [ $"SQL Server is recovering. {sqlPassword} {serviceBusKey}" ])
+            reportAfter
+            runDocker
+            start
+
+    /// Reports a start that finishes once Docker has answered with `result`.
+    let reportAsync health log (result: AspireTestHost.ProcessResult) =
+        task {
+            let release = TaskCompletionSource()
+
+            let runDocker _ =
+                release.SetResult()
+                Task.FromResult result
+
+            let! started, report = startWithAsync health (fun _ -> Task.FromResult [ log ]) (TimeSpan.FromMilliseconds 50.0) runDocker (fun () -> release.Task)
+
+            do! started
+            return report
+        }
+
+    let healthy = HealthReportSnapshot("sql", Nullable Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy, null, null)
+
+    /// Answers `docker ps` with this run's SQL Server container and a container from another run.
+    let docker (_: string) =
+        Task.FromResult<AspireTestHost.ProcessResult>(
+            {
+                ExitCode = Some 0
+                StdOut = "operations-sql-synthetic-run Up 3 minutes\nredis-another-run Up 2 hours\n"
+                StdErr = ""
+                TimedOut = false
+                Error = None
+            }
+        )
+
+    /// A start that is still waiting names each resource's state, this run's containers and the log lines that say why,
+    /// without a secret. It is only reported: a start that finishes afterwards still succeeds. A start that blocks its
+    /// caller is reported too.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.AnUnfinishedStartIsReportedAndCanStillSucceed(blocksCaller: bool) =
+        task {
+            use release = new Threading.ManualResetEventSlim(false)
+
+            let runDocker arguments =
+                release.Set()
+                docker arguments
+
+            let wait () =
+                if not (release.Wait(TimeSpan.FromSeconds 20.0)) then
+                    failwith "Nothing was reported."
+
+            let start () : Task =
+                if blocksCaller then
+                    wait ()
+                    Task.CompletedTask
+                else
+                    Task.Run wait
+
+            let! started, report = startAsync (TimeSpan.FromMilliseconds 50.0) runDocker start
+            do! started
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(report, Does.Contain("[grace-server] State=ResourceStateSnapshot { Text = Waiting"))
+                    Assert.That(report, Does.Contain("[operations-sql] State=ResourceStateSnapshot { Text = Running"))
+                    Assert.That(report, Does.Contain("operations-sql-synthetic-run Up 3 minutes"))
+                    Assert.That(report, Does.Not.Contain("redis-another-run"))
+                    Assert.That(report, Does.Contain("SQL Server is recovering."))
+                    Assert.That(report, Does.Not.Contain(sqlPassword))
+                    Assert.That(report, Does.Not.Contain(serviceBusKey)))
+            )
+        }
+
+    /// A start that finishes in time reports nothing, and its failure is the one the caller sees.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.AFinishedStartReportsNothing(fails: bool) =
+        task {
+            let start () : Task =
+                if fails then
+                    Task.FromException(InvalidOperationException "start failed")
+                else
+                    Task.CompletedTask
+
+            let! started, report = startAsync (TimeSpan.FromMinutes 5.0) docker start
+
+            if fails then
+                let! error = Assert.ThrowsAsync<InvalidOperationException>(fun () -> started)
+                Assert.That(error.Message, Is.EqualTo("start failed"))
+            else
+                do! started
+
+            Assert.That(report, Is.Empty)
+        }
+
+    /// A report that fails partway keeps the resource states, and the start's own failure still reaches the caller.
+    [<Test>]
+    member _.AFailedReportKeepsTheStatesAndTheStartFailure() =
+        task {
+            let release = TaskCompletionSource()
+
+            let runDocker _ : Task<AspireTestHost.ProcessResult> =
+                release.SetException(InvalidOperationException "start failed")
+                invalidOp "docker failed"
+
+            let! started, report = startAsync (TimeSpan.FromMilliseconds 50.0) runDocker (fun () -> release.Task)
+            let! error = Assert.ThrowsAsync<InvalidOperationException>(fun () -> started)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(error.Message, Is.EqualTo("start failed"))
+                    Assert.That(report, Does.Contain("[grace-server] State=ResourceStateSnapshot { Text = Waiting"))
+                    Assert.That(report, Does.Contain("InvalidOperationException")))
+            )
+        }
+
+    /// A health check's own text can hold anything, so only its name and status are reported.
+    [<Test>]
+    member _.HealthTextIsNeverReported() =
+        task {
+            let health =
+                HealthReportSnapshot(
+                    "sql",
+                    Nullable Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy,
+                    $"description-canary {sqlPassword}",
+                    $"exception-canary {sqlPassword}"
+                )
+
+            let! answer = docker ""
+            let! report = reportAsync health "log line" answer
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(report, Does.Contain("sql=Unhealthy"))
+                    Assert.That(report, Does.Contain("log line"))
+                    Assert.That(report, Does.Not.Contain("description-canary"))
+                    Assert.That(report, Does.Not.Contain("exception-canary"))
+                    Assert.That(report, Does.Not.Contain(sqlPassword)))
+            )
+        }
+
+    /// A failed `docker ps` can still print other runs' containers, so only how it failed is reported.
+    [<TestCase("exit", "Docker ps exited with 17.")>]
+    [<TestCase("timeout", "Docker ps timed out.")>]
+    [<TestCase("start", "Docker ps could not be run.")>]
+    member _.AFailedDockerListReportsNoOutput(failure: string, expected: string) =
+        task {
+            let! report =
+                reportAsync
+                    healthy
+                    "log line"
+                    {
+                        ExitCode = if failure = "exit" then Some 17 else None
+                        StdOut = "redis-another-run stdout-canary"
+                        StdErr = "redis-another-run stderr-canary"
+                        TimedOut = (failure = "timeout")
+                        Error = if failure = "start" then Some "redis-another-run error-canary" else None
+                    }
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(report, Does.Contain(expected))
+                    Assert.That(report, Does.Contain("log line"))
+                    Assert.That(report, Does.Not.Contain("another-run"))
+                    Assert.That(report, Does.Not.Contain("canary")))
+            )
+        }
+
+    /// No terminal control sequence reaches the output, and one inside a secret doesn't keep the secret from being hidden.
+    [<Test>]
+    member _.TerminalControlSequencesAreRemoved() =
+        task {
+            let health = HealthReportSnapshot("sql\u001b[31m-check", Nullable(), null, null)
+            let splitSecret = serviceBusKey.Insert(9, "\u001b[0m")
+
+            let log =
+                $"\u001b[1;31mred\u001b[0m \u001b]0;title-canary\u0007bell \u001b]8;;link-canary\u001b\\link \u001bPdevice-canary\u001b\\device \u009b32mgreen \u001b(Bset \u001bcreset back\bspace over\rwrite\ttab {splitSecret}"
+
+            let! answer = docker ""
+            let! report = reportAsync health log { answer with StdOut = "operations-sql-synthetic-run Up\u001b[2J 3 minutes\n" }
+
+            let controls =
+                report
+                |> Seq.filter (fun character ->
+                    Char.IsControl character
+                    && character <> '\n'
+                    && character <> '\t')
+                |> Seq.map (fun character -> int character)
+                |> Seq.toList
+
+            // Only a line ending may use a carriage return.
+            let controls =
+                if report.Replace("\r\n", "\n").Contains '\r' then
+                    controls
+                else
+                    controls |> List.filter ((<>) 13)
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(controls, Is.Empty)
+                    Assert.That(report, Does.Contain("sql-check=Unknown"))
+                    Assert.That(report, Does.Contain("operations-sql-synthetic-run Up 3 minutes"))
+                    Assert.That(report, Does.Contain("red bell link device green set reset backspace over"))
+                    Assert.That(report, Does.Contain("write\ttab ***"))
+                    Assert.That(report, Does.Not.Contain("canary"))
+                    Assert.That(report, Does.Not.Contain(serviceBusKey)))
+            )
+        }
+
+/// Covers a dependency, such as SQL Server, that exits while a resource waits to start. The events and states are Aspire's
+/// own, published by the test. Nothing is launched, and Aspire's orchestrator never runs. So these tests show only that the
+/// guard finishes or fails before a handler that the test registers after it. They don't show that a real start registers
+/// Aspire's own wait after the guard, or that a real SQL Server crash fails the start.
+///
+/// Ways this can fail:
+/// - a dependency exits after it was running but before it was healthy, and the start waits forever (Issue #1620);
+/// - SQL Server is healthy, but exits before its database is, and the start waits forever;
+/// - a dependency that exited before the start is waited for;
+/// - the start goes on although a dependency exited;
+/// - the start doesn't go on once every dependency is healthy;
+/// - a resource that doesn't wait for SQL Server fails because SQL Server exited.
+[<TestFixture>]
+type DependencyExitDuringStartTests() =
+
+    /// Creates a container's state. Only Aspire can set a health report or the ready event through its API.
+    let snapshot (state: string) (health: Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus) =
+        let snapshot =
+            CustomResourceSnapshot(
+                ResourceType = "Container",
+                Properties =
+                    Collections.Immutable.ImmutableArray<ResourcePropertySnapshot>
+                        .Empty,
+                State = ResourceStateSnapshot(state, null)
+            )
+
+        let flags =
+            Reflection.BindingFlags.Instance
+            ||| Reflection.BindingFlags.Public
+            ||| Reflection.BindingFlags.NonPublic
+
+        let property (name: string) = typeof<CustomResourceSnapshot>.GetProperty (name, flags)
+        let report = HealthReportSnapshot("check", Nullable health, null, null)
+        let reports = property "HealthReports"
+        reports.SetValue(snapshot, Collections.Immutable.ImmutableArray.Create report)
+
+        if health = Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy then
+            let ready = property "ResourceReadyEvent"
+            ready.SetValue(snapshot, Activator.CreateInstance(ready.PropertyType, [| box Task.CompletedTask |]))
+
+        snapshot
+
+    let unhealthy = snapshot KnownResourceStates.Running Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+    let healthy = snapshot KnownResourceStates.Running Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy
+    let exited = snapshot KnownResourceStates.Exited Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+
+    /// Announces that a resource is about to start while SQL Server and its database are in the given states. When `waits` is
+    /// true, the resource calls WaitFor on the database only, as the AppHost does. Aspire then has to add the wait for SQL
+    /// Server, the database's parent, or an exit of SQL Server alone goes unnoticed. `act` gets the start, a way to publish
+    /// a new state by resource name, and whether the handler after the guard ran. That handler is the test's own and
+    /// stands in for Aspire's wait, which isn't registered here.
+    let duringStartAsync waits sqlState databaseState (act: Task -> (string -> CustomResourceSnapshot -> Task) -> (unit -> bool) -> Task<unit>) =
+        task {
+            let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
+            let sql = builder.AddSqlServer("operations-sql")
+            let operations = sql.AddDatabase("operations", "GraceOperations")
+            let server = builder.AddContainer("grace-server", "synthetic")
+
+            if waits then
+                // F# can't pass a database's builder as the IResourceBuilder<IResource> that WaitFor takes.
+                server.WaitFor(builder.CreateResourceBuilder<IResource>(operations.Resource))
+                |> ignore
+
+            AspireTestHost.failStartWhenDependencyExits builder
+
+            let later = Collections.Concurrent.ConcurrentQueue<string>()
+
+            builder.Eventing.Subscribe<BeforeResourceStartedEvent> (fun (event: BeforeResourceStartedEvent) (_: Threading.CancellationToken) ->
+                later.Enqueue event.Resource.Name
+                Task.CompletedTask)
+            |> ignore
+
+            use app = builder.Build()
+
+            let notifications =
+                Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<ResourceNotificationService>(app.Services)
+
+            let publish name state =
+                let resource: IResource = if name = sql.Resource.Name then sql.Resource else operations.Resource
+                notifications.PublishUpdateAsync(resource, Func<_, _>(fun _ -> state))
+
+            do! publish "operations-sql" sqlState
+            do! publish "operations" databaseState
+
+            let start = builder.Eventing.PublishAsync(BeforeResourceStartedEvent(server.Resource, app.Services))
+            do! act start publish (fun () -> not later.IsEmpty)
+        }
+
+    /// Checks that a start failed because the named dependency exited, and went no further. A start that still waits times out.
+    let assertFailedAsync (exiting: string) (start: Task) (wentOn: unit -> bool) =
+        task {
+            let! error = Assert.ThrowsAsync<DistributedApplicationException>(fun () -> start.WaitAsync(TimeSpan.FromSeconds 30.0))
+            // The quotes matter: "operations" alone is also the beginning of "operations-sql".
+            Assert.That(error.Message, Does.Contain($"'{exiting}'"), "The failure must name the dependency that exited.")
+            Assert.That(wentOn (), Is.False, "The start must not go on after a dependency exited.")
+        }
+
+    /// A dependency that exits while it is running but not yet healthy fails the start.
+    [<TestCase("operations-sql")>]
+    [<TestCase("operations")>]
+    member _.AnExitBeforeHealthyFailsTheStart(exiting: string) =
+        let sqlState = if exiting = "operations-sql" then unhealthy else healthy
+
+        duringStartAsync true sqlState unhealthy (fun start publish wentOn ->
+            task {
+                Assert.That(start.IsCompleted, Is.False, "The start must wait for a dependency that isn't healthy yet.")
+                do! publish exiting exited
+                do! assertFailedAsync exiting start wentOn
+            })
+
+    /// A dependency that had already exited fails the start too. Both have exited here, and SQL Server is checked first.
+    [<Test>]
+    member _.AnEarlierExitFailsTheStart() = duringStartAsync true exited exited (fun start _ wentOn -> assertFailedAsync "operations-sql" start wentOn)
+
+    /// The start goes on once every dependency is healthy, and not before.
+    [<Test>]
+    member _.TheStartGoesOnOnceEveryDependencyIsHealthy() =
+        duringStartAsync true unhealthy unhealthy (fun start publish wentOn ->
+            task {
+                do! publish "operations-sql" healthy
+                Assert.That(wentOn (), Is.False, "The database isn't healthy yet.")
+                do! publish "operations" healthy
+                do! start.WaitAsync(TimeSpan.FromSeconds 30.0)
+                Assert.That(wentOn (), Is.True)
+            })
+
+    /// A resource that doesn't wait for SQL Server starts even though SQL Server exited.
+    [<Test>]
+    member _.AResourceWithoutTheWaitStillStarts() =
+        duringStartAsync false exited exited (fun start _ wentOn ->
+            task {
+                do! start.WaitAsync(TimeSpan.FromSeconds 30.0)
+                Assert.That(wentOn (), Is.True)
+            })
+
+/// Covers the logs a failed hosted start puts in its report. Real processes that only print a file or wait stand in for the
+/// Docker CLI, and the server log is a file this test writes. Nothing calls Docker, Aspire or Grace.Server.
+///
+/// Ways this can fail:
+/// - a container's log is larger than the process pipe, on stdout, stderr or both, and is reported as a timeout;
+/// - a container that wrote only to stderr is reported as empty, or its stderr skips the redaction;
+/// - another run's container logs are collected;
+/// - a command that hangs outlives its time limit, or leaves its child process running;
+/// - a command exits but leaves a child that holds its output open, and that child is neither stopped nor reported;
+/// - a server log that is still open for writing, or can't be read at all, is reported as if there were none;
+/// - the log tail isn't limited to its last 50 lines;
+/// - the readiness timeout is reported twice, or replaces the last answer from Grace.Server.
+[<TestFixture>]
+type StartupFailureLogTests() =
+
+    let mutable root = String.Empty
+
+    let runId = "synthetic-run"
+
+    /// Runs one shell command line through the helper that runs the Docker CLI.
+    let runShellAsync (windows: string) (unix: string) (limit: TimeSpan) =
+        if OperatingSystem.IsWindows() then
+            // /d skips the user's AutoRun commands.
+            AspireTestHost.runProcessAsync (Path.Combine(Environment.SystemDirectory, "cmd.exe")) $"/d /s /c \"{windows}\"" limit
+        else
+            AspireTestHost.runProcessAsync "/bin/sh" $"-c \"{unix}\"" limit
+
+    /// Prints files the way `docker logs` prints a container's output: one to stdout, then one to stderr.
+    let printAsync (stdOut: string) (stdErr: string) limit =
+        runShellAsync $"type \"{stdOut}\" & type \"{stdErr}\" 1>&2" $"cat '{stdOut}'; cat '{stdErr}' 1>&2" limit
+
+    /// Writes a file under this test's folder and returns its path.
+    let write name (lines: string seq) =
+        let path = Path.Combine(root, name)
+        File.WriteAllLines(path, lines)
+        path
+
+    /// Names `count` lines. Each is about 1,000 characters long, so 200 of them are larger than any process pipe.
+    let longLines (label: string) count =
+        let padding = String('x', 1000)
+        List.init count (fun index -> $"{label} line {index + 1} {padding}")
+
+    /// Describes this run's one container from a stand-in for the Docker CLI that also lists another run's container.
+    let describeContainerAsync stdOut stdErr =
+        let commands = ResizeArray<string>()
+
+        let runDockerAsync (arguments: string) limit =
+            commands.Add arguments
+
+            if arguments.StartsWith("ps ", StringComparison.Ordinal) then
+                Task.FromResult<AspireTestHost.ProcessResult>
+                    { ExitCode = Some 0; StdOut = $"id-own redis-{runId}\nid-other redis-another-run\n"; StdErr = ""; TimedOut = false; Error = None }
+            else
+                printAsync stdOut stdErr limit
+
+        task {
+            let! report = AspireTestHost.describeDockerContainersAsync runDockerAsync (Some runId)
+
+            Assert.That(commands |> Seq.tail |> Seq.toList, Is.EqualTo<string list> [ "logs --tail 200 id-own" ])
+            return report
+        }
+
+    /// Opens a log the way Grace.Server does: others may read it, but not write to it.
+    let openServerLog share =
+        let path = Path.Combine(root, "grace-server.log")
+        new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, share))
+
+    /// Reports whether the child that a test started has gone. On Windows it kept `held` open. Elsewhere `held` names it.
+    let childStopped (held: string) =
+        if OperatingSystem.IsWindows() then
+            try
+                use _ = new FileStream(held, FileMode.Open, FileAccess.Read, FileShare.None)
+                true
+            with
+            | :? IOException -> false
+        else
+            try
+                use child = Diagnostics.Process.GetProcessById(int (File.ReadAllText held))
+                child.HasExited
+            with
+            | :? ArgumentException -> true
+
+    /// Creates this test's folder.
+    [<SetUp>]
+    member _.CreateRoot() =
+        root <-
+            Directory
+                .CreateTempSubdirectory(
+                    "grace-startup-logs-"
+                )
+                .FullName
+
+    /// Deletes this test's folder. This fails on Windows if a process the test started still has a file open there.
+    [<TearDown>]
+    member _.DeleteRoot() = Directory.Delete(root, true)
+
+    /// Verifies that every line of a container's output is reported when it is larger than the process pipe.
+    [<TestCase(200, 0)>]
+    [<TestCase(0, 200)>]
+    [<TestCase(100, 100)>]
+    member _.ContainerOutputLargerThanThePipeIsReported(stdOutLines: int, stdErrLines: int) =
+        task {
+            let expected =
+                longLines "stdout" stdOutLines
+                @ longLines "stderr" stdErrLines
+
+            let stdOut = write "stdout.txt" (List.take stdOutLines expected)
+            let stdErr = write "stderr.txt" (List.skip stdOutLines expected)
+            let! report = describeContainerAsync stdOut stdErr
+
+            let reported =
+                report.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                |> Array.filter (fun line -> line.EndsWith("xxx", StringComparison.Ordinal))
+
+            Assert.That(report, Does.Not.Contain("timed out"))
+            Assert.That(reported, Is.EqualTo(List.toArray expected))
+        }
+
+    /// Verifies that a container that wrote nothing is still reported as empty.
+    [<Test>]
+    member _.AContainerWithoutOutputIsReportedAsEmpty() =
+        task {
+            let! report = describeContainerAsync (write "stdout.txt" []) (write "stderr.txt" [])
+            Assert.That(report, Does.EndWith($"Docker logs (redis-{runId}): <empty>"))
+        }
+
+    /// Verifies that a command that hangs is stopped at its time limit, together with the child process it started.
+    [<Test>]
+    member _.AHungCommandAndItsChildAreStopped() =
+        task {
+            let held = Path.Combine(root, "held.txt")
+            let timer = Diagnostics.Stopwatch.StartNew()
+
+            // The child would run for 30 seconds. On Windows it keeps the file open. Elsewhere the file names its process.
+            let! result = runShellAsync $"ping -n 31 127.0.0.1 > \"{held}\"" $"sleep 30 & echo $! > '{held}'; wait" (TimeSpan.FromSeconds 2.0)
+
+            Assert.That(result.TimedOut, Is.True)
+            Assert.That(result.ExitCode, Is.EqualTo<int option> None)
+            Assert.That(timer.Elapsed, Is.LessThan(TimeSpan.FromSeconds 20.0))
+            Assert.That(File.Exists held, Is.True, "The child never started.")
+
+            Assert.That(Func<bool>(fun () -> childStopped held), Is.True.After(5000, 100), "The child is still running.")
+        }
+
+    /// Verifies what happens to a child whose parent has already exited, so nothing can find it through its parent. Windows
+    /// stops it with the command. Elsewhere it can't be stopped safely, so the report says it is there and it ends by itself.
+    [<Test>]
+    member _.AChildThatOutlivesItsParentIsStoppedOrReported() =
+        task {
+            let held = Path.Combine(root, "held.txt")
+            let timer = Diagnostics.Stopwatch.StartNew()
+
+            // On Windows .NET still finds the direct child of a process that exited, so a second shell comes between them.
+            let runDockerAsync (_: string) (_: TimeSpan) =
+                runShellAsync $"cmd /d /c start /b ping -n 31 127.0.0.1 > \"{held}\"" $"sleep 12 & echo $! > '{held}'" (TimeSpan.FromSeconds 2.0)
+
+            let! report = AspireTestHost.describeDockerContainersAsync runDockerAsync (Some runId)
+
+            Assert.That(timer.Elapsed, Is.LessThan(TimeSpan.FromSeconds 11.0), "The child held up the report.")
+            Assert.That(File.Exists held, Is.True, "The child never started.")
+
+            if OperatingSystem.IsWindows() then
+                Assert.That(report, Is.EqualTo "Docker ps timed out.")
+                Assert.That(Func<bool>(fun () -> childStopped held), Is.True.After(2000, 100), "The child is still running.")
+            else
+                Assert.That(report, Is.EqualTo "Docker ps timed out. A process it started still has its output open.")
+                Assert.That(Func<bool>(fun () -> childStopped held), Is.True.After(15000, 100), "The child did not end by itself.")
+        }
+
+    /// Verifies that the end of a server log is read while the server still has it open, and that only its last 50 lines are.
+    [<Test>]
+    member _.AnOpenServerLogIsReported() =
+        use log = openServerLog FileShare.Read
+
+        for index in 1..60 do
+            log.WriteLine $"server line {index}."
+
+        log.Flush()
+
+        let tail =
+            AspireTestHost.FixtureDiagnostics.tryGetLatestLogTail root
+            |> Option.defaultValue String.Empty
+
+        let lines =
+            tail.Split(Environment.NewLine)
+            |> Array.skip 1
+            |> Array.toList
+
+        Assert.That(tail, Does.StartWith("Latest Grace.Server log: "))
+        Assert.That(lines, Is.EqualTo(List.init 50 (fun index -> $"server line {index + 11}.")))
+
+    /// Verifies that a log file that can't be read is reported, rather than reported as missing.
+    [<Test>]
+    member _.AnUnreadableServerLogIsNotReportedAsMissing() =
+        use _ = openServerLog FileShare.None
+
+        Assert.That(AspireTestHost.FixtureDiagnostics.tryGetLatestLogTail root, Is.EqualTo(Some "The latest Grace.Server log could not be read (IOException)."))
+
+    /// Verifies that a readiness failure gives the timeout once with Grace.Server's last answer, then the open server log
+    /// and the container's stderr without their secrets. The last request is refused or is still waiting at the deadline.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.AReadinessTimeoutKeepsTheLastAnswerAndTheRedactedLogs(lastRequestHangs: bool) =
+        task {
+            let accountKey = "synthetic-account-key"
+            use log = openServerLog FileShare.Read
+            log.WriteLine $"server could not use {accountKey}"
+            log.Flush()
+
+            let env =
+                Map.ofList [ Constants.EnvironmentVariables.GraceLogDirectory, root
+                             Constants.EnvironmentVariables.AzureStorageConnectionString, $"AccountName=grace;AccountKey={accountKey}" ]
+
+            let stdErr =
+                write
+                    "stderr.txt"
+                    [
+                        $"container could not use {accountKey}"
+                        "login failed with Password=synthetic-password"
+                    ]
+
+            let sources: AspireTestHost.FixtureDiagnostics.HttpReadinessFailureSources =
+                {
+                    DescribeState = fun () -> "State=Running"
+                    GetGraceServerLogsAsync = fun () -> Task.FromResult []
+                    GetResourceLogSnapshotAsync = fun () -> Task.FromResult "no snapshot"
+                    GetDockerDiagnosticsAsync = fun () -> describeContainerAsync (write "stdout.txt" []) stdErr
+                }
+
+            let mutable requests = 0
+
+            let handler =
+                { new Net.Http.HttpMessageHandler() with
+                    override _.SendAsync(_, cancellationToken) =
+                        task {
+                            if lastRequestHangs
+                               && Threading.Interlocked.Increment &requests > 1 then
+                                do! Task.Delay(Threading.Timeout.Infinite, cancellationToken)
+
+                            return new Net.Http.HttpResponseMessage(Net.HttpStatusCode.ServiceUnavailable)
+                        }
+                }
+
+            use client = new Net.Http.HttpClient(handler, BaseAddress = Uri "http://synthetic.invalid/")
+            use deadline = new Threading.CancellationTokenSource(TimeSpan.FromSeconds 1.5)
+
+            let wait =
+                AspireTestHost.FixtureDiagnostics.waitWithReadinessDiagnosticsAsync
+                    (AspireTestHost.FixtureDiagnostics.describeHttpReadinessFailureAsync sources env)
+                    (fun () -> AspireTestHost.waitForGraceServerHttpReadyAsync client deadline.Token)
+
+            let! failure = Assert.ThrowsAsync<Exception>(Func<Task>(fun () -> wait :> Task))
+
+            let timeout = "Timed out waiting for Grace.Server HTTP readiness. Last error: Status 503 ServiceUnavailable"
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(failure.InnerException, Is.InstanceOf<TimeoutException>())
+                    Assert.That(failure.InnerException.Message, Is.EqualTo timeout)
+                    Assert.That(failure.Message, Does.Contain($"Error: {timeout}{Environment.NewLine}Env: "))
+                    Assert.That(failure.Message, Does.Contain("server could not use ***"))
+                    Assert.That(failure.Message, Does.Contain("container could not use ***"))
+                    Assert.That(failure.Message, Does.Contain("login failed with Password=***"))
+                    Assert.That(failure.Message, Does.Not.Contain(accountKey))
+                    Assert.That(failure.Message, Does.Not.Contain("synthetic-password")))
+            )
+        }
 
 /// How one synthetic cleanup differs from a plain one.
 type CleanupScenario =
@@ -3073,6 +3777,75 @@ type TestRunIsolationTests() =
                             Is.EqualTo syntheticConnectionString,
                             "A default DebugLocal Grace.Server still falls back to its configuration."
                         ))
+                )
+            finally
+                removeRunFolders runId
+        }
+
+    /// DebugLocal's Grace.Server sends traces to the endpoint Aspire gives it for the dashboard. An endpoint set through
+    /// grace:otlp_endpoint wins, including a blank one, which turns the export off. A hosted test run doesn't use the
+    /// endpoint Aspire's test host picks, because a developer's own collector may listen there. An isolated stack exports
+    /// nothing, even with an endpoint configured.
+    [<Test>]
+    member _.LocalTracesGoToTheAspireDashboardUnlessConfigured() =
+        task {
+            let runId =
+                "wt-"
+                + Guid.NewGuid().ToString("N").Substring(0, 12)
+
+            let configuredEndpoint = "http://collector.invalid:4317"
+
+            /// A test run's launch with the given run id and grace:otlp_endpoint.
+            let testRun runId configured =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", runId
+                    "GRACE_TEST_FIXED_PORTS", null
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    "grace__otlp_endpoint", configured
+                ]
+
+            /// DebugLocal's launch with the given grace:otlp_endpoint.
+            let debugLocalRun configured =
+                debugLocalProfile
+                @ [ "grace__otlp_endpoint", configured ]
+
+            /// The endpoint Grace.Server exports traces to, and the one Aspire gave it.
+            let endpointsAsync args environment =
+                task {
+                    let! settings =
+                        graceServerLaunchEnvironmentWithArgsAsync
+                            args
+                            environment
+                            [
+                                "OTLP_ENDPOINT_URL"
+                                "OTEL_EXPORTER_OTLP_ENDPOINT"
+                            ]
+
+                    return settings["OTLP_ENDPOINT_URL"], settings["OTEL_EXPORTER_OTLP_ENDPOINT"]
+                }
+
+            try
+                let! debugLocal, aspireChoice = endpointsAsync [||] (debugLocalRun null)
+                let! configured, _ = endpointsAsync [||] (debugLocalRun configuredEndpoint)
+                let! blank, _ = endpointsAsync [||] (debugLocalRun " ")
+                let! hosted, _ = endpointsAsync [||] (testRun liveRunId null)
+
+                let! isolated, _ =
+                    endpointsAsync
+                        [|
+                            Program.IsolatedRunArgumentPrefix + runId
+                        |]
+                        (testRun runId configuredEndpoint)
+
+                Assert.Multiple(
+                    Action (fun () ->
+                        Assert.That(aspireChoice.IsSome, Is.True)
+                        Assert.That(debugLocal, Is.EqualTo aspireChoice)
+                        Assert.That(configured, Is.EqualTo(Some configuredEndpoint))
+                        Assert.That(blank, Is.EqualTo(Some " "))
+                        Assert.That(hosted, Is.EqualTo(Some "http://localhost:18889"))
+                        Assert.That(isolated, Is.EqualTo(Some Program.UnsetValue)))
                 )
             finally
                 removeRunFolders runId

@@ -115,13 +115,74 @@ module WorkItemCommandTests =
 
         Encoding.UTF8.GetString(body.ToArray())
 
-    /// Runs one action against a response listener that owns its assigned loopback port for the listener lifetime.
-    let private observeDescriptionSetDispatch (action: string -> unit) =
+    /// Names the kind of failure in a JSON CLI error. It returns only fixed text and a known HTTP status name, because the
+    /// error can quote a server response that looks like anything, including an exception.
+    let private describeSdkError (cliOutput: string) =
+        try
+            use document = JsonDocument.Parse(cliOutput)
+
+            let error =
+                document
+                    .RootElement
+                    .GetProperty("Error")
+                    .GetString()
+
+            /// Reports whether the error text contains any of the phrases .NET uses for one kind of failure.
+            let mentions phrases =
+                phrases
+                |> List.exists (fun (phrase: string) -> error.Contains(phrase, StringComparison.OrdinalIgnoreCase))
+
+            let status =
+                match document.RootElement.TryGetProperty("Properties") with
+                | true, properties when properties.ValueKind = JsonValueKind.Object ->
+                    match properties.TryGetProperty("StatusCode") with
+                    | true, value ->
+                        Enum.GetValues<HttpStatusCode>()
+                        |> Array.tryFind (fun status -> string status = value.ToString())
+                    | _ -> None
+                | _ -> None
+
+            match status with
+            | Some status -> $"HTTP error response ({status})"
+            | None when mentions [ "HttpClient.Timeout" ] -> "HTTP timeout"
+            | None when
+                mentions [ "actively refused"
+                           "Connection refused" ]
+                ->
+                "connection refused"
+            | None when
+                mentions [ "ended prematurely"
+                           "forcibly closed"
+                           "Connection reset"
+                           "Broken pipe" ]
+                ->
+                "connection dropped"
+            | None -> "unrecognized error"
+        with
+        | _ -> "no readable error"
+
+    /// Formats a loopback server address without user information, path, or query, and withholds any other address.
+    let private describeServerAddress (address: string) =
+        match Uri.TryCreate(address, UriKind.Absolute) with
+        | true, uri when uri.IsLoopback && uri.Scheme = Uri.UriSchemeHttp -> $"{uri.Scheme}://{uri.Host}:{uri.Port}"
+        | _ -> "not a loopback HTTP address"
+
+    /// Names the expected request, or says that another one arrived. An unexpected request line could hold a credential.
+    let private describeRequestLine (requestLine: string) =
+        if requestLine.StartsWith("POST /work/description/set HTTP/", StringComparison.Ordinal) then
+            "POST /work/description/set"
+        else
+            "an unexpected request"
+
+    /// Runs one action against a response listener that owns its assigned loopback port for the listener lifetime. The
+    /// action also gets a function that describes what the listener has received so far.
+    let private observeDescriptionSetReply (status: string) (responseBody: string) (action: string -> (unit -> string) -> unit) =
         use listener = new TcpListener(IPAddress.Loopback, 0)
         use cancellation = new CancellationTokenSource()
         listener.Start()
 
         let mutable requestCount = 0
+        let firstRequestLine = ref "none"
         let port = (listener.LocalEndpoint :?> IPEndPoint).Port
 
         let requestTask =
@@ -158,6 +219,12 @@ module WorkItemCommandTests =
 
                             if headerEnd >= 0 then
                                 headerLength <- headerEnd + 4
+
+                                Volatile.Write(
+                                    &firstRequestLine.contents,
+                                    describeRequestLine (headerText.Substring(0, headerText.IndexOf("\r\n", StringComparison.Ordinal)))
+                                )
+
                                 isChunked <- headerText.Contains("Transfer-Encoding: chunked", StringComparison.OrdinalIgnoreCase)
 
                                 contentLength <-
@@ -192,13 +259,10 @@ module WorkItemCommandTests =
                         | None, true -> readChunkedRequestBody rawRequest headerLength
                         | None, false -> String.Empty
 
-                    let responseBody =
-                        "{\"ReturnValue\":\"ok\",\"EventTime\":\"2026-08-10T00:00:00Z\",\"CorrelationId\":\"description-source-test\",\"Properties\":{}}"
-
                     let responseBytes = Encoding.UTF8.GetBytes(responseBody)
 
                     let responseHeaders =
-                        $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {responseBytes.Length}\r\nConnection: close\r\n\r\n"
+                        $"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {responseBytes.Length}\r\nConnection: close\r\n\r\n"
 
                     let headerBytes = Encoding.ASCII.GetBytes(responseHeaders)
                     stream.Write(headerBytes, 0, headerBytes.Length)
@@ -213,16 +277,28 @@ module WorkItemCommandTests =
                 | :? OperationCanceledException
                 | :? InvalidOperationException -> None)
 
+        /// Describes the accepted connection, its request, and whether another connection is still waiting.
+        let describeListener () =
+            $"listener: http://127.0.0.1:{port}; connections accepted: {Interlocked.CompareExchange(&requestCount, 0, 0)}; "
+            + $"first request: {Volatile.Read(&firstRequestLine.contents)}; another connection waiting: {listener.Pending()}"
+
         try
-            action $"http://127.0.0.1:{port}"
+            action $"http://127.0.0.1:{port}" describeListener
         finally
             cancellation.Cancel()
             listener.Stop()
 
         Interlocked.CompareExchange(&requestCount, 0, 0), requestTask.GetAwaiter().GetResult()
 
+    /// Runs one action against a listener that answers with a successful SetDescription response.
+    let private observeDescriptionSetDispatch action =
+        observeDescriptionSetReply
+            "200 OK"
+            "{\"ReturnValue\":\"ok\",\"EventTime\":\"2026-08-10T00:00:00Z\",\"CorrelationId\":\"description-source-test\",\"Properties\":{}}"
+            action
+
     /// Captures one SetDescription SDK request with a deterministic loopback response.
-    let private captureDescriptionSetRequest (action: string -> unit) =
+    let private captureDescriptionSetRequest (action: string -> (unit -> string) -> unit) =
         let requestCount, capturedRequest = observeDescriptionSetDispatch action
         requestCount |> should equal 1
 
@@ -232,7 +308,7 @@ module WorkItemCommandTests =
 
     /// Verifies that an action fails locally without sending any description-set SDK request.
     let private assertDescriptionSetDoesNotDispatch (action: string -> unit) =
-        let requestCount, capturedRequest = observeDescriptionSetDispatch action
+        let requestCount, capturedRequest = observeDescriptionSetDispatch (fun serverUri _ -> action serverUri)
         requestCount |> should equal 0
         capturedRequest |> should equal None
 
@@ -252,22 +328,37 @@ module WorkItemCommandTests =
                 parseResult.Errors.Count |> should equal 0
                 parseResult.Invoke() |> should equal -1))
 
+    /// Runs description set and returns its exit code with a description of what happened, for use when it fails (Issue #1635).
+    let private invokeDescriptionSet (sourceArgs: string array) (describeListener: unit -> string) =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                withIds [| "--output"
+                           "Json"
+                           "workitem"
+                           "description"
+                           "set"
+                           "42"
+                           yield! sourceArgs |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+
+        let mutable exitCode = -99
+        let elapsed = Diagnostics.Stopwatch.StartNew()
+        let output = captureStandardOutput (fun () -> exitCode <- parseResult.Invoke())
+        elapsed.Stop()
+
+        exitCode,
+        $"failure: {describeSdkError output}; elapsed: {elapsed.ElapsedMilliseconds} ms; "
+        + $"server used: {describeServerAddress (Grace.SDK.Common.resolveGraceServerUri ())}\n{describeListener ()}"
+
     /// Verifies that one successful source reaches the existing SetDescription SDK route with its exact text payload.
     let private assertDescriptionSetDispatch (sourceArgs: string array) (expectedText: string) =
         let method, path, requestBody =
-            captureDescriptionSetRequest (fun serverUri ->
+            captureDescriptionSetRequest (fun serverUri describeListener ->
                 withTemporaryGraceConfiguration serverUri (fun _ ->
-                    let parseResult =
-                        GraceCommand.fullRootCommand.Value.Parse(
-                            withIdsAndSilent [| "workitem"
-                                                "description"
-                                                "set"
-                                                "42"
-                                                yield! sourceArgs |]
-                        )
-
-                    parseResult.Errors.Count |> should equal 0
-                    parseResult.Invoke() |> should equal 0))
+                    let exitCode, description = invokeDescriptionSet sourceArgs describeListener
+                    Assert.That(exitCode, Is.EqualTo(0), description)))
 
         method |> should equal "POST"
         path |> should equal "/work/description/set"
@@ -539,6 +630,21 @@ module WorkItemCommandTests =
         finally
             Console.SetIn(originalIn)
 
+    /// Verifies that a failed description set names the failure without repeating the response, request text, or address
+    /// credentials, even when the server's reply looks like an SDK exception.
+    [<TestCase("Exception: Message: synthetic-secret")>]
+    [<TestCase("Exception: Message: HttpClient.Timeout synthetic-secret")>]
+    let ``workitem description set failure description omits secrets`` (responseBody: string) =
+        observeDescriptionSetReply "400 Bad Request" responseBody (fun serverUri describeListener ->
+            withTemporaryGraceConfiguration (serverUri.Replace("//", "//synthetic-secret:synthetic-secret@")) (fun _ ->
+                let exitCode, description = invokeDescriptionSet [| "--text"; "synthetic-secret" |] describeListener
+                exitCode |> should equal -1
+                Assert.That(description, Does.Not.Contain "synthetic-secret")
+                Assert.That(description, Does.StartWith "failure: HTTP error response (BadRequest); elapsed: ")
+                Assert.That(description, Does.Contain $"server used: {serverUri}\nlistener: {serverUri}; ")
+                Assert.That(description, Does.Contain "first request: POST /work/description/set;")))
+        |> ignore
+
     /// Verifies that workitem link ref rejects invalid reference id.
     [<Test>]
     let ``workitem link ref rejects invalid reference id`` () =
@@ -640,3 +746,276 @@ module WorkItemCommandTests =
             parseResult.Errors.Count = 0
         else
             parseResult.Invoke() = -1
+
+/// Checks the requests built by the attachment commands. Every server call is a fake, so nothing opens a connection,
+/// and the connected working copy is an in-memory configuration.
+[<NonParallelizable>]
+module WorkItemAttachmentRequestTests =
+    open Grace.CLI.Command
+    open Grace.Shared
+    open Grace.Types.Common
+    open Grace.Types.WorkItem
+
+    let private ownerId = Guid.NewGuid()
+    let private organizationId = Guid.NewGuid()
+    let private repositoryId = Guid.NewGuid()
+    let private workItemId = Guid.NewGuid()
+    let private artifactId = Guid.NewGuid()
+
+    let private nameOptions =
+        [|
+            "--owner-name"
+            "named-owner"
+            "--organization-name"
+            "named-organization"
+            "--repository-name"
+            "named-repository"
+        |]
+
+    let private idOptions =
+        [|
+            "--owner-id"
+            ownerId.ToString()
+            "--organization-id"
+            organizationId.ToString()
+            "--repository-id"
+            repositoryId.ToString()
+        |]
+
+    let private expectedNames =
+        [
+            ""
+            "named-owner"
+            ""
+            "named-organization"
+            ""
+            "named-repository"
+        ]
+
+    let private expectedIds =
+        [
+            ownerId.ToString()
+            ""
+            organizationId.ToString()
+            ""
+            repositoryId.ToString()
+            ""
+        ]
+
+    /// Lists the ID and name a request sends for the Owner, Organization, and Repository, with absent values as "".
+    let private scopeOf (parameters: Parameters.WorkItem.WorkItemParameters) =
+        [
+            parameters.OwnerId
+            parameters.OwnerName
+            parameters.OrganizationId
+            parameters.OrganizationName
+            parameters.RepositoryId
+            parameters.RepositoryName
+        ]
+        |> List.map (fun value -> if isNull value then String.Empty else value)
+
+    /// Parses one attachment command with the real root command and Silent output.
+    let private parse (args: string array) =
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "--output"
+                    "Silent"
+                    "workitem"
+                    "attachments"
+                    yield! args
+                |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+        parseResult
+
+    /// Runs an action as if the current directory were connected to a Repository with the given IDs.
+    let private withConnectedConfiguration connectedOwnerId connectedOrganizationId connectedRepositoryId (action: unit -> unit) =
+        try
+            useDefaultConfiguration ()
+            let configuration = Current()
+            configuration.OwnerId <- connectedOwnerId
+            configuration.OrganizationId <- connectedOrganizationId
+            configuration.RepositoryId <- connectedRepositoryId
+            action ()
+        finally
+            resetConfiguration ()
+
+    /// Runs one attachment command against fakes and returns each request's route and scope in the order they were sent.
+    let private requestsSentBy verb (scopeOptions: string array) =
+        let requests = ResizeArray<string * string list>()
+
+        /// Records a request and returns a successful server answer.
+        let answer route parameters value =
+            requests.Add(route, scopeOf parameters)
+            Task.FromResult(Ok(GraceReturnValue.Create value "test"))
+
+        match verb with
+        | "add" ->
+            let parseResult =
+                parse [| "add"
+                         "42"
+                         "--type"
+                         "summary"
+                         "--text"
+                         "inline summary"
+                         yield! scopeOptions |]
+
+            let result =
+                (WorkItemCommand.attachmentsAddHandlerWith
+                    (fun parameters -> answer "get" parameters { WorkItemDto.Default with WorkItemId = workItemId })
+                    (fun graceIds uploadedWorkItemId _ input ->
+                        uploadedWorkItemId |> should equal workItemId
+
+                        Encoding.UTF8.GetString input.Bytes
+                        |> should equal "inline summary"
+
+                        let scope =
+                            Parameters.WorkItem.WorkItemParameters(
+                                OwnerId = graceIds.OwnerIdString,
+                                OwnerName = graceIds.OwnerName,
+                                OrganizationId = graceIds.OrganizationIdString,
+                                OrganizationName = graceIds.OrganizationName,
+                                RepositoryId = graceIds.RepositoryIdString,
+                                RepositoryName = graceIds.RepositoryName
+                            )
+
+                        requests.Add("upload", scopeOf scope)
+                        Task.FromResult(Ok artifactId))
+                    (fun parameters -> answer "link" parameters "linked")
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Result.isOk result |> should equal true
+        | "delete" ->
+            let parseResult =
+                parse [| "delete"
+                         "42"
+                         "--artifact-id"
+                         artifactId.ToString()
+                         "--delete-reason"
+                         "obsolete"
+                         yield! scopeOptions |]
+
+            let result =
+                (WorkItemCommand.attachmentsDeleteHandlerWith
+                    (fun parameters ->
+                        parameters.ArtifactId
+                        |> should equal (artifactId.ToString())
+
+                        parameters.DeleteReason |> should equal "obsolete"
+
+                        answer "delete" parameters Unchecked.defaultof<_>)
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Result.isOk result |> should equal true
+        | "undelete" ->
+            let parseResult =
+                parse [| "undelete"
+                         "42"
+                         "--artifact-id"
+                         artifactId.ToString()
+                         yield! scopeOptions |]
+
+            let result =
+                (WorkItemCommand.attachmentsUndeleteHandlerWith
+                    (fun parameters ->
+                        parameters.ArtifactId
+                        |> should equal (artifactId.ToString())
+
+                        answer "undelete" parameters "restored")
+                    parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Result.isOk result |> should equal true
+        | other -> invalidArg (nameof verb) other
+
+        List.ofSeq requests
+
+    /// Pairs each request a command must send with the scope that every one of them must carry.
+    let private expectedRequests verb scope =
+        match verb with
+        | "add" ->
+            [
+                "get", scope
+                "upload", scope
+                "link", scope
+            ]
+        | route -> [ route, scope ]
+
+    /// Verifies that names reach the server without IDs, even when the current directory is connected to another Repository.
+    [<TestCase("add")>]
+    [<TestCase("delete")>]
+    [<TestCase("undelete")>]
+    let ``workitem attachments send names in every request`` (verb: string) =
+        withConnectedConfiguration (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) (fun () ->
+            requestsSentBy verb nameOptions
+            |> should equal (expectedRequests verb expectedNames))
+
+    /// Verifies that explicit IDs take priority over the connected Repository.
+    [<TestCase("add")>]
+    [<TestCase("delete")>]
+    [<TestCase("undelete")>]
+    let ``workitem attachments send explicit IDs in every request`` (verb: string) =
+        withConnectedConfiguration (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) (fun () ->
+            requestsSentBy verb idOptions
+            |> should equal (expectedRequests verb expectedIds))
+
+    /// Verifies that a connected working copy supplies the IDs when the command names no scope.
+    [<TestCase("add")>]
+    [<TestCase("delete")>]
+    [<TestCase("undelete")>]
+    let ``workitem attachments send connected IDs in every request`` (verb: string) =
+        withConnectedConfiguration ownerId organizationId repositoryId (fun () ->
+            requestsSentBy verb [||]
+            |> should equal (expectedRequests verb expectedIds))
+
+    /// Runs attachments add with input it must reject, and checks the message and that no server call was made.
+    let private assertAddRejectedLocally (inputOptions: string array) (expectedMessage: string) =
+        let calls = ResizeArray<string>()
+
+        /// Records an unexpected server call and answers as an unreachable server would.
+        let unreachable route =
+            calls.Add route
+            Task.FromResult(Error(GraceError.Create "The server is unreachable." "test"))
+
+        let parseResult =
+            parse [| "add"
+                     "42"
+                     "--type"
+                     "summary"
+                     yield! inputOptions
+                     yield! idOptions |]
+
+        let result =
+            (WorkItemCommand.attachmentsAddHandlerWith
+                (fun _ -> unreachable "get")
+                (fun _ _ _ _ -> unreachable "upload")
+                (fun _ -> unreachable "link")
+                parseResult)
+                .GetAwaiter()
+                .GetResult()
+
+        match result with
+        | Ok _ -> Assert.Fail("attachments add accepted invalid input.")
+        | Error error -> error.Error |> should equal expectedMessage
+
+        List.ofSeq calls
+        |> should equal List.empty<string>
+
+    /// Verifies that attachments add reports a missing or repeated input source without contacting the server.
+    [<TestCase("")>]
+    [<TestCase("--text content --stdin")>]
+    let ``workitem attachments add checks its input source before any request`` (inputOptions: string) =
+        assertAddRejectedLocally (inputOptions.Split(' ', StringSplitOptions.RemoveEmptyEntries)) "Specify exactly one of --file, --text, or --stdin."
+
+    /// Verifies that attachments add reports a missing file without contacting the server.
+    [<Test>]
+    let ``workitem attachments add reports a missing file before any request`` () =
+        let missingFile = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.md")
+        assertAddRejectedLocally [| "--file"; missingFile |] $"File does not exist: {missingFile}"

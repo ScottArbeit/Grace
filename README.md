@@ -15,19 +15,19 @@ Grace is a **version control system** designed and built for the AI Era.
 
 Grace is designed for kindness to humans, and velocity for agents. It's meant to help you stay calm, in-control, and in-flow as you ship code at agentic speed.
 
-It has all of the basics you'd expect from a version control system, plus primitives that help you monitor your agents, capture the work they're doing, and review that work in real-time using both deterministic checks and AI prompts that you can write, with rules that you set.
+It has all of the basics you'd expect from a version control system, plus primitives that help you monitor your agents, capture the work they're doing, and review that work in real-time, with approval rules that you set.
 
-Grace assumes that AI belongs in the version control system, reacting to events, reviewing changes, and generating whatever you need to get code from idea to agent to production.
+Grace assumes that AI belongs in the version control system, reacting to events and generating whatever you need to get code from idea to agent to production.
 
 Along with version control, Grace is designed to capture the work items, the prompts, the specifications, the model versions, and so much more - everything that goes into doing agentic coding - so you and your agents have the best possible context to complete the work successfully, and review it with confidence.
 
 All you have to do is tell your agents to run `grace agent bootstrap` at the start of the session. Grace and your agents will take care of the rest, automatically capturing what's going on. The `bootstrap` is customizable, and Grace will even help you customize it.
 
-In the repository, you define the checks you want run in respose to which events, you define the prompts, you choose the models, and Grace Server will do the rest, capturing the results in detailed Review reports. Again, Grace will help you define and customize all of it.
+In the repository, you define which events call your webhooks, and which promotions need approval before they go through, and Grace Server will do the rest.
 
 Of course it's fast. Grace is multitenant, built for massive repositories, insane numbers of developers and agents, and ludicrous amounts of code and binary files of any size.
 
-It ships with a promotion queue - Grace doesn't do merges, it does promotions - and automatically handles promotion conflict resolution according to rules and confidence levels you set.
+It ships with a promotion queue - Grace doesn't do merges, it does promotions - and automatically handles promotion conflict resolution according to rules and confidence levels you set. If you give Grace Server an OpenRouter key and choose a model, Grace can ask that model to suggest how to resolve conflicts in text files. When the model's confidence meets the level you set, Grace uses its suggestion. When it doesn't, the promotion waits for you to decide.
 
 > ⚠️👷🏻🚧 Grace is an alpha, and is going through rapid evolution with breaking changes, but it's ready for feedback and contributions. It is not ready for or intended for production usage at this time.
 
@@ -258,15 +258,13 @@ Together, they give us a step-by-step audit trail of everything an agent has don
 
 ### 5) “Continuous review” for rapid validation of changes
 
-Grace’s review system is designed to bring AI evaluations and human review and approvals together in one harmonious flow.
+Grace’s review system is designed to bring human review and approvals together in one harmonious flow.
 
 Key concepts include:
 
-- **Policy snapshots** (immutable rule bundles)
-- **Stage 0 analysis** (deterministic signals recorded for references)
-- **Promotion queues** and **integration candidates**
-- **Gates** and **attestations**
-- **Review packets** with easy-to-understand, customizable summaries
+- **Promotion sets** (one or more promotions that you review and apply together)
+- **Promotion conflicts** (see which files conflict, and choose how to resolve each one)
+- **Review reports** (a promotion set's status, what still needs attention, and what to do next, in Markdown or JSON)
 
 Grace now also has webhook and approval primitives for automation around review and promotion workflows:
 
@@ -307,7 +305,7 @@ Grace is evolving quickly. Strap in....
 
 ### Improved database backpressure handling
 
-### Agent skills to help you create and update Grace's automatic review policies
+### AI review of changes, with prompts you write and models you choose, and agent skills to help you create and update the review policies
 
 ### `grace agent bootstrap` command to give coding agents context for using Grace
 

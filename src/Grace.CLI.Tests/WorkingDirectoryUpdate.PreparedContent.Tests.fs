@@ -67,6 +67,28 @@ module WorkingDirectoryUpdatePreparedContentTests =
             /// Records source disposal after successful or rejected preparation.
             member _.Dispose() = disposed <- true
 
+    /// Supplies one declared file whose open and read behavior the test chooses, and records whether preparation released it.
+    type private ScriptedReader(path: string, openRead: CancellationToken -> Task<Stream>) =
+        /// Reports whether preparation released this reader.
+        member val Disposed = false with get, set
+
+        interface WorkingDirectoryUpdate.IPreparedContentReader with
+            /// Lists the single declared path.
+            member _.FilePaths = Seq.singleton path
+
+            /// Runs the behavior the test chose with the token preparation received.
+            member _.OpenReadAsync(_, cancellationToken) = openRead cancellationToken
+
+            /// Records source disposal after preparation ends.
+            member this.Dispose() = this.Disposed <- true
+
+    /// Runs an action when preparation starts copying bytes, then returns the copy task that the test chose.
+    type private ScriptedCopyStream(copy: CancellationToken -> Task) =
+        inherit MemoryStream()
+
+        /// Replaces the copy with the test's own result.
+        override _.CopyToAsync(_destination: Stream, _bufferSize: int, cancellationToken: CancellationToken) = copy cancellationToken
+
     /// Builds a manifest or fails the scenario with its validation error.
     let private manifest entries =
         WorkingDirectoryUpdate.PreparedManifest.create entries
@@ -334,3 +356,81 @@ module WorkingDirectoryUpdatePreparedContentTests =
         |> should equal true
 
         reader.Disposed |> should equal true
+
+    /// Prepares one file and returns its error text, or the cancellation that escaped, after checking the reader was released.
+    let private prepareScripted openRead cancellationToken =
+        let preparedManifest = manifest [ fileEntry "large.bin" (Encoding.UTF8.GetBytes("content")) ]
+        let reader = new ScriptedReader("large.bin", openRead)
+
+        let outcome =
+            try
+                WorkingDirectoryUpdate.PreparedContent.create preparedManifest reader cancellationToken
+                |> fun task -> task.GetAwaiter().GetResult()
+                |> Result.map ignore
+                |> Choice1Of2
+            with
+            | :? OperationCanceledException as ex -> Choice2Of2 ex
+
+        reader.Disposed |> should equal true
+        outcome
+
+    /// Verifies the caller sees its own cancellation when it cancels while a file is being opened or copied.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``prepared content passes on caller cancellation during a file read`` cancelWhileOpening =
+        use cancellation = new CancellationTokenSource()
+
+        let openRead (cancellationToken: CancellationToken) =
+            if cancelWhileOpening then
+                cancellation.Cancel()
+                Task.FromCanceled<Stream>(cancellationToken)
+            else
+                Task.FromResult<Stream>(
+                    new ScriptedCopyStream(fun copyToken ->
+                        cancellation.Cancel()
+                        Task.FromCanceled(copyToken))
+                )
+
+        match prepareScripted openRead cancellation.Token with
+        | Choice2Of2 ex ->
+            ex.CancellationToken
+            |> should equal cancellation.Token
+        | Choice1Of2 result -> Assert.Fail($"Expected the caller's cancellation, but preparation returned %A{result}.")
+
+    /// Verifies a download that times out by itself stays a read failure while the caller's token is not cancelled.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``prepared content reports a reader timeout as a read failure`` timeOutWhileOpening =
+        use cancellation = new CancellationTokenSource()
+        let timeout = TaskCanceledException("The download timed out.", TimeoutException())
+
+        let openRead _ =
+            if timeOutWhileOpening then
+                Task.FromException<Stream>(timeout)
+            else
+                Task.FromResult<Stream>(new ScriptedCopyStream(fun _ -> Task.FromException(timeout)))
+
+        match prepareScripted openRead cancellation.Token with
+        | Choice1Of2 (Error error) ->
+            error
+            |> should equal "Prepared-content reader failed for 'large.bin': The download timed out."
+        | outcome -> Assert.Fail($"Expected a read failure, but preparation ended with %A{outcome}.")
+
+    /// Verifies a real read failure names the file and the reason, even when the caller cancels at the same moment.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``prepared content reports a genuine read failure with its file and reason`` callerAlsoCancels =
+        use cancellation = new CancellationTokenSource()
+
+        let openRead _ =
+            Task.FromResult<Stream>(
+                new ScriptedCopyStream(fun _ ->
+                    if callerAlsoCancels then cancellation.Cancel()
+                    Task.FromException(IOException("The disk could not be read.")))
+            )
+
+        match prepareScripted openRead cancellation.Token with
+        | Choice1Of2 (Error error) ->
+            error
+            |> should equal "Prepared-content reader failed for 'large.bin': The disk could not be read."
+        | outcome -> Assert.Fail($"Expected a read failure, but preparation ended with %A{outcome}.")

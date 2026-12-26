@@ -468,19 +468,8 @@ module Repository =
 
                                 match parseResult |> hasOutput with
                                 | showProgress ->
-                                    let initializationProgress =
-                                        if showProgress then
-                                            progress
-                                        else
-                                            let settings = AnsiConsoleSettings()
-                                            settings.Out <- AnsiConsoleOutput(TextWriter.Null)
-
-                                            AnsiConsole
-                                                .Create(settings)
-                                                .Progress(AutoRefresh = false, AutoClear = true, HideCompleted = true)
-
                                     let! graceStatus =
-                                        initializationProgress
+                                        (progressForOutput parseResult)
                                             .Columns(progressColumns)
                                             .StartAsync(fun progressContext ->
                                                 task {

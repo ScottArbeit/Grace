@@ -3141,9 +3141,9 @@ type ManifestContributionAccountingServerTests() =
     /// nothing more: the first delivery already did. A Save's expiry that fires after its branch was deleted does
     /// nothing: the deletion's own reminder, due when the repository's logical-delete period ends, deletes the Reference
     /// and hands off its root. That holds when the delete's write committed but its reply was lost, and the expiry
-    /// reaches the same activation before any reload, including when that activation's next read reaches a replica that
-    /// hasn't seen the delete. A deletion reminder whose logical delete never reached storage does nothing: the Reference
-    /// is retained.
+    /// reaches the same activation before any reload. When that activation's next read reaches a replica that hasn't seen
+    /// the delete, the expiry waits for a later delivery (#1401, Decision 45A). A deletion reminder whose logical delete
+    /// never reached storage does nothing: the Reference is retained.
     [<TestCase("save-expiry")>]
     [<TestCase("checkpoint-expiry")>]
     [<TestCase("save-expiry-redelivered-after-clear")>]
@@ -3390,8 +3390,17 @@ type ManifestContributionAccountingServerTests() =
                                     )
 
                                     if case = "save-expiry-after-a-lost-delete-reply-and-a-stale-read" then
-                                        // The next read reaches a replica that hasn't seen the delete yet.
+                                        // The next read reaches a replica that hasn't seen the delete yet, so the expiry
+                                        // waits. The delivery below reads the delete and skips the expiry.
                                         storedReference.StaleReads <- 1
+
+                                        match! grain.ReceiveReminderAsync reminder with
+                                        | Error error -> Assert.That(error.Properties["IsRetryable"], Is.EqualTo "true")
+                                        | Ok () -> Assert.Fail("The expiry finished before reading the delete.")
+
+                                        Assert.That(storedReference.StaleReads, Is.Zero, "The read reached the older record.")
+                                        Assert.That(present.Contains rootEdge, Is.True)
+                                        Assert.That(scheduled, Is.Empty)
 
                                     return grain
                                 | "deletion-reminder-after-an-uncommitted-delete" ->

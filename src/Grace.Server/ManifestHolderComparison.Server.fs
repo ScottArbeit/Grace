@@ -1,9 +1,13 @@
 namespace Grace.Server
 
+open Giraffe
 open Grace.Actors
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Server.ApplicationContext
 open Grace.Server.Services
 open Grace.Shared
+open Grace.Shared.Utilities
+open Grace.Shared.Validation.Errors
 open Grace.Types.Common
 open Grace.Types.Library
 open Grace.Types.ManifestContributionAccounting
@@ -12,19 +16,20 @@ open Microsoft.AspNetCore.Http
 open Microsoft.Azure.Cosmos
 open System
 open System.Collections.Generic
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
-/// Compares each active manifest counter in one Repository with the DirectoryVersion relationships and Library holders
-/// that should add up to it. It reads one page of counters at a time and rechecks that page's suspects once, after the
-/// rest of the page, because an immediate second read could catch the same unfinished Save. It only reads. It starts
-/// from counters, so it can't find a manifest that has relationships but no active counter.
+/// Compares each manifest counter in one Repository, including one whose count is zero, with the DirectoryVersion
+/// relationships and Library holders that should add up to it. It reads one page of counters at a time and rechecks that
+/// page's suspects once, after the rest of the page, because an immediate second read could catch the same unfinished
+/// Save. It only reads. It starts from counters, so it can't find a manifest that has relationships but no counter.
 module ManifestHolderComparison =
 
     /// Limits the reads of one run. Page sizes limit the rows of each read, so together they limit every row read.
     type ComparisonLimits = { CountersPerPage: int; RelationshipsPerPage: ExactRelationshipReadBound; MaximumReads: int }
 
-    /// One page of active counters and the token for the next page.
+    /// One page of counters and the token for the next page.
     type CounterPage = { Counters: RepositoryContentCounterDto array; ContinuationToken: string option }
 
     /// The reads one Repository's comparison needs. It has no way to write.
@@ -113,7 +118,7 @@ module ManifestHolderComparison =
     /// Removes the storage meter's markers, which say only that the SQL meter is behind and never affect holders.
     let private withoutMeterChanges counter = RepositoryContentCounterDto.WithPendingMeterChanges [] counter
 
-    /// Compares one Repository's active counters page by page with their relationships and Library holders. A failed
+    /// Compares one Repository's counters page by page with their relationships and Library holders. A failed
     /// read ends the run and keeps every result found before it. The reads aren't one snapshot, so a repeated mismatch
     /// calls for a closer look and isn't permission to repair anything.
     let internal compareWith (dependencies: ComparisonDependencies) (limits: ComparisonLimits) (cancellationToken: CancellationToken) =
@@ -276,12 +281,13 @@ module ManifestHolderComparison =
             return { Pages = List.ofSeq pages; Stopped = reader.Stopped; Reads = reader.Counts }
         }
 
-    /// Reads one page of the Repository's active counters straight from their partition. It doesn't go through the usage
-    /// meter, whose read applies pending changes.
+    /// Reads one page of the Repository's counters straight from their partition. It keeps counters whose count is zero,
+    /// because a manifest whose count is wrongly zero can still have holders. It doesn't go through the usage meter, whose
+    /// read applies pending changes.
     let private readCounterPage (container: Container) (repositoryId: RepositoryId) countersPerPage continuationToken (cancellationToken: CancellationToken) =
         task {
             let query =
-                QueryDefinition("SELECT VALUE c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey AND c.State[\"Count\"] > 0")
+                QueryDefinition("SELECT VALUE c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
                     .WithParameter("@grainType", Constants.StateName.RepositoryContentCounter)
                     .WithParameter("@partitionKey", RepositoryStorageMeter.primaryKey repositoryId)
 
@@ -356,3 +362,185 @@ module ManifestHolderComparison =
     /// that protects the diagnosis route.
     let internal compareRepository (context: HttpContext) (limits: ComparisonLimits) (repositoryId: RepositoryId) =
         compareWith (productionDependencies context repositoryId) limits context.RequestAborted
+
+    /// Carries the internal operator request without adding a public Grace contract. Every limit is the operator's choice.
+    /// `MaximumReads` limits the reads that `ReadCounts` counts. It excludes the permission check and the deleted-Repository
+    /// check, which asks the Repository actor once when this server has no cached answer.
+    [<AllowNullLiteral>]
+    type CompareManifestContributionParameters() =
+        member val RepositoryId = String.Empty with get, set
+        member val CountersPerPage = 0 with get, set
+        member val RelationshipsPerPage = 0 with get, set
+        member val MaximumReads = 0 with get, set
+
+    /// What a whole run tells the operator. The PowerShell command turns it into an exit code.
+    type ComparisonRunOutcome =
+        /// Every counter was compared and matches. It says nothing about relationships without a counter.
+        /// A run that found no counters also gives this, and the command calls that run inconclusive.
+        | AllMatch
+        /// The run finished, and at least one manifest doesn't match or couldn't be settled.
+        | NeedsFollowUp
+        /// The run ended before it compared every counter. `Stopped` says why.
+        | StoppedEarly
+
+    /// The kind of one manifest's `ComparisonOutcome`. The report carries its reason separately.
+    [<RequireQualifiedAccess>]
+    type ManifestOutcome =
+        | Matches
+        | RepeatableMismatch
+        | Uncertain
+        | Pending
+        | Incomplete
+
+    /// One manifest's result. `StoragePoolId` and `ManifestAddress` select it for the diagnosis command. A null
+    /// `LibraryHolders` or `Relationships` is unknown, not zero.
+    type ManifestResult =
+        {
+            StoragePoolId: string
+            ManifestAddress: string
+            LogicalSize: int64
+            Revision: int64
+            StoredCount: int64
+            LibraryHolders: int64 option
+            Relationships: int option
+            Outcome: ManifestOutcome
+            Reason: string option
+        }
+
+    /// The report the PowerShell command saves. The command checks every field against the others before it replaces an
+    /// earlier report, so change its checks with this type or `compareWith`. The reads happen between the two times and aren't one snapshot.
+    type ManifestHolderComparisonReport =
+        {
+            SchemaVersion: string
+            RepositoryId: string
+            StartedAt: string
+            FinishedAt: string
+            CountersPerPage: int
+            RelationshipsPerPage: int
+            MaximumReads: int
+            Outcome: ComparisonRunOutcome
+            Stopped: string option
+            Reads: ReadCounts
+            Manifests: ManifestResult array
+        }
+
+    /// Checks the Repository and every limit before anything is read.
+    let private validateParameters (parameters: CompareManifestContributionParameters) =
+        if isNull parameters then
+            Error "A comparison request body is required."
+        else
+            match Guid.TryParse parameters.RepositoryId, ExactRelationshipReadBound.create parameters.RelationshipsPerPage with
+            | (false, _), _ -> Error "RepositoryId must be a non-empty GUID."
+            | (true, repositoryId), _ when repositoryId = Guid.Empty -> Error "RepositoryId must be a non-empty GUID."
+            | _ when
+                parameters.CountersPerPage < 1
+                || parameters.CountersPerPage > ExactRelationshipReadBound.Maximum
+                ->
+                Error $"CountersPerPage must be from 1 to {ExactRelationshipReadBound.Maximum}."
+            | _, Error _ -> Error $"RelationshipsPerPage must be from 1 to {ExactRelationshipReadBound.Maximum}."
+            | _ when parameters.MaximumReads < 1 -> Error "MaximumReads must be greater than zero."
+            | (_, repositoryId), Ok bound ->
+                Ok(
+                    (repositoryId: RepositoryId),
+                    { CountersPerPage = parameters.CountersPerPage; RelationshipsPerPage = bound; MaximumReads = parameters.MaximumReads }
+                )
+
+    /// Turns one manifest's comparison into the operator's result.
+    let private manifestResult (comparison: ManifestComparison) =
+        let outcome, reason =
+            match comparison.Outcome with
+            | ComparisonOutcome.Matches -> ManifestOutcome.Matches, None
+            | ComparisonOutcome.RepeatableMismatch -> ManifestOutcome.RepeatableMismatch, None
+            | ComparisonOutcome.Uncertain reason -> ManifestOutcome.Uncertain, Some reason
+            | ComparisonOutcome.Pending reason -> ManifestOutcome.Pending, Some reason
+            | ComparisonOutcome.Incomplete reason -> ManifestOutcome.Incomplete, Some reason
+
+        {
+            StoragePoolId = comparison.Counter.StoragePoolId
+            ManifestAddress = comparison.Counter.ManifestAddress
+            LogicalSize = comparison.Counter.LogicalSize
+            Revision = comparison.Counter.Revision
+            StoredCount = comparison.Counter.Count
+            LibraryHolders = comparison.Counter.LibraryHolderCount
+            Relationships = comparison.Relationships
+            Outcome = outcome
+            Reason = reason
+        }
+
+    /// Validates one request, refuses a deleted Repository, runs `compare`, and answers with its results. A run that ended
+    /// early keeps the results it finished. A Repository that doesn't exist isn't reported as deleted and has no counters,
+    /// so it answers the same as one without counters. Tests pass in-memory reads and fixed times.
+    let internal handleWith
+        (now: unit -> NodaTime.Instant)
+        (repositoryIsDeleted: HttpContext -> RepositoryId -> Task<bool>)
+        (compare: HttpContext -> ComparisonLimits -> RepositoryId -> Task<ComparisonReport>)
+        : HttpHandler
+        =
+        fun next context ->
+            task {
+                try
+                    let! parameters = context.BindJsonAsync<CompareManifestContributionParameters>()
+
+                    match validateParameters parameters with
+                    | Error error -> return! RequestErrors.BAD_REQUEST error next context
+                    | Ok (repositoryId, limits) ->
+                        match! repositoryIsDeleted context repositoryId with
+                        | true ->
+                            return!
+                                context
+                                |> result400BadRequest (
+                                    GraceError.Create (RepositoryError.getErrorMessage RepositoryError.RepositoryIsDeleted) (getCorrelationId context)
+                                )
+                        | false ->
+
+                            let startedAt = now ()
+                            let! comparison = compare context limits repositoryId
+
+                            let manifests =
+                                comparison.Pages
+                                |> Array.concat
+                                |> Array.map manifestResult
+
+                            return!
+                                context.WriteJsonAsync
+                                    {
+                                        SchemaVersion = "grace.manifest-holder-comparison.v1"
+                                        RepositoryId = $"{repositoryId:D}"
+                                        StartedAt = NodaTime.Text.InstantPattern.ExtendedIso.Format startedAt
+                                        FinishedAt = NodaTime.Text.InstantPattern.ExtendedIso.Format(now ())
+                                        CountersPerPage = parameters.CountersPerPage
+                                        RelationshipsPerPage = parameters.RelationshipsPerPage
+                                        MaximumReads = parameters.MaximumReads
+                                        Outcome =
+                                            if comparison.Stopped.IsSome then
+                                                ComparisonRunOutcome.StoppedEarly
+                                            elif manifests
+                                                 |> Array.forall (fun manifest -> manifest.Outcome = ManifestOutcome.Matches) then
+                                                ComparisonRunOutcome.AllMatch
+                                            else
+                                                ComparisonRunOutcome.NeedsFollowUp
+                                        Stopped = comparison.Stopped
+                                        Reads = comparison.Reads
+                                        Manifests = manifests
+                                    }
+                with
+                | :? JsonException -> return! RequestErrors.BAD_REQUEST "The comparison request body must be valid JSON." next context
+            }
+
+    /// Reports whether the Repository is deleted exactly as ValidateIds does: from this server's cached answer when it has
+    /// one, otherwise from the Repository actor. The check moved here from ValidateIds and adds no read.
+    let private isRepositoryDeleted (context: HttpContext) (repositoryId: RepositoryId) =
+        task {
+            match memoryCache.GetDeletedRepositoryIdEntry repositoryId with
+            | Some value when value = Constants.MemoryCache.DoesNotExist -> return true
+            | Some value when value = Constants.MemoryCache.Exists -> return false
+            | _ ->
+                let! deleted = Services.repositoryIsDeleted $"{repositoryId}" (getCorrelationId context)
+                return deleted.IsSome
+        }
+
+    /// Handles the internal comparison route, which compares one Repository without writing Grace state. Register it only
+    /// behind the SystemAdmin guard, because it doesn't check the caller's permission. Register no body type for it:
+    /// ValidateIds would then look up the Repository before the guard runs. This makes that deleted-Repository check
+    /// (#1220) itself.
+    let Compare: HttpHandler = handleWith getCurrentInstant isRepositoryDeleted compareRepository

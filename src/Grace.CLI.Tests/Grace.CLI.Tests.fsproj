@@ -8,12 +8,10 @@
 		<GenerateProgramFile>false</GenerateProgramFile>
 		<AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
 		<SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
-		<OtherFlags>--test:GraphBasedChecking</OtherFlags>
-		<OtherFlags>--test:ParallelOptimization</OtherFlags>
-		<OtherFlags>--test:ParallelIlxGen</OtherFlags>
 	</PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="UserDirectoryIsolation.Tests.fs" />
     <Compile Include="Agent.CLI.Parsing.Tests.fs" />
     <Compile Include="Agent.CLI.Tests.fs" />
     <Compile Include="Auth.Tests.fs" />
@@ -42,6 +40,7 @@
     <Compile Include="WebhookApproval.CLI.Parsing.Tests.fs" />
     <Compile Include="WebhookApproval.CLI.Tests.fs" />
     <Compile Include="PromotionSet.CLI.Tests.fs" />
+    <Compile Include="Reminder.CLI.Tests.fs" />
     <Compile Include="Maintenance.CLI.Tests.fs" />
     <Compile Include="Doctor.CLI.Parsing.Tests.fs" />
     <Compile Include="Library.CLI.Parsing.Tests.fs" />
@@ -67,7 +66,9 @@
     <Compile Include="WorkingDirectoryUpdate.Topology.Tests.fs" />
     <Compile Include="WorkingDirectoryUpdate.BranchDirectoryVersion.Tests.fs" />
     <Compile Include="WorkingDirectoryUpdate.Watch.Tests.fs" />
+    <Compile Include="WorkingDirectoryUpdate.Replacement.Tests.fs" />
     <Compile Include="StorageUsage.CLI.Tests.fs" />
+    <Compile Include="Diff.CLI.Tests.fs" />
     <Compile Include="CliContract.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

@@ -586,7 +586,7 @@ module BranchServerTestHelpers =
             Constants.InitialDirectorySize
 
     /// Defines gzip bytes behavior for the surrounding tests used by the server integration branch scenario.
-    let private gzipBytes (bytes: byte array) =
+    let gzipBytes (bytes: byte array) =
         use compressed = new MemoryStream()
         use gzipStream = new GZipStream(compressed, CompressionLevel.SmallestSize, leaveOpen = true)
         gzipStream.Write(bytes, 0, bytes.Length)
@@ -2406,9 +2406,9 @@ type BranchServer() =
                     ()
 
             // Each of them also gets past the visibility check on every other command route and gets that route's own answer to
-            // a body that names only the Branch; Delete is left for last. A settings command succeeds and stores one event
-            // (SetPromotionMode reads an empty mode as IndividualOnly). Any other command fails its first input validation and
-            // stores nothing.
+            // a body that names only the Branch; Delete is left for last. A settings command succeeds and stores one event,
+            // and any other command, SetPromotionMode without a mode included, fails its first input validation and stores
+            // nothing.
             let commandSucceeded = Some "Branch command succeeded."
 
             let expectedAnswers =
@@ -2428,7 +2428,7 @@ type BranchServer() =
                              "/branch/rebase", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/revealReference", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/save", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/setPromotionMode", Ok commandSucceeded
+                             "/branch/setPromotionMode", Error(BranchError.getErrorMessage BranchError.InvalidPromotionMode)
                              "/branch/tag", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/updateParentBranch", Error(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired) ]
 
@@ -4127,8 +4127,9 @@ type BranchServer() =
             let shaPrefix = root.Sha256Hash.Substring(0, 16)
             let blake3Prefix = root.Blake3Hash.Substring(0, 16)
 
-            /// Fills the scope and locator fields that every branch hash lookup request carries.
-            let fill (parameters: #Parameters.Branch.BranchHashQueryParameters) (branchIdValue: string) (sha256Hash: string) (blake3Hash: string) =
+            /// Fills the scope and locator fields that every branch hash lookup request carries. It takes the base type because a
+            /// Debug build can't statically compile a task that defines a constrained generic helper (FS3511).
+            let fill (parameters: Parameters.Branch.BranchHashQueryParameters) (branchIdValue: string) (sha256Hash: string) (blake3Hash: string) =
                 parameters.OwnerId <- ownerId
                 parameters.OrganizationId <- organizationId
                 parameters.RepositoryId <- repositoryId
@@ -4215,19 +4216,18 @@ type BranchServer() =
                         match! Grace.SDK.Branch.GetVersion rejectedParameters with
                         | Ok _ -> Assert.Fail("GetVersion without BranchId or BranchName must be rejected.")
                         | Error error ->
-                            // A ValidateIds 400 carries the server's GraceError as the response body; the SDK records the
-                            // status and wraps that body, so compare the deserialized inner error.
+                            // A ValidateIds 400 carries the server's GraceError as the response body. The SDK returns that error
+                            // and records the status.
                             let statusCode =
                                 match error.Properties.TryGetValue "StatusCode" with
                                 | true, value -> $"{value}"
                                 | _ -> String.Empty
 
                             Assert.That(statusCode, Is.EqualTo($"{HttpStatusCode.BadRequest}"), error.Error)
-                            let serverError = deserialize<GraceError> error.Error
-                            Assert.That(serverError.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
+                            Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
 
                             writeReceipt
-                                $"GetVersion branch-required rejection passed: SDK Error with recorded status {statusCode}; inner server error equals EitherBranchIdOrBranchNameRequired."
+                                $"GetVersion branch-required rejection passed: SDK Error with recorded status {statusCode}; its message equals EitherBranchIdOrBranchNameRequired."
 
                         writeReceipt
                             "fixture matrix completed: GetVersion, ListContents, and GetRecursiveSize passed for sha256, blake3, and paired, and the branch-required rejection passed."
@@ -4927,8 +4927,7 @@ type BranchServer() =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
                     })
 
-            // Normal output is the issue's reproduction. Quiet output (Json, Minimal, Silent) takes a separate save path that
-            // never copies new files into the local object cache or records local status, a defect apart from #1142.
+            // Normal output is the issue's reproduction.
             do! runFirstSave "Normal"
         }
 
@@ -4940,6 +4939,16 @@ type BranchServer() =
             let parentBranchId = repositoryDefaultBranchIds[0]
             let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
             let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DoctorRepair{Guid.NewGuid():N}"
+
+            // #1559: the root lookup and route reads below cover a Repository with at least this many Branches. Other tests share this
+            // Repository, and how many Branches they leave depends on which tests run in the same part, so this test adds the rest.
+            let minimumBranchCount = 125
+            let! existingBranches = BranchServerTestHelpers.getRepositoryBranchesWithLimitAsync Client repositoryId 1000
+
+            for _ in existingBranches.Length .. minimumBranchCount - 1 do
+                let! _ = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"DoctorScale{Guid.NewGuid():N}"
+                ()
+
             let nestedParentPath = RelativePath $"nested-{Guid.NewGuid():N}"
             let nestedDirectoryPath = RelativePath $"{nestedParentPath}/deeper"
             let nestedRelativePath = RelativePath $"{nestedDirectoryPath}/baseline.txt"
@@ -5028,27 +5037,32 @@ type BranchServer() =
 
                         let! lookupResult = Grace.SDK.DirectoryVersion.GetBySha256Hash lookup
 
-                        // #1246: reads this Repository's Branches, about 125 in hosted runs, then the References of each one returned. NUnit
-                        // records a failed status assertion even though it is caught here, so the test still fails; any other exception
-                        // is only logged, by type name.
-                        try
-                            let! repositoryBranches = BranchServerTestHelpers.getRepositoryBranchesWithLimitAsync Client repositoryId 1000
+                        // #1246: reads this Repository's Branches, then the References of each one returned. Any failure fails the test.
+                        let! repositoryBranches = BranchServerTestHelpers.getRepositoryBranchesWithLimitAsync Client repositoryId 1000
 
-                            for repositoryBranch in repositoryBranches do
-                                let referencesParameters = Parameters.Branch.GetReferencesParameters()
-                                referencesParameters.OwnerId <- ownerId
-                                referencesParameters.OrganizationId <- organizationId
-                                referencesParameters.RepositoryId <- repositoryId
-                                referencesParameters.BranchId <- $"{repositoryBranch.BranchId}"
-                                referencesParameters.MaxCount <- 100000
-                                referencesParameters.CorrelationId <- generateCorrelationId ()
+                        let distinctBranchCount =
+                            repositoryBranches
+                            |> Array.distinctBy (fun repositoryBranch -> repositoryBranch.BranchId)
+                            |> Array.length
 
-                                let! referencesResponse = Client.PostAsync("/branch/getReferences", createJsonContent referencesParameters)
-                                do! BranchServerTestHelpers.assertOk referencesResponse
-                                let! _ = deserializeContent<GraceReturnValue<Reference.ReferenceDto array>> referencesResponse
-                                ()
-                        with
-                        | ex -> logToTestConsole $"Grace.Server.Tests progress: #1246 route probe failed: {ex.GetType().Name}"
+                        Assert.That(distinctBranchCount, Is.GreaterThanOrEqualTo(minimumBranchCount), "The route reads must cover this many Branches.")
+
+                        for repositoryBranch in repositoryBranches do
+                            let referencesParameters = Parameters.Branch.GetReferencesParameters()
+                            referencesParameters.OwnerId <- ownerId
+                            referencesParameters.OrganizationId <- organizationId
+                            referencesParameters.RepositoryId <- repositoryId
+                            referencesParameters.BranchId <- $"{repositoryBranch.BranchId}"
+                            referencesParameters.MaxCount <- 100000
+                            referencesParameters.CorrelationId <- generateCorrelationId ()
+
+                            let! referencesResponse = Client.PostAsync("/branch/getReferences", createJsonContent referencesParameters)
+                            do! BranchServerTestHelpers.assertOk referencesResponse
+                            let! _ = deserializeContent<GraceReturnValue<Reference.ReferenceDto array>> referencesResponse
+                            ()
+
+                        logToTestConsole
+                            $"Grace.Server.Tests progress: #1246 route reads passed: Branches before={existingBranches.Length}; Branches read={distinctBranchCount}"
 
                         match lookupResult with
                         | Ok value ->
@@ -5789,12 +5803,7 @@ type BranchServer() =
                         match malformedResult with
                         | Ok _ -> Assert.Fail("Expected malformed replay cursor rejection through the SDK.")
                         | Error error ->
-                            let projectedError = deserialize<GraceError> error.Error
-
-                            Assert.That(
-                                projectedError.Error,
-                                Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch.")
-                            )
+                            Assert.That(error.Error, Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch."))
 
                         replayParameters.EventCursor <- baseline.ScannedThroughCursor
                         replayParameters.CursorRepositoryId <- $"{Guid.NewGuid()}"
@@ -5804,12 +5813,7 @@ type BranchServer() =
                         match crossScopeResult with
                         | Ok _ -> Assert.Fail("Expected cross-repository replay cursor rejection through the SDK.")
                         | Error error ->
-                            let projectedError = deserialize<GraceError> error.Error
-
-                            Assert.That(
-                                projectedError.Error,
-                                Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch.")
-                            )
+                            Assert.That(error.Error, Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch."))
                     })
         }
 
