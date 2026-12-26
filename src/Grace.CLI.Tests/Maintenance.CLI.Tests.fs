@@ -207,37 +207,19 @@ module MaintenanceCliTests =
     /// Runs json maintenance for test scenarios.
     let private runJsonMaintenance args = runWithCapturedStdoutAndStderr (Array.append [| "--output"; "Json"; "maintenance" |] args)
 
-    /// Builds a deterministic index for test scenarios fixture for the CLI maintenance assertions.
+    /// Records the working directory in local status and the object cache index. It calls Grace's own functions because the
+    /// update-index command also uploads to a server.
     let private createIndex () =
-        /// Verifies that the CLI maintenance scenario exits with the expected process status.
-        let exitCode, standardOut, standardError = runJsonMaintenance [| "update-index" |]
-        exitCode |> should equal 0
-        standardError |> should equal String.Empty
-        use document = assertCleanJsonStdout standardOut
-        let returnValue = document.RootElement.GetProperty("ReturnValue")
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "maintenance"; "update-index" |])
 
-        returnValue
-            .GetProperty(
-                "DirectoryCount"
-            )
-            .ValueKind
-        |> should equal JsonValueKind.Number
-
-        returnValue
-            .GetProperty(
-                "RootSha256Hash"
-            )
-            .GetString()
-            .Length
-        |> should equal 64
-
-        returnValue
-            .GetProperty(
-                "RootBlake3Hash"
-            )
-            .GetString()
-            .Length
-        |> should equal 64
+        (task {
+            let! previousStatus = Services.readGraceStatusFile ()
+            let! status = Services.createNewGraceStatusFile previousStatus parseResult
+            do! Services.writeGraceStatusFile status
+            do! Services.upsertObjectCache status.Index.Values
+        })
+            .GetAwaiter()
+            .GetResult()
 
     /// Writes status meta only snapshot needed by the test scenario.
     let private writeStatusMetaOnlySnapshot root =
@@ -339,48 +321,6 @@ module MaintenanceCliTests =
 
             root.GetProperty("Properties").ValueKind
             |> should equal JsonValueKind.Array)
-
-    /// Verifies that maintenance update index json emits stats envelope with clean stdout.
-    [<Test>]
-    let ``maintenance update-index json emits stats envelope with clean stdout`` () =
-        withTempRepo (fun _ ->
-            /// Verifies that the CLI maintenance scenario exits with the expected process status.
-            let exitCode, standardOut, standardError = runJsonMaintenance [| "update-index" |]
-
-            exitCode |> should equal 0
-            standardError |> should equal String.Empty
-
-            use document = assertCleanJsonStdout standardOut
-            let returnValue = document.RootElement.GetProperty("ReturnValue")
-
-            returnValue
-                .GetProperty(
-                    "DirectoryCount"
-                )
-                .ValueKind
-            |> should equal JsonValueKind.Number
-
-            returnValue.GetProperty("FileCount").ValueKind
-            |> should equal JsonValueKind.Number
-
-            returnValue.GetProperty("TotalFileSize").ValueKind
-            |> should equal JsonValueKind.Number
-
-            returnValue
-                .GetProperty(
-                    "RootSha256Hash"
-                )
-                .GetString()
-                .Length
-            |> should equal 64
-
-            returnValue
-                .GetProperty(
-                    "RootBlake3Hash"
-                )
-                .GetString()
-                .Length
-            |> should equal 64)
 
     /// Verifies that maintenance update index json exception emits one clean error envelope.
     [<Test>]
@@ -620,6 +560,7 @@ module MaintenanceCliTests =
     [<TestCase("Normal", "second.txt", 1)>]
     [<TestCase("Silent", "", 3)>]
     [<TestCase("Silent", "second.txt", 1)>]
+    [<TestCase("Json", "second.txt", 1)>]
     let ``maintenance update-index fails and counts the files that storage refuses`` (outputMode: string) (refusedFile: string) (failed: int) =
         let exitCode, output =
             runUpdateIndexAgainstLoopback outputMode (fun route ->
@@ -634,6 +575,7 @@ module MaintenanceCliTests =
     /// Files whose upload URLs the server won't provide are never sent, so each one counts as a failed upload.
     [<TestCase("Normal")>]
     [<TestCase("Silent")>]
+    [<TestCase("Json")>]
     let ``maintenance update-index counts every file when the server refuses upload URLs`` (outputMode: string) =
         let exitCode, output =
             runUpdateIndexAgainstLoopback outputMode (fun route ->
@@ -659,6 +601,27 @@ module MaintenanceCliTests =
         Assert.That(exitCode, Is.Not.Zero, output)
         Assert.That(output, Does.Contain("Directory version batches that failed to upload: 1."))
         Assert.That(output, Does.Not.Contain("Files that failed to upload"))
+
+    /// A successful JSON run prints only its stats envelope.
+    [<Test>]
+    let ``maintenance update-index json emits stats envelope with clean stdout`` () =
+        let exitCode, output = runUpdateIndexAgainstLoopback "Json" (fun _ -> None)
+        Assert.That(exitCode, Is.Zero, output)
+
+        use document = assertCleanJsonStdout output
+        let returnValue = document.RootElement.GetProperty("ReturnValue")
+
+        Assert.That(
+            returnValue
+                .GetProperty("DirectoryCount")
+                .GetInt32(),
+            Is.EqualTo(1)
+        )
+
+        Assert.That(returnValue.GetProperty("FileCount").GetInt32(), Is.EqualTo(3))
+
+        for hash in [ "RootSha256Hash"; "RootBlake3Hash" ] do
+            Assert.That(returnValue.GetProperty(hash).GetString().Length, Is.EqualTo(64))
 
     /// A run in which every upload succeeds still exits 0 and reports no failures.
     [<TestCase("Normal")>]

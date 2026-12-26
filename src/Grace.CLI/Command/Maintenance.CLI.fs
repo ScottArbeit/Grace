@@ -330,18 +330,372 @@ module Maintenance =
 
         -1
 
-    /// Prints upload errors followed by the number of files that failed, and returns that number.
-    /// `skippedFiles` counts files that were never sent because the server didn't provide their upload URLs.
-    let private reportFailedFileUploads (uploadErrors: ConcurrentQueue<GraceError>) (uploadUrlErrors: ConcurrentQueue<GraceError>) skippedFiles =
+    /// Prints upload errors followed by the number of files that failed.
+    let private reportFailedFileUploads (uploadErrors: ConcurrentQueue<GraceError>) (uploadUrlErrors: ConcurrentQueue<GraceError>) failedFiles =
         for error in Seq.append uploadUrlErrors uploadErrors do
             AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
-
-        let failedFiles = uploadErrors.Count + skippedFiles
 
         if failedFiles > 0 then
             AnsiConsole.MarkupLine($"[{Colors.Error}]Files that failed to upload: {failedFiles}.[/]")
 
-        failedFiles
+    /// Follows every upload failure. Local status is saved before uploading, so scan can't show that the server is missing content.
+    [<Literal>]
+    let private UploadRetryGuidance =
+        "Local status is already saved, so 'grace maintenance scan' may show no changes. Run 'grace maintenance update-index' again to upload what is missing."
+
+    /// The reads, writes, and uploads that update-index makes outside its own memory. Tests replace them with in-memory ones.
+    type internal UpdateIndexOperations =
+        {
+            ObjectStorageProvider: ObjectStorageProvider
+            ReadStatus: unit -> Task<GraceStatus>
+            /// Scans the working directory, and reuses entries from the previous status that haven't changed.
+            ComputeStatus: GraceStatus -> Task<GraceStatus>
+            WriteStatus: GraceStatus -> Task<unit>
+            /// Copies one file into the object cache unless it's already there.
+            CacheFile: LocalFileVersion -> unit
+            WriteObjectCacheIndex: IEnumerable<LocalDirectoryVersion> -> Task<unit>
+            /// Returns upload addresses for the files that object storage doesn't have yet.
+            GetUploadMetadata: FileVersion array -> Task<GraceResult<List<Grace.Shared.Parameters.Storage.UploadMetadata>>>
+            UploadFile: FileVersion -> Uri -> Task<GraceResult<string>>
+            SaveDirectoryVersions: List<DirectoryVersion> -> Task<GraceResult<string>>
+        }
+
+    /// Connects update-index to the current repository's local state, object storage, and Grace Server.
+    let private updateIndexOperations (parseResult: ParseResult) (graceIds: GraceIds) : UpdateIndexOperations =
+        let correlationId = getCorrelationId parseResult
+
+        {
+            ObjectStorageProvider = Current().ObjectStorageProvider
+            ReadStatus = readGraceStatusFile
+            ComputeStatus = fun previousGraceStatus -> createNewGraceStatusFile previousGraceStatus parseResult
+            WriteStatus = writeGraceStatusFile
+            CacheFile =
+                fun fileVersion ->
+                    let fullObjectPath = fileVersion.FullObjectPath
+
+                    if not <| File.Exists(fullObjectPath) then
+                        Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
+                        |> ignore // If the directory already exists, this will do nothing.
+
+                        File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath)
+            WriteObjectCacheIndex = upsertObjectCache
+            GetUploadMetadata =
+                fun fileVersions ->
+                    Storage.GetUploadMetadataForFiles(
+                        GetUploadMetadataForFilesParameters(
+                            BranchId = graceIds.BranchIdString,
+                            OwnerId = graceIds.OwnerIdString,
+                            OwnerName = graceIds.OwnerName,
+                            OrganizationId = graceIds.OrganizationIdString,
+                            OrganizationName = graceIds.OrganizationName,
+                            RepositoryId = graceIds.RepositoryIdString,
+                            RepositoryName = graceIds.RepositoryName,
+                            CorrelationId = correlationId,
+                            FileVersions = fileVersions
+                        )
+                    )
+            UploadFile =
+                fun fileVersion blobUriWithSasToken -> Storage.SaveFileToObjectStorage (Current().RepositoryId) fileVersion blobUriWithSasToken correlationId
+            SaveDirectoryVersions =
+                fun directoryVersions ->
+                    let parameters = directoryWriteParameters graceIds correlationId
+                    parameters.DirectoryVersions <- directoryVersions
+                    DirectoryVersion.SaveDirectoryVersions parameters
+        }
+
+    /// Runs the same update-index steps in every output mode. The mode decides only what is printed.
+    let internal runUpdateIndex (operations: UpdateIndexOperations) (parseResult: ParseResult) =
+        task {
+            // `--select` prints JSON even when the output format is Normal or Verbose.
+            let isJson = parseResult |> json
+            let showOutput = parseResult |> hasOutput && not isJson
+            let showVerbose = parseResult |> verbose && not isJson
+
+            let progressDisplay =
+                if showOutput then
+                    progress
+                else
+                    AnsiConsole
+                        .Create(AnsiConsoleSettings(Out = AnsiConsoleOutput(TextWriter.Null)))
+                        .Progress(AutoRefresh = false)
+
+            let fileUploadErrors = ConcurrentQueue<GraceError>()
+            let uploadUrlErrors = ConcurrentQueue<GraceError>()
+            let skippedFiles = ref 0
+            let directoryVersionErrors = ConcurrentQueue<GraceError>()
+
+            let! graceStatus =
+                progressDisplay
+                    .Columns(progressColumns)
+                    .StartAsync(fun progressContext ->
+                        task {
+                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Reading existing Grace index file.[/]")
+
+                            let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]Computing new Grace index file.[/]", autoStart = false)
+
+                            let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Writing new Grace index file.[/]", autoStart = false)
+
+                            let t3 = progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure files are in the object cache.[/]", autoStart = false)
+
+                            let t4 = progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure object cache index is up-to-date.[/]", autoStart = false)
+
+                            let t5 = progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure files are uploaded to object storage.[/]", autoStart = false)
+
+                            let t6 =
+                                progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure directory versions are uploaded to Grace Server.[/]", autoStart = false)
+
+                            // Read the existing Grace status file.
+                            t0.Increment(0.0)
+                            let! previousGraceStatus = operations.ReadStatus()
+                            t0.Increment(100.0)
+
+                            // Compute the new Grace status file, based on the contents of the working directory.
+                            t1.StartTask()
+                            let! graceStatus = operations.ComputeStatus previousGraceStatus
+                            t1.Value <- 100.0
+
+                            // Write the new Grace status file to disk before uploading anything. If an upload fails or the run is
+                            //   interrupted, the next run checks every file and directory version again and uploads what is missing.
+                            t2.StartTask()
+                            do! operations.WriteStatus graceStatus
+                            t2.Value <- 100.0
+
+                            // Ensure all files are in the object cache.
+                            t3.StartTask()
+                            let fileVersions = ConcurrentDictionary<RelativePath, LocalFileVersion>()
+
+                            // Loop through the local directory versions, and populate fileVersions with all of the files in the repo.
+                            Parallel.ForEach(
+                                graceStatus.Index.Values,
+                                Constants.ParallelOptions,
+                                (fun (ldv: LocalDirectoryVersion) ->
+                                    for fileVersion in ldv.Files do
+                                        fileVersions.TryAdd(fileVersion.RelativePath, fileVersion)
+                                        |> ignore)
+                            )
+                            |> ignore
+
+                            let incrementAmount = 100.0 / double fileVersions.Count
+
+                            // Loop through the files, and copy them to the object cache if they don't already exist.
+                            Parallel.ForEach(
+                                fileVersions.Values,
+                                Constants.ParallelOptions,
+                                (fun (fileVersion: LocalFileVersion) ->
+                                    operations.CacheFile fileVersion
+                                    t3.Increment(incrementAmount))
+                            )
+                            |> ignore
+
+                            t3.Value <- 100.0
+
+                            // Ensure the object cache index is up-to-date.
+                            t4.StartTask()
+                            do! operations.WriteObjectCacheIndex graceStatus.Index.Values
+                            t4.Value <- 100.0
+
+                            // Ensure all files are uploaded to object storage.
+                            t5.StartTask()
+
+                            match operations.ObjectStorageProvider with
+                            | ObjectStorageProvider.Unknown -> ()
+                            | AzureBlobStorage ->
+                                if showVerbose then
+                                    logToAnsiConsole Colors.Verbose "Uploading files to Azure Blob Storage."
+
+                                // Breaking the uploads into chunks allows us to interleave checking to see if files are already uploaded with actually uploading them when they haven't been.
+                                let chunkSize = 32
+                                let fileVersionGroups = fileVersions.Values.Chunk(chunkSize)
+
+                                // Loop through the groups of file versions, and upload files that aren't already in object storage.
+                                do!
+                                    Parallel.ForEachAsync(
+                                        fileVersionGroups,
+                                        Constants.ParallelOptions,
+                                        (fun (fileVersions: LocalFileVersion array) ct ->
+                                            ValueTask(
+                                                task {
+                                                    match!
+                                                        operations.GetUploadMetadata
+                                                            (
+                                                                fileVersions
+                                                                |> Array.map (fun fileVersion -> fileVersion.ToFileVersion)
+                                                            )
+                                                        with
+                                                    | Ok graceReturnValue ->
+                                                        let uploadMetadata = graceReturnValue.ReturnValue
+                                                        // Increment the counter for the files that we don't have to upload.
+                                                        t5.Increment(
+                                                            incrementAmount
+                                                            * double (fileVersions.Length - uploadMetadata.Count)
+                                                        )
+
+                                                        let filesIndexedByIdentity =
+                                                            Dictionary<RelativePath * Sha256Hash * Blake3Hash, LocalFileVersion>(
+                                                                fileVersions.Select (fun fileVersion ->
+                                                                    KeyValuePair(localFileVersionIdentity fileVersion, fileVersion))
+                                                            )
+
+                                                        // Upload the files in this chunk to object storage.
+                                                        do!
+                                                            Parallel.ForEachAsync(
+                                                                uploadMetadata,
+                                                                Constants.ParallelOptions,
+                                                                (fun upload ct ->
+                                                                    ValueTask(
+                                                                        task {
+                                                                            let fileVersion =
+                                                                                filesIndexedByIdentity[uploadMetadataIdentity upload]
+                                                                                    .ToFileVersion
+
+                                                                            let! result = operations.UploadFile fileVersion upload.BlobUriWithSasToken
+
+                                                                            // Increment the counter for each file that we do upload.
+                                                                            t5.Increment(incrementAmount)
+
+                                                                            match result with
+                                                                            | Ok _ -> ()
+                                                                            | Error error -> fileUploadErrors.Enqueue(error)
+                                                                        }
+                                                                    ))
+                                                            )
+
+                                                    | Error error ->
+                                                        uploadUrlErrors.Enqueue(error)
+
+                                                        // These files are never sent, because the server didn't provide their upload URLs.
+                                                        Interlocked.Add(skippedFiles, fileVersions.Length)
+                                                        |> ignore
+                                                }
+                                            ))
+                                    )
+
+                                if showVerbose
+                                   && fileUploadErrors.IsEmpty
+                                   && uploadUrlErrors.IsEmpty then
+                                    logToAnsiConsole Colors.Verbose "All files uploaded successfully."
+                            | AWSS3 -> ()
+                            | GoogleCloudStorage -> ()
+
+                            t5.Value <- 100.0
+
+                            // Ensure all directory versions are uploaded to Grace Server.
+                            t6.StartTask()
+
+                            if showVerbose then
+                                logToAnsiConsole Colors.Verbose "Uploading new directory versions to the server."
+
+                            let chunkSize = 16
+                            let succeeded = ConcurrentQueue<GraceReturnValue<string>>()
+                            let incrementAmount = 100.0 / double graceStatus.Index.Count
+
+                            // We'll segment the uploads by the number of segments in the path,
+                            //   so we process the deepest paths first, and the new children exist before the parent is created.
+                            //   Within each segment group, we'll parallelize the processing for performance.
+                            let segmentGroups =
+                                graceStatus
+                                    .Index
+                                    .Values
+                                    .GroupBy(fun dv -> countSegments dv.RelativePath)
+                                    .OrderByDescending(fun group -> group.Key)
+
+                            for group in segmentGroups do
+                                let directoryVersionGroups = group.Chunk(chunkSize)
+                                let parallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 3)
+
+                                do!
+                                    Parallel.ForEachAsync(
+                                        directoryVersionGroups,
+                                        parallelOptions,
+                                        (fun (directoryVersionGroup: LocalDirectoryVersion array) (ct: CancellationToken) ->
+                                            ValueTask(
+                                                task {
+                                                    match!
+                                                        operations.SaveDirectoryVersions
+                                                            (
+                                                                directoryVersionGroup
+                                                                    .Select(fun dv -> dv.ToDirectoryVersion)
+                                                                    .ToList()
+                                                            )
+                                                        with
+                                                    | Ok result -> succeeded.Enqueue(result)
+                                                    | Error error -> directoryVersionErrors.Enqueue(error)
+
+                                                    t6.Increment(
+                                                        incrementAmount
+                                                        * double directoryVersionGroup.Length
+                                                    )
+                                                }
+                                            ))
+                                    )
+
+                            t6.Value <- 100.0
+
+                            if showOutput then
+                                AnsiConsole.MarkupLine($"[{Colors.Important}]succeeded: {succeeded.Count}; errors: {directoryVersionErrors.Count}.[/]")
+
+                            return graceStatus
+                        })
+
+            let failedFiles = fileUploadErrors.Count + skippedFiles.Value
+
+            let succeeded = failedFiles = 0 && directoryVersionErrors.IsEmpty
+
+            if isJson then
+                if succeeded then
+                    return renderLocalJson parseResult (toStatsDto graceStatus)
+                else
+                    // One JSON error has to cover every failure, so it gives the counts and the first cause of each kind.
+                    let message =
+                        [
+                            if failedFiles > 0 then
+                                let firstError =
+                                    Seq.append uploadUrlErrors fileUploadErrors
+                                    |> Seq.head
+
+                                $"Files that failed to upload: {failedFiles}. First error: {firstError.Error}"
+
+                            if not directoryVersionErrors.IsEmpty then
+                                let firstError = directoryVersionErrors |> Seq.head
+                                $"Directory version batches that failed to upload: {directoryVersionErrors.Count}. First error: {firstError.Error}"
+
+                            UploadRetryGuidance
+                        ]
+                        |> String.concat Environment.NewLine
+
+                    return renderMaintenanceError parseResult message
+            else
+                for error in directoryVersionErrors do
+                    if showOutput && error.Error.Contains("TRetval") then
+                        logToConsole $"********* {error.Error}"
+
+                    AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
+
+                if showOutput then
+                    let stats = toStatsDto graceStatus
+
+                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of directories scanned: {stats.DirectoryCount}.[/]")
+
+                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of files scanned: {stats.FileCount}; total file size: {stats.TotalFileSize:N0}.[/]")
+
+                    writeRootHashSummary parseResult graceStatus
+
+                reportFailedFileUploads fileUploadErrors uploadUrlErrors failedFiles
+
+                // A refused batch may have saved some of its directory versions, so only batches can be counted.
+                if not directoryVersionErrors.IsEmpty then
+                    AnsiConsole.MarkupLine($"[{Colors.Error}]Directory version batches that failed to upload: {directoryVersionErrors.Count}.[/]")
+
+                if not succeeded then
+                    AnsiConsole.MarkupLine($"[{Colors.Error}]{UploadRetryGuidance}[/]")
+
+                // Minimal and Silent have always failed when the repository has no storage provider. Normal and Verbose haven't.
+                let missingProviderFails =
+                    not showOutput
+                    && operations.ObjectStorageProvider = ObjectStorageProvider.Unknown
+
+                return if succeeded && not missingProviderFails then 0 else -1
+        }
 
     /// Routes the update index command from parsed options through validation, the SDK call, and result rendering.
     let private updateIndexHandler (parseResult: ParseResult) =
@@ -349,414 +703,9 @@ module Maintenance =
             try
                 if parseResult |> verbose then printParseResult parseResult
                 let! graceIds = getDirectoryWriteIds parseResult
-
-                if parseResult |> json then
-                    let! previousGraceStatus = readGraceStatusFile ()
-                    let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
-                    do! writeGraceStatusFile graceStatus
-                    do! upsertObjectCache graceStatus.Index.Values
-                    return renderLocalJson parseResult (toStatsDto graceStatus)
-                elif parseResult |> hasOutput then
-                    let fileUploadErrors = ConcurrentQueue<GraceError>()
-                    let uploadUrlErrors = ConcurrentQueue<GraceError>()
-                    let skippedFiles = ref 0
-                    let directoryVersionErrors = ConcurrentQueue<GraceError>()
-
-                    let! graceStatus =
-                        progress
-                            .Columns(progressColumns)
-                            .StartAsync(fun progressContext ->
-                                task {
-                                    let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Reading existing Grace index file.[/]")
-
-                                    let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]Computing new Grace index file.[/]", autoStart = false)
-
-                                    let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Writing new Grace index file.[/]", autoStart = false)
-
-                                    let t3 = progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure files are in the object cache.[/]", autoStart = false)
-
-                                    let t4 = progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure object cache index is up-to-date.[/]", autoStart = false)
-
-                                    let t5 = progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure files are uploaded to object storage.[/]", autoStart = false)
-
-                                    let t6 =
-                                        progressContext.AddTask(
-                                            $"[{Color.DodgerBlue1}]Ensure directory versions are uploaded to Grace Server.[/]",
-                                            autoStart = false
-                                        )
-
-                                    // Read the existing Grace status file.
-                                    t0.Increment(0.0)
-                                    let! previousGraceStatus = readGraceStatusFile ()
-                                    t0.Increment(100.0)
-
-                                    // Compute the new Grace status file, based on the contents of the working directory.
-                                    t1.StartTask()
-
-                                    let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
-
-                                    t1.Value <- 100.0
-
-                                    // Write the new Grace status file to disk.
-                                    t2.StartTask()
-                                    do! writeGraceStatusFile graceStatus
-                                    t2.Value <- 100.0
-
-                                    // Ensure all files are in the object cache.
-                                    t3.StartTask()
-                                    let fileVersions = ConcurrentDictionary<RelativePath, LocalFileVersion>()
-
-                                    // Loop through the local directory versions, and populate fileVersions with all of the files in the repo.
-                                    let plr =
-                                        Parallel.ForEach(
-                                            graceStatus.Index.Values,
-                                            Constants.ParallelOptions,
-                                            (fun (ldv: LocalDirectoryVersion) ->
-                                                for fileVersion in ldv.Files do
-                                                    fileVersions.TryAdd(fileVersion.RelativePath, fileVersion)
-                                                    |> ignore)
-                                        )
-
-                                    let incrementAmount = 100.0 / double fileVersions.Count
-
-                                    // Loop through the files, and copy them to the object cache if they don't already exist.
-                                    let plr =
-                                        Parallel.ForEach(
-                                            fileVersions,
-                                            Constants.ParallelOptions,
-                                            (fun kvp _ ->
-                                                let fileVersion = kvp.Value
-                                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                                if not <| File.Exists(fullObjectPath) then
-                                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                                    |> ignore // If the directory already exists, this will do nothing.
-
-                                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath)
-
-                                                t3.Increment(incrementAmount))
-                                        )
-
-                                    t3.Value <- 100.0
-
-                                    // Ensure the object cache index is up-to-date.
-                                    t4.StartTask()
-                                    do! upsertObjectCache graceStatus.Index.Values
-                                    t4.Value <- 100.0
-
-                                    // Ensure all files are uploaded to object storage.
-                                    t5.StartTask()
-                                    let incrementAmount = 100.0 / double fileVersions.Count
-
-                                    match Current().ObjectStorageProvider with
-                                    | ObjectStorageProvider.Unknown -> ()
-                                    | AzureBlobStorage ->
-                                        if parseResult |> verbose then
-                                            logToAnsiConsole Colors.Verbose "Uploading files to Azure Blob Storage."
-
-                                        // Breaking the uploads into chunks allows us to interleave checking to see if files are already uploaded with actually uploading them when they haven't been.
-                                        let chunkSize = 32
-                                        let fileVersionGroups = fileVersions.Chunk(chunkSize)
-
-                                        // Loop through the groups of file versions, and upload files that aren't already in object storage.
-                                        do!
-                                            Parallel.ForEachAsync(
-                                                fileVersionGroups,
-                                                Constants.ParallelOptions,
-                                                (fun fileVersions ct ->
-                                                    ValueTask(
-                                                        task {
-                                                            let getUploadMetadataForFilesParameters =
-                                                                GetUploadMetadataForFilesParameters(
-                                                                    BranchId = graceIds.BranchIdString,
-                                                                    OwnerId = graceIds.OwnerIdString,
-                                                                    OwnerName = graceIds.OwnerName,
-                                                                    OrganizationId = graceIds.OrganizationIdString,
-                                                                    OrganizationName = graceIds.OrganizationName,
-                                                                    RepositoryId = graceIds.RepositoryIdString,
-                                                                    RepositoryName = graceIds.RepositoryName,
-                                                                    CorrelationId = getCorrelationId parseResult,
-                                                                    FileVersions =
-                                                                        fileVersions
-                                                                            .Select(fun kvp -> kvp.Value.ToFileVersion)
-                                                                            .ToArray()
-                                                                )
-
-                                                            match! Storage.GetUploadMetadataForFiles getUploadMetadataForFilesParameters with
-                                                            | Ok graceReturnValue ->
-                                                                let uploadMetadata = graceReturnValue.ReturnValue
-                                                                // Increment the counter for the files that we don't have to upload.
-                                                                t5.Increment(
-                                                                    incrementAmount
-                                                                    * double (fileVersions.Count() - uploadMetadata.Count)
-                                                                )
-
-                                                                let filesIndexedByIdentity =
-                                                                    Dictionary<RelativePath * Sha256Hash * Blake3Hash, LocalFileVersion>(
-                                                                        fileVersions.Select (fun kvp ->
-                                                                            KeyValuePair(localFileVersionIdentity kvp.Value, kvp.Value))
-                                                                    )
-
-                                                                // Upload the files in this chunk to object storage.
-                                                                do!
-                                                                    Parallel.ForEachAsync(
-                                                                        uploadMetadata,
-                                                                        Constants.ParallelOptions,
-                                                                        (fun upload ct ->
-                                                                            ValueTask(
-                                                                                task {
-                                                                                    let fileVersion =
-                                                                                        filesIndexedByIdentity[uploadMetadataIdentity upload]
-                                                                                            .ToFileVersion
-
-                                                                                    let! result =
-                                                                                        Storage.SaveFileToObjectStorage
-                                                                                            (Current().RepositoryId)
-                                                                                            fileVersion
-                                                                                            (upload.BlobUriWithSasToken)
-                                                                                            (getCorrelationId parseResult)
-
-                                                                                    // Increment the counter for each file that we do upload.
-                                                                                    t5.Increment(incrementAmount)
-
-                                                                                    match result with
-                                                                                    | Ok _ -> ()
-                                                                                    | Error error -> fileUploadErrors.Enqueue(error)
-                                                                                }
-                                                                            ))
-                                                                    )
-
-                                                            | Error error ->
-                                                                uploadUrlErrors.Enqueue(error)
-
-                                                                Interlocked.Add(skippedFiles, fileVersions.Length)
-                                                                |> ignore
-                                                        }
-                                                    ))
-                                            )
-
-                                        if parseResult |> verbose
-                                           && fileUploadErrors.IsEmpty
-                                           && uploadUrlErrors.IsEmpty then
-                                            logToAnsiConsole Colors.Verbose "All files uploaded successfully."
-                                    | AWSS3 -> ()
-                                    | GoogleCloudStorage -> ()
-
-                                    t5.Value <- 100.0
-
-                                    // Ensure all directory versions are uploaded to Grace Server.
-                                    t6.StartTask()
-
-                                    if parseResult |> verbose then
-                                        logToAnsiConsole Colors.Verbose "Uploading new directory versions to the server."
-
-                                    let chunkSize = 16
-                                    let succeeded = ConcurrentQueue<GraceReturnValue<string>>()
-                                    let incrementAmount = 100.0 / double graceStatus.Index.Count
-
-                                    // We'll segment the uploads by the number of segments in the path,
-                                    //   so we process the deepest paths first, and the new children exist before the parent is created.
-                                    //   Within each segment group, we'll parallelize the processing for performance.
-                                    let segmentGroups =
-                                        graceStatus
-                                            .Index
-                                            .Values
-                                            .GroupBy(fun dv -> countSegments dv.RelativePath)
-                                            .OrderByDescending(fun group -> group.Key)
-
-                                    for group in segmentGroups do
-                                        let directoryVersionGroups = group.Chunk(chunkSize)
-                                        let parallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 3)
-
-                                        do!
-                                            Parallel.ForEachAsync(
-                                                directoryVersionGroups,
-                                                parallelOptions,
-                                                (fun (directoryVersionGroup: LocalDirectoryVersion array) (ct: CancellationToken) ->
-                                                    ValueTask(
-                                                        task {
-                                                            let saveDirectoryVersionsParameters =
-                                                                directoryWriteParameters graceIds (getCorrelationId parseResult)
-
-                                                            saveDirectoryVersionsParameters.DirectoryVersions <-
-                                                                directoryVersionGroup
-                                                                    .Select(fun dv -> dv.ToDirectoryVersion)
-                                                                    .ToList()
-
-                                                            match! DirectoryVersion.SaveDirectoryVersions saveDirectoryVersionsParameters with
-                                                            | Ok result -> succeeded.Enqueue(result)
-                                                            | Error error -> directoryVersionErrors.Enqueue(error)
-
-                                                            t6.Increment(
-                                                                incrementAmount
-                                                                * double directoryVersionGroup.Length
-                                                            )
-                                                        }
-                                                    ))
-                                            )
-
-                                    t6.Value <- 100.0
-
-                                    AnsiConsole.MarkupLine($"[{Colors.Important}]succeeded: {succeeded.Count}; errors: {directoryVersionErrors.Count}.[/]")
-
-                                    for error in directoryVersionErrors do
-                                        if error.Error.Contains("TRetval") then logToConsole $"********* {error.Error}"
-
-                                        AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
-
-                                    return graceStatus
-                                })
-
-                    let fileCount =
-                        graceStatus
-                            .Index
-                            .Values
-                            .Select(fun directoryVersion -> directoryVersion.Files.Count)
-                            .Sum()
-
-                    let totalFileSize = graceStatus.Index.Values.Sum(fun directoryVersion -> directoryVersion.Files.Sum(fun f -> int64 f.Size))
-
-                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of directories scanned: {graceStatus.Index.Count}.[/]")
-
-                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Number of files scanned: {fileCount}; total file size: {totalFileSize:N0}.[/]")
-
-                    writeRootHashSummary parseResult graceStatus
-
-                    let failedFiles = reportFailedFileUploads fileUploadErrors uploadUrlErrors skippedFiles.Value
-
-                    // A refused batch may have saved some of its directory versions, so only batches can be counted.
-                    if not directoryVersionErrors.IsEmpty then
-                        AnsiConsole.MarkupLine($"[{Colors.Error}]Directory version batches that failed to upload: {directoryVersionErrors.Count}.[/]")
-
-                    if failedFiles = 0 && directoryVersionErrors.IsEmpty then
-                        return 0
-                    else
-                        return -1
-                else
-                    let! previousGraceStatus = readGraceStatusFile ()
-                    let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
-                    do! writeGraceStatusFile graceStatus
-
-                    let fileVersions = ConcurrentDictionary<RelativePath, LocalFileVersion>()
-
-                    let plr =
-                        Parallel.ForEach(
-                            graceStatus.Index.Values,
-                            Constants.ParallelOptions,
-                            (fun (ldv: LocalDirectoryVersion) ->
-                                for fileVersion in ldv.Files do
-                                    fileVersions.TryAdd(fileVersion.RelativePath, fileVersion)
-                                    |> ignore)
-                        )
-
-                    let plr =
-                        Parallel.ForEach(
-                            fileVersions,
-                            Constants.ParallelOptions,
-                            (fun kvp _ ->
-                                let fileVersion = kvp.Value
-                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                if not <| File.Exists(fullObjectPath) then
-                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                    |> ignore
-
-                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath))
-                        )
-
-                    match Current().ObjectStorageProvider with
-                    | ObjectStorageProvider.Unknown -> return -1
-                    | AzureBlobStorage ->
-                        let chunkSize = 32
-                        let fileVersionGroups = fileVersions.Chunk(chunkSize)
-                        let fileUploadErrors = ConcurrentQueue<GraceError>()
-                        let uploadUrlErrors = ConcurrentQueue<GraceError>()
-                        let skippedFiles = ref 0
-
-                        do!
-                            Parallel.ForEachAsync(
-                                fileVersionGroups,
-                                Constants.ParallelOptions,
-                                (fun fileVersions ct ->
-                                    ValueTask(
-                                        task {
-                                            let getUploadMetadataForFilesParameters =
-                                                GetUploadMetadataForFilesParameters(
-                                                    BranchId = graceIds.BranchIdString,
-                                                    OwnerId = graceIds.OwnerIdString,
-                                                    OwnerName = graceIds.OwnerName,
-                                                    OrganizationId = graceIds.OrganizationIdString,
-                                                    OrganizationName = graceIds.OrganizationName,
-                                                    RepositoryId = graceIds.RepositoryIdString,
-                                                    RepositoryName = graceIds.RepositoryName,
-                                                    CorrelationId = getCorrelationId parseResult,
-                                                    FileVersions =
-                                                        (fileVersions
-                                                         |> Seq.map (fun kvp -> kvp.Value.ToFileVersion)
-                                                         |> Seq.toArray)
-                                                )
-
-                                            match! Storage.GetUploadMetadataForFiles getUploadMetadataForFilesParameters with
-                                            | Ok graceReturnValue ->
-                                                let uploadMetadata = graceReturnValue.ReturnValue
-
-                                                let filesIndexedByIdentity =
-                                                    Dictionary<RelativePath * Sha256Hash * Blake3Hash, LocalFileVersion>(
-                                                        fileVersions.Select(fun kvp -> KeyValuePair(localFileVersionIdentity kvp.Value, kvp.Value))
-                                                    )
-
-                                                do!
-                                                    Parallel.ForEachAsync(
-                                                        uploadMetadata,
-                                                        Constants.ParallelOptions,
-                                                        (fun upload ct ->
-                                                            ValueTask(
-                                                                task {
-                                                                    let fileVersion =
-                                                                        filesIndexedByIdentity[uploadMetadataIdentity upload]
-                                                                            .ToFileVersion
-
-                                                                    let! result =
-                                                                        Storage.SaveFileToObjectStorage
-                                                                            (Current().RepositoryId)
-                                                                            fileVersion
-                                                                            (upload.BlobUriWithSasToken)
-                                                                            (getCorrelationId parseResult)
-
-                                                                    match result with
-                                                                    | Ok _ -> ()
-                                                                    | Error error -> fileUploadErrors.Enqueue(error)
-                                                                }
-                                                            ))
-                                                    )
-                                            | Error error ->
-                                                uploadUrlErrors.Enqueue(error)
-
-                                                Interlocked.Add(skippedFiles, fileVersions.Length)
-                                                |> ignore
-                                        }
-                                    ))
-                            )
-
-                        if reportFailedFileUploads fileUploadErrors uploadUrlErrors skippedFiles.Value = 0 then
-                            return 0
-                        else
-                            return -1
-
-                    | AWSS3 -> return 0
-                    | GoogleCloudStorage -> return 0
-
+                return! runUpdateIndex (updateIndexOperations parseResult graceIds) parseResult
             with
-            | ex ->
-                let message = $"Exception in UpdateIndex: {ExceptionResponse.Create ex}"
-
-                if parseResult |> json then
-                    GraceError.Create message (getCorrelationId parseResult)
-                    |> writeJsonErrorStdout
-                else
-                    logToAnsiConsole Colors.Error message
-
-                return -1
+            | ex -> return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ExceptionResponse.Create ex}"
         }
 
     /// Executes the update index command by binding ParseResult values to the SDK request and CLI output contract.
@@ -1089,7 +1038,11 @@ module Maintenance =
         maintenanceCommand.Aliases.Add("maint")
 
         let updateIndexCommand =
-            new Command("update-index", Description = "Recreates the local Grace index file based on the current working directory contents.")
+            new Command(
+                "update-index",
+                Description =
+                    "Recreates the local Grace index file from the working directory, and uploads files and directory versions that the server is missing."
+            )
             |> addCommonOptions
             |> addOption HashOptions.fullHashes
             |> addOption HashOptions.showSha256
