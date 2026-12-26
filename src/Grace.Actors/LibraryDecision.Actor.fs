@@ -14,8 +14,8 @@ module LibraryDecision =
     /// Derives a stable UUID from repository, operation and purpose.
     let deterministicGuid repositoryId operationId purpose = Grace.Shared.LibraryIdentity.deterministicGuid repositoryId operationId purpose
 
-    /// #1144: the operation that brings one deleted folder back for an edit. It names the delete it undoes as well as the
-    /// edit, so a folder deleted again before a resubmit comes back again under a new operation.
+    /// #1144, #1687: the operation that brings one deleted folder back for an edit or a new item. It names the delete it
+    /// undoes as well as that change, so a folder deleted again before a resubmit comes back again under a new operation.
     let restoreFolderOperationId repositoryId operationId (folderId: Guid) (deleteCursor: string) =
         deterministicGuid repositoryId operationId $"restore-folder:{folderId:D}:{deleteCursor}"
 
