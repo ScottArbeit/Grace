@@ -1160,7 +1160,7 @@ module MissingDirectoryVersionRecoveryTests =
         match save fixture fixture.Differences with
         | Ok _ -> Assert.Fail("Expected the save to fail after the Reference step's one recovery.")
         | Error error ->
-            missingDirectoryVersionIds error
+            MissingDirectoryVersions.get error
             |> should equal [| cId |]
 
             fixture.Server.ReferenceRequests.Count
@@ -1582,18 +1582,17 @@ module MissingDirectoryVersionRecoveryTests =
         MissingDirectoryVersions.get printed
         |> should equal [| fixture.GrandchildId |]
 
-    /// A save that ends on the server's typed missing answer prints `--output Json` with the ids as
-    /// `Properties.MissingDirectoryVersionIds`, not only inside the server's JSON embedded in the `Error` text.
+    /// A save that ends on the server's typed missing answer prints `--output Json` as one GraceError, with the server's
+    /// plain message in `Error` and the ids in `Properties.MissingDirectoryVersionIds`.
     [<Test>]
     let ``branch save Json output carries the missing DirectoryVersionIds as a property`` () =
         let missingId = Guid.NewGuid()
+        let message = "Reference root DirectoryVersion's tree is missing DirectoryVersions."
 
-        let serverError =
-            GraceError.Create "Reference root DirectoryVersion's tree is missing DirectoryVersions." correlationId
+        // The SDK hands a 400 answer to the CLI as the server's own GraceError.
+        let sdkError =
+            GraceError.Create message correlationId
             |> MissingDirectoryVersions.addTo [ missingId ]
-
-        // The SDK hands a 400 answer to the CLI with the server's serialized GraceError as its Error text.
-        let sdkError = GraceError.Create (Grace.Shared.Utilities.serialize serverError) correlationId
 
         let parseResult =
             Grace.CLI.GraceCommand.fullRootCommand.Value.Parse(
@@ -1618,6 +1617,8 @@ module MissingDirectoryVersionRecoveryTests =
         exitCode |> should equal -1
 
         let printed = Grace.Shared.Utilities.deserialize<GraceError> (writer.ToString())
+
+        printed.Error |> should equal message
 
         MissingDirectoryVersions.get printed
         |> should equal [| missingId |]
@@ -1967,7 +1968,7 @@ module MissingDirectoryVersionRecoveryTests =
         match saveWithWatch fixture watchOnlyRoot with
         | Ok _ -> Assert.Fail("Expected the watch save to fail.")
         | Error error ->
-            missingDirectoryVersionIds error
+            MissingDirectoryVersions.get error
             |> should equal [| watchOnlyRoot |]
 
             fixture.Server.ReferenceRequests.Count
@@ -2207,7 +2208,7 @@ module MissingDirectoryVersionSdkTests =
             .GetAwaiter()
             .GetResult()
 
-    /// Proof 9: a 400 answer, which Grace.SDK keeps as raw body text, still yields the typed missing ids.
+    /// Proof 9: a 400 answer, which Grace.SDK deserializes as a GraceError, keeps the typed missing ids.
     [<Test>]
     let ``SDK reads missing DirectoryVersionIds from a 400 SaveDirectoryVersions answer`` () =
         let missingA = Guid.NewGuid()
@@ -2217,7 +2218,7 @@ module MissingDirectoryVersionSdkTests =
             match saveThroughSdk () with
             | Ok _ -> Assert.Fail("Expected the save to fail.")
             | Error error ->
-                Grace.CLI.Services.missingDirectoryVersionIds error
+                MissingDirectoryVersions.get error
                 |> should equal [| missingA; missingB |])
 
     /// Proof 9: a non-400 failure, which Grace.SDK deserializes as a GraceError, keeps the typed missing ids.
@@ -2229,7 +2230,7 @@ module MissingDirectoryVersionSdkTests =
             match saveThroughSdk () with
             | Ok _ -> Assert.Fail("Expected the save to fail.")
             | Error error ->
-                Grace.CLI.Services.missingDirectoryVersionIds error
+                MissingDirectoryVersions.get error
                 |> should equal [| missingId |])
 
     /// An error that is not the typed answer yields no ids, so the CLI does not start recovery for it.
@@ -2239,5 +2240,5 @@ module MissingDirectoryVersionSdkTests =
             match saveThroughSdk () with
             | Ok _ -> Assert.Fail("Expected the save to fail.")
             | Error error ->
-                Grace.CLI.Services.missingDirectoryVersionIds error
+                MissingDirectoryVersions.get error
                 |> should be Empty)
