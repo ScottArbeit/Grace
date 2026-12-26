@@ -356,23 +356,6 @@ module Doctor =
                 SupportsOffline = true
             }
             {
-                Id = "identity.auth-session"
-                Category = "Identity"
-                Title = "Authentication session"
-                Description = "Reserved for a later authentication diagnostic. Scaffold only; no auth state is read in this slice."
-                DefaultEnabled = false
-                SupportsOffline = false
-            }
-            {
-                Id = "server.connectivity"
-                Category = "Server"
-                Title = "Grace server connectivity"
-                Description =
-                    "Reserved compatibility catalog entry. Use the specific server.healthz, server.lifecycle, or server.auth-principal checks for active probes."
-                DefaultEnabled = false
-                SupportsOffline = false
-            }
-            {
                 Id = ServerHealthzReachableCheckId
                 Category = "Server"
                 Title = "Grace server /healthz reachability"

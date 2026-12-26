@@ -856,12 +856,12 @@ module DoctorCliTests =
             |> should equal "Ok"
 
             returnValue.GetProperty("Checks").GetArrayLength()
-            |> should equal 28
+            |> should equal 26
 
             returnValue
                 .GetProperty("Catalog")
                 .GetArrayLength()
-            |> should equal 28
+            |> should equal 26
 
             let catalogIds =
                 returnValue
@@ -911,10 +911,6 @@ module DoctorCliTests =
 
             catalogIds |> should contain "working-tree.scan"
 
-            catalogIds
-            |> should contain "identity.auth-session"
-
-            catalogIds |> should contain "server.connectivity"
             catalogIds |> should contain "config.file.parse"
 
             for checkId in serverCheckIds do
@@ -966,7 +962,7 @@ module DoctorCliTests =
                         |> Seq.map (fun check -> check.GetProperty("Id").GetString())
                         |> Set.ofSeq
 
-                    catalogIds.Count |> should equal 28
+                    catalogIds.Count |> should equal 26
 
                     catalogIds |> should contain "config.file.parse"
 
@@ -993,9 +989,6 @@ module DoctorCliTests =
 
                     catalogIds
                     |> should contain "object-cache.index-readable"
-
-                    catalogIds
-                    |> should contain "identity.auth-session"
 
                     for checkId in serverCheckIds do
                         catalogIds |> should contain checkId
@@ -1701,8 +1694,9 @@ module DoctorCliTests =
                 runWithCapturedStdoutAndStderr [| "--output"
                                                   "Json"
                                                   "doctor"
+                                                  "--offline"
                                                   "--check"
-                                                  "identity.auth-session" |]
+                                                  "server.healthz.reachable" |]
 
             exitCode |> should equal 0
 
@@ -1717,7 +1711,7 @@ module DoctorCliTests =
             checks.GetArrayLength() |> should equal 1
 
             checks[ 0 ].GetProperty("Id").GetString()
-            |> should equal "identity.auth-session")
+            |> should equal "server.healthz.reachable")
 
     /// Verifies that doctor auth detects valid grace token without printing raw value.
     [<Test>]
