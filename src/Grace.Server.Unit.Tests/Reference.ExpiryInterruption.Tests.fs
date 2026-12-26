@@ -1033,7 +1033,15 @@ type ReferenceExpiryInterruptionTests() =
 
                 let! reclaimed = host.DeliverReclaim()
                 Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
-                Assert.That(host.ReferenceStored || host.RootPresent || host.DirectoryVersionStored, Is.False, "Everything is erased.")
+
+                Assert.That(
+                    host.ReferenceStored
+                    || host.RootPresent
+                    || host.DirectoryVersionStored,
+                    Is.False,
+                    "Everything is erased."
+                )
+
                 Assert.That(host.DeletionReminders, Is.Empty)
             })
 
