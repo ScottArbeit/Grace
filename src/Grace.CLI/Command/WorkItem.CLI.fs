@@ -267,13 +267,16 @@ module WorkItemCommand =
                 Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.InvalidWorkItemId) (getCorrelationId parseResult))
 
     /// Submits a work-item creation request while keeping Spectre progress output in sync.
-    let private createWorkItemWithProgress (parameters: Parameters.WorkItem.CreateWorkItemParameters) =
+    let private createWorkItemWithProgress
+        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<string>>)
+        (parameters: Parameters.WorkItem.CreateWorkItemParameters)
+        =
         progress
             .Columns(progressColumns)
             .StartAsync(fun progressContext ->
                 task {
                     let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                    let! result = WorkItem.Create(parameters)
+                    let! result = createWorkItem parameters
                     t0.Increment(100.0)
                     return result
                 })
@@ -415,7 +418,11 @@ module WorkItemCommand =
         }
 
     /// Routes the create handler command from parsed options through validation, the SDK call, and result rendering.
-    let private createHandlerImpl (parseResult: ParseResult) =
+    let private createHandlerImpl
+        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        : Task<GraceResult<string>>
+        =
         if parseResult |> verbose then printParseResult parseResult
         let graceIds = parseResult |> getNormalizedIdsAndNames
 
@@ -429,9 +436,12 @@ module WorkItemCommand =
                 |> Option.ofObj
                 |> Option.defaultValue String.Empty
 
-            let workItemId =
+            let suppliedWorkItemId =
                 parseResult.GetValue(Options.workItemId)
                 |> Option.ofObj
+
+            let workItemId =
+                suppliedWorkItemId
                 |> Option.defaultValue (Guid.NewGuid().ToString())
 
             let parameters =
@@ -448,19 +458,40 @@ module WorkItemCommand =
                     CorrelationId = graceIds.CorrelationId
                 )
 
-            if parseResult |> hasOutput then
-                createWorkItemWithProgress parameters
-            else
-                WorkItem.Create(parameters)
+            task {
+                let! result =
+                    if parseResult |> hasOutput then
+                        createWorkItemWithProgress createWorkItem parameters
+                    else
+                        createWorkItem parameters
 
-    /// Routes the create command from parsed options through validation, the SDK call, and result rendering.
-    let private createHandler (parseResult: ParseResult) =
+                // The user has no other way to learn a generated ID. JSON output already carries it in the server's Properties.
+                if
+                    Result.isOk result
+                    && suppliedWorkItemId.IsNone
+                    && not (parseResult |> json)
+                    && not (parseResult |> silent)
+                then
+                    AnsiConsole.MarkupLine($"[bold]WorkItemId:[/] {Markup.Escape(workItemId)}")
+
+                return result
+            }
+
+    /// Runs WorkItem creation with an injected server call so tests can check its output without a server.
+    let internal createHandlerWith
+        (createWorkItem: Parameters.WorkItem.CreateWorkItemParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        : Task<GraceResult<string>>
+        =
         task {
             try
-                return! createHandlerImpl parseResult
+                return! createHandlerImpl createWorkItem parseResult
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
+
+    /// Routes the create command from parsed options through validation, the SDK call, and result rendering.
+    let private createHandler (parseResult: ParseResult) = createHandlerWith WorkItem.Create parseResult
 
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
     type Create() =
