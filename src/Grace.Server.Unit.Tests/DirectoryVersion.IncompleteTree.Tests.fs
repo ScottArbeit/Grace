@@ -78,6 +78,29 @@ type InMemoryBlobContentHandler() =
             Some(first, last)
         | Option.None -> Option.None
 
+    /// Whether a request's blob tags follow the limits in Azure's documentation: at most 10 tags, keys of 1 to 128
+    /// characters, values of 0 to 256, and only ASCII letters, digits, spaces and + - . / : = _ in either.
+    let tagsAreValid (request: HttpRequestMessage) =
+        let allowed (text: string) =
+            text
+            |> Seq.forall (fun character ->
+                Char.IsAsciiLetterOrDigit character
+                || " +-./:=_".Contains character)
+
+        match request.Headers.TryGetValues "x-ms-tags" with
+        | true, values ->
+            let tags = Web.HttpUtility.ParseQueryString(Seq.head values)
+
+            tags.Count <= 10
+            && tags.AllKeys
+               |> Seq.forall (fun key ->
+                   key.Length >= 1
+                   && key.Length <= 128
+                   && allowed key
+                   && tags[key].Length <= 256
+                   && allowed tags[key])
+        | _ -> true
+
     /// Every request, as its method and `comp` parameter, in order of arrival.
     member val Requests = ConcurrentQueue<string>()
 
@@ -127,6 +150,8 @@ type InMemoryBlobContentHandler() =
             if body.Length > 0
                && this.FailingWrites.ContainsKey path then
                 busy ()
+            elif not (tagsAreValid request) then
+                respond HttpStatusCode.BadRequest Option.None Array.empty
             else
                 match comp with
                 | "block" -> stagedBlocks[(path, queryValue request "blockid")] <- body
@@ -183,6 +208,7 @@ type IncompleteTreeFixture() =
     let activations = ConcurrentDictionary<DirectoryVersionId, Lazy<IDirectoryVersionActor>>()
     let references = ConcurrentDictionary<ReferenceId, ReferenceDto>()
     let failingDirectoryVersions = ConcurrentDictionary<DirectoryVersionId, unit>()
+    let failReminders = ref false
     let grainCalls = ConcurrentQueue<string>()
     let createdDirectoryVersions = ConcurrentQueue<DirectoryVersionId>()
     let createdReferences = ConcurrentQueue<ReferenceDto>()
@@ -307,6 +333,27 @@ type IncompleteTreeFixture() =
             inputRoot
             (Guid.NewGuid())
 
+    // A second submitter, who started from the same tree, only added tools/build.txt.
+    let secondInputTools = directory "tools" [ "tools/build.txt", "c" ] []
+
+    let secondInputRoot =
+        directory
+            root
+            [ "shared.txt", "6" ]
+            [
+                baseSource
+                baseDocs
+                secondInputTools
+            ]
+
+    let secondInputPromotion =
+        promotion
+            [
+                ReferenceLinkType.BasedOn basePromotion.ReferenceId
+            ]
+            secondInputRoot
+            (Guid.NewGuid())
+
     let branch =
         { BranchDto.Default with
             OwnerId = ownerId
@@ -410,6 +457,7 @@ type IncompleteTreeFixture() =
     let reminderGrain =
         ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo _ ->
             match methodInfo.Name with
+            | "Create" when failReminders.Value -> raise (TimeoutException "Simulated: the Reminder could not be saved.")
             | "Create" -> box Task.CompletedTask
             | name -> failwith $"Unexpected Reminder call {name}.")
 
@@ -488,6 +536,14 @@ type IncompleteTreeFixture() =
                     failwith $"Unexpected grain {grainInterface.Name}.")
 
     let document =
+        StoredGrainDocument<ResizeArray<StoredPromotionSetEvent>>(
+            (fun state -> box (ActorTestHarness.toCosmosGrainDocument state)),
+            (fun json -> ActorTestHarness.fromCosmosGrainDocument (unbox<string> json)),
+            (fun () -> ResizeArray())
+        )
+
+    /// Stores a new PromotionSet with one step for each submitted Promotion, in order.
+    let submit (inputs: ReferenceDto list) =
         let events =
             [
                 PromotionSetEventType.Created(
@@ -500,24 +556,17 @@ type IncompleteTreeFixture() =
                     ResourceOwnership.RepositoryOwned,
                     Option.None
                 )
-                PromotionSetEventType.InputPromotionsUpdated [ {
-                                                                   BranchId = inputPromotion.BranchId
-                                                                   ReferenceId = inputPromotion.ReferenceId
-                                                                   DirectoryVersionId = inputRoot
-                                                               } ]
+                PromotionSetEventType.InputPromotionsUpdated(
+                    inputs
+                    |> List.map (fun input -> { BranchId = input.BranchId; ReferenceId = input.ReferenceId; DirectoryVersionId = input.DirectoryId })
+                )
             ]
             |> List.mapi (fun index event ->
                 ({ Event = event; Metadata = EventMetadata.New $"setup-{index}" "alice"; BlockedDetails = Skippable.Skip }: StoredPromotionSetEvent))
 
-        let document =
-            StoredGrainDocument<ResizeArray<StoredPromotionSetEvent>>(
-                (fun state -> box (ActorTestHarness.toCosmosGrainDocument state)),
-                (fun json -> ActorTestHarness.fromCosmosGrainDocument (unbox<string> json)),
-                (fun () -> ResizeArray())
-            )
-
         document.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (ResizeArray events)))
-        document
+
+    do submit [ inputPromotion ]
 
     let services =
         let approvalPolicies =
@@ -564,6 +613,14 @@ type IncompleteTreeFixture() =
     /// How many directories the submitted tree holds.
     member _.InputDirectoryCount = 3
 
+    /// Replaces the PromotionSet with one that has two steps: the submitted tree, then the second submitter's.
+    member _.SubmitTwoSteps() =
+        submit [ inputPromotion
+                 secondInputPromotion ]
+
+    /// Stores a directory of one-byte text files and returns its id.
+    member _.StoreDirectory(path, files, children) = directory path files children
+
     /// The names of the DirectoryVersion calls made so far.
     member _.GrainCalls = grainCalls
 
@@ -601,6 +658,8 @@ type IncompleteTreeFixture() =
         | "submitted grandchild" -> failingDirectoryVersions[inputDeep] <- ()
         | "receiving child" -> failingDirectoryVersions[mainDocs] <- ()
         | "base child" -> failingDirectoryVersions[baseDocs] <- ()
+        | "second submitted child" -> failingDirectoryVersions[secondInputTools] <- ()
+        | "cleanup Reminder" -> failReminders.Value <- true
         | "saved listing read" -> this.Blobs.FailingReads[ this.ListingPath inputRoot ] <- ()
         | "new listing write" -> this.Blobs.FailingWrites[ this.ListingPath inputRoot ] <- ()
         | other -> failwith $"Unknown fault {other}."
@@ -608,6 +667,7 @@ type IncompleteTreeFixture() =
     /// Every read and write works again.
     member this.Recover() =
         failingDirectoryVersions.Clear()
+        failReminders.Value <- false
         this.Blobs.FailingReads.Clear()
         this.Blobs.FailingWrites.Clear()
 
@@ -776,6 +836,28 @@ type IncompleteTreeTests() =
         | Ok value -> $"Ok: {value.ReturnValue}"
         | Error error -> $"Error: {error.Error}"
 
+    /// The merged tree of the submitted Promotion: the receiving Branch's own files are kept, and docs/old.txt, which the
+    /// submitter really deleted, is gone.
+    let merged =
+        [
+            "docs/new.txt", "7"
+            "input.txt", "9"
+            "main.txt", "8"
+            "shared.txt", "6"
+            "src/a.txt", "a"
+            "src/b.txt", "2"
+            "src/deep/c.txt", "3"
+            "src/deep/d.txt", "b"
+        ]
+
+    /// Checks that an Apply failed with the retry message, left its steps ComputeFailed, and created no Promotion.
+    let assertRetryable (fixture: IncompleteTreeFixture) (failed: GraceResult<string>) (afterFailure: PromotionSetDto) =
+        Assert.Multiple (fun () ->
+            Assert.That(Result.isError failed, Is.True, "An Apply without a complete tree must report an error.")
+            Assert.That(describe failed, Does.EndWith "could not be read completely. Try again.")
+            Assert.That(afterFailure.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+            Assert.That(fixture.CreatedReferences, Is.Empty, "No Promotion is created."))
+
     /// The number a successful answer carries.
     let numberIn (body: string) =
         use document = Json.JsonDocument.Parse body
@@ -785,34 +867,33 @@ type IncompleteTreeTests() =
             .GetProperty("ReturnValue")
             .GetInt64()
 
-    /// Applies a PromotionSet while one read or write needed for one of its three trees fails, then applies it again once
+    /// The DirectoryVersions an error answer names as missing.
+    let missingIdsIn (body: string) =
+        use document = Json.JsonDocument.Parse body
+
+        document
+            .RootElement
+            .GetProperty("Properties")
+            .GetProperty("MissingDirectoryVersionIds")
+            .EnumerateArray()
+        |> Seq.map (fun item -> item.GetGuid())
+        |> Seq.toArray
+
+    /// Applies a PromotionSet while one read needed for one of its three trees fails, then applies it again once
     /// storage works. The first Apply must fail and create nothing. The second must succeed with every file, including the
     /// receiving Branch's own, and without docs/old.txt, which the submitter really deleted.
     ///
     /// - "submitted child", "submitted grandchild", "receiving child", "base child": that directory can't be read.
     /// - "saved listing read": the submitted tree's saved listing can't be read.
-    /// - "new listing write": every directory is read, but the submitted tree's new listing can't be saved.
     [<TestCase("submitted child")>]
     [<TestCase("submitted grandchild")>]
     [<TestCase("receiving child")>]
     [<TestCase("base child")>]
     [<TestCase("saved listing read")>]
-    [<TestCase("new listing write")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ApplyFailsWithoutACompleteTreeAndSucceedsOnceReadsWork(fault: string) =
         let fixture = IncompleteTreeFixture()
 
-        let expected =
-            [
-                "docs/new.txt", "7"
-                "input.txt", "9"
-                "main.txt", "8"
-                "shared.txt", "6"
-                "src/a.txt", "a"
-                "src/b.txt", "2"
-                "src/deep/c.txt", "3"
-                "src/deep/d.txt", "b"
-            ]
 
         fixture.Run (fun () ->
             task {
@@ -835,23 +916,122 @@ type IncompleteTreeTests() =
                        <> DirectoryVersionId.Empty then
                         let applied = fixture.Files step.AppliedDirectoryVersionId
                         TestContext.Out.WriteLine $"Applied files:    %A{applied}"
-                        TestContext.Out.WriteLine $"Missing files:    %A{List.except applied expected}"
-                        TestContext.Out.WriteLine $"Unexpected files: %A{List.except expected applied}"
+                        TestContext.Out.WriteLine $"Missing files:    %A{List.except applied merged}"
+                        TestContext.Out.WriteLine $"Unexpected files: %A{List.except merged applied}"
 
-                Assert.Multiple (fun () ->
-                    Assert.That(Result.isError failed, Is.True, "An Apply without a complete tree must report an error.")
-                    Assert.That(fixture.CreatedDirectoryVersions, Is.Empty, "No merged DirectoryVersion is created.")
-                    Assert.That(fixture.CreatedReferences, Is.Empty, "No Promotion is created."))
+                assertRetryable fixture failed afterFailure
+                Assert.That(fixture.CreatedDirectoryVersions, Is.Empty, "No merged DirectoryVersion is created.")
 
                 fixture.Recover()
                 let! retried = promotionSet.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "apply-after-recovery" "alice")
                 Assert.That(Result.isOk retried, Is.True, $"The retry answered {describe retried}")
                 let promotion = Array.exactlyOne fixture.CreatedReferences
-                Assert.That(fixture.Files promotion.DirectoryId, Is.EqualTo expected)
+                Assert.That(fixture.Files promotion.DirectoryId, Is.EqualTo merged)
+            })
+
+    /// The first step of a PromotionSet computes, and then the second step's tree can't be read. No Promotion is created for
+    /// either step. A new Apply, once reads work, creates both with every file. The first step may have saved merged
+    /// DirectoryVersions before the failure. Nothing refers to them.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplyCreatesNoPromotionWhenALaterStepCannotBeRead() =
+        let fixture = IncompleteTreeFixture()
+
+        fixture.Run (fun () ->
+            task {
+                fixture.SubmitTwoSteps()
+                fixture.Break "second submitted child"
+                let! promotionSet = fixture.ActivatePromotionSet()
+                let! failed = promotionSet.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "apply-while-failing" "alice")
+                let! afterFailure = promotionSet.Get "read"
+                TestContext.Out.WriteLine $"Apply answered {describe failed}"
+
+                TestContext.Out.WriteLine
+                    $"Steps {afterFailure.StepsComputationStatus}. Created: {fixture.CreatedDirectoryVersions.Length} DirectoryVersions, {fixture.CreatedReferences.Length} References"
+
+                assertRetryable fixture failed afterFailure
+
+                fixture.Recover()
+                let! retried = promotionSet.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "apply-after-recovery" "alice")
+                Assert.That(Result.isOk retried, Is.True, $"The retry answered {describe retried}")
+
+                Assert.That(
+                    fixture.CreatedReferences
+                    |> Array.map (fun promotion -> fixture.Files promotion.DirectoryId),
+                    Is.EqualTo [| merged
+                                  List.sort (("tools/build.txt", "c") :: merged) |]
+                )
+            })
+
+    /// Every directory was read, but saving the new listing, or scheduling its cleanup, fails. The saved listing is only a
+    /// cache, so Apply still succeeds with every file. A failed save leaves nothing behind, and a later read saves it.
+    [<TestCase("new listing write", false)>]
+    [<TestCase("cleanup Reminder", true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ApplySucceedsWhenANewListingCannotBeCached(fault: string, saved: bool) =
+        let fixture = IncompleteTreeFixture()
+
+        /// Whether the submitted tree's listing is saved.
+        let isSaved () =
+            (fixture.Blobs.StoredLength(fixture.ListingPath fixture.InputRoot))
+                .IsSome
+
+        fixture.Run (fun () ->
+            task {
+                fixture.Break fault
+                let! promotionSet = fixture.ActivatePromotionSet()
+                let! applied = promotionSet.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "apply-while-failing" "alice")
+                TestContext.Out.WriteLine $"Fault: {fault}. Apply answered {describe applied}. Listing saved: {isSaved ()}"
+                Assert.That(Result.isOk applied, Is.True, $"Apply answered {describe applied}")
+                let promotion = Array.exactlyOne fixture.CreatedReferences
+                Assert.That(fixture.Files promotion.DirectoryId, Is.EqualTo merged)
+                Assert.That(isSaved (), Is.EqualTo saved)
+
+                fixture.Recover()
+                let! listing = fixture.ReadListing fixture.InputRoot
+                Assert.That(listing.Value, Has.Length.EqualTo fixture.InputDirectoryCount)
+                Assert.That(isSaved (), Is.True, "A later read saves the listing.")
+            })
+
+    /// Azure rejects a blob whose tags hold characters such as @, # or 日. A tree with such folders is still returned whole,
+    /// and the listing of every level is saved.
+    [<TestCase("node_modules", "node_modules/@types")>]
+    [<TestCase("src", "src/C#")>]
+    [<TestCase("docs", "docs/日本語")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AListingIsSavedWhateverItsFoldersAreCalled(parentPath: string, path: string) =
+        let fixture = IncompleteTreeFixture()
+
+        fixture.Run (fun () ->
+            task {
+                let folder = fixture.StoreDirectory(path, [ $"{path}/a.txt", "1" ], [])
+                let parent = fixture.StoreDirectory(parentPath, [], [ folder ])
+                let root = fixture.StoreDirectory(string Constants.RootDirectoryPath, [], [ parent ])
+                let! listing = fixture.ReadListing root
+
+                let returned =
+                    listing.Value
+                    |> Array.map (fun item -> string item.DirectoryVersion.RelativePath)
+
+                TestContext.Out.WriteLine $"Returned: %A{returned}"
+
+                Assert.That(
+                    returned,
+                    Is.EquivalentTo [ string Constants.RootDirectoryPath
+                                      parentPath
+                                      path ]
+                )
+
+                for directoryVersionId in [ root; parent; folder ] do
+                    Assert.That(
+                        (fixture.Blobs.StoredLength(fixture.ListingPath directoryVersionId))
+                            .IsSome,
+                        Is.True,
+                        "The listing is saved."
+                    )
             })
 
     /// A submitted tree names a directory that truly doesn't exist, so no read fails. Its files must not be treated as
-    /// deleted: Apply fails and creates nothing.
+    /// deleted: Apply fails and creates nothing, and the incomplete listing isn't saved.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ApplyFailsWhenASubmittedDirectoryDoesNotExist() =
         let fixture = IncompleteTreeFixture()
@@ -861,10 +1041,20 @@ type IncompleteTreeTests() =
                 fixture.Remove fixture.InputSource
                 let! promotionSet = fixture.ActivatePromotionSet()
                 let! failed = promotionSet.Handle (PromotionSetCommand.Apply([], Option.None)) (EventMetadata.New "apply-missing" "alice")
+                let! afterFailure = promotionSet.Get "read"
                 TestContext.Out.WriteLine $"Apply answered {describe failed}"
 
                 Assert.Multiple (fun () ->
                     Assert.That(Result.isError failed, Is.True, "An Apply without a complete tree must report an error.")
+                    Assert.That(afterFailure.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+
+                    Assert.That(
+                        (fixture.Blobs.StoredLength(fixture.ListingPath fixture.InputRoot))
+                            .IsNone,
+                        Is.True,
+                        "No incomplete listing is saved."
+                    )
+
                     Assert.That(fixture.CreatedDirectoryVersions, Is.Empty, "No merged DirectoryVersion is created.")
                     Assert.That(fixture.CreatedReferences, Is.Empty, "No Promotion is created."))
             })
@@ -994,5 +1184,5 @@ type IncompleteTreeTests() =
                     Assert.That(fixture.BranchCommands, Is.Empty, "The Branch receives no command.")
 
                     if expectedStatus = 400 then
-                        Assert.That(body, Does.Contain(string fixture.InputSource), "The answer names the missing directory."))
+                        Assert.That(missingIdsIn body, Is.EqualTo [| fixture.InputSource |], "The answer names only the missing directory."))
             })
