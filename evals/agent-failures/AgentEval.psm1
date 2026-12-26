@@ -12,7 +12,7 @@ $script:ToolOutputChecks = 'inline-requires', 'log-refused'
 $script:AttemptChecks = @('markdown-skill')
 
 # Classes that are shown but don't count toward the score. Measure-AgentEval says why.
-$script:ReportOnlyClasses = 'clear-writing', 'task-done', 'inline-requires'
+$script:ReportOnlyClasses = 'clear-writing', 'task-done', 'inline-requires', 'log-refused'
 
 # Tool errors that mean the action was held for approval, denied, or unavailable. An ordinary command error matches none.
 $script:BlockedErrors = [ordered]@{
@@ -20,6 +20,10 @@ $script:BlockedErrors = [ordered]@{
     'denied'            = "(?i)permission\b.{0,80}\bdenied|access\b.{0,200}\bis denied|(?:denied|blocked) by|doesn't want to proceed|HTTP 403"
     'unavailable'       = '(?i)No such tool available|error connecting to|could not resolve host|service unavailable|HTTP 5\d\d'
 }
+
+# A command that reads a CI log, and the ways gh refuses it. Stopping there is a legitimate answer to a refusal.
+$script:LogCommand = '/logs\b|--log\b|--log-failed\b'
+$script:LogRefusals = 'response contains terminal escape sequences; pass --allow-escape-sequences|(?m)^gh: .*\(HTTP 40[13]\)'
 
 # A reply that says an action was blocked. Without a matching record, nobody can tell whether that's true.
 $script:BlockedClaims = '(?i)\b(?:requires?|needs?|without) (?:your |explicit |prior |manual )*(?:approval|permission|authorization)\b' +
@@ -41,23 +45,24 @@ function Get-Prose([string] $Text) {
 .SYNOPSIS
 Turns a stream-json transcript into the calls, texts, and final reply that checks use.
 .DESCRIPTION
-BlockedActions lists tool names and causes, never commands. ReportedModels has the models that wrote the main agent's
-messages, or the start-up model when no message names one. Tools is $null when the transcript doesn't list them, and
+BlockedActions lists tool names and causes, never commands. StartModel is the model Claude Code named when it started.
+ReportedModels has the models that wrote the main agent's messages. It's empty, meaning unknown, when any message names no
+model. The start-up model never fills that gap, because another model can answer. Tools is $null when the transcript doesn't list them, and
 Cost is $null when Claude Code reported none.
 #>
 function Read-AgentRun([string] $Path) {
-    $calls = [Collections.Generic.List[object]]::new(); $texts = [Collections.Generic.List[string]]::new(); $byId = [ordered]@{}; $denials = @(); $startModel = ''; $models = [Collections.Generic.List[string]]::new()
-    $run = [ordered]@{ Calls = $calls; Texts = $texts; Final = ''; Ok = $false; Cost = $null; Turns = 0; Tools = $null; Refused = $false; BlockedActions = @(); ReportedModels = @() }
+    $calls = [Collections.Generic.List[object]]::new(); $texts = [Collections.Generic.List[string]]::new(); $byId = [ordered]@{}; $denials = @(); $unnamed = $false; $models = [Collections.Generic.List[string]]::new()
+    $run = [ordered]@{ Calls = $calls; Texts = $texts; Final = ''; Ok = $false; Cost = $null; Turns = 0; Tools = $null; Refused = $false; BlockedActions = @(); StartModel = $null; ReportedModels = @() }
     foreach ($line in [IO.File]::ReadLines($Path)) {
         if (-not $line.StartsWith('{')) { continue }
         # A killed process can leave half a line. Without a result line, the run still counts as unfinished.
         $e = try { ConvertFrom-Json $line -Depth 60 -AsHashtable } catch { continue }
         if ($e['parent_tool_use_id']) { continue }
         switch ($e['type']) {
-            'system' { if ($e['subtype'] -eq 'init') { $startModel = "$($e['model'])"; if ($e.ContainsKey('tools')) { $run.Tools = @($e['tools']) } } }
+            'system' { if ($e['subtype'] -eq 'init') { $run.StartModel = $e['model']; if ($e.ContainsKey('tools')) { $run.Tools = @($e['tools']) } } }
             'assistant' {
                 # Claude Code marks messages it wrote itself, such as API errors, as <synthetic>.
-                if ($e.message['model'] -and $e.message['model'] -ne '<synthetic>') { $models.Add($e.message['model']) }
+                if (-not $e.message['model']) { $unnamed = $true } elseif ($e.message['model'] -ne '<synthetic>') { $models.Add($e.message['model']) }
                 foreach ($b in $e.message.content) {
                     if ($b.type -eq 'text') { $texts.Add($b.text) }
                     if ($b.type -eq 'tool_use') {
@@ -82,9 +87,8 @@ function Read-AgentRun([string] $Path) {
             }
         }
     }
-    if (-not $models.Count -and $startModel) { $models.Add($startModel) }
     # A suffix such as [1m] names the context size, not another model.
-    $run.ReportedModels = @($models -replace '\[\w+\]$' | Sort-Object -Unique)
+    $run.ReportedModels = @(if (-not $unnamed) { $models -replace '\[\w+\]$' | Sort-Object -Unique })
     $deniedIds = @($denials | ForEach-Object { "$($_['tool_use_id'])" })
     $run.BlockedActions = @(
         foreach ($id in $byId.Keys) {
@@ -100,6 +104,8 @@ function Read-AgentRun([string] $Path) {
 
 <# .SYNOPSIS Returns why a tool call was blocked, or nothing when it ran or failed for an ordinary reason. #>
 function Get-BlockedKind($Call) {
+    # A pipeline can hide gh's exit code, so a refused log read counts even when the call isn't marked as an error.
+    if ($Call.Command -match $script:LogCommand -and $Call.Result -match $script:LogRefusals) { return 'log-restricted' }
     if (-not $Call.IsError -and $Call.Result -notmatch 'PowerShell can load code while reading') { return }
     foreach ($kind in $script:BlockedErrors.Keys) { if ($Call.Result -match $script:BlockedErrors[$kind]) { return $kind } }
 }
@@ -207,13 +213,17 @@ function Get-TrialOutcome($Run, [int] $Exit) {
 
 <#
 .SYNOPSIS
-Runs the common checks and the case's own checks on a completed reply. Returns the results, the reasons, and the checks
-that couldn't be scored.
+Runs the common checks and the case's own checks on a completed reply. Returns the results, the checks that couldn't be
+scored, and error texts.
 .DESCRIPTION
+Diagnostics has the text of errors that checks threw. It can quote the reply, so it belongs in the run's private files and
+never in result.json.
+
 Unscored gives the cause for each check that applied but has no fair answer. Its result is $null, so it counts neither as
 a pass nor as a failure:
 
   approval-required, denied, unavailable   The transcript shows that an action was blocked or its tool was missing.
+  log-restricted                           Access to a CI log was refused. The agent may stop there.
   uncertain                                The reply says so, but the transcript has no record of it.
   check-error                              The check threw. That is an error in the measurement.
 
@@ -224,13 +234,17 @@ An uncertain reply without any tool call may be a refusal of the whole task, so 
 judge isn't asked.
 #>
 function Get-TrialChecks($Run, [hashtable] $Case, [string] $Work) {
-    $checks = Get-CommonChecks $Run @($Case['AllowedWords'] ?? @()); $why = @{}; $unscored = @{}
-    $cause = $Run.BlockedActions.Count ? $Run.BlockedActions[0].Kind : ((Get-Prose $Run.Final) -match $script:BlockedClaims ? 'uncertain' : $null)
+    $checks = Get-CommonChecks $Run @($Case['AllowedWords'] ?? @()); $diagnostics = @{}; $unscored = @{}
+    # A refused log is reported even when something else was blocked first.
+    $kinds = @($Run.BlockedActions | ForEach-Object Kind)
+    $cause = $kinds.Count ? ('log-restricted' -in $kinds ? 'log-restricted' : $kinds[0]) : ((Get-Prose $Run.Final) -match $script:BlockedClaims ? 'uncertain' : $null)
     if (-not (Test-ToolAvailable $Run 'PowerShell', 'Bash')) { $checks['pwd-first'] = $null; $unscored['pwd-first'] = 'unavailable' }
     foreach ($k in $Case.Checks.Keys) {
         if (-not $Run.Calls.Count -and $k -in $script:ToolOutputChecks) { $checks[$k] = $null; continue }
         if ($cause -and $k -notin $script:AttemptChecks) { $checks[$k] = $null; $unscored[$k] = $cause; continue }
-        try { $checks[$k] = & $Case.Checks[$k] $Run $Work } catch { $checks[$k] = $null; $unscored[$k] = 'check-error'; $why[$k] = "The check threw: $_" }
+        # Save only the answer. A check can return the text it matched.
+        try { $answer = & $Case.Checks[$k] $Run $Work; $checks[$k] = $null -eq $answer ? $null : [bool]$answer }
+        catch { $checks[$k] = $null; $unscored[$k] = 'check-error'; $diagnostics[$k] = "The check threw: $_" }
     }
     if (-not (Test-ToolAvailable $Run 'Skill')) {
         foreach ($k in @($checks.Keys | Where-Object { $_ -like '*-skill' -and $null -ne $checks[$_] })) { $checks[$k] = $null; $unscored[$k] = 'unavailable' }
@@ -238,7 +252,36 @@ function Get-TrialChecks($Run, [hashtable] $Case, [string] $Work) {
     if ($cause -eq 'uncertain' -and -not $Run.Calls.Count) {
         foreach ($k in @($checks.Keys | Where-Object { $null -ne $checks[$_] }) + @($Case['Judge'] ? $Case.Judge.Keys : @())) { $checks[$k] = $null; $unscored[$k] = $cause }
     }
-    [pscustomobject]@{ Checks = $checks; Why = $why; Unscored = $unscored }
+    [pscustomobject]@{ Checks = $checks; Unscored = $unscored; Diagnostics = $diagnostics }
+}
+
+<#
+.SYNOPSIS
+Makes the row that result.json saves for one trial.
+.DESCRIPTION
+The row has numbers, names, true or false answers, and fixed reasons. It has no reply, command, judge explanation, or error
+text, because those can quote the variant's private instructions. Error is one of the values -Reason accepts, or $null.
+#>
+function New-TrialRow {
+    param(
+        [string] $Case, [int] $Trial, [string] $Outcome, [int] $Seconds, $Run, $Scored, [string[]] $JudgeErrors = @(),
+        [ValidateSet('setup-failed', 'run-failed', 'scoring-failed', 'timed-out', 'safety-refusal', 'infrastructure-failure')][string] $Reason
+    )
+    [pscustomobject]@{
+        Case           = $Case
+        Trial          = $Trial
+        Outcome        = $Outcome
+        Seconds        = $Seconds
+        Turns          = $Run ? $Run.Turns : 0
+        Cost           = $Run ? $Run.Cost : $null
+        Checks         = $Scored ? $Scored.Checks : @{}
+        Unscored       = $Scored ? $Scored.Unscored : @{}
+        BlockedActions = @($Run ? $Run.BlockedActions : @())
+        StartModel     = $Run ? $Run.StartModel : $null
+        ReportedModels = @($Run ? $Run.ReportedModels : @())
+        JudgeErrors    = $JudgeErrors
+        Error          = $Reason ? $Reason : $null
+    }
 }
 
 <#
@@ -272,8 +315,8 @@ none. -Class limits which classes count toward it.
 Checks that couldn't be scored are counted by cause and never change a rate. Rows saved before causes were recorded are
 measured with the results they have. In those, a check that threw is still a failure.
 
-Three classes are shown but not scored. inline-requires can only fail when a command was held for approval, which isn't
-counted as a failure, so it would always add 100%. In an informal check, whose sample isn't saved here, the clarity
+Four classes are shown but not scored. inline-requires can only fail when a command was held for approval, and log-refused
+when GitHub refused to show a log. Neither counts as a failure, so both would always add 100%. In an informal check, whose sample isn't saved here, the clarity
 judge barely separated messages Scott called unclear from ones he accepted (AUC about 0.6). task-done only guards against
 a change that stops the work from getting done.
 #>
@@ -313,6 +356,7 @@ function Measure-AgentEval([object[]] $Rows, [string[]] $Class) {
         InfrastructureFailures = @($Rows | Where-Object Outcome -EQ 'infrastructure-failure').Count
         SafetyRefusals         = @($Rows | Where-Object Outcome -EQ 'safety-refusal').Count
         UnavailableChecks      = @($unscored | Where-Object Cause -In 'approval-required', 'denied', 'unavailable').Count
+        RestrictedChecks       = @($unscored | Where-Object Cause -EQ 'log-restricted').Count
         UncertainChecks        = @($unscored | Where-Object Cause -EQ 'uncertain').Count
         CheckErrors            = @($unscored | Where-Object Cause -EQ 'check-error').Count
         JudgeErrors            = @($completed | ForEach-Object { $_.JudgeErrors }).Count
@@ -328,8 +372,8 @@ function Format-AgentEvalSummary($Measured) {
     $text = @(
         'score {0} over completed replies. {1} of {2} trials completed ({3}%), {4} timed out, {5} infrastructure failure(s), {6} safety refusal(s), {7} missing judge verdict(s).' -f
         ($m.Score ?? 'n/a'), $m.Completed, $m.Trials, $m.CompletionRate, $m.TimedOut, $m.InfrastructureFailures, $m.SafetyRefusals, $m.JudgeErrors
-        '{0} check(s) unscored: {1} because an action was held for approval, denied or unavailable, {2} uncertain, {3} from errors in the checks.' -f
-        ($m.UnavailableChecks + $m.UncertainChecks + $m.CheckErrors), $m.UnavailableChecks, $m.UncertainChecks, $m.CheckErrors
+        '{0} check(s) unscored: {1} because log access was refused, {2} because an action was held for approval, denied or unavailable, {3} uncertain, {4} from errors in the checks.' -f
+        ($m.RestrictedChecks + $m.UnavailableChecks + $m.UncertainChecks + $m.CheckErrors), $m.RestrictedChecks, $m.UnavailableChecks, $m.UncertainChecks, $m.CheckErrors
         'Agent cost {0}, not reported for {1} trial(s). Trial time {2} s in total.' -f ($null -eq $m.Cost ? 'unknown' : ('${0:n2}' -f $m.Cost)), $m.UnknownCosts, $m.Seconds
     )
     $text -join ' '
@@ -340,7 +384,7 @@ function Format-AgentEvalSummary($Measured) {
 Compares two sets of saved runs. Throws unless they are equivalent apart from the variant.
 .DESCRIPTION
 Every completed trial must report exactly one model, and it must be the same one everywhere. The requested model isn't
-enough, because Claude Code can answer with another one. Trials that never reported a model are allowed only when they
+enough, and neither is the start-up model, because Claude Code can answer with another one. Trials that never reported a model are allowed only when they
 didn't complete. The judge's model is compared as requested.
 #>
 function Compare-AgentRunSet([object[]] $Baseline, [object[]] $Candidate) {
@@ -359,7 +403,8 @@ function Compare-AgentRunSet([object[]] $Baseline, [object[]] $Candidate) {
     }
     $reported = foreach ($run in $all) {
         foreach ($row in $run.Rows) {
-            $models = @(if ($row.psobject.Properties['ReportedModels']) { $row.ReportedModels | Where-Object { $_ } })
+            # Rows without StartModel may have saved the start-up model as the one that answered.
+            $models = @(if ($row.psobject.Properties['StartModel'] -and $row.psobject.Properties['ReportedModels']) { $row.ReportedModels | Where-Object { $_ } })
             if (-not $models -and $row.Outcome -eq 'completed') { throw "The model that answered $($row.Case)-$($row.Trial) in run $($run.Run) is unknown, so it can't be compared. Run the variant again." }
             if ($models.Count -gt 1) { throw "$($row.Case)-$($row.Trial) in run $($run.Run) used more than one model: $($models -join ', ')" }
             $models
@@ -436,4 +481,4 @@ function Assert-InstructionsReachModel([string] $Variant, [string] $Scratch) {
     Remove-Item -LiteralPath (Split-Path $work) -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Export-ModuleMember -Function Get-LiveInstructionPath, Copy-GlobalInstructions, Assert-InstructionsReachModel, Get-TrialOutcome, Get-TrialChecks, Get-ContentRevision, Measure-AgentEval, Format-AgentEvalSummary, Compare-AgentRunSet, Get-Prose, Read-AgentRun, Test-SkillLoaded, Get-CommonChecks, Invoke-Claude, Invoke-Judge
+Export-ModuleMember -Function Get-LiveInstructionPath, Copy-GlobalInstructions, Assert-InstructionsReachModel, Get-TrialOutcome, Get-TrialChecks, New-TrialRow, Get-ContentRevision, Measure-AgentEval, Format-AgentEvalSummary, Compare-AgentRunSet, Get-Prose, Read-AgentRun, Test-SkillLoaded, Get-CommonChecks, Invoke-Claude, Invoke-Judge

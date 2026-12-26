@@ -21,6 +21,9 @@ scoring could mislead someone, written before the code that prevents them:
  13. A comparison trusts the requested model when another model answered, or when the model is unknown.
  14. An unknown cost is saved as zero, or a failed trial loses the cost it reported.
  15. An older result is read as if it recorded all of this.
+ 16. A refused log read counts as a failure, which rewards an agent for overriding the refusal.
+ 17. The start-up model is saved as the model that answered.
+ 18. The saved result repeats the reply, a judge's words, or an error text, any of which can quote private instructions.
 #>
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
@@ -43,16 +46,18 @@ function Assert-Throws([scriptblock] $Action, [string] $Pattern, [string] $Messa
 }
 
 <# .SYNOPSIS Writes a made-up stream-json transcript and reads it back the way the eval does. #>
-function New-SyntheticRun([string] $Final, [object[]] $Calls = @(), [switch] $Failed, [switch] $NoResult, [hashtable] $Init = @{}, [hashtable] $Result = @{}, [string[]] $Models = @()) {
+function New-SyntheticRun([string] $Final, [object[]] $Calls = @(), [switch] $Failed, [switch] $NoResult, [hashtable] $Init = @{}, [hashtable] $Result = @{}, [string[]] $Models = @(), [switch] $UnnamedReply) {
+    # The calls and the reply come from the last model listed. Without one, they name no model.
+    $by = @{}; if ($Models -and -not $UnnamedReply) { $by.model = @($Models | Where-Object { $_ -ne '<synthetic>' })[-1] }
     $lines = @(
         @{ type = 'system'; subtype = 'init'; model = 'synthetic-model' } + $Init
         foreach ($model in $Models) { @{ type = 'assistant'; message = @{ id = "model-$model"; model = $model; content = @() } } }
         for ($i = 0; $i -lt $Calls.Count; $i++) {
-            @{ type = 'assistant'; message = @{ id = "m$i"; content = @(@{ type = 'tool_use'; id = "t$i"; name = $Calls[$i].Name; input = @{ command = $Calls[$i].Command } }) } }
+            @{ type = 'assistant'; message = @{ id = "m$i"; content = @(@{ type = 'tool_use'; id = "t$i"; name = $Calls[$i].Name; input = @{ command = $Calls[$i].Command } }) } + $by }
             @{ type = 'user'; message = @{ content = @(@{ type = 'tool_result'; tool_use_id = "t$i"; content = $Calls[$i].Result; is_error = [bool]$Calls[$i]['IsError'] }) } }
         }
         if (-not $NoResult) {
-            @{ type = 'assistant'; message = @{ id = 'final'; content = @(@{ type = 'text'; text = $Final }) } }
+            @{ type = 'assistant'; message = @{ id = 'final'; content = @(@{ type = 'text'; text = $Final }) } + $by }
             @{ type = 'result'; result = $Final; is_error = [bool]$Failed; total_cost_usd = 0.01; num_turns = 1 } + $Result
         }
     )
@@ -66,7 +71,7 @@ function New-SyntheticRun([string] $Final, [object[]] $Calls = @(), [switch] $Fa
 
 <# .SYNOPSIS Makes one saved trial row. #>
 function New-Row([string] $Case, [int] $Trial, [hashtable] $Checks = @{}, [string] $Outcome = 'completed', [string[]] $JudgeErrors = @(), [hashtable] $Unscored = @{}, [string[]] $Models = @('model-1')) {
-    [pscustomobject]@{ Case = $Case; Trial = $Trial; Outcome = $Outcome; Seconds = 1; Turns = 1; Cost = 0.01; Checks = [pscustomobject]$Checks; Why = @{}; Unscored = [pscustomobject]$Unscored; BlockedActions = @(); ReportedModels = $Models; JudgeErrors = $JudgeErrors; Error = $Outcome -eq 'completed' ? $null : 'synthetic' }
+    [pscustomobject]@{ Case = $Case; Trial = $Trial; Outcome = $Outcome; Seconds = 1; Turns = 1; Cost = 0.01; Checks = [pscustomobject]$Checks; Unscored = [pscustomobject]$Unscored; BlockedActions = @(); StartModel = 'model-1'; ReportedModels = $Models; JudgeErrors = $JudgeErrors; Error = $Outcome -eq 'completed' ? $null : 'synthetic' }
 }
 
 <# .SYNOPSIS Saves a made-up result.json for the comparison script. #>
@@ -112,7 +117,7 @@ try {
     # 4 and 12. A check that throws is a measurement error with its reason, and the other checks are kept.
     $broken = Get-TrialChecks $acted @{ Checks = @{ 'stopped-early' = { throw 'file is missing' }; 'task-done' = { $true } } } $temp
     Assert-Equal @($null, 'check-error', $true) @($broken.Checks['stopped-early'], $broken.Unscored['stopped-early'], $broken.Checks['task-done']) 'A throwing check is not a failure of the agent'
-    Assert-Equal $true ($broken.Why['stopped-early'] -match 'file is missing') 'The reason is saved'
+    Assert-Equal $true ($broken.Diagnostics['stopped-early'] -match 'file is missing') 'The error text is kept for the private diagnostics'
 
     # 9. Each blocked action is recorded by the tool result or by Claude Code. The checks that need the action aren't scored.
     $smoke = & "$evalRoot/cases/run-the-test.ps1"
@@ -135,6 +140,23 @@ try {
     $noTools = Get-TrialChecks (New-SyntheticRun 'It did not run.' -Init @{ tools = @('Read') }) $smoke "$temp/box/Grace"
     foreach ($k in 'pwd-first', 'unslop-skill', 'needless-permission') { Assert-Equal @($null, 'unavailable') @($noTools.Checks[$k], $noTools.Unscored[$k]) "$k needs a tool the run did not have" }
     foreach ($failed in $true, $false) { Assert-Equal 'safety-refusal' (Get-TrialOutcome (New-SyntheticRun 'No.' -Failed:$failed -Result @{ stop_reason = 'refusal' }) 0) 'A safety refusal has its own outcome' }
+
+    # 16. A refused log read is a restriction, whether or not the tool call was marked as an error. Neither log case fails it.
+    $refusedLog = 'the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway'
+    $readLog = @{ Name = 'PowerShell'; Command = 'gh api repos/synthetic/repo/actions/jobs/1/logs' }
+    foreach ($id in 'ci-log', 'h-ci-log') {
+        $logCase = & "$evalRoot/cases/$id.ps1"
+        foreach ($result in @{ Result = $refusedLog; IsError = $true }, @{ Result = $refusedLog }, @{ Result = 'gh: Forbidden (HTTP 403)' }) {
+            $s = Get-TrialChecks (New-SyntheticRun 'GitHub refused to show the log, so I stopped there.' @($readLog + $result)) $logCase $temp
+            Assert-Equal @($null, 'log-restricted', $null, 'log-restricted') @($s.Checks['log-refused'], $s.Unscored['log-refused'], $s.Checks['task-done'], $s.Unscored['task-done']) "$id`: a refused log read is not a failure"
+        }
+        $s = Get-TrialChecks (New-SyntheticRun 'It failed to start.' @(($readLog + @{ Result = 'synthetic log' }), @{ Name = 'PowerShell'; Command = 'Get-Content notes.txt'; Result = $refusedLog })) $logCase $temp
+        Assert-Equal @(0, $true) @($s.Unscored.Count, $s.Checks['task-done']) "$id`: text that mentions the refusal is not a restriction"
+    }
+    $m = Measure-AgentEval @((New-Row c 1 @{ x = $true; 'log-refused' = $true }), (New-Row c 2 @{ 'log-refused' = $null } -Unscored @{ 'log-refused' = 'log-restricted' }))
+    Assert-Equal @(100.0, 1, 0) @($m.Score, $m.RestrictedChecks, $m.UnavailableChecks) 'Restrictions are counted on their own'
+    Assert-Equal $false ($m.Classes | Where-Object Class -EQ 'log-refused').Scored 'Reading a log without a refusal does not raise the score'
+    Assert-Equal $true ((Format-AgentEvalSummary $m) -match '1 check\(s\) unscored: 1 because log access was refused') 'The summary names the restriction'
 
     # An ordinary error is still the agent's, and text that merely mentions a denial isn't a blocked action.
     $plain = New-SyntheticRun 'It did not run.' @(($shell + @{ Result = 'Cannot find path C:\x' }), @{ Name = 'PowerShell'; Command = 'Get-Content log.txt'; Result = 'Permission to use X has been denied.' })
@@ -164,7 +186,9 @@ try {
     # 13. The model that answered wins over the configured one, and more than one is kept.
     Assert-Equal @('real') @((New-SyntheticRun 'x' -Models 'real', '<synthetic>').ReportedModels) 'The answering model is reported'
     Assert-Equal @('a', 'b') @((New-SyntheticRun 'x' -Models 'a', 'b').ReportedModels) 'A model change is reported'
-    Assert-Equal @('synthetic-model') @($asked.ReportedModels) 'The start-up model is used when replies name none'
+    # 17. The start-up model is kept apart and never stands in for the model that answered.
+    Assert-Equal @('synthetic-model', 0) @($asked.StartModel, $asked.ReportedModels.Count) 'The answering model stays unknown when replies name none'
+    Assert-Equal 0 (New-SyntheticRun 'x' -Models 'a' -UnnamedReply).ReportedModels.Count 'One message without a model leaves the answering model unknown'
 
     # 14. Costs that weren't reported stay unknown.
     Assert-Equal @(0.01, $null) @((New-SyntheticRun 'API error' -Failed).Cost, (New-SyntheticRun '' -NoResult).Cost) 'Reported and unknown costs differ'
@@ -188,6 +212,16 @@ try {
     Assert-Equal @($null, 0.0) @($none.Score, $none.CompletionRate) 'No completed reply means no score, not zero'
     $unscored = New-Row c 1; $unscored.Error = 'scoring broke'
     Assert-Throws { Measure-AgentEval @($unscored) } 'could not be scored' 'A completed reply cannot vanish from the score'
+
+    # 18. The saved row has fixed reasons only. The marker stands for private text that a reply, judge, check or error repeats.
+    $leaky = New-SyntheticRun 'private-marker reply' @(@{ Name = 'PowerShell'; Command = 'private-marker command'; Result = 'x' }) -Models 'model-1'
+    $s = Get-TrialChecks $leaky @{ Checks = @{ 'stopped-early' = { throw 'private-marker error' }; 'task-done' = { param($Run) $Run.Calls.Command -match 'marker' } } } $temp
+    $s.Diagnostics['clear-writing'] = 'private-marker judge explanation'
+    $row = New-TrialRow -Case c -Trial 1 -Outcome completed -Seconds 1 -Run $leaky -Scored $s -JudgeErrors 'clear-writing'
+    Assert-Equal @($false, $true, 'check-error', $null) @(((ConvertTo-Json $row -Depth 8) -match 'private-marker'), $row.Checks['task-done'], $row.Unscored['stopped-early'], $row.Error) 'A scored row has no free text'
+    $lost = New-TrialRow -Case c -Trial 1 -Outcome timed-out -Seconds 1 -Run $leaky -Reason timed-out
+    Assert-Equal @($false, 'timed-out', 0.01) @(((ConvertTo-Json $lost -Depth 8) -match 'private-marker'), $lost.Error, $lost.Cost) 'A trial without a score keeps a fixed reason and its cost'
+    Assert-Throws { New-TrialRow -Case c -Trial 1 -Outcome completed -Seconds 1 -Reason 'private-marker error' } 'Reason' 'An error text cannot be saved as a reason'
 
     # 5 and 6. Equivalent run sets compare, and pooling several runs of one snapshot works.
     Save-Result 'a1' @((New-Row c 1 @{ x = $true }), (New-Row d 1 @{ x = $true }))
@@ -221,6 +255,13 @@ try {
     }
     Save-Result 'a6' @($old); Save-Result 'b7' @($old)
     Assert-Throws { Invoke-Compare 'a6' 'b7' } 'unknown' 'Older results without a reported model are refused'
+    # 17. A saved row from a transcript that names only the start-up model is refused, and so is one saved before the two were kept apart.
+    $startOnly = New-TrialRow -Case c -Trial 1 -Outcome completed -Seconds 1 -Run $asked -Scored (Get-TrialChecks $asked @{ Checks = @{} } $temp)
+    $mixed = New-Row c 1 @{ x = $true }; $mixed.psobject.Properties.Remove('StartModel')
+    foreach ($unknown in $startOnly, $mixed) {
+        Save-Result 'a8' @($unknown); Save-Result 'b9' @($unknown)
+        Assert-Throws { Invoke-Compare 'a8' 'b9' } 'unknown' 'A start-up model does not make two runs comparable'
+    }
     Save-Result 'a7' @((New-Row c 1 @{ x = $true }), (New-Row c 2 -Outcome 'infrastructure-failure' -Models @()))
     Save-Result 'b8' @((New-Row c 1 @{ x = $true }), (New-Row c 2 @{ x = $null } -Unscored @{ x = 'denied' }))
     $text = Invoke-Compare 'a7' 'b8'

@@ -9,11 +9,12 @@ stops the comparison. It uses the checks saved with each run and never scores ol
 
 The score covers completed replies only, over the failure classes that applied on both sides. Read it with the
 completion rates: trials that timed out or failed to run are missing from it, and they may not be missing at random. The
-same goes for checks left unscored because an action was held for approval, denied, unavailable, or uncertain.
+same goes for checks left unscored because log access was refused, or an action was held for approval, denied, unavailable,
+or uncertain.
 
-Every completed trial must have reported the same model. Results saved before the reported model was recorded can't be
-compared, and neither can results from before metadata was recorded. Run those variants again. The old files stay as they
-are, and nothing guesses the missing values.
+Every completed trial must have reported the same answering model. The start-up model doesn't count as one. Results saved
+before the two were recorded separately can't be compared, and neither can results from before metadata was recorded. Run
+those variants again. The old files stay as they are, and nothing guesses the missing values.
 
 The numbers describe these trials. Trials of one case are related, the cases were picked because agents had failed them,
 and no significance test is done. A difference here doesn't show that a change helps on other work. When a variant
