@@ -75,6 +75,11 @@ In normal development and debugging, there are three steps to running Grace.
 
 The first-time steps use local emulators for storage and test authentication for Grace. Configure a development Service Bus topic and subscription before starting Aspire. See [Azure Service Bus for Local Aspire](src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire).
 
+Grace Server also needs one of these settings before it starts:
+
+- `grace__operations__sql__connectionstring`, the connection string of an existing SQL Server 2025 database, where Grace keeps its storage history.
+- `grace__operations__sql__local_only=true`, to run on your own machine without SQL Server. Grace then keeps no storage history. See [Operations SQL](src/docs/ENVIRONMENT.md#operations-sql).
+
 1. **Install prerequisites** for your platform:
    - [.NET SDK 11.0.100](https://dotnet.microsoft.com/en-us/download), selected by `global.json`
    - [PowerShell 7+](https://learn.microsoft.com/en-us/powershell/scripting/install/install-powershell)
@@ -139,6 +144,14 @@ The first-time steps use local emulators for storage and test authentication for
     grace status
     ```
 
+    Your first Branch, `main`, accepts Promotions but not Checkpoints or Commits. Create a child Branch before you make your first ones. Grace switches to the new Branch for you:
+
+    ```powershell
+    grace branch create --branch-name first-change --parent-branch-name main
+    grace checkpoint -m "First checkpoint"
+    grace commit -m "First commit"
+    ```
+
     To see what's changed in your branch vs. previous states, use `grace diff`:
 
     ```powershell
@@ -146,6 +159,10 @@ The first-time steps use local emulators for storage and test authentication for
     grace diff promotion
     grace diff checkpoint
     ```
+
+### Run a separate server for each worktree (Windows only)
+
+`-Isolated` starts a server that belongs to one worktree, beside any others. It runs only on Windows and has its own requirements. See [Isolated DebugLocal](src/docs/ENVIRONMENT.md#isolated-debuglocal-for-parallel-worktrees).
 
 ### Verify the CLI can talk to the server
 
