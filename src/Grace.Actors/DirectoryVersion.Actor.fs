@@ -1593,7 +1593,9 @@ module DirectoryVersion =
                 directoryVersionDto.DirectoryVersion.Size
                 |> returnTask
 
-            /// Traverses child directory versions and returns the recursive directory tree.
+            /// Returns this DirectoryVersion and every one below it, and raises when any of them can't be read. A child that
+            /// doesn't exist isn't a failed read: the list leaves it out, and its parent still names it. Callers that need
+            /// the whole tree check that with `validateRecursiveDirectoryVersionsComplete`.
             member this.GetRecursiveDirectoryVersions (forceRegenerate: bool) correlationId =
                 this.correlationId <- correlationId
 
@@ -1696,8 +1698,13 @@ module DirectoryVersion =
                                                             serialize subdirectoryVersion
                                                         )
 
-                                                    // Get the full recursive contents of the subdirectory.
-                                                    let! subdirectoryResult = subdirectoryActor.GetRecursiveDirectoryVersions forceRegenerate correlationId
+                                                    // Get the full recursive contents of the subdirectory. One that doesn't exist has none.
+                                                    let! subdirectoryResult =
+                                                        if subdirectoryVersion.DirectoryVersion.DirectoryVersionId = DirectoryVersionId.Empty then
+                                                            Task.FromResult(Immutable Array.empty)
+                                                        else
+                                                            subdirectoryActor.GetRecursiveDirectoryVersions forceRegenerate correlationId
+
                                                     let subdirectoryContents = subdirectoryResult.Value
 
                                                     if traceEnabled then
@@ -1742,6 +1749,8 @@ module DirectoryVersion =
                                                         subdirectoryVersionId,
                                                         ExceptionResponse.Create ex
                                                     )
+
+                                                    raise ex
                                             }
                                         ))
                                 )
@@ -1764,79 +1773,92 @@ module DirectoryVersion =
                                     graceError
                                 )
                             | Ok completeSubdirectoryVersionsList ->
-                                // Save the recursive results to Azure Blob Storage only after completeness is known.
-                                let repositoryActorProxy = Repository.CreateActorProxy directoryVersionDto.DirectoryVersion.RepositoryId correlationId
+                                // Save the recursive results to Azure Blob Storage only after completeness is known. The saved listing is only a
+                                // cache, so a failure here is logged and the complete list is still returned. If only the Reminder fails, the
+                                // listing stays: it is correct, but nothing deletes it until a forced regeneration schedules another Reminder.
+                                try
+                                    let repositoryActorProxy = Repository.CreateActorProxy directoryVersionDto.DirectoryVersion.RepositoryId correlationId
 
-                                let! repositoryDto = repositoryActorProxy.Get correlationId
+                                    let! repositoryDto = repositoryActorProxy.Get correlationId
 
-                                let tags = Dictionary<string, string>()
-                                tags.Add(nameof OwnerId, $"{repositoryDto.OwnerId}")
-                                tags.Add(nameof OrganizationId, $"{repositoryDto.OrganizationId}")
-                                tags.Add(nameof RepositoryId, $"{repositoryDto.RepositoryId}")
-                                tags.Add(nameof DirectoryVersionId, $"{directoryVersionDto.DirectoryVersion.DirectoryVersionId}")
-                                tags.Add(nameof RelativePath, $"{directoryVersionDto.DirectoryVersion.RelativePath}")
-                                tags.Add(nameof Sha256Hash, $"{directoryVersionDto.DirectoryVersion.Sha256Hash}")
-                                tags.Add("RecursiveSize", $"{directoryVersionDto.RecursiveSize}")
+                                    // Azure rejects the blob if a tag value holds characters such as @ or #, so no tag may hold a path.
+                                    let tags = Dictionary<string, string>()
+                                    tags.Add(nameof OwnerId, $"{repositoryDto.OwnerId}")
+                                    tags.Add(nameof OrganizationId, $"{repositoryDto.OrganizationId}")
+                                    tags.Add(nameof RepositoryId, $"{repositoryDto.RepositoryId}")
+                                    tags.Add(nameof DirectoryVersionId, $"{directoryVersionDto.DirectoryVersion.DirectoryVersionId}")
+                                    tags.Add(nameof Sha256Hash, $"{directoryVersionDto.DirectoryVersion.Sha256Hash}")
+                                    tags.Add("RecursiveSize", $"{directoryVersionDto.RecursiveSize}")
 
-                                // Write the JSON using MessagePack serialization for efficiency.
-                                let blockBlobOpenWriteOptions =
-                                    BlockBlobOpenWriteOptions(Tags = tags, HttpHeaders = BlobHttpHeaders(ContentType = "application/msgpack"))
+                                    // Write the listing using MessagePack serialization for efficiency.
+                                    let uploadOptions = BlobUploadOptions(Tags = tags, HttpHeaders = BlobHttpHeaders(ContentType = "application/msgpack"))
 
-                                let conditionsSummary =
-                                    let conditionsProperty = typeof<BlockBlobOpenWriteOptions>.GetProperty ("Conditions")
+                                    let conditionsSummary =
+                                        let conditionsProperty = typeof<BlobUploadOptions>.GetProperty ("Conditions")
 
-                                    if isNull conditionsProperty then
-                                        "not supported"
-                                    else
-                                        let conditionsValue = conditionsProperty.GetValue(blockBlobOpenWriteOptions)
-
-                                        if isNull conditionsValue then
-                                            "null"
+                                        if isNull conditionsProperty then
+                                            "not supported"
                                         else
-                                            let conditionProperties = conditionsValue.GetType().GetProperties()
+                                            let conditionsValue = conditionsProperty.GetValue(uploadOptions)
 
-                                            conditionProperties
-                                            |> Seq.map (fun propertyInfo ->
-                                                let value = propertyInfo.GetValue(conditionsValue)
-                                                $"{propertyInfo.Name}={value}")
-                                            |> String.concat "; "
+                                            if isNull conditionsValue then
+                                                "null"
+                                            else
+                                                let conditionProperties = conditionsValue.GetType().GetProperties()
 
-                                log.LogDebug(
-                                    "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Blob write conditions: {conditionsSummary}.",
-                                    this.GetPrimaryKey(),
-                                    conditionsSummary
-                                )
+                                                conditionProperties
+                                                |> Seq.map (fun propertyInfo ->
+                                                    let value = propertyInfo.GetValue(conditionsValue)
+                                                    $"{propertyInfo.Name}={value}")
+                                                |> String.concat "; "
 
-                                use! blobStream = directoryVersionBlobClient.OpenWriteAsync(overwrite = true, options = blockBlobOpenWriteOptions)
-                                do! MessagePackSerializer.SerializeAsync(blobStream, completeSubdirectoryVersionsList, messagePackSerializerOptions)
-                                do! blobStream.DisposeAsync()
+                                    log.LogDebug(
+                                        "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Blob write conditions: {conditionsSummary}.",
+                                        this.GetPrimaryKey(),
+                                        conditionsSummary
+                                    )
 
-                                log.LogDebug(
-                                    "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Saving cached list of directory versions. RelativePath: {relativePath}.",
-                                    this.GetPrimaryKey(),
-                                    directoryVersionDto.DirectoryVersion.RelativePath
-                                )
+                                    // Upload the listing whole. OpenWriteAsync stores an empty blob first, so a write that failed partway, or
+                                    // one still running, would leave every later read of this listing nothing to deserialize.
+                                    use listing =
+                                        new MemoryStream(MessagePackSerializer.Serialize(completeSubdirectoryVersionsList, messagePackSerializerOptions))
 
-                                // Create a reminder to delete the cached state after the configured number of cache days.
-                                let deletionReminderState: PhysicalDeletionReminderState =
-                                    {
-                                        DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState
-                                        CorrelationId = correlationId
-                                        ReclaimPosition = 0
-                                    }
+                                    let! _ = directoryVersionBlobClient.UploadAsync(listing, uploadOptions)
 
-                                do!
-                                    (this :> IGraceReminderWithGuidKey)
-                                        .ScheduleReminderAsync
-                                        ReminderTypes.DeleteCachedState
-                                        (Duration.FromDays(float repositoryDto.DirectoryVersionCacheDays))
-                                        (ReminderState.DirectoryVersionDeleteCachedState deletionReminderState)
+                                    log.LogDebug(
+                                        "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Saving cached list of directory versions. RelativePath: {relativePath}.",
+                                        this.GetPrimaryKey(),
+                                        directoryVersionDto.DirectoryVersion.RelativePath
+                                    )
+
+                                    // Create a reminder to delete the cached state after the configured number of cache days.
+                                    let deletionReminderState: PhysicalDeletionReminderState =
+                                        {
+                                            DeleteReason = getDiscriminatedUnionCaseName ReminderTypes.DeleteCachedState
+                                            CorrelationId = correlationId
+                                            ReclaimPosition = 0
+                                        }
+
+                                    do!
+                                        (this :> IGraceReminderWithGuidKey)
+                                            .ScheduleReminderAsync
+                                            ReminderTypes.DeleteCachedState
+                                            (Duration.FromDays(float repositoryDto.DirectoryVersionCacheDays))
+                                            (ReminderState.DirectoryVersionDeleteCachedState deletionReminderState)
+                                            correlationId
+
+                                    log.LogDebug(
+                                        "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Delete cached state reminder was set.",
+                                        this.GetPrimaryKey()
+                                    )
+                                with
+                                | ex ->
+                                    log.LogError(
+                                        ex,
+                                        "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}): Failed to save the recursive listing or schedule its cleanup. CorrelationId: {correlationId}.",
+                                        this.GetPrimaryKey(),
                                         correlationId
-
-                                log.LogDebug(
-                                    "In DirectoryVersionActor.GetRecursiveDirectoryVersions({id}); Delete cached state reminder was set.",
-                                    this.GetPrimaryKey()
-                                )
+                                    )
 
                             return Immutable subdirectoryVersionsList
                     with
@@ -1848,7 +1870,8 @@ module DirectoryVersion =
                             ExceptionResponse.Create ex
                         )
 
-                        return Immutable(Array.Empty<DirectoryVersionDto>())
+                        // The log has the cause. Raise a plain exception because Orleans can't serialize every library's exceptions.
+                        return invalidOp $"DirectoryVersion {this.GetPrimaryKey()} could not be read completely."
                 }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
@@ -2182,7 +2205,8 @@ module DirectoryVersion =
                         return Error(GraceError.CreateWithException ex "Exception in DirectoryVersionActor.Handle()" metadata.CorrelationId)
                 }
 
-            /// Calculates recursive byte size from this directory version and its children.
+            /// Calculates recursive byte size from this directory version and its children. It raises, and stores no size, unless
+            /// it reads the whole tree.
             member this.GetRecursiveSize correlationId =
                 this.correlationId <- correlationId
 
@@ -2193,6 +2217,10 @@ module DirectoryVersion =
                                 .GetRecursiveDirectoryVersions
                                 false
                                 correlationId
+
+                        match validateRecursiveDirectoryVersionsComplete (this.GetPrimaryKey()) directoryVersions.Value correlationId with
+                        | Error error -> invalidOp error.Error
+                        | Ok _ -> ()
 
                         let recursiveSize =
                             directoryVersions.Value
