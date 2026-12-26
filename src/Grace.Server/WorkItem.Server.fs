@@ -1796,18 +1796,18 @@ module WorkItem =
                                             disposeDescriptionClearPreAppendTestGate testGate
             }
 
-    /// Implements fetch linked reviewer attachments for the server request pipeline.
+    /// Read each linked Artifact in the WorkItem's Repository.
+    let private readLinkedArtifactMetadata (repositoryId: RepositoryId) (correlationId: CorrelationId) (artifactId: ArtifactId) =
+        let artifactActorProxy = Artifact.CreateActorProxy artifactId repositoryId correlationId
+        artifactActorProxy.Get correlationId
+
+    /// Collect reviewer attachments in creation order, breaking ties by ArtifactId.
     let private fetchLinkedReviewerAttachments (repositoryId: RepositoryId) (correlationId: CorrelationId) (workItemDto: WorkItemDto) =
         task {
             let attachments = ResizeArray<WorkItemAttachment>()
-            let artifactIds = workItemDto.ArtifactIds |> List.toArray
-            let mutable index = 0
 
-            while index < artifactIds.Length do
-                let artifactId = artifactIds[index]
-                let artifactActorProxy = Artifact.CreateActorProxy artifactId repositoryId correlationId
-                let! artifactMetadata = artifactActorProxy.Get correlationId
-
+            /// Keep only supported, undeleted reviewer attachments belonging to this WorkItem.
+            let addAttachment artifactId (artifactMetadata: ArtifactMetadata option) =
                 match artifactMetadata with
                 | Some metadata when
                     metadata.IsDeleted
@@ -1820,7 +1820,7 @@ module WorkItem =
                     | None -> ()
                 | None -> ()
 
-                index <- index + 1
+            do! iterLinkedArtifactMetadata (readLinkedArtifactMetadata repositoryId correlationId) workItemDto.ArtifactIds addAttachment
 
             return
                 attachments
@@ -1952,15 +1952,12 @@ module WorkItem =
                         do! cacheWorkItemNumber graceIds.RepositoryId workItemDto.WorkItemNumber workItemDto.WorkItemId correlationId
 
                         let artifactMetadataById = Dictionary<ArtifactId, ArtifactMetadata option>()
-                        let artifactIds = workItemDto.ArtifactIds |> List.toArray
-                        let mutable i = 0
 
-                        while i < artifactIds.Length do
-                            let artifactId = artifactIds[i]
-                            let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
-                            let! artifactMetadata = artifactActorProxy.Get correlationId
-                            artifactMetadataById[artifactId] <- artifactMetadata
-                            i <- i + 1
+                        do!
+                            iterLinkedArtifactMetadata
+                                (readLinkedArtifactMetadata graceIds.RepositoryId correlationId)
+                                workItemDto.ArtifactIds
+                                (fun artifactId artifactMetadata -> artifactMetadataById[artifactId] <- artifactMetadata)
 
                         let visiblePromotionSetIds = ResizeArray<PromotionSetId>()
 

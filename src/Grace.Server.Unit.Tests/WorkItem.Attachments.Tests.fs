@@ -10,6 +10,7 @@ open NodaTime
 open NUnit.Framework
 open System
 open System.Collections.Generic
+open System.Threading.Tasks
 open Microsoft.Extensions.DependencyInjection
 open Orleans.Serialization
 
@@ -32,6 +33,80 @@ type WorkItemAttachmentUnitTests() =
             { ArtifactId = artifactId; Metadata = metadata; AttachmentType = WorkItemAttachments.getAttachmentTypeName artifactType }
 
         attachment
+
+    /// Hold the first reads open, then finish them backwards. Each link must keep its own result, including missing metadata.
+    [<Test>]
+    member _.ReadsEightArtifactsAtOnceAndProcessesResultsInLinkOrder() =
+        task {
+            let ids = List.init 200 (fun _ -> Guid.NewGuid())
+
+            let pending =
+                ids
+                |> List.map (fun id -> id, TaskCompletionSource<ArtifactMetadata option>())
+                |> dict
+
+            let started = ResizeArray<ArtifactId>()
+            let received = ResizeArray<ArtifactId * ArtifactId option>()
+
+            /// Leave each read pending until the test supplies its result.
+            let read id =
+                started.Add(id)
+                pending[id].Task
+
+            /// Record both the requested ID and the ID returned by the read.
+            let collect id (result: ArtifactMetadata option) = received.Add(id, result |> Option.map (fun item -> item.ArtifactId))
+
+            let operation = WorkItemAttachments.iterLinkedArtifactMetadata read ids collect
+            let outstanding = started.Count
+
+            for id in List.rev ids do
+                pending[id]
+                    .SetResult(
+                        if id = ids[3] then
+                            None
+                        else
+                            Some { ArtifactMetadata.Default with ArtifactId = id }
+                    )
+
+            do! operation
+            Assert.That(outstanding, Is.EqualTo(8), "Reads in flight before the first completion")
+
+            let expected =
+                ids
+                |> List.map (fun id -> id, (if id = ids[3] then None else Some id))
+
+            Assert.That(started, Is.EqualTo<ArtifactId>(ids))
+            Assert.That(received, Is.EqualTo<ArtifactId * ArtifactId option>(expected))
+        }
+
+    /// A later failure can arrive first. Report the original exception in link order and stop before another batch.
+    [<Test>]
+    member _.ReportsFirstFailedArtifactInLinkOrder() =
+        task {
+            let ids = List.init 9 (fun _ -> Guid.NewGuid())
+            let first = TaskCompletionSource<ArtifactMetadata option>()
+            let failure = InvalidOperationException("First read failed")
+            let started = ResizeArray<ArtifactId>()
+
+            /// Fail the second read synchronously while the first is still pending.
+            let read id =
+                started.Add(id)
+
+                if id = ids.Head then first.Task
+                elif id = ids[1] then failwith "Second read failed"
+                else Task.FromResult(None)
+
+            let operation = WorkItemAttachments.iterLinkedArtifactMetadata read ids (fun _ _ -> Assert.Fail("Unexpected result"))
+            first.SetException(failure)
+
+            try
+                do! operation
+                Assert.Fail("Expected a failed read")
+            with
+            | ex -> Assert.That(ex, Is.SameAs(failure))
+
+            Assert.That(started, Does.Not.Contain(ids[8]))
+        }
 
     /// Verifies that reviewer Attachment Classification Maps Supported Artifact Types And Aliases.
     [<Test>]
