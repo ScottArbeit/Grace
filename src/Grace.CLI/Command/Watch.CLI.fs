@@ -2853,8 +2853,13 @@ module Watch =
         else
             false
 
-    /// Reads enqueue file upload data needed by the command workflow without changing remote state.
-    let private enqueueFileUpload fullPath =
+    /// Gives a path the one spelling used as a key in filesToProcess and fileRecoveryEvidence, so a file reached through
+    /// its own event, a directory listing or a repository-relative path is one entry. Casing is left alone.
+    let private fileWorkPath (path: string) = Path.GetFullPath(path, Path.GetFullPath(Current().RootDirectory))
+
+    /// Queues one file for upload, replacing any entry already queued for the same path, unless Watch ignores the file.
+    let private enqueueFileUpload path =
+        let fullPath = fileWorkPath path
         let shouldIgnore = shouldIgnoreFileForWatch fullPath
 
         if not shouldIgnore then
@@ -3017,43 +3022,22 @@ module Watch =
     let private removePendingFileUpload filePath =
         let mutable pendingFile = Unchecked.defaultof<PendingFileWorkSnapshot>
 
-        filesToProcess.TryRemove(filePath, &pendingFile)
+        filesToProcess.TryRemove(fileWorkPath filePath, &pendingFile)
 
     /// Cancels pending upload work covered by a delete or rename-old path before status observes the disappearance.
     let private cancelPendingUploadsForDeletedPath fullPath =
-        let mutable canceledFileUpload = removePendingFileUpload fullPath
-
-        match repositoryRelativePath fullPath with
-        | Some relativePath -> if removePendingFileUpload relativePath then canceledFileUpload <- true
-        | None -> ()
-
-        let normalizedFullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(fullPath))
+        let mutable canceledFileUpload = false
+        let normalizedFullPath = Path.TrimEndingDirectorySeparator(fileWorkPath fullPath)
 
         let fullPathPrefix =
             normalizedFullPath
             + string Path.DirectorySeparatorChar
 
-        let relativePathPrefix =
-            match repositoryRelativePath fullPath with
-            | Some relativePath -> Some(relativePath.TrimEnd('/') + "/")
-            | None -> None
-
         for queuedFile in filesToProcess.Keys.ToArray() do
-            let normalizedQueuedFile =
-                try
-                    Path.GetFullPath(queuedFile)
-                with
-                | _ -> queuedFile
-
-            let removeQueuedFile =
-                normalizedQueuedFile.Equals(normalizedFullPath, watchPathComparison)
-                || normalizedQueuedFile.StartsWith(fullPathPrefix, watchPathComparison)
-                || (match relativePathPrefix with
-                    | Some prefix -> queuedFile.StartsWith(prefix, watchPathComparison)
-                    | None -> false)
-
-            if removeQueuedFile then
-                if removePendingFileUpload queuedFile then canceledFileUpload <- true
+            if (queuedFile.Equals(normalizedFullPath, watchPathComparison)
+                || queuedFile.StartsWith(fullPathPrefix, watchPathComparison))
+               && removePendingFileUpload queuedFile then
+                canceledFileUpload <- true
 
         canceledFileUpload
 
@@ -3066,7 +3050,7 @@ module Watch =
             let directoryRelativePath = RelativePath relativePath
             let mutable removedRecoveryEvidence = Unchecked.defaultof<PendingFileWorkSnapshot>
 
-            fileRecoveryEvidence.TryRemove(directoryPath, &removedRecoveryEvidence)
+            fileRecoveryEvidence.TryRemove(fileWorkPath directoryPath, &removedRecoveryEvidence)
             |> ignore
 
             clearProcessedFileRelativePathsPendingStatusForPaths [ directoryRelativePath ]
@@ -4497,10 +4481,20 @@ module Watch =
     /// Publishes a pending-work transition through the normal Watch IPC writer for deterministic Watch tests.
     let internal publishPendingWatchWorkTransitionIfNeededForWatchTests () = publishPendingWatchWorkTransitionIfNeeded ()
 
-    /// Records an accepted production candidate and immediately publishes its pending local-work transition.
+    /// Records an accepted production candidate and publishes the pending state unless Watch has already published it.
+    ///
+    /// Publishing reads the journal, Grace Status and the Watch status file. Doing that for every event of a bulk change
+    /// holds up the FileSystemWatcher until its buffer overflows. A failed publication clears the last published value,
+    /// so the next event tries again. If another process rewrites the status file, the next timer tick restores it,
+    /// because this candidate makes that tick publish.
     let private acceptLocalObservationCandidate kind fullPath seenAt =
         match recordLocalObservationCandidate kind fullPath seenAt with
-        | Some _ -> publishPendingWatchWorkTransitionIfNeeded ()
+        | Some _ ->
+            // The candidate is recorded first, so a clean publication either sees it or leaves Some false here.
+            let pendingWorkAlreadyPublished = lock watchStatusPublishLock (fun () -> lastPublishedHasPendingWatchWork = Some true)
+
+            if not pendingWorkAlreadyPublished then
+                publishPendingWatchWorkTransitionIfNeeded ()
         | None -> ()
 
     /// Applies a due create or rename candidate after its quiet window has separated raw callbacks from filesystem work.
@@ -8520,6 +8514,51 @@ module Watch =
                 fun graceStatus directoryVersions differences -> applyGraceStatusIncrementalAndRecordRevision graceStatus directoryVersions differences
         }
 
+    /// The longest Save message Grace Server accepts, in UTF-16 characters.
+    let private saveMessageMaximumLength = 4096
+
+    /// Builds the Save message for the changed files, one per line. When they don't all fit, the message lists as many as
+    /// it can and ends with how many more there are.
+    let private saveMessageForFileDifferences (fileDifferences: List<FileSystemDifference>) =
+        let lines =
+            fileDifferences
+            |> Seq.map (fun fileDifference ->
+                match fileDifference.DifferenceType with
+                | Change -> $"{fileDifference.RelativePath}"
+                | Add -> $"Add {fileDifference.RelativePath}"
+                | Delete -> $"Delete {fileDifference.RelativePath}")
+            |> Seq.toArray
+
+        let newLineLength = Environment.NewLine.Length
+
+        let completeLength =
+            (lines |> Array.sumBy (fun line -> line.Length))
+            + newLineLength * (lines.Length - 1)
+
+        if completeLength <= saveMessageMaximumLength then
+            String.Join(Environment.NewLine, lines)
+        else
+            let moreFiles count = if count = 1 then "and 1 more file" else $"and {count} more files"
+
+            let mutable listed = 0
+            let mutable listedLength = 0
+
+            // Each listed line leaves room for the ending that would follow it.
+            while listed < lines.Length
+                  && listedLength
+                     + lines[listed].Length
+                     + newLineLength
+                     + (moreFiles (lines.Length - listed - 1)).Length
+                     <= saveMessageMaximumLength do
+                listedLength <-
+                    listedLength
+                    + lines[listed].Length
+                    + newLineLength
+
+                listed <- listed + 1
+
+            String.Join(Environment.NewLine, Array.append (Array.take listed lines) [| moreFiles (lines.Length - listed) |])
+
     /// Applies already-derived filesystem differences to Grace Status, object cache, and save history through `clients`.
     let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
         task {
@@ -8590,29 +8629,7 @@ module Watch =
                         .Where(fun diff -> diff.FileSystemEntryType = FileSystemEntryType.File)
                         .ToList()
 
-                let message =
-                    if fileDifferences |> Seq.isEmpty then
-                        String.Empty
-                    else
-                        let sb = stringBuilderPool.Get()
-
-                        try
-                            for fileDifference in fileDifferences do
-                                match fileDifference.DifferenceType with
-                                | Change ->
-                                    sb.AppendLine($"{fileDifference.RelativePath}")
-                                    |> ignore
-                                | Add ->
-                                    sb.AppendLine($"Add {fileDifference.RelativePath}")
-                                    |> ignore
-                                | Delete ->
-                                    sb.AppendLine($"Delete {fileDifference.RelativePath}")
-                                    |> ignore
-
-                            let saveMessage = sb.ToString()
-                            saveMessage.Remove(saveMessage.LastIndexOf(Environment.NewLine), Environment.NewLine.Length)
-                        finally
-                            stringBuilderPool.Return(sb)
+                let message = saveMessageForFileDifferences fileDifferences
 
                 // The echo intent for the root this save's Reference names. Recovery can rebuild the root, so each
                 // attempt records its own root and fails the previous attempt's intent.

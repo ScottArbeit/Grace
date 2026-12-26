@@ -1288,12 +1288,13 @@ module MissingDirectoryVersionRecoveryTests =
             |> should contain (atPath reached path).DirectoryVersionId
 
     /// What one save through Watch's background status update did locally.
-    type private WatchBackgroundSave = { Result: GraceStatus option; ObjectCacheWrites: List<LocalDirectoryVersion list> }
+    type private WatchBackgroundSave = { Result: GraceStatus option; ObjectCacheWrites: List<LocalDirectoryVersion list>; SaveMessages: List<string> }
 
     /// Runs one save through Watch's background status update, the caller `grace watch` uses, against the fake server.
     /// Watch's confidence in the update follows `trusted`.
     let private watchBackgroundSave (fixture: Fixture) (trusted: unit -> bool) =
         let objectCacheWrites = List<LocalDirectoryVersion list>()
+        let saveMessages = List<string>()
 
         let recoveryOperations =
             {
@@ -1317,8 +1318,10 @@ module MissingDirectoryVersionRecoveryTests =
                 Recovery = recoveryOperations
                 ReadSavedTree = fixture.Server.GetSavedDirectoryVersions
                 CreateSaveReference =
-                    fun root _ ->
+                    fun root message ->
                         task {
+                            saveMessages.Add message
+
                             match! fixture.Server.CreateReference root with
                             | Ok referenceId -> return Ok(GraceReturnValue.Create (string referenceId) correlationId)
                             | Error error -> return Error error
@@ -1355,9 +1358,72 @@ module MissingDirectoryVersionRecoveryTests =
                         .GetAwaiter()
                         .GetResult()
 
-                { Result = result; ObjectCacheWrites = objectCacheWrites }
+                { Result = result; ObjectCacheWrites = objectCacheWrites; SaveMessages = saveMessages }
             finally
                 Grace.CLI.Command.Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ())
+
+    /// Runs one Watch save that changes `c/sibling.txt` and deletes `deletedPaths`, and returns the Save message.
+    let private watchSaveMessage (deletedPaths: string seq) =
+        let fixture, _ = siblingChangeFixture ()
+        let differences = List<FileSystemDifference>(fixture.Differences)
+
+        for path in deletedPaths do
+            differences.Add(FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File (RelativePath path))
+
+        let saved = watchBackgroundSave { fixture with Differences = differences } (fun () -> true)
+        saved.Result.IsSome |> should equal true
+        saved.SaveMessages.Count |> should equal 1
+        saved.SaveMessages[0]
+
+    /// Grace Server refuses a Save message over 4,096 characters. A bulk change lists the files that fit and counts the
+    /// rest, and a message of exactly 4,096 characters still lists every file.
+    [<Test>]
+    let ``a watch save message lists changed files up to the server's limit and counts the rest`` () =
+        let line path = $"Delete {path}"
+        let newLine = Environment.NewLine
+        let firstLine = "c/sibling.txt"
+
+        // Brackets and non-English text must arrive unchanged.
+        let bulkPaths =
+            [
+                for index in 1..200 -> $"src/[área] 資料/{index:D3}-{String('x', 80)}.txt"
+            ]
+
+        let bulkLines = (watchSaveMessage bulkPaths).Split(newLine)
+        let listed = bulkLines[1 .. bulkLines.Length - 2]
+
+        String.Join(newLine, bulkLines).Length
+        |> should be (lessThanOrEqualTo 4096)
+
+        bulkLines[0] |> should equal firstLine
+        listed.Length |> should be (greaterThan 30)
+
+        listed
+        |> should
+            equal
+            (bulkPaths
+             |> List.take listed.Length
+             |> List.map line
+             |> List.toArray)
+
+        bulkLines[bulkLines.Length - 1]
+        |> should equal $"and {200 - listed.Length} more files"
+
+        // One deleted path that fills the message exactly, followed by nothing.
+        let exactPath =
+            String(
+                'y',
+                4096
+                - firstLine.Length
+                - newLine.Length
+                - (line "").Length
+            )
+
+        watchSaveMessage [ exactPath ]
+        |> should equal $"{firstLine}{newLine}{line exactPath}"
+
+        watchSaveMessage [ exactPath + "y" ]
+        |> should equal $"{firstLine}{newLine}and 1 more file"
 
     /// A file event while the first Reference request is in flight costs Watch its confidence in the save. The Reference
     /// answers that a DirectoryVersion is missing, and recovery must not upload the rebuilt DirectoryVersions or send the

@@ -14837,6 +14837,39 @@ module WatchTests =
             uploadCalls |> should equal 2
             updateCalls |> should equal 1)
 
+    /// Verifies that one new file is uploaded once however Watch finds it, and that deleting it cancels that upload.
+    [<Test>]
+    let ``file in a new nested directory is queued once from its event, its directory and startup`` () =
+        withTempRepo (fun root ->
+            let status = graceStatusTracking Array.empty<string> [| "src" |]
+            Watch.setGraceStatusForWatchTests status
+            Watch.setReadGraceStatusFileForWatchTests (fun () -> Task.FromResult(status))
+
+            let newDirectory = Path.Combine(root, "src", "new")
+            let filePath = Path.Combine(newDirectory, "file.txt")
+            Directory.CreateDirectory(newDirectory) |> ignore
+            File.WriteAllText(filePath, "new content")
+
+            // `grace watch` can start in a subdirectory, so a relative path belongs to the repository root.
+            Environment.CurrentDirectory <- Path.Combine(root, "src")
+
+            Watch.queueStartupDifferenceForWatch (FileSystemDifference.Create Add FileSystemEntryType.File "src/new/file.txt")
+            Watch.OnCreated(createdEvent newDirectory)
+            Watch.OnCreated(createdEvent filePath)
+
+            Watch
+                .pendingWatchWorkSnapshotForTests()
+                .FilesToProcess
+            |> should equal [| filePath |]
+
+            File.Delete(filePath)
+            Watch.OnDeleted(deletedEvent filePath)
+
+            Watch
+                .pendingWatchWorkSnapshotForTests()
+                .FilesToProcess
+            |> should equal Array.empty<string>)
+
     /// Verifies that a tracked renamed directory publishes dirty IPC even when the old path is ignored.
     [<Test>]
     let ``renamed directory add publishes dirty status when old path is ignored`` () =
@@ -16353,7 +16386,6 @@ module WatchTests =
             let childRelativePath = "unmatched-parent/child.txt"
             let directoryPath = Path.Combine(root, directoryRelativePath)
             let childPath = Path.Combine(directoryPath, "child.txt")
-            let requeuedChildPath = Path.Combine(root, childRelativePath)
 
             let status =
                 graceStatusTracking [| childRelativePath |] [|
@@ -16425,7 +16457,7 @@ module WatchTests =
             let afterRequeue = Watch.pendingWatchWorkSnapshotForTests ()
 
             afterRequeue.FilesToProcess
-            |> should equal [| requeuedChildPath |]
+            |> should equal [| childPath |]
 
             afterRequeue.StatusUpdateTriggers
             |> should equal [| directoryRelativePath |]
@@ -16579,8 +16611,9 @@ module WatchTests =
     /// Verifies that startup-derived file differences use the shared apply seam without rescanning.
     [<Test>]
     let ``startup file difference applies pre-derived differences without scan-oriented update`` () =
-        withTempRepo (fun _ ->
+        withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "offline-add.txt"
+            File.WriteAllText(Path.Combine(root, "offline-add.txt"), "offline content")
             /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable scanOrientedUpdateCalls = 0
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
@@ -16734,6 +16767,7 @@ module WatchTests =
     let ``startup apply retries failed status application without scan`` () =
         withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "retry-after-failed-status.txt"
+            File.WriteAllText(Path.Combine(root, "retry-after-failed-status.txt"), "startup content")
             let liveFilePath = Path.Combine(root, "live-upload-after-failed-status.txt")
             let liveUploadDifference = FileSystemDifference.Create Add FileSystemEntryType.File "live-upload-after-failed-status.txt"
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
@@ -16903,6 +16937,7 @@ module WatchTests =
     let ``startup apply preserves unrelated status-only trigger for later scan`` () =
         withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "startup-add.txt"
+            File.WriteAllText(Path.Combine(root, "startup-add.txt"), "startup content")
             let unrelatedDeletedPath = Path.Combine(root, "unrelated-delete.txt")
             /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable scanOrientedUpdateCalls = 0
@@ -16915,8 +16950,10 @@ module WatchTests =
             /// Reads status needed by the test scenario.
             let readStatus () = Task.FromResult(GraceStatus.Default)
 
-            /// Builds upload test data used to exercise CLI watch behavior.
-            let upload _ _ = Task.FromResult(())
+            /// Records the uploaded content for the startup file.
+            let upload _ filePath =
+                recordUploadedFileVersion $"{filePath}"
+                Task.FromResult(())
 
             /// Builds scan-oriented update test data used to exercise CLI watch behavior.
             let updateGraceStatus status _ =
@@ -17736,6 +17773,43 @@ module WatchTests =
 
             File.ReadAllText(Services.IpcFileName())
             |> should equal dirtyJson)
+
+    /// Verifies that the next timer tick restores the pending status after another process overwrote it as clean.
+    [<Test>]
+    let ``watch pending status overwritten by another process is restored on the next tick`` () =
+        withTempRepo (fun root ->
+            let status = graceStatusTracking Array.empty<string> Array.empty<string>
+            let directoryIds = HashSet<DirectoryVersionId>(status.Index.Keys)
+
+            /// Writes the clean status another process would leave behind.
+            let writeCleanStatus () =
+                Services.setGraceWatchHasPendingWorkForStatus false
+
+                (Services.updateGraceWatchInterprocessFile status (Some directoryIds))
+                    .GetAwaiter()
+                    .GetResult()
+
+            Watch.setGraceStatusForWatchTests status
+            Watch.setReadGraceStatusFileForPendingWorkTransitionForWatchTests (fun () -> Task.FromResult(status))
+            Watch.setLocalObservationCandidateSchedulingForWatchTests true
+            writeCleanStatus ()
+
+            let filePath = Path.Combine(root, "overwritten-status.txt")
+            File.WriteAllText(filePath, "first content")
+            Watch.OnChanged(changedEvent filePath)
+
+            readWatchStatusJsonBooleanProperty "HasPendingWatchWork"
+            |> should equal true
+
+            writeCleanStatus ()
+            File.WriteAllText(filePath, "second content")
+            Watch.OnChanged(changedEvent filePath)
+
+            // A timer tick starts by draining the due candidates.
+            Watch.processDueLocalObservationCandidatesForWatchTests DateTime.UtcNow
+
+            readWatchStatusJsonBooleanProperty "HasPendingWatchWork"
+            |> should equal true)
 
     /// Verifies reason transitions remain diagnostic while an unchanged public dirty contract is not rewritten.
     [<Test; Category("WatchPendingReasons")>]
