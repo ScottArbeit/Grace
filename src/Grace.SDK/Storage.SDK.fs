@@ -188,6 +188,20 @@ module Storage =
             do! gzStream.CopyToAsync(fileWriter)
         }
 
+    /// Reads a completed local file and returns true when its content hash is the one in the FileVersion. That is the BLAKE3 hash when
+    /// the FileVersion has one. An older FileVersion may have only a SHA-256 hash.
+    let private hasExpectedContent (fileVersion: FileVersion) (path: string) =
+        task {
+            use stream = File.Open(path, fileStreamOptionsRead)
+
+            if String.IsNullOrWhiteSpace fileVersion.Blake3Hash then
+                let! sha256Hash = computeSha256ForFile stream fileVersion.RelativePath
+                return String.Equals(sha256Hash, fileVersion.Sha256Hash, StringComparison.OrdinalIgnoreCase)
+            else
+                let! blake3Hash = computeBlake3ForFile stream
+                return String.Equals(blake3Hash, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)
+        }
+
     /// Deletes a temporary file if it exists. One that can't be deleted is harmless, because its name is never used again.
     let private deleteTemporaryFile (path: string) =
         try
@@ -220,7 +234,7 @@ module Storage =
                         |> ignore
 
                         // Every later command trusts a file that has its final name in the object cache. So the file gets that name only
-                        // when it is complete, even if this process is killed.
+                        // when it is complete and its content hash is right, even if this process is killed.
                         let downloadPath = getTemporarySiblingPath objectFilePath
                         let decompressedPath = getTemporarySiblingPath objectFilePath
 
@@ -230,17 +244,26 @@ module Storage =
                             let! azureResponse = blobClient.DownloadToAsync(downloadPath)
 
                             if not <| azureResponse.IsError then
-                                if fileVersion.IsBinary then
-                                    File.Move(downloadPath, objectFilePath, overwrite = true)
-                                else
+                                if not fileVersion.IsBinary then
                                     do! decompressFile downloadPath decompressedPath
-                                    File.Move(decompressedPath, objectFilePath, overwrite = true)
 
-                                return
-                                    GraceReturnValue.Create "Retrieved all files from object storage." correlationId
-                                    |> fun value ->
-                                        value.enhance downloadUriReturnValue.Properties
-                                        |> Ok
+                                let completedPath = if fileVersion.IsBinary then downloadPath else decompressedPath
+
+                                match! hasExpectedContent fileVersion completedPath with
+                                | true ->
+                                    File.Move(completedPath, objectFilePath, overwrite = true)
+
+                                    return
+                                        GraceReturnValue.Create "Retrieved all files from object storage." correlationId
+                                        |> fun value ->
+                                            value.enhance downloadUriReturnValue.Properties
+                                            |> Ok
+                                | false ->
+                                    let error = GraceError.Create $"The downloaded content of {fileVersion.RelativePath} does not match its hash." correlationId
+
+                                    return
+                                        error.enhance downloadUriReturnValue.Properties
+                                        |> Error
                             else
                                 let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
 
