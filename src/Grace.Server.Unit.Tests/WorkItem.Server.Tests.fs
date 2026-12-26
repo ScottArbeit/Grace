@@ -1846,7 +1846,7 @@ type WorkItemArtifactLinkObservationTests() =
         let link (correlationId: string) (expectedStatus: int) (expectedReads: int) =
             task {
                 reads <- 0
-                let context = Grace.Server.Unit.Tests.EntityNotFoundAnswers.createContext []
+                let context = Grace.Server.Unit.Tests.EntityNotFoundAnswers.createContext [  ]
                 let parameters = LinkArtifactParameters(WorkItemId = string workItemId, ArtifactId = string artifactId)
                 context.Request.Body <- new IO.MemoryStream(Encoding.UTF8.GetBytes(Grace.Shared.Utilities.serialize parameters))
                 context.Items[ Grace.Shared.Constants.CorrelationId ] <- correlationId
