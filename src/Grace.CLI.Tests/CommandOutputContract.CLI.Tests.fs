@@ -24,6 +24,7 @@ module CommandOutputContractRegistryTests =
         | "--after" -> "+15m"
         | "--allows-large-files"
         | "--anonymous-access"
+        | "--enabled"
         | "--record-saves" -> "true"
         | "--branch-name"
         | "--display-name"

@@ -124,8 +124,9 @@ module Repository =
             (new Option<String>(OptionName.Status, Required = true, Description = "The status of the repository.", Arity = ArgumentArity.ExactlyOne))
                 .AcceptOnlyFromAmong(RepositoryStatus.Names)
 
+        // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
         let recordSaves =
-            new Option<bool>(
+            new Option<Nullable<bool>>(
                 OptionName.RecordSaves,
                 Required = true,
                 Description = "True to record all saves; false to turn it off.",
@@ -234,16 +235,18 @@ module Repository =
                 DefaultValueFactory = (fun _ -> false)
             )
 
+        // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
         let anonymousAccess =
-            new Option<bool>(
+            new Option<Nullable<bool>>(
                 OptionName.AnonymousAccess,
                 Required = true,
                 Description = "The anonymous access setting to store for the Repository. Permission checks ignore this setting.",
                 Arity = ArgumentArity.ExactlyOne
             )
 
+        // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
         let allowsLargeFiles =
-            new Option<bool>(
+            new Option<Nullable<bool>>(
                 OptionName.AllowsLargeFiles,
                 Required = true,
                 Description = "Enable or disable large file support for the repository.",
@@ -1320,7 +1323,7 @@ module Repository =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
-                                RecordSaves = parseResult.GetValue(Options.recordSaves),
+                                RecordSaves = parseResult.GetValue(Options.recordSaves).Value,
                                 CorrelationId = getCorrelationId parseResult
                             )
 
@@ -2039,7 +2042,12 @@ module Repository =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
-                                AnonymousAccess = parseResult.GetValue(Options.anonymousAccess),
+                                AnonymousAccess =
+                                    parseResult
+                                        .GetValue(
+                                            Options.anonymousAccess
+                                        )
+                                        .Value,
                                 CorrelationId = getCorrelationId parseResult
                             )
 
@@ -2093,7 +2101,12 @@ module Repository =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
-                                AllowsLargeFiles = parseResult.GetValue(Options.allowsLargeFiles),
+                                AllowsLargeFiles =
+                                    parseResult
+                                        .GetValue(
+                                            Options.allowsLargeFiles
+                                        )
+                                        .Value,
                                 CorrelationId = getCorrelationId parseResult
                             )
 
