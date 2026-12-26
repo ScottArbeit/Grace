@@ -344,7 +344,7 @@ test("Tier 2 download requests a raw text URI and writes bytes to an existing ou
         assert.equal(body.FileVersion, undefined);
         assert.equal(body.ReferenceId, "11111111-1111-4111-8111-111111111111");
         assert.equal(body.RelativePath, "docs/hello.txt");
-        assert.equal(body.Sha256Hash, "abc123");
+        assert.equal(body.Sha256Hash, sha256Hex("downloaded bytes"));
         assert.equal(body.Blake3Hash, "def456");
         return textResponse("https://storage.example.test/download?sig=hidden", {
           "X-Correlation-Id": "corr-download-response",
@@ -366,7 +366,7 @@ test("Tier 2 download requests a raw text URI and writes bytes to an existing ou
       referenceId: "11111111-1111-4111-8111-111111111111",
       fileVersion: {
         RelativePath: "docs/hello.txt",
-        Sha256Hash: "abc123",
+        Sha256Hash: sha256Hex("downloaded bytes"),
         Blake3Hash: "def456",
         IsBinary: true,
         Size: 16,
@@ -408,7 +408,7 @@ test("Tier 4 local progress for download reports sanitized milestones only", asy
       referenceId: "11111111-1111-4111-8111-111111111111",
       fileVersion: {
         RelativePath: "docs/hello.txt",
-        Sha256Hash: "abc123",
+        Sha256Hash: sha256Hex("downloaded bytes"),
         IsBinary: true,
         Size: 16,
       },
@@ -604,14 +604,38 @@ test("Tier 4 download progress callback exceptions stop before credential-bearin
   }
 });
 
+/** Grace's serialized ContentReference for each way it stores a file. ReferenceType is camelCase on the wire. */
+const contentReferences = {
+  fileManifest: { ReferenceType: "fileManifest", Manifest: { ManifestAddress: "unused-by-download" } },
+  wholeFileContent: { ReferenceType: "wholeFileContent" },
+};
+
+/** Builds a FileVersion the way Grace serializes it, which omits IsBinary when it is false. */
+function serializedFileVersion({ content, isBinary, referenceType, sha256Hash }) {
+  return {
+    Blake3Hash: "b".repeat(64),
+    ContentReference: contentReferences[referenceType],
+    ...(isBinary ? { IsBinary: true } : {}),
+    RelativePath: "docs/hello.txt",
+    Sha256Hash: sha256Hash ?? sha256Hex(content),
+    Size: content.byteLength,
+  };
+}
+
 /**
- * Downloads one manifest-backed FileVersion through a fake Grace whose storage answers with the given transfer.
- * Returns the getDownloadUri request body, the outcome, and the output file's bytes or null when none was written.
+ * Downloads one FileVersion through a fake Grace whose storage answers with the given transfer. When existingOutput is
+ * given, the output file already holds those bytes and may be overwritten. Returns the getDownloadUri request body, the
+ * outcome, and the output file's bytes or null when there is no output file.
  */
-async function downloadManifestFile({ content, isBinary, transferBody, transferHeaders, sha256Hash }) {
-  const temp = await mkdtemp(join(tmpdir(), "grace-manifest-download-"));
+async function downloadThroughFakes({ existingOutput, fileVersion, transferBody, transferHeaders }) {
+  const temp = await mkdtemp(join(tmpdir(), "grace-download-content-"));
   const outputPath = join(temp, "hello.txt");
   let requestBody;
+
+  if (existingOutput !== undefined) {
+    await writeFile(outputPath, existingOutput);
+  }
+
   const client = new GraceClient({
     fetch: async (url, init) => {
       if (url.toString() === "http://localhost:5000/storage/getDownloadUri") {
@@ -631,15 +655,8 @@ async function downloadManifestFile({ content, isBinary, transferBody, transferH
     try {
       result = await client.downloadFile({
         referenceId: "11111111-1111-4111-8111-111111111111",
-        fileVersion: {
-          Blake3Hash: "b".repeat(64),
-          // Grace's serialized shape: camelCase ReferenceType, and IsBinary omitted when false.
-          ContentReference: { ReferenceType: "fileManifest", Manifest: { ManifestAddress: "unused-by-download" } },
-          ...(isBinary ? { IsBinary: true } : {}),
-          RelativePath: "docs/hello.txt",
-          Sha256Hash: sha256Hash ?? sha256Hex(content),
-          Size: content.byteLength,
-        },
+        allowOverwrite: existingOutput !== undefined,
+        fileVersion,
         outputPath,
         repositoryName: "repo",
       });
@@ -652,6 +669,15 @@ async function downloadManifestFile({ content, isBinary, transferBody, transferH
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
+}
+
+/** Downloads one manifest-backed FileVersion through the fakes. */
+function downloadManifestFile({ content, isBinary, transferBody, transferHeaders, sha256Hash }) {
+  return downloadThroughFakes({
+    fileVersion: serializedFileVersion({ content, isBinary, referenceType: "fileManifest", sha256Hash }),
+    transferBody,
+    transferHeaders,
+  });
 }
 
 test("Tier 2 manifest-backed download sends the whole-file proof and gunzips the server-assembled text file", async () => {
@@ -710,6 +736,86 @@ test("Tier 2 manifest-backed download writes nothing when a text file's transfer
 
   assert.match(error?.message ?? "", /could not be decompressed/);
   assert.equal(written, null);
+});
+
+test("Tier 2 whole-file download gunzips text stored without a Content-Encoding header", async () => {
+  // Grace stores typed PromotionSet conflict text this way, so fetch hands over the gzip bytes unchanged.
+  const content = Buffer.from("resolved with typed text: caf\u00e9\n");
+  const serialized = serializedFileVersion({ content, isBinary: false, referenceType: "wholeFileContent" });
+  const { ContentReference, ...withoutReference } = serialized;
+
+  for (const fileVersion of [serialized, { ...serialized, IsBinary: false }, withoutReference]) {
+    const { error, result, written } = await downloadThroughFakes({ fileVersion, transferBody: gzipSync(content) });
+
+    assert.equal(error, undefined);
+    assert.deepEqual(written, content);
+    assert.equal(result.bytesWritten, content.byteLength);
+  }
+});
+
+test("Tier 2 whole-file download does not gunzip text the transport already decoded", async () => {
+  // The CLI stores text with Content-Encoding: gzip, so fetch decodes it and leaves the header in place.
+  const content = Buffer.from("uploaded by the CLI\n");
+  const { error, written } = await downloadThroughFakes({
+    fileVersion: serializedFileVersion({ content, isBinary: false, referenceType: "wholeFileContent" }),
+    transferBody: content,
+    transferHeaders: { "Content-Encoding": "gzip" },
+  });
+
+  assert.equal(error, undefined);
+  assert.deepEqual(written, content);
+});
+
+test("Tier 2 whole-file download writes a binary file that is itself gzip as stored", async () => {
+  const content = gzipSync("an archive, not Grace's compression");
+  const { error, written } = await downloadThroughFakes({
+    fileVersion: serializedFileVersion({ content, isBinary: true, referenceType: "wholeFileContent" }),
+    transferBody: content,
+  });
+
+  assert.equal(error, undefined);
+  assert.deepEqual(written, content);
+});
+
+test("Tier 2 whole-file download leaves the output path alone when the bytes do not match the SHA-256 hash", async () => {
+  const content = Buffer.from("expected\n");
+  const corrupted = Buffer.from("corrupted\n");
+  const existing = Buffer.from("existing output\n");
+
+  for (const isBinary of [true, false]) {
+    const fileVersion = serializedFileVersion({ content, isBinary, referenceType: "wholeFileContent" });
+    const transferBody = isBinary ? corrupted : gzipSync(corrupted);
+    const created = await downloadThroughFakes({ fileVersion, transferBody });
+    const overwritten = await downloadThroughFakes({ existingOutput: existing, fileVersion, transferBody });
+
+    assert.match(created.error?.message ?? "", /does not match its SHA-256 hash/);
+    assert.equal(created.written, null);
+    assert.match(overwritten.error?.message ?? "", /does not match its SHA-256 hash/);
+    assert.deepEqual(overwritten.written, existing);
+  }
+});
+
+test("Tier 2 download returns a FileVersion that keeps IsBinary and works for a second download", async () => {
+  const content = Buffer.from("downloaded twice\n");
+
+  for (const referenceType of Object.keys(contentReferences)) {
+    for (const isBinary of [false, true]) {
+      const transferBody = isBinary ? content : gzipSync(content);
+      const first = await downloadThroughFakes({
+        fileVersion: serializedFileVersion({ content, isBinary, referenceType }),
+        transferBody,
+      });
+
+      assert.equal(first.error, undefined);
+      assert.equal(first.result.fileVersion.IsBinary, isBinary);
+
+      const second = await downloadThroughFakes({ fileVersion: first.result.fileVersion, transferBody });
+
+      assert.equal(second.error, undefined);
+      assert.equal(second.result.fileVersion.IsBinary, isBinary);
+      assert.deepEqual(second.written, content);
+    }
+  }
 });
 
 test("Tier 2 transfer honors cancellation signals", async () => {
