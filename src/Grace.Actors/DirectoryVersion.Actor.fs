@@ -1615,8 +1615,16 @@ module DirectoryVersion =
                         // Check if the subdirectory versions have already been generated and cached.
                         let cachedSubdirectoryVersions =
                             task {
-                                if not forceRegenerate
-                                   && directoryVersionBlobClient.Exists() then
+                                let! isCached =
+                                    task {
+                                        if forceRegenerate then
+                                            return false
+                                        else
+                                            let! exists = directoryVersionBlobClient.ExistsAsync()
+                                            return exists.Value
+                                    }
+
+                                if isCached then
                                     use! blobStream = directoryVersionBlobClient.OpenReadAsync()
 
                                     let! directoryVersions =
@@ -1672,7 +1680,7 @@ module DirectoryVersion =
                             do!
                                 Parallel.ForEachAsync(
                                     directoryVersionDto.DirectoryVersion.Directories,
-                                    Constants.ParallelOptions,
+                                    Constants.NestedServerStorageParallelOptions,
                                     (fun subdirectoryVersionId ct ->
                                         ValueTask(
                                             task {
@@ -1953,7 +1961,7 @@ module DirectoryVersion =
                                                 do!
                                                     Parallel.ForEachAsync(
                                                         filesToValidate,
-                                                        Constants.ParallelOptions,
+                                                        Constants.ServerStorageParallelOptions,
                                                         (fun fileVersion ct ->
                                                             ValueTask(
                                                                 task {
