@@ -25,6 +25,7 @@ open System.Linq
 open System.Net
 open System.Net.Http
 open System.Net.Http.Json
+open System.Threading
 open System.Threading.Tasks
 open System.Text
 open Grace.Shared.Parameters.Storage
@@ -464,22 +465,50 @@ module Storage =
     let SaveFileToObjectStorage (repositoryId: RepositoryId) (fileVersion: FileVersion) (blobUriWithSasToken: Uri) correlationId =
         SaveFileToObjectStorageWithMetadata repositoryId fileVersion blobUriWithSasToken (Dictionary<string, string>()) correlationId
 
+    /// The slowest rate, in bytes per second, at which one ContentBlock may still finish uploading before its request times
+    /// out. Four blocks share the link, so this allows about 0.25 Mbps in total.
+    [<Literal>]
+    let private SlowestContentBlockUploadRate = 8192.0
+
+    /// Extra time for a small request that Grace sends while other ContentBlocks of the file upload. On a slow link the
+    /// request waits behind their bytes: three blocks of 700 KB take 17 seconds at 1 Mbps.
+    let private timeToShareLink = TimeSpan.FromSeconds 60.0
+
+    /// Extra time that all attempts to upload one ContentBlock share. The Azure client tries up to six times. Every attempt may
+    /// take as long as the block's size allows, but together they get that time once, plus this allowance. That is usually
+    /// enough to send the block again after a dropped connection, and dead storage is reported in minutes. On the slowest links,
+    /// a connection that drops near the end of a large block can still run out of time.
+    let private contentBlockRetryAllowance = TimeSpan.FromSeconds 60.0
+
     /// Uploads an encoded ContentBlock payload directly to object storage and returns its placement metadata.
     let SaveContentBlockToObjectStorage (contentBlockAddress: ContentBlockAddress) (payload: byte array) (blobUriWithSasToken: Uri) correlationId =
         task {
+            use deadline = new CancellationTokenSource()
+
             try
                 match Current().ObjectStorageProvider with
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | ObjectStorageProvider.AzureBlobStorage ->
                     // This client talks directly to Azure Blob Storage, not the Grace API, so it intentionally omits Grace client identity headers.
-                    use transport = new HttpClientTransport(getHttpClient correlationId)
+                    let httpClient = getHttpClient correlationId
+
+                    // HttpClient's timeout covers sending the payload. Allow for its size, and still end a dead connection.
+                    httpClient.Timeout <-
+                        httpClient.Timeout
+                        + TimeSpan.FromSeconds(
+                            float payload.Length
+                            / SlowestContentBlockUploadRate
+                        )
+
+                    use transport = new HttpClientTransport(httpClient)
 
                     let blobClientOptions = BlobClientOptions(Transport = transport)
                     blobClientOptions.Retry.NetworkTimeout <- TimeSpan.FromMinutes(60.0)
 
                     let blockBlobClient = BlockBlobClient(blobUriWithSasToken, blobClientOptions)
                     use payloadStream = new MemoryStream(payload, writable = false)
-                    let! response = blockBlobClient.UploadAsync(payloadStream)
+                    deadline.CancelAfter(httpClient.Timeout + contentBlockRetryAllowance)
+                    let! response = blockBlobClient.UploadAsync(payloadStream, cancellationToken = deadline.Token)
 
                     return Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken (Some(response.Value.ETag.ToString()))) correlationId)
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
@@ -487,6 +516,14 @@ module Storage =
             with
             | :? RequestFailedException as ex when isExistingContentBlockUploadConflict ex ->
                 return Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken None) correlationId)
+            // The Azure client wraps a cancelled retry in an exception about its retry settings, so check the deadline instead of the type.
+            | _ when deadline.IsCancellationRequested ->
+                return
+                    Error(
+                        GraceError.Create
+                            $"Object storage did not confirm ContentBlock {contentBlockAddress} ({payload.Length / 1024} KB) in time. Save again to retry."
+                            correlationId
+                    )
             | ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)
@@ -571,6 +608,7 @@ module Storage =
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
+                    httpClient.Timeout <- httpClient.Timeout + timeToShareLink
                     do! Auth.addAuthorizationHeader httpClient
                     let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockUploadUri"
                     let jsonContent = createJsonContent parameters
@@ -662,14 +700,19 @@ module Storage =
 
     /// Confirms the object-storage placement for a ContentBlock payload uploaded by the SDK.
     let ConfirmContentBlockUpload (parameters: ConfirmContentBlockUploadParameters) =
-        Common.postServer<ConfirmContentBlockUploadParameters, UploadSessionDecision> (
-            parameters |> Common.ensureCorrelationIdIsSet,
-            "storage/confirmContentBlockUpload"
-        )
+        Common.postServerWithExtraTime<ConfirmContentBlockUploadParameters, UploadSessionDecision>
+            timeToShareLink
+            (parameters |> Common.ensureCorrelationIdIsSet, "storage/confirmContentBlockUpload")
 
-    /// Finalizes a manifest upload session after all reused and uploaded blocks are accounted for.
+    /// Finalizes a manifest upload session after all reused and uploaded blocks are accounted for. The server reads back and
+    /// verifies every block of the file first, so the response may take an extra second per MiB.
     let FinalizeManifestUpload (parameters: FinalizeManifestUploadParameters) =
-        Common.postServer<FinalizeManifestUploadParameters, UploadSessionDecision> (
-            parameters |> Common.ensureCorrelationIdIsSet,
-            "storage/finalizeManifestUpload"
-        )
+        let extraTime =
+            if isNull (box parameters.Manifest) then
+                TimeSpan.Zero
+            else
+                TimeSpan.FromSeconds(float parameters.Manifest.Size / 1048576.0)
+
+        Common.postServerWithExtraTime<FinalizeManifestUploadParameters, UploadSessionDecision>
+            extraTime
+            (parameters |> Common.ensureCorrelationIdIsSet, "storage/finalizeManifestUpload")

@@ -51,7 +51,16 @@ type ManifestDownloadSdkTests() =
         let blocks = Dictionary<ContentBlockAddress, byte array>()
 
         for uploadPlan in plan.ContentBlockUploads do
-            match ContentBlockFormat.encode [ ContentBlockFormat.createChunk 0L uploadPlan.Bytes ] with
+            let block = plan.Blocks[uploadPlan.BlockIndex]
+
+            let chunks =
+                block.ChunkIndexes
+                |> Array.map (fun chunkIndex ->
+                    let chunk = plan.Chunks[chunkIndex]
+                    let offset = chunk.Offset - block.Offset
+                    ContentBlockFormat.createChunk offset (Array.sub uploadPlan.Bytes (int offset) chunk.Length))
+
+            match ContentBlockFormat.encode chunks with
             | Error error -> failwith $"Failed to encode test ContentBlock: {error}."
             | Ok encodedBlock -> blocks[encodedBlock.Address] <- encodedBlock.Payload
 
@@ -144,7 +153,7 @@ type ManifestDownloadSdkTests() =
     [<Test>]
     member _.ManifestDownloadResolvesBlocksAndReconstructsOriginalBytes() =
         task {
-            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 4uy
 
             let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
@@ -201,7 +210,7 @@ type ManifestDownloadSdkTests() =
     [<Test>]
     member _.ManifestDownloadRequestsOnlyManifestIdentityForEachBlockUri() =
         task {
-            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 9uy
 
             let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
@@ -288,7 +297,7 @@ type ManifestDownloadSdkTests() =
     member _.CliObjectDownloadPreservesManifestReferenceBeforeChoosingDownloadPath() =
         ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
             task {
-                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
                 payload[0] <- 6uy
 
                 let plan =
@@ -374,7 +383,7 @@ type ManifestDownloadSdkTests() =
     member _.CliManifestDownloadReportsObjectCacheWriteFailuresAsGraceErrors() =
         ManifestDownloadSdkTests.WithTempConfiguration (fun root ->
             task {
-                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
                 payload[0] <- 7uy
 
                 let plan =
@@ -440,7 +449,7 @@ type ManifestDownloadSdkTests() =
     member _.CliManifestDownloadDeletesPartialObjectCacheFileOnFailure() =
         ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
             task {
-                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
                 payload[0] <- 8uy
 
                 let plan =
@@ -494,7 +503,7 @@ type ManifestDownloadSdkTests() =
     [<Test>]
     member _.ManifestDownloadRejectsOutOfOrderManifestRanges() =
         task {
-            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 2)
+            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 24)
 
             let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
 
@@ -539,7 +548,7 @@ type ManifestDownloadSdkTests() =
     [<Test>]
     member _.ManifestDownloadRejectsCorruptContentBlockPayload() =
         task {
-            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 5uy
 
             let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
