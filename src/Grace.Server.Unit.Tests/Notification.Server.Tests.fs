@@ -1907,54 +1907,39 @@ type NotificationServerTests() =
                 ))
         )
 
-    /// Verifies that commit current-branch broadcasts are ordered after zip generation and derived diff work.
+    /// Checks that current Branch watchers hear about a Commit before ZIP and diff work, and the parent Branch hears about it afterward.
     [<Test>]
-    member _.CommitCurrentBranchNotificationRunsAfterZipAndDiffReadiness() =
+    member _.CommitCurrentBranchNotificationPrecedesZipAndDiffsWhileParentNotificationFollowsThem() =
         let notificationServerPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Server", "Notification.Server.fs"))
         let notificationSource = File.ReadAllText notificationServerPath
         let commitStart = notificationSource.IndexOf("| ReferenceType.Commit ->", StringComparison.Ordinal)
-        let checkpointStart = notificationSource.IndexOf("| ReferenceType.Checkpoint ->", commitStart, StringComparison.Ordinal)
-
         Assert.That(commitStart, Is.GreaterThanOrEqualTo(0), "Notification subscriber must handle Commit references.")
+        let checkpointStart = notificationSource.IndexOf("| ReferenceType.Checkpoint ->", commitStart, StringComparison.Ordinal)
         Assert.That(checkpointStart, Is.GreaterThan(commitStart), "Commit branch must be bounded by the Checkpoint branch.")
 
         let commitBranch = notificationSource.Substring(commitStart, checkpointStart - commitStart)
+        let currentBranchNotificationIndex = commitBranch.IndexOf("do! emitCurrentBranchReference branchDto", StringComparison.Ordinal)
         let zipIndex = commitBranch.IndexOf("directoryVersionActorProxy.GetZipFileUri correlationId", StringComparison.Ordinal)
-        let commitDiffIndex = commitBranch.IndexOf("let! latestTwoCommits = getCommits repositoryId branchId 2 correlationId", StringComparison.Ordinal)
-
-        let parentPromotionDiffIndex =
-            commitBranch.IndexOf("match! getLatestPromotion branchDto.RepositoryId branchDto.ParentBranchId", StringComparison.Ordinal)
+        let commitLookupIndex = commitBranch.IndexOf("getCommits repositoryId branchId 2 correlationId", StringComparison.Ordinal)
+        let commitDiffIndex = commitBranch.IndexOf("diffTwoDirectoryVersions", StringComparison.Ordinal)
+        let promotionLookupIndex = commitBranch.IndexOf("getLatestPromotion branchDto.RepositoryId branchDto.ParentBranchId", StringComparison.Ordinal)
+        let parentPromotionDiffIndex = commitBranch.IndexOf("diffTwoDirectoryVersions directoryId latestPromotion.DirectoryId", StringComparison.Ordinal)
 
         let parentLookupIndex =
             commitBranch.IndexOf("let! parentBranchDto = getBranchDto branchDto.ParentBranchId repositoryId correlationId", StringComparison.Ordinal)
 
         let parentNotificationIndex = commitBranch.IndexOf(".NotifyOnCommit(", StringComparison.Ordinal)
-        let currentBranchNotificationIndex = commitBranch.IndexOf("do! emitCurrentBranchReference branchDto", StringComparison.Ordinal)
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(zipIndex, Is.GreaterThanOrEqualTo(0), "Commit handling must create the directory-version zip before notifying Watch.")
-                Assert.That(commitDiffIndex, Is.GreaterThan(zipIndex), "Commit diff work should remain after zip generation.")
-
-                Assert.That(
-                    currentBranchNotificationIndex,
-                    Is.GreaterThan(commitDiffIndex),
-                    "Current-branch commit payloads must follow commit artifact and same-branch diff readiness."
-                )
-
-                Assert.That(
-                    parentPromotionDiffIndex,
-                    Is.GreaterThan(currentBranchNotificationIndex),
-                    "Parent-promotion work must not suppress same-branch commit delivery."
-                )
-
-                Assert.That(parentLookupIndex, Is.GreaterThan(currentBranchNotificationIndex), "Parent lookup must not suppress same-branch commit delivery.")
-
-                Assert.That(
-                    parentNotificationIndex,
-                    Is.GreaterThan(parentPromotionDiffIndex),
-                    "Parent-branch commit notifications must not run before commit artifact and diff readiness."
-                ))
+                Assert.That(currentBranchNotificationIndex, Is.GreaterThanOrEqualTo(0), "Notify current Branch watchers of the Commit.")
+                Assert.That(zipIndex, Is.GreaterThan(currentBranchNotificationIndex), "Notify current Branch watchers before requesting the ZIP.")
+                Assert.That(commitLookupIndex, Is.GreaterThan(zipIndex), "Look up the latest Commits after requesting the ZIP.")
+                Assert.That(commitDiffIndex, Is.GreaterThan(commitLookupIndex), "Compare the latest Commits after looking them up.")
+                Assert.That(promotionLookupIndex, Is.GreaterThan(commitDiffIndex), "Look up the parent Promotion after the Commit diff.")
+                Assert.That(parentPromotionDiffIndex, Is.GreaterThan(promotionLookupIndex), "Compare the Commit with the parent Promotion when present.")
+                Assert.That(parentLookupIndex, Is.GreaterThan(parentPromotionDiffIndex), "Look up the parent Branch after both diffs.")
+                Assert.That(parentNotificationIndex, Is.GreaterThan(parentLookupIndex), "Notify the parent Branch after its lookup."))
         )
 
     /// Verifies that checkpoint current-branch broadcasts are ordered after branch-specific diff readiness.
