@@ -128,6 +128,27 @@ test("manifest validation reconstructs valid vector and rejects corruption cases
   }
 });
 
+test("manifest validation rejects a block offset that is not a non-negative integer", async () => {
+  const root = await loadVector("manifest-validation.v1.json");
+  const manifest = createManifestFromVector(root);
+  const payloads = payloadsFromVector(root);
+
+  for (const offset of [-1, 1.5, -1n, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    for (const blockIndex of manifest.blocks.keys()) {
+      const blocks = manifest.blocks.map((block, index) => (index === blockIndex ? { ...block, offset } : block));
+
+      assert.throws(
+        () => validateFileManifest({ ...manifest, blocks }, payloads, { expectedChunkingSuiteId: root.chunkingSuiteId }),
+        (error) => {
+          assert.ok(error instanceof GraceManifestValidationError, `offset ${offset}`);
+          assert.equal(error.kind, "BlockRangeOutOfOrder", `offset ${offset}`);
+          return true;
+        },
+      );
+    }
+  }
+});
+
 test("eligibility vectors document the default Tier 3 boundary", async () => {
   const root = await loadVector("eligibility.v1.json");
 
