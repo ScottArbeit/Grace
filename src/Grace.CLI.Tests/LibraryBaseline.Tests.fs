@@ -920,6 +920,102 @@ module LibraryBaselineTests =
                     None)
             action
 
+    /// Another process changes a saved row the change depends on while its new content downloads, so the last check
+    /// before the file is replaced must see it. In the last case an unrelated row is already damaged when the change
+    /// starts, and the capture before the change must see that.
+    [<TestCase("missingItem")>]
+    [<TestCase("missingParent")>]
+    [<TestCase("missingOperation")>]
+    [<TestCase("damagedOperation")>]
+    [<TestCase("otherDamagedBefore")>]
+    let ``saved rows changed during a received edit stop it before its file is replaced`` change =
+        task {
+            let! fixture = fixture ()
+            let configuration = fixture.Configuration
+            do! LibraryBaseline.startWith ignore fixture.Remote configuration
+            do! resume ignore fixture
+            finishOnboarding configuration.GraceStatusFile (state fixture)
+            let before = state fixture
+            let file = fixture.Pages[0].Items[0]
+            let text = "another copy's edit"
+            let content = LibraryFilesystem.content (Encoding.UTF8.GetBytes text)
+
+            let accepted =
+                {
+                    ContentVersionId = Guid.NewGuid()
+                    Blake3Hash = content.Blake3Hash
+                    Sha256Hash = content.Sha256Hash
+                    Size = content.Size
+                    CreatedAt = getCurrentInstant ()
+                }
+
+            let edit =
+                {
+                    OperationId = Guid.NewGuid()
+                    ChangeKind = ChangeKind.UpdateContent
+                    AcceptedAt = getCurrentInstant ()
+                    AcceptedBy = "another copy"
+                    LibraryCatalogVersion = fixture.Catalog.Value.Version
+                    Item = { file with LastChangeCursor = "edit-cursor"; Content = Some accepted; ContentRevision = Some "edit-revision" }
+                    Conflict = None
+                }
+
+            let mutable changed = 0
+
+            /// Changes the one row this case describes.
+            let changeRow () =
+                let sql, id =
+                    match change with
+                    | "missingItem" -> "DELETE FROM library_items WHERE item_id=$id;", file.ItemId
+                    | "missingParent" -> "DELETE FROM library_items WHERE item_id=$id;", fixture.Pages[1].Items[0].ItemId
+                    | "missingOperation" -> "DELETE FROM library_operations WHERE operation_id=$id;", edit.OperationId
+                    | "damagedOperation" -> "UPDATE library_operations SET created_at_ticks=created_at_ticks+1 WHERE operation_id=$id;", edit.OperationId
+                    | _ ->
+                        "UPDATE library_operations SET created_at_ticks=created_at_ticks+1 WHERE operation_id=$id;",
+                        (Array.head (operations fixture)).OperationId
+
+                use connection = openConnection configuration.GraceStatusFile
+                use command = connection.CreateCommand()
+                command.CommandText <- sql
+
+                command.Parameters.AddWithValue("$id", id.ToString("D"))
+                |> ignore
+
+                changed <- command.ExecuteNonQuery()
+
+            if change = "otherDamagedBefore" then changeRow ()
+
+            let mutable stopped = false
+
+            do!
+                withLibraryServer
+                    (fun line ->
+                        if line.StartsWith("POST /libraries/catalog/get ", StringComparison.Ordinal) then
+                            Some(serialize (GraceReturnValue.Create fixture.Catalog.Value "row-test"))
+                        elif line.StartsWith("POST /libraries/content/read ", StringComparison.Ordinal) then
+                            let grant: LibraryContentReadDto =
+                                { DownloadPath = "/libraries/content/edit"; Content = accepted; ExpiresAt = getCurrentInstant () }
+
+                            Some(serialize (GraceReturnValue.Create grant "row-test"))
+                        elif line.StartsWith("GET /libraries/content/edit ", StringComparison.Ordinal) then
+                            changeRow ()
+                            Some text
+                        else
+                            None)
+                    (fun () ->
+                        task {
+                            try
+                                do! LibrarySynchronization.applyChangeWith ignore configuration "row-test" before edit
+                            with
+                            | _ -> stopped <- true
+                        })
+
+            Assert.That(changed, Is.EqualTo(1))
+            Assert.That(stopped, Is.True, "The change must stop.")
+            Assert.That(File.ReadAllBytes(target fixture), Is.EqualTo<byte array>(fixture.Bytes), "The file keeps its old bytes.")
+            Assert.That((state fixture).AppliedCursor, Is.EqualTo(before.AppliedCursor))
+        }
+
     /// #1144: this copy saves a file, then pulls the file's delete and its folder's delete before the save reaches the
     /// server. The file's delete keeps the save (#1143). The folder's delete now keeps the folder that holds it, completes,
     /// and leaves no removal for Watch to echo, so the save's own submit can bring the folder and the file back. Capture
