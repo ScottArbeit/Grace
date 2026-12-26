@@ -67,18 +67,18 @@ module MissingDirectoryVersionRecoveryHelpers =
                     let repositoryId = Guid.NewGuid()
 
                     let createExitCode =
-                        Grace.CLI.GraceCommand.main [| "repository"
-                                                       "create"
-                                                       "--repository-name"
-                                                       $"MissingDirectoryVersion{Guid.NewGuid():N}"
-                                                       "--repository-id"
-                                                       string repositoryId
-                                                       "--owner-id"
-                                                       ownerId
-                                                       "--organization-id"
-                                                       organizationId
-                                                       "--output"
-                                                       "Json" |]
+                        Grace.CLI.Tests.TestUserDirectory.runMain [| "repository"
+                                                                     "create"
+                                                                     "--repository-name"
+                                                                     $"MissingDirectoryVersion{Guid.NewGuid():N}"
+                                                                     "--repository-id"
+                                                                     string repositoryId
+                                                                     "--owner-id"
+                                                                     ownerId
+                                                                     "--organization-id"
+                                                                     organizationId
+                                                                     "--output"
+                                                                     "Json" |]
 
                     Assert.That(createExitCode, Is.EqualTo(0))
                     resetConfiguration ()

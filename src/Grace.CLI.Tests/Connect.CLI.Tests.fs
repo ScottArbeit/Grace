@@ -829,7 +829,7 @@ module ConnectTests =
             setAnsiConsoleOutput originalOut
 
     /// Runs with captured output for test scenarios.
-    let private runWithCapturedOutput (args: string array) = captureOutput (fun () -> GraceCommand.main args)
+    let private runWithCapturedOutput (args: string array) = captureOutput (fun () -> TestUserDirectory.runMain args)
 
     /// Runs the supplied action in a new directory below the parent, then restores the working directory and deletes it.
     /// Refuses to start when Connect would find a configuration in a parent directory, which could belong to a user's workspace.

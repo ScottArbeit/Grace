@@ -1774,6 +1774,7 @@ type TestRunIsolationTests() =
                 environment
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
+                Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
                 use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>(args, System.Threading.CancellationToken.None)
                 return read builder
             finally

@@ -46,7 +46,7 @@ module BranchServerTestHelpers =
             let settings = AnsiConsoleSettings()
             settings.Out <- AnsiConsoleOutput(writer)
             AnsiConsole.Console <- AnsiConsole.Create(settings)
-            let exitCode = Grace.CLI.GraceCommand.main args
+            let exitCode = Grace.CLI.Tests.TestUserDirectory.runMain args
             exitCode, writer.ToString()
         finally
             Console.SetOut(originalOut)
@@ -4589,18 +4589,18 @@ type BranchServer() =
                             let newRepositoryName = $"ExistingCode{Guid.NewGuid():N}"
 
                             let createExitCode =
-                                Grace.CLI.GraceCommand.main [| "repository"
-                                                               "create"
-                                                               "--repository-name"
-                                                               newRepositoryName
-                                                               "--repository-id"
-                                                               string newRepositoryId
-                                                               "--owner-id"
-                                                               ownerId
-                                                               "--organization-id"
-                                                               organizationId
-                                                               "--output"
-                                                               "Json" |]
+                                Grace.CLI.Tests.TestUserDirectory.runMain [| "repository"
+                                                                             "create"
+                                                                             "--repository-name"
+                                                                             newRepositoryName
+                                                                             "--repository-id"
+                                                                             string newRepositoryId
+                                                                             "--owner-id"
+                                                                             ownerId
+                                                                             "--organization-id"
+                                                                             organizationId
+                                                                             "--output"
+                                                                             "Json" |]
 
                             Assert.That(createExitCode, Is.EqualTo(0))
                             resetConfiguration ()
@@ -4831,18 +4831,18 @@ type BranchServer() =
                             let newRepositoryId = Guid.NewGuid()
 
                             let createExitCode =
-                                Grace.CLI.GraceCommand.main [| "repository"
-                                                               "create"
-                                                               "--repository-name"
-                                                               $"FirstSave{Guid.NewGuid():N}"
-                                                               "--repository-id"
-                                                               string newRepositoryId
-                                                               "--owner-id"
-                                                               ownerId
-                                                               "--organization-id"
-                                                               organizationId
-                                                               "--output"
-                                                               "Json" |]
+                                Grace.CLI.Tests.TestUserDirectory.runMain [| "repository"
+                                                                             "create"
+                                                                             "--repository-name"
+                                                                             $"FirstSave{Guid.NewGuid():N}"
+                                                                             "--repository-id"
+                                                                             string newRepositoryId
+                                                                             "--owner-id"
+                                                                             ownerId
+                                                                             "--organization-id"
+                                                                             organizationId
+                                                                             "--output"
+                                                                             "Json" |]
 
                             Assert.That(createExitCode, Is.EqualTo(0))
                             resetConfiguration ()
@@ -5092,10 +5092,10 @@ type BranchServer() =
                         Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () -> File.AppendAllText(nestedPath, "stale"))
 
                         let changedBytesExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                            Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"
+                                                                         "--repair-local-state"
+                                                                         "--output"
+                                                                         "Json" |]
 
                         Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                         Assert.That(changedBytesExitCode, Is.EqualTo(-1))
@@ -5109,10 +5109,10 @@ type BranchServer() =
                             File.WriteAllText(configPath, originalConfig.Replace(branch.BranchId.ToString(), changedBranchId)))
 
                         let changedConfigExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                            Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"
+                                                                         "--repair-local-state"
+                                                                         "--output"
+                                                                         "Json" |]
 
                         Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                         Assert.That(changedConfigExitCode, Is.EqualTo(-1))
@@ -5126,10 +5126,10 @@ type BranchServer() =
                             File.WriteAllText(configPath, originalConfig.Replace(configuration.ServerUri, changedServerUri)))
 
                         let changedServerExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                            Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"
+                                                                         "--repair-local-state"
+                                                                         "--output"
+                                                                         "Json" |]
 
                         Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                         Assert.That(changedServerExitCode, Is.EqualTo(-1))
@@ -5150,10 +5150,10 @@ type BranchServer() =
                             Grace.CLI.Command.Doctor.setBeforeRepairFinalValidationForTests (fun () -> Environment.CurrentDirectory <- alternateRoot)
 
                             let changedRootAndStatusPathExitCode =
-                                Grace.CLI.GraceCommand.main [| "doctor"
-                                                               "--repair-local-state"
-                                                               "--output"
-                                                               "Json" |]
+                                Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"
+                                                                             "--repair-local-state"
+                                                                             "--output"
+                                                                             "Json" |]
 
                             Grace.CLI.Command.Doctor.resetBeforeRepairFinalValidationForTests ()
                             Assert.That(changedRootAndStatusPathExitCode, Is.EqualTo(-1))
@@ -5178,10 +5178,10 @@ type BranchServer() =
                             command.ExecuteNonQuery() |> ignore
 
                         let sqliteFailureExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                            Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"
+                                                                         "--repair-local-state"
+                                                                         "--output"
+                                                                         "Json" |]
 
                         Assert.That(sqliteFailureExitCode, Is.EqualTo(-1))
                         let! statusAfterSqliteFailure = Grace.CLI.LocalStateDb.readStatusMeta configuration.GraceStatusFile
@@ -5200,10 +5200,10 @@ type BranchServer() =
                             beginWriter.ExecuteNonQuery() |> ignore
 
                             let activeWriterExitCode =
-                                Grace.CLI.GraceCommand.main [| "doctor"
-                                                               "--repair-local-state"
-                                                               "--output"
-                                                               "Json" |]
+                                Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"
+                                                                             "--repair-local-state"
+                                                                             "--output"
+                                                                             "Json" |]
 
                             Assert.That(activeWriterExitCode, Is.EqualTo(-1))
                             use rollbackWriter = activeWriter.CreateCommand()
@@ -5231,20 +5231,20 @@ type BranchServer() =
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, "not-a-valid-pat")
 
                         let serverFailureExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                            Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"
+                                                                         "--repair-local-state"
+                                                                         "--output"
+                                                                         "Json" |]
 
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, publicCliToken)
                         Assert.That(serverFailureExitCode, Is.EqualTo(-1))
                         Assert.That(File.Exists(configuration.GraceStatusFile), Is.False)
 
                         let repairExitCode =
-                            Grace.CLI.GraceCommand.main [| "doctor"
-                                                           "--repair-local-state"
-                                                           "--output"
-                                                           "Json" |]
+                            Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"
+                                                                         "--repair-local-state"
+                                                                         "--output"
+                                                                         "Json" |]
 
                         Assert.That(repairExitCode, Is.EqualTo(0))
                         resetConfiguration ()
@@ -5456,10 +5456,10 @@ type BranchServer() =
                             let! referencesBeforeCorruptRepair = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{branch.BranchId}"
 
                             let corruptRepairExitCode =
-                                Grace.CLI.GraceCommand.main [| "doctor"
-                                                               "--repair-local-state"
-                                                               "--output"
-                                                               "Json" |]
+                                Grace.CLI.Tests.TestUserDirectory.runMain [| "doctor"
+                                                                             "--repair-local-state"
+                                                                             "--output"
+                                                                             "Json" |]
 
                             Assert.That(corruptRepairExitCode, Is.EqualTo(0))
 

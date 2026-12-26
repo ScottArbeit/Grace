@@ -314,7 +314,7 @@ module HelpDoesNotReadConfigTests =
         try
             Console.SetOut(writer)
             setAnsiConsoleOutput writer
-            let exitCode = GraceCommand.main args
+            let exitCode = TestUserDirectory.runMain args
             exitCode, writer.ToString()
         finally
             Console.SetOut(originalOut)
@@ -331,7 +331,7 @@ module HelpDoesNotReadConfigTests =
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
             setAnsiConsoleOutput standardOutWriter
-            let exitCode = GraceCommand.main args
+            let exitCode = TestUserDirectory.runMain args
             exitCode, standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
             Console.SetOut(originalOut)

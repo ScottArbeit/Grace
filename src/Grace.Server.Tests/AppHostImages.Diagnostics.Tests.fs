@@ -127,6 +127,7 @@ type AppHostImageTests() =
                 hostedTestRunProfile
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
+                Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
                 use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
 
                 return
@@ -211,6 +212,7 @@ type AppHostOperationsTests() =
                 profile
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
+                Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
                 use! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
 
                 let server =
@@ -391,6 +393,7 @@ type AppHostRedisResourceTests() =
                 hostedTestRunProfile
                 |> List.iter (fun (name, value) -> Environment.SetEnvironmentVariable(name, value))
 
+                Grace.CLI.Tests.TestUserDirectory.requireRedirect ()
                 let! builder = DistributedApplicationTestingBuilder.CreateAsync<Projects.Grace_Aspire_AppHost>()
 
                 let leftUnstarted =
