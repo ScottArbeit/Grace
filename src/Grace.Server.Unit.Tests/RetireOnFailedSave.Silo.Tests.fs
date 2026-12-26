@@ -397,6 +397,17 @@ type RetireOnFailedSaveSiloTests() =
         | Error message -> TestContext.Out.WriteLine $"{because}: {message}"
         | Ok () -> Assert.Fail $"{because}: the command reported success."
 
+    /// Stores `events` for `grain`, and returns its ID, how to deliver a reminder to it, and how many events are stored.
+    let prepareForDelete (silo: InProcessSilo) (grain: IGraceReminderWithGuidKey) (events: 'Event list) =
+        let grainId = GrainExtensions.GetGrainId grain
+        silo.Storage.Seed(grainId, List<'Event> events)
+
+        grainId,
+        (fun reminder -> grain.ReceiveReminderAsync reminder),
+        (fun () ->
+            silo.Storage.Stored<List<'Event>> grainId
+            |> Option.map Seq.length)
+
     /// A command whose save was refused changes nothing. The same command, with the same CorrelationId, can then be saved.
     [<TestCase("AccessControl");
       TestCase("RepositoryPermission");
@@ -868,33 +879,22 @@ type RetireOnFailedSaveSiloTests() =
             task {
                 let id = Guid.NewGuid()
 
-                /// Stores `events` for `grain`, and returns how to delete it, how to deliver a reminder, and how many events are stored.
-                let prepare (grain: #IGraceReminderWithGuidKey) (events: 'Event list) (delete: unit -> Task<GraceResult<string>>) =
-                    let grainId = GrainExtensions.GetGrainId grain
-                    silo.Storage.Seed(grainId, List<'Event> events)
-
-                    grainId,
-                    delete,
-                    (fun reminder -> grain.ReceiveReminderAsync reminder),
-                    (fun () ->
-                        silo.Storage.Stored<List<'Event>> grainId
-                        |> Option.map Seq.length)
-
-                let grainId, delete, deliver, stored =
+                let (grainId, deliver, stored), delete =
                     match kind with
                     | "owner" ->
                         let grain = silo.GrainFactory.GetGrain<IOwnerActor> id
 
                         let created: Owner.OwnerEvent = { Event = Owner.OwnerEventType.Created(id, "owner"); Metadata = metadata "create" }
 
-                        prepare grain [ created ] (fun () -> grain.Handle (Owner.OwnerCommand.DeleteLogical(true, "test")) (metadata "delete"))
+                        prepareForDelete silo grain [ created ], (fun () -> grain.Handle (Owner.OwnerCommand.DeleteLogical(true, "test")) (metadata "delete"))
                     | "organization" ->
                         let grain = silo.GrainFactory.GetGrain<IOrganizationActor> id
 
                         let created: Organization.OrganizationEvent =
                             { Event = Organization.OrganizationEventType.Created(id, "organization", ownerId); Metadata = metadata "create" }
 
-                        prepare grain [ created ] (fun () -> grain.Handle (Organization.OrganizationCommand.DeleteLogical(true, "test")) (metadata "delete"))
+                        prepareForDelete silo grain [ created ],
+                        (fun () -> grain.Handle (Organization.OrganizationCommand.DeleteLogical(true, "test")) (metadata "delete"))
                     | _ ->
                         let grain = silo.GrainFactory.GetGrain<IRepositoryActor> id
 
@@ -909,7 +909,8 @@ type RetireOnFailedSaveSiloTests() =
                         let noWait: Repository.RepositoryEvent =
                             { Event = Repository.RepositoryEventType.LogicalDeleteDaysSet 0.0f; Metadata = metadata "days" }
 
-                        prepare grain [ created; noWait ] (fun () -> grain.Handle (Repository.RepositoryCommand.DeleteLogical(true, "test")) (metadata "delete"))
+                        prepareForDelete silo grain [ created; noWait ],
+                        (fun () -> grain.Handle (Repository.RepositoryCommand.DeleteLogical(true, "test")) (metadata "delete"))
 
                 let before = stored ()
                 let mutable reminderId = Unchecked.defaultof<GrainId>
