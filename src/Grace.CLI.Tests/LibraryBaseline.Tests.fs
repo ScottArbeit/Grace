@@ -1312,7 +1312,10 @@ module LibraryBaselineTests =
 
             let original = "Library/one/two/selected.bin"
             let file = fixture.Pages[0].Items[0]
-            let hash (text: string) = (LibraryFilesystem.content (Encoding.UTF8.GetBytes text)).Sha256Hash
+
+            let hash (text: string) =
+                (LibraryFilesystem.content (Encoding.UTF8.GetBytes text))
+                    .Sha256Hash
 
             /// Gives an item the content another accepted change made at `cursor`.
             let holding cursor (text: string) (item: LibraryItemDto) =
@@ -1332,8 +1335,7 @@ module LibraryBaselineTests =
                             }
                 }
 
-            let named name (item: LibraryItemDto) =
-                { item with Namespace = Some { item.Namespace.Value with Name = name; NamespaceVersion = Guid.NewGuid() } }
+            let named name (item: LibraryItemDto) = { item with Namespace = Some { item.Namespace.Value with Name = name; NamespaceVersion = Guid.NewGuid() } }
 
             let change operationId kind conflict item =
                 {
@@ -1354,11 +1356,7 @@ module LibraryBaselineTests =
                     Some(serialize (GraceReturnValue.Create fixture.Catalog.Value "library-apply-test"))
                 elif line.StartsWith("POST /libraries/content/read ", StringComparison.Ordinal) then
                     let grant: LibraryContentReadDto =
-                        {
-                            DownloadPath = "/libraries/content/token"
-                            Content = (fst served.Value).Content.Value
-                            ExpiresAt = getCurrentInstant ()
-                        }
+                        { DownloadPath = "/libraries/content/token"; Content = (fst served.Value).Content.Value; ExpiresAt = getCurrentInstant () }
 
                     Some(serialize (GraceReturnValue.Create grant "library-apply-test"))
                 elif line.StartsWith("GET /libraries/content/token ", StringComparison.Ordinal) then
@@ -1430,7 +1428,11 @@ module LibraryBaselineTests =
                                 {
                                     OperationId = first.Value
                                     RequestHash = "hash"
-                                    Outcome = (if completing.Conflict.IsSome then OutcomeKind.ConflictCopy else OutcomeKind.Accepted)
+                                    Outcome =
+                                        (if completing.Conflict.IsSome then
+                                             OutcomeKind.ConflictCopy
+                                         else
+                                             OutcomeKind.Accepted)
                                     Change = Some completing
                                     ReasonCode = None
                                     CurrentLibraryCatalog = None
