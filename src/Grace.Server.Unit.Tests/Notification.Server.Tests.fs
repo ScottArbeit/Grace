@@ -493,6 +493,57 @@ type NotificationServerTests() =
                     ]
         }
 
+    /// Assign has an earlier Promotion but no BasedOn link. A later Promote can still name the assigned Promotion as its base.
+    [<Test>]
+    member _.PromotionDiffSkipsAssignButUsesItAsALinkedPredecessor() =
+        task {
+            let branchId = Guid.NewGuid()
+            let history = Dictionary<ReferenceId, ReferenceDto>()
+            let reads = ResizeArray<ReferenceId>()
+            let diffs = ResizeArray<DirectoryVersionId * DirectoryVersionId>()
+
+            /// Makes each Promotion available to the subscriber as soon as it is created.
+            let recordPromotion links =
+                let promotion =
+                    { ReferenceDto.Default with
+                        BranchId = branchId
+                        ReferenceId = Guid.NewGuid()
+                        ReferenceType = ReferenceType.Promotion
+                        DirectoryId = Guid.NewGuid()
+                        Links = links
+                    }
+
+                history.Add(promotion.ReferenceId, promotion)
+                promotion
+
+            /// Records lookups even if the requested Promotion is already in memory.
+            let readReference id =
+                reads.Add id
+                Task.FromResult history[id]
+
+            /// Records the ordered roots without starting a Diff actor.
+            let compareVersions before after =
+                diffs.Add(before, after)
+                Task.FromResult()
+
+            let initial = recordPromotion (Grace.Actors.Branch.promotionLinks ReferenceId.Empty)
+            do! Subscriber.preparePromotionDiff readReference compareVersions initial.DirectoryId initial.Links
+            Assert.That(reads, Is.Empty, "Initial Promotion")
+            Assert.That(diffs, Is.Empty, "Initial Promotion")
+
+            let assigned = recordPromotion List.empty
+            do! Subscriber.preparePromotionDiff readReference compareVersions assigned.DirectoryId assigned.Links
+            Assert.That(reads, Is.Empty, "Assign must not look up the earlier Promotion.")
+            Assert.That(diffs, Is.Empty, "Assign must not prepare a diff against the earlier Promotion.")
+
+            let next = recordPromotion (Grace.Actors.Branch.promotionLinks assigned.ReferenceId)
+            do! Subscriber.preparePromotionDiff readReference compareVersions next.DirectoryId next.Links
+            Assert.That(reads, Is.EqualTo([ assigned.ReferenceId ]))
+
+            Assert.That(diffs, Has.Count.EqualTo(1))
+            Assert.That(diffs[0], Is.EqualTo((assigned.DirectoryId, next.DirectoryId)))
+        }
+
     /// The linked Reference must supply the previous Promotion's root before the server asks for a diff.
     [<Test>]
     member _.PromotionDiffSkipsUnavailablePredecessor() =

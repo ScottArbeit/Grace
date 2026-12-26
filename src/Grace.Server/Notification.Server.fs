@@ -1243,6 +1243,8 @@ module Notification =
             }
 
         /// An Apply can give every step the same timestamp. Only this Promotion's BasedOn link identifies its predecessor.
+        /// The initial Promotion and Assign have no BasedOn link, even when Assign follows another Promotion.
+        /// Skip preparation for both. GetDiff computes the requested comparison on first access.
         let internal preparePromotionDiff
             (readReference: ReferenceId -> Task<ReferenceDto>)
             (compareVersions: DirectoryVersionId -> DirectoryVersionId -> Task<unit>)
