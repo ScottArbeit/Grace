@@ -384,7 +384,7 @@ module WorkItem =
                     |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
-    /// Converts non-empty update parameters into the ordered work-item actor commands for a PATCH request.
+    /// Converts non-empty update parameters into the ordered field commands that UpdateFields saves together.
     let internal buildUpdateCommands (parameters: UpdateWorkItemParameters) =
         [
             if not <| String.IsNullOrEmpty(parameters.Title) then
@@ -2344,20 +2344,9 @@ module WorkItem =
 
                             return! context |> result400BadRequest graceError
                         else
-                            let commandsArray = commands |> List.toArray
-                            let mutable result: GraceResult<string> option = None
-                            let mutable i = 0
-
-                            while i < commandsArray.Length do
-                                match result with
-                                | Some (Error _) -> i <- commandsArray.Length
-                                | _ ->
-                                    let! handleResult = actorProxy.Handle commandsArray[i] metadata
-                                    result <- Some handleResult
-                                    i <- i + 1
-
-                            match result with
-                            | Some (Ok graceReturnValue) ->
+                            // One actor command saves every field in one write, so the update is all or nothing.
+                            match! actorProxy.Handle (WorkItemCommand.UpdateFields commands) metadata with
+                            | Ok graceReturnValue ->
                                 graceReturnValue
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -2369,7 +2358,7 @@ module WorkItem =
                                 |> ignore
 
                                 return! context |> result200Ok graceReturnValue
-                            | Some (Error graceError) ->
+                            | Error graceError ->
                                 graceError
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -2381,10 +2370,6 @@ module WorkItem =
                                 |> ignore
 
                                 return! context |> result400BadRequest graceError
-                            | None ->
-                                return!
-                                    context
-                                    |> result400BadRequest (GraceError.Create "No updates were applied." correlationId)
                 else
                     let! error = validationResults |> getFirstError
                     let errorMessage = WorkItemError.getErrorMessage error
