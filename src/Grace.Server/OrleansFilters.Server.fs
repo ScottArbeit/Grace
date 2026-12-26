@@ -139,7 +139,7 @@ module Orleans =
             silo.Services.AddKeyedSingleton<Cosmos.IDocumentIdProvider, GraceDocumentIdProvider>(cosmosStorage)
             |> ignore
 
-            Grace.Actors.RetireOnFailedSave.addStorage silo.Services Constants.GraceActorStorage (fun services ->
+            Grace.Actors.RetireOnFailedSave.addStorage silo.Services Constants.GraceActorStorage Constants.backoffWithJitter (fun services ->
                 services.GetRequiredKeyedService<Storage.IGrainStorage> cosmosStorage)
 
             silo.AddCosmosGrainStorage(cosmosStorage, configure)

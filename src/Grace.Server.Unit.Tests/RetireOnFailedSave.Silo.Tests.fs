@@ -44,11 +44,11 @@ type FailedSaveCase =
         Saved: unit -> string list
     }
 
-/// One Cosmos response that carries a stored document.
-type StoredCosmosItem<'T>(document: 'T) =
+/// One Cosmos response that carries a stored document and its ETag.
+type StoredCosmosItem<'T>(document: 'T, etag: string) =
     inherit ItemResponse<'T>()
     override _.Resource = document
-    override _.ETag = "stored"
+    override _.ETag = etag
 
 /// The answer to Cosmos storage's question about its container's partition key paths.
 type ThreeLevelContainerResponse() =
@@ -64,59 +64,86 @@ type ThreeLevelContainerResponse() =
             |]
         )
 
-/// A Cosmos container that keeps documents by partition key and id, and refuses writes while `Refusing` is true. It checks
-/// no ETag.
+/// What the container does with the next write.
+type NextCosmosWrite =
+    | Save
+    /// Fails without saving, once.
+    | RefuseOnce
+    /// Saves and then fails, as when the reply is lost, once.
+    | LoseReplyOnce
+
+/// A Cosmos container that keeps documents by partition key and id. As Cosmos does, it gives each saved document a new ETag
+/// and refuses a write that names an older one.
 type StoringCosmosContainer() =
     inherit RecordingCosmosContainer(fun _ -> [])
-    let documents = ConcurrentDictionary<string, string>()
+    let documents = ConcurrentDictionary<string, string * string>()
+    let failure status = CosmosException("Write failed", status, 0, String.Empty, 0.0)
 
-    let save (document: 'T) id (partitionKey: Nullable<PartitionKey>) refusing =
-        if refusing then
-            Task.FromException<ItemResponse<'T>>(CosmosException("Save refused", Net.HttpStatusCode.ServiceUnavailable, 0, String.Empty, 0.0))
-        else
-            use stream = ActorTestHarness.cosmosSerializer.ToStream document
-            use reader = new IO.StreamReader(stream)
-            documents[$"{partitionKey.Value} {id}"] <- reader.ReadToEnd()
-            Task.FromResult(StoredCosmosItem document :> ItemResponse<'T>)
+    /// A document's property, by name.
+    let property name (document: 'T) = document.GetType().GetProperty(name: string)
 
-    /// The id Cosmos storage gave a document.
-    let idOf (document: 'T) =
-        document
-            .GetType()
-            .GetProperty("Id")
-            .GetValue document
-        |> string
+    member val Next = Save with get, set
 
-    member val Refusing = false with get, set
+    /// How many writes reached the container.
+    member val Writes = 0 with get, set
 
     /// The partition key and id of each stored document.
     member _.Keys = List.ofSeq documents.Keys
+
+    /// Runs one write whose document must still have the ETag `expected`, or not exist when that is null.
+    member private this.Write(document: 'T, partitionKey: Nullable<PartitionKey>, expected: string) =
+        let next = this.Next
+        this.Next <- Save
+        this.Writes <- this.Writes + 1
+        let id = (property "Id" document).GetValue document
+        let key = $"{partitionKey.Value} {id}"
+
+        let current =
+            match documents.TryGetValue key with
+            | true, (etag, _) -> etag
+            | _ -> null
+
+        if next = RefuseOnce then
+            Task.FromException<ItemResponse<'T>>(failure Net.HttpStatusCode.ServiceUnavailable)
+        elif current <> expected then
+            Task.FromException<ItemResponse<'T>>(failure Net.HttpStatusCode.PreconditionFailed)
+        else
+            let etag = $"{Guid.NewGuid()}"
+            // Cosmos returns the document with its new ETag, and Orleans keeps that one.
+            (property "ETag" document)
+                .SetValue(document, etag)
+
+            use stream = ActorTestHarness.cosmosSerializer.ToStream document
+            use reader = new IO.StreamReader(stream)
+            documents[key] <- (etag, reader.ReadToEnd())
+
+            if next = LoseReplyOnce then
+                Task.FromException<ItemResponse<'T>>(failure Net.HttpStatusCode.RequestTimeout)
+            else
+                Task.FromResult(StoredCosmosItem(document, etag) :> ItemResponse<'T>)
 
     override _.ReadContainerAsync(_options: ContainerRequestOptions, _token: CancellationToken) =
         Task.FromResult(ThreeLevelContainerResponse() :> ContainerResponse)
 
     override _.ReadItemAsync<'T>(id: string, partitionKey: PartitionKey, _options: ItemRequestOptions, _token: CancellationToken) =
         match documents.TryGetValue $"{partitionKey} {id}" with
-        | true, json ->
+        | true, (etag, json) ->
             let stream = new IO.MemoryStream(Text.Encoding.UTF8.GetBytes json)
-            Task.FromResult(StoredCosmosItem(ActorTestHarness.cosmosSerializer.FromStream<'T> stream) :> ItemResponse<'T>)
-        | _ -> Task.FromException<ItemResponse<'T>>(CosmosException("Not found", Net.HttpStatusCode.NotFound, 0, String.Empty, 0.0))
+            Task.FromResult(StoredCosmosItem(ActorTestHarness.cosmosSerializer.FromStream<'T> stream, etag) :> ItemResponse<'T>)
+        | _ -> Task.FromException<ItemResponse<'T>>(failure Net.HttpStatusCode.NotFound)
 
     override this.CreateItemAsync<'T>(document: 'T, partitionKey: Nullable<PartitionKey>, _options: ItemRequestOptions, _token: CancellationToken) =
-        save document (idOf document) partitionKey this.Refusing
-
-    override this.UpsertItemAsync<'T>(document: 'T, partitionKey: Nullable<PartitionKey>, _options: ItemRequestOptions, _token: CancellationToken) =
-        save document (idOf document) partitionKey this.Refusing
+        this.Write(document, partitionKey, null)
 
     override this.ReplaceItemAsync<'T>
         (
             document: 'T,
-            id: string,
+            _id: string,
             partitionKey: Nullable<PartitionKey>,
-            _options: ItemRequestOptions,
+            options: ItemRequestOptions,
             _token: CancellationToken
         ) =
-        save document id partitionKey this.Refusing
+        this.Write(document, partitionKey, options.IfMatchEtag)
 
 /// Refuses saves by the real permission, approval, review and validation actors in an in-process Orleans silo (#1674).
 [<NonParallelizable>]
@@ -208,37 +235,43 @@ type RetireOnFailedSaveSiloTests() =
         | Ok () -> ()
         | Error message -> Assert.Fail $"{because} It failed with: {message}"
 
+    /// The path permission commands a name stands for.
+    let addPath name = RepositoryPermissionCommand.UpsertPathPermission { Path = name; Permissions = List() }
+    let removePath name = RepositoryPermissionCommand.RemovePathPermission name
+
+    /// The real RepositoryPermission actor for `id`, with `pathCommand` choosing what each named command does.
+    let repositoryPermission (silo: InProcessSilo) (id: Guid) pathCommand =
+        let grain = silo.GrainFactory.GetGrain<IRepositoryPermissionActor>(string id)
+        let grainId = GrainExtensions.GetGrainId grain
+
+        let paths (permissions: PathPermission list) =
+            permissions
+            |> List.map (fun permission -> string permission.Path)
+            |> List.sort
+
+        {
+            GrainId = grainId
+            Send = fun name -> outcome (fun () -> grain.Handle (pathCommand name) (metadata name))
+            Read =
+                fun () ->
+                    task {
+                        let! permissions = grain.GetPathPermissions None "read"
+                        return paths permissions
+                    }
+            Saved =
+                fun () ->
+                    silo.Storage.Stored<RepositoryPermissionState> grainId
+                    |> Option.map (fun state -> paths state.PathPermissions)
+                    |> Option.defaultValue []
+        }
+
     /// A new actor of this kind, whose named commands each add one change.
     let createCase (silo: InProcessSilo) kind =
         let id = Guid.NewGuid()
 
         match kind with
         | "AccessControl" -> accessControl silo grant
-        | "RepositoryPermission" ->
-            let grain = silo.GrainFactory.GetGrain<IRepositoryPermissionActor>(string id)
-            let grainId = GrainExtensions.GetGrainId grain
-
-            let paths (permissions: PathPermission list) =
-                permissions
-                |> List.map (fun permission -> string permission.Path)
-
-            {
-                GrainId = grainId
-                Send =
-                    fun name ->
-                        outcome (fun () -> grain.Handle (RepositoryPermissionCommand.UpsertPathPermission { Path = name; Permissions = List() }) (metadata name))
-                Read =
-                    fun () ->
-                        task {
-                            let! permissions = grain.GetPathPermissions None "read"
-                            return paths permissions
-                        }
-                Saved =
-                    fun () ->
-                        silo.Storage.Stored<RepositoryPermissionState> grainId
-                        |> Option.map (fun state -> paths state.PathPermissions)
-                        |> Option.defaultValue []
-            }
+        | "RepositoryPermission" -> repositoryPermission silo id addPath
         | "PromotionQueue" ->
             let grain = silo.GrainFactory.GetGrain<IPromotionQueueActor> id
 
@@ -257,11 +290,12 @@ type RetireOnFailedSaveSiloTests() =
                     })
         | "ApprovalRequest" ->
             let grain = silo.GrainFactory.GetGrain<IApprovalRequestActor> id
+            let policyId = Guid.NewGuid()
 
             let request (name: string) =
                 { ApprovalRequest.Default with
                     ApprovalRequestId = id
-                    ApprovalPolicyId = Guid.NewGuid()
+                    ApprovalPolicyId = policyId
                     Subject = "subject"
                     RequiredResponder = "responder"
                     CreatedBy = UserId name
@@ -343,7 +377,6 @@ type RetireOnFailedSaveSiloTests() =
     /// Runs `body` with a silo whose actors also call each other through it.
     let withSilo (body: InProcessSilo -> Task<unit>) : Task =
         task {
-            // The permission actors wait about 32 s in all before they give up on a save, so 30 s would hide the answer.
             use! silo = InProcessSilo.Start(TimeSpan.FromMinutes 2.0)
             do! ActorTestHarness.withActorContext silo.GrainFactory (fun () -> body silo :> Task)
         }
@@ -432,7 +465,10 @@ type RetireOnFailedSaveSiloTests() =
                 let case = createCase silo kind
                 let mutable reads = 0
                 silo.Storage.BeforeRead <- fun grainId -> if grainId = case.GrainId then reads <- reads + 1
-                silo.Storage.AfterWrite <- fun grainId -> if grainId = case.GrainId then failwith "Reply lost"
+                let mutable losing = true
+
+                silo.Storage.AfterWrite <- fun grainId -> if grainId = case.GrainId && losing then failwith "Reply lost"
+
                 let! lost = case.Send "kept"
                 assertFailed "lost reply" lost
                 let readsBefore = reads
@@ -440,43 +476,144 @@ type RetireOnFailedSaveSiloTests() =
                 assertSame [ "kept" ] (case.Saved()) "Storage kept the change."
                 assertSame [ "kept" ] answered "The actor must answer with what storage kept."
                 Assert.That(reads, Is.GreaterThan readsBefore, "The answer must come from storage, not from memory.")
+
+                // A PromotionQueue, ValidationResult or ValidationSet accepts only one of these commands, so it saves nothing more.
+                losing <- false
+                let! next = case.Send "next"
+
+                match kind with
+                | "PromotionQueue"
+                | "ValidationResult"
+                | "ValidationSet" -> ()
+                | _ ->
+                    assertSucceeded "The next command must be saved over what storage kept." next
+                    assertSame [ "kept"; "next" ] (List.sort (case.Saved())) "Both changes are saved."
             })
 
-    /// A role stays when its removal could not be saved, both when other roles remain (a write) and when it is the last
-    /// one (a clear).
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.ARoleStaysWhenItsRemovalIsRefused() =
+    /// A storage error that passes doesn't fail a permission change.
+    [<TestCase("AccessControl"); TestCase("RepositoryPermission"); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.APermissionChangeOutlastsAShortStorageError(kind: string) =
         withSilo (fun silo ->
             task {
-                let granting = accessControl silo grant
-                let revoking = accessControl silo revoke
+                let case = createCase silo kind
+                let mutable refusals = InProcessSilo.PermissionSaveTries - 1
+
+                silo.Storage.BeforeWrite <-
+                    fun grainId ->
+                        if grainId = case.GrainId && refusals > 0 then
+                            refusals <- refusals - 1
+                            failwith "Save refused"
+
+                let! saved = case.Send "first"
+                assertSucceeded "The last try was accepted, so the command must succeed." saved
+                let! answered = case.Read()
+                assertSame [ "first" ] answered "The change must be answered."
+                assertSame [ "first" ] (case.Saved()) "The change must be saved."
+            })
+
+    /// A role or path permission stays when its removal could not be saved, both when others remain (a write) and when it is
+    /// the last one (a clear). When storage did clear the last one and only the reply was lost, it is gone, and the actor can
+    /// save again.
+    [<TestCase("AccessControl"); TestCase("RepositoryPermission"); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.APermissionStaysWhenItsRemovalIsRefused(kind: string) =
+        withSilo (fun silo ->
+            task {
+                let adding, removing =
+                    if kind = "AccessControl" then
+                        accessControl silo grant, accessControl silo revoke
+                    else
+                        let id = Guid.NewGuid()
+                        repositoryPermission silo id addPath, repositoryPermission silo id removePath
 
                 for name in [ "ada"; "bob" ] do
-                    let! granted = granting.Send name
-                    assertSucceeded "The grant must be saved." granted
+                    let! added = adding.Send name
+                    assertSucceeded "The permission must be saved." added
 
-                let refusing = refuseSaves silo revoking
-                let! refusedWrite = revoking.Send "ada"
+                let refusing = refuseSaves silo removing
+                let! refusedWrite = removing.Send "ada"
                 assertFailed "refused write" refusedWrite
-                let! afterWrite = revoking.Read()
-                assertSame [ "ada"; "bob" ] afterWrite "A refused write must leave both roles."
+                let! afterWrite = removing.Read()
+                assertSame [ "ada"; "bob" ] afterWrite "A refused write must leave both permissions."
 
                 refusing.Value <- false
-                let! revoked = revoking.Send "ada"
-                assertSucceeded "The first removal must be saved." revoked
+                let! removed = removing.Send "ada"
+                assertSucceeded "The first removal must be saved." removed
 
                 refusing.Value <- true
-                let! refusedClear = revoking.Send "bob"
+                let! refusedClear = removing.Send "bob"
                 assertFailed "refused clear" refusedClear
-                let! afterClear = revoking.Read()
-                assertSame [ "bob" ] afterClear "A refused clear must leave the last role."
+                let! afterClear = removing.Read()
+                assertSame [ "bob" ] afterClear "A refused clear must leave the last permission."
 
                 refusing.Value <- false
-                let! cleared = revoking.Send "bob"
-                assertSucceeded "The last removal must be saved." cleared
-                let! afterAll = revoking.Read()
-                assertSame [] afterAll "No role is left."
+                silo.Storage.AfterClear <- fun grainId -> if grainId = removing.GrainId then failwith "Reply lost"
+                let! lostClear = removing.Send "bob"
+                assertFailed "lost reply" lostClear
+                let! afterLostClear = removing.Read()
+                assertSame [] afterLostClear "Storage removed the last permission."
+                let! added = adding.Send "cy"
+                assertSucceeded "The actor must be able to save after the lost reply." added
+                assertSame [ "cy" ] (adding.Saved()) "Only the new permission is saved."
             })
+
+    /// Reference stays active after a failed write, because it checks what storage holds. A failed clear retires it: when
+    /// storage did erase the Reference and only the reply was lost, the actor must not go on answering with it.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AReferenceErasedWithALostReplyIsGone() =
+        let relationships =
+            ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "EnsureAbsentAsync" -> box (Task.FromResult ManifestContributionAccounting.ExactRelationshipWriteOutcome.Changed)
+                | "VerifyAsync" -> box (Task.FromResult ManifestContributionAccounting.ExactRelationshipPresence.Absent)
+                | name -> failwith $"Unexpected relationship call {name}.")
+
+        task {
+            use! silo =
+                InProcessSilo.Start(
+                    TimeSpan.FromMinutes 2.0,
+                    configure =
+                        fun silo ->
+                            silo.Services.AddSingleton<Grace.Actors.IExactRelationshipStore> relationships
+                            |> ignore
+                )
+
+            do!
+                ActorTestHarness.withActorContext silo.GrainFactory (fun () ->
+                    task {
+                        let referenceId = Guid.NewGuid()
+                        let repositoryId = Guid.NewGuid()
+                        let grain = silo.GrainFactory.GetGrain<IReferenceActor> referenceId
+                        let grainId = GrainExtensions.GetGrainId grain
+
+                        let created: Reference.ReferenceEvent =
+                            {
+                                Event =
+                                    Reference.ReferenceEventType.Created(
+                                        referenceId,
+                                        ownerId,
+                                        Guid.NewGuid(),
+                                        repositoryId,
+                                        Guid.NewGuid(),
+                                        Guid.NewGuid(),
+                                        Sha256Hash "sha",
+                                        Blake3Hash "blake",
+                                        ReferenceType.Commit,
+                                        ReferenceText "text",
+                                        Seq.empty,
+                                        Text.Json.Serialization.Skippable.Skip
+                                    )
+                                Metadata = metadata "create"
+                            }
+
+                        silo.Storage.Seed(grainId, List [ created ])
+                        silo.Storage.AfterClear <- fun clearing -> if clearing = grainId then failwith "Reply lost"
+                        let! lost = outcome (fun () -> grain.Handle Reference.ReferenceCommand.DeletePhysical (metadata "erase"))
+                        assertFailed "lost reply" lost
+                        let! exists = grain.Exists "read"
+                        Assert.That(exists, Is.False, "The erased Reference must not be answered from memory.")
+                    }
+                    :> Task)
+        }
 
     /// Calls that were already waiting when a save failed are answered by the new activation, from storage. None of them is
     /// rejected.
@@ -487,12 +624,12 @@ type RetireOnFailedSaveSiloTests() =
                 let case = accessControl silo grant
                 use saving = new ManualResetEventSlim()
                 use release = new ManualResetEventSlim()
-                let mutable refuseNext = true
+                let mutable refusals = InProcessSilo.PermissionSaveTries
 
                 silo.Storage.BeforeWrite <-
                     fun grainId ->
-                        if grainId = case.GrainId && refuseNext then
-                            refuseNext <- false
+                        if grainId = case.GrainId && refusals > 0 then
+                            refusals <- refusals - 1
                             saving.Set()
                             release.Wait()
                             failwith "Save refused"
@@ -555,16 +692,12 @@ type RetireOnFailedSaveSiloTests() =
                     let! refused = grant.WaitAsync(TimeSpan.FromSeconds 30.0)
                     assertFailed $"grant-{index + 1}" refused
 
-                let! read =
-                    task {
-                        try
-                            let! answered = waitingRead.WaitAsync(TimeSpan.FromSeconds 30.0)
-                            return $"%A{answered}"
-                        with
-                        | ex -> return ex.Message
-                    }
+                try
+                    let! read = waitingRead.WaitAsync(TimeSpan.FromSeconds 30.0)
+                    assertSame [] read "The waiting read must not see a refused grant."
+                with
+                | :? OrleansMessageRejectionException -> ()
 
-                TestContext.Out.WriteLine $"The waiting read got: {read}"
                 refusing <- false
                 let! answered = case.Read()
                 assertSame [] answered "No refused grant may be answered."
@@ -587,17 +720,11 @@ type RetireOnFailedSaveSiloTests() =
                     let grain = silo.GrainFactory.GetGrain<IAccessControlActor>(getScopeKey Scope.System)
                     let grainId = GrainExtensions.GetGrainId grain
                     let mutable refusing = true
-                    let mutable refusals = 0
 
-                    silo.Storage.BeforeWrite <-
-                        fun saving ->
-                            if saving = grainId && refusing then
-                                refusals <- refusals + 1
-                                failwith "Save refused"
+                    silo.Storage.BeforeWrite <- fun saving -> if saving = grainId && refusing then failwith "Save refused"
 
                     let! refused = outcome (fun () -> grain.Handle (AccessControlCommand.ListAssignments None) (metadata "first"))
                     assertFailed "refused first administrator" refused
-                    TestContext.Out.WriteLine $"One call tried the save {refusals} times."
                     refusing <- false
                     let! assignments = grain.GetAssignments None "second"
                     assertSame [ "ada" ] (holders assignments) "The next call must create the first administrator."
@@ -642,8 +769,8 @@ type RetireOnFailedSaveSiloTests() =
                 Assert.That(windows.ChunkAddresses.Length, Is.EqualTo 1, "The retried save must hold the hint.")
             })
 
-    /// The server's Cosmos registration behind the wrapper: Orleans' real Cosmos storage starts, uses Grace's document keys,
-    /// and an actor whose write Cosmos refused answers from the stored document.
+    /// Grace Server's own registration, with its retry waits and Orleans' real Cosmos storage. A write that Cosmos refused once
+    /// is saved. After a write whose reply was lost, the actor answers from the stored document and saves over it.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.CosmosStorageKeepsItsKeysBehindTheWrapper() =
         task {
@@ -679,19 +806,23 @@ type RetireOnFailedSaveSiloTests() =
                             let case = accessControl silo grant
                             let! first = case.Send "first"
                             assertSucceeded "The first grant must be saved." first
-                            container.Refusing <- true
-                            let! refused = case.Send "refused"
-                            assertFailed "refused save" refused
-                            let! answered = case.Read()
-                            assertSame [ "first" ] answered "The actor must answer from the stored document."
-                            container.Refusing <- false
-                            let! second = case.Send "second"
-                            assertSucceeded "The next grant must be saved." second
-                            let! answered = case.Read()
-                            assertSame [ "first"; "second" ] answered "Both saved grants are there, and the refused one is not."
 
-                            for key in container.Keys do
-                                TestContext.Out.WriteLine $"stored: {key}"
+                            container.Next <- RefuseOnce
+                            let! second = case.Send "second"
+                            assertSucceeded "The second try must save the grant." second
+
+                            container.Next <- LoseReplyOnce
+                            let writes = container.Writes
+                            let! lost = case.Send "third"
+                            assertFailed "lost reply" lost
+                            Assert.That(container.Writes - writes, Is.EqualTo 2, "The second try learns that the document changed, and no other try follows.")
+                            let! answered = case.Read()
+                            assertSame [ "first"; "second"; "third" ] answered "The actor must answer from the stored document."
+
+                            let! fourth = case.Send "fourth"
+                            assertSucceeded "The next grant must be saved with the new ETag." fourth
+                            let! answered = case.Read()
+                            assertSame [ "first"; "fourth"; "second"; "third" ] answered "All four grants are there."
 
                             Assert.That(container.Keys.Length, Is.EqualTo 1)
 

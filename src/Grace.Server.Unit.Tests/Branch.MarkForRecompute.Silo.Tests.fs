@@ -42,9 +42,24 @@ type IGatedQueueActor =
 /// Grain storage for the in-process silo: one JSON document per grain, written with Grace's JSON options.
 /// `BeforeWrite` runs before each write commits; throwing there models a write that never reached storage.
 /// `AfterWrite` runs after each write commits; throwing there models a write whose reply is lost.
-/// `BeforeClear` does for a clear what `BeforeWrite` does for a write.
+/// `BeforeClear` and `AfterClear` do the same for a clear. Each write gives the document a new ETag. A write or clear with
+/// any other ETag fails with InconsistentStateException, as it does in Cosmos storage.
 type SiloGrainStorage() =
-    let documents = ConcurrentDictionary<GrainId, string>()
+    let documents = ConcurrentDictionary<GrainId, string * string>()
+
+    /// The ETag of the grain's committed document, or null when there is none.
+    let storedETag grainId =
+        match documents.TryGetValue grainId with
+        | true, (etag, _) -> etag
+        | _ -> null
+
+    /// Commits a document under a new ETag.
+    let commit grainId (json: string) = documents[grainId] <- ($"{Guid.NewGuid()}", json)
+
+    /// Fails unless the activation holds the ETag of the committed document.
+    let checkETag grainId (grainState: IGrainState<'T>) =
+        if grainState.ETag <> storedETag grainId then
+            raise (InconsistentStateException("The ETag is not the stored one.", storedETag grainId, grainState.ETag))
 
     /// Runs before each read, which for Grace's grains is the start of an activation.
     member val BeforeRead: GrainId -> unit = ignore with get, set
@@ -58,13 +73,16 @@ type SiloGrainStorage() =
     /// Runs before each clear commits.
     member val BeforeClear: GrainId -> unit = ignore with get, set
 
+    /// Runs after each clear commits.
+    member val AfterClear: GrainId -> unit = ignore with get, set
+
     /// Stores `state` as the grain's committed document.
-    member _.Seed<'T>(grainId: GrainId, state: 'T) = documents[grainId] <- serialize state
+    member _.Seed<'T>(grainId: GrainId, state: 'T) = commit grainId (serialize state)
 
     /// The grain's committed document, if any.
     member _.Stored<'T>(grainId: GrainId) =
         match documents.TryGetValue grainId with
-        | true, json -> Some(deserialize<'T> json)
+        | true, (_, json) -> Some(deserialize<'T> json)
         | _ -> Option.None
 
     interface IGrainStorage with
@@ -72,10 +90,10 @@ type SiloGrainStorage() =
             this.BeforeRead grainId
 
             match documents.TryGetValue grainId with
-            | true, json ->
+            | true, (etag, json) ->
                 grainState.State <- deserialize<'T> json
                 grainState.RecordExists <- true
-                grainState.ETag <- "stored"
+                grainState.ETag <- etag
             | _ ->
                 // An F# record has no parameterless constructor. Orleans then hands the actor an uninitialized instance.
                 grainState.State <-
@@ -92,10 +110,11 @@ type SiloGrainStorage() =
         member this.WriteStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             try
                 this.BeforeWrite grainId
-                documents[grainId] <- serialize grainState.State
+                checkETag grainId grainState
+                commit grainId (serialize grainState.State)
                 this.AfterWrite grainId
                 grainState.RecordExists <- true
-                grainState.ETag <- "stored"
+                grainState.ETag <- storedETag grainId
                 Task.CompletedTask
             with
             | ex -> Task.FromException ex
@@ -103,7 +122,9 @@ type SiloGrainStorage() =
         member this.ClearStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             try
                 this.BeforeClear grainId
+                checkETag grainId grainState
                 documents.TryRemove grainId |> ignore
+                this.AfterClear grainId
                 grainState.RecordExists <- false
                 grainState.ETag <- null
                 Task.CompletedTask
@@ -114,6 +135,9 @@ type SiloGrainStorage() =
 /// not a simulation, decides which request may run while another is suspended. Its response timeout stands in for
 /// production's 60 s. `Incoming` and `Outgoing` see every grain call the silo dispatches or sends.
 type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: string) =
+
+    /// How many times this silo tries to save a permission change. Grace Server waits between its tries. The silo doesn't.
+    static member val PermissionSaveTries = 3
 
     /// Runs around each call a hosted grain receives.
     static member val Incoming: Func<IIncomingGrainCallContext, Task> = Func<_, _>(fun context -> context.Invoke()) with get, set
@@ -193,7 +217,11 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
                     .AddOutgoingGrainCallFilter(OutgoingGrainCallFilterDelegate(fun context -> InProcessSilo.Outgoing.Invoke context))
                 |> ignore
 
-                Grace.Actors.RetireOnFailedSave.addStorage silo.Services Grace.Shared.Constants.GraceActorStorage (fun _ -> storage)
+                Grace.Actors.RetireOnFailedSave.addStorage
+                    silo.Services
+                    Grace.Shared.Constants.GraceActorStorage
+                    (List.replicate (InProcessSilo.PermissionSaveTries - 1) TimeSpan.Zero)
+                    (fun _ -> storage)
 
                 silo.Services.AddSingleton<Grace.Actors.IExactRelationshipStore>(
                     ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->

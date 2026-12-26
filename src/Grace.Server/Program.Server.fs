@@ -422,13 +422,11 @@ module Program =
             )
             |> ignore
 
-
         let hostBuilder = Host.CreateDefaultBuilder(args)
 
         hostBuilder
             .UseContentRoot(Directory.GetCurrentDirectory())
             .UseOrleans(fun siloBuilder ->
-
                 registerLibraryDocumentProvider siloBuilder LibraryPersistence.ControlStorageName 1
                 registerLibraryDocumentProvider siloBuilder LibraryPersistence.ChangesStorageName 2
                 registerLibraryDocumentProvider siloBuilder LibraryPersistence.CurrentStorageName 2
@@ -566,8 +564,11 @@ module Program =
 
                 let diffContainerName = getDiffContainerName configuration
 
-                RetireOnFailedSave.addStorage siloBuilder.Services GraceDiffStorage (fun _ ->
-                    DiffBlobGrainStorage(GraceDiffStorage, Context.blobServiceClient, diffContainerName))
+                siloBuilder.Services.AddKeyedSingleton<IGrainStorage>(
+                    GraceDiffStorage,
+                    Func<IServiceProvider, obj, IGrainStorage>(fun _ name -> DiffBlobGrainStorage(string name, Context.blobServiceClient, diffContainerName))
+                )
+                |> ignore
 
                 siloBuilder.AddMemoryGrainStorage(GraceInMemoryStorage)
                 |> ignore
