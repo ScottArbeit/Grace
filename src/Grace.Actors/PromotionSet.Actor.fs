@@ -1381,8 +1381,8 @@ module PromotionSet =
             }
 
         /// Saves the DirectoryVersions the merged files need, reusing any with the same content, and returns the root's ID.
-        /// Then leaves only this step's Promotion tree and result tree in `treesInMemory`, because the next step usually starts
-        /// from both.
+        /// Then, if another step follows, leaves only this step's Promotion tree and result tree in `treesInMemory`, because the
+        /// next step usually starts from both.
         member private this.MaterializeMergedDirectoryVersion
             (
                 repositoryDto,
@@ -1597,16 +1597,19 @@ module PromotionSet =
                     let mutable rootDirectory = Unchecked.defaultof<ComputedDirectoryMetadata>
 
                     if computedDirectoryMetadata.TryGetValue(RootDirectoryPath, &rootDirectory) then
-                        keepTrees
-                            treesInMemory
-                            (Seq.concat [ baseSnapshot.DirectoriesByPath.Values :> seq<DirectoryVersion>
-                                          oursSnapshot.DirectoriesByPath.Values
-                                          theirsSnapshot.DirectoriesByPath.Values
-                                          directoryVersionsToCreate ])
-                            [
-                                step.OriginalPromotion.DirectoryVersionId
-                                rootDirectory.DirectoryVersionId
-                            ]
+                        // The last step has no next step to keep trees for.
+                        if promotionSetDto.Steps
+                           |> List.exists (fun other -> other.Order > step.Order) then
+                            keepTrees
+                                treesInMemory
+                                (Seq.concat [ baseSnapshot.DirectoriesByPath.Values :> seq<DirectoryVersion>
+                                              oursSnapshot.DirectoriesByPath.Values
+                                              theirsSnapshot.DirectoriesByPath.Values
+                                              directoryVersionsToCreate ])
+                                [
+                                    step.OriginalPromotion.DirectoryVersionId
+                                    rootDirectory.DirectoryVersionId
+                                ]
 
                         return Ok rootDirectory.DirectoryVersionId
                     else
@@ -1618,7 +1621,7 @@ module PromotionSet =
             }
 
         /// Computes the directory version produced by applying one promotion step. `treesInMemory` holds trees the step before
-        /// left, and a successful step replaces them with its own.
+        /// left, and a successful step replaces them with its own if another step follows.
         member private this.ComputeAppliedDirectoryVersionForStep
             (
                 step: PromotionSetStep,
