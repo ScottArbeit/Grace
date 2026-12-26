@@ -1286,7 +1286,18 @@ module ConnectTests =
                     expected.GraceStatusFile <- Path.Combine(expected.GraceDirectory, Constants.GraceLocalStateDbFileName)
                     expected.GraceObjectCacheFile <- expected.GraceStatusFile
 
-                    Assert.That(File.ReadAllText(getGraceConfigPath root), Is.EqualTo(serialize expected))
+                    let savedText = File.ReadAllText(getGraceConfigPath root)
+
+                    let savedVersion =
+                        (deserialize<GraceConfiguration> savedText)
+                            .ConfigurationVersionId
+
+                    // Every save creates a new ConfigurationVersionId, so only its change can be predicted.
+                    Assert.That(savedVersion, Is.Not.EqualTo Guid.Empty)
+                    Assert.That(savedVersion, Is.Not.EqualTo expected.ConfigurationVersionId)
+                    expected.ConfigurationVersionId <- savedVersion
+
+                    Assert.That(savedText, Is.EqualTo(serialize expected))
 
                     for file in server.View.Files do
                         let path = Path.Combine(root, file.RelativePath)
