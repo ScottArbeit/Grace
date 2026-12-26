@@ -332,7 +332,8 @@ module GraceCommand =
         Common.writeJsonErrorStdout error
         -1
 
-    /// Tries to map validate select request and returns a GraceError instead of throwing on unsupported input.
+    /// Checks a `--select` request before the command runs: its syntax, whether the command supports it, and whether the
+    /// command's declared result could hold the field. Returns the error to report, or `None` when the command may run.
     let private tryValidateSelectRequest (parseResult: ParseResult) =
         match Common.tryGetSelect parseResult with
         | None -> None
@@ -341,11 +342,15 @@ module GraceCommand =
 
             match SelectProjection.tryParse correlationId selectorText with
             | Error error -> Some error
-            | Ok _ ->
+            | Ok selector ->
                 let identity = commandIdentityFromCommandResult parseResult.CommandResult
 
                 match CommandOutputContract.tryFind identity with
-                | Some entry when entry.SupportsSelect -> None
+                | Some entry when entry.SupportsSelect ->
+                    if CommandOutputContract.returnValueAllowsPath entry (SelectProjection.segments selector) then
+                        None
+                    else
+                        Some(SelectProjection.notFound correlationId selector)
                 | Some _ -> Some(GraceError.Create $"Command '{identity.CommandId}' does not support --select in this release." correlationId)
                 | None -> Some(GraceError.Create $"Command '{identity.CommandId}' does not have CLI output contract metadata for --select." correlationId)
 
@@ -1400,8 +1405,9 @@ module GraceCommand =
             RecordInvocation: HistoryStorage.PreloadedUserConfiguration option -> HistoryStorage.RecordInput -> unit
         }
 
-    /// Runs one Grace CLI invocation, using the given history for its user configuration read and history write.
-    let internal runWithHistory (invocationHistory: InvocationHistory) (args: string array) =
+    /// Runs one Grace CLI invocation with the given command tree builder and history. Tests supply a tree whose handlers are
+    /// fakes, so they can check whether a command would have run without running it.
+    let internal runWithCommands (buildCommands: string option -> RootCommand) (invocationHistory: InvocationHistory) (args: string array) =
         let startTime = getCurrentInstant ()
 
         // Read an existing user configuration (warming Grace's JSON serializer) on a background thread while the command runs,
@@ -1440,7 +1446,7 @@ module GraceCommand =
                     let argvToParse = if args.Length = 0 then [| helpOptions[0] |] else argvNormalized
 
                     // Build only the requested top-level command's subtree; unrecognized input gets the full tree.
-                    let rootCommand = buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
+                    let rootCommand = buildCommands (tryGetTopLevelCommandFromArgs argvToParse false)
 
                     let parsed, expandedArgv = parseWithExpandedArguments rootCommand argvToParse
                     parseResult <- parsed
@@ -1822,6 +1828,9 @@ module GraceCommand =
                     releaseGraceWatchLock ()
         })
             .Result
+
+    /// Runs one Grace CLI invocation, using the given history for its user configuration read and history write.
+    let internal runWithHistory (invocationHistory: InvocationHistory) (args: string array) = runWithCommands buildRootCommand invocationHistory args
 
     /// This is the main entry point for Grace CLI. It uses the current user's configuration and history.
     [<EntryPoint>]

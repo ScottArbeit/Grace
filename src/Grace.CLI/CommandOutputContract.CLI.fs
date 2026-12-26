@@ -924,6 +924,36 @@ module CommandOutputContract =
         let segments = commandId.Split('.') |> List.ofArray
         commandIdentity (segments |> List.take (segments.Length - 1)) (List.last segments)
 
+    /// Checks whether a value described by a JSON Schema could hold the property path. Anything the schema doesn't describe
+    /// is allowed, so a gap in the metadata never refuses a field the command might return.
+    let rec private schemaAllowsPath (schema: JsonNode) (path: string list) =
+        match path, schema with
+        | [], _ -> true
+        | segment :: rest, (:? JsonObject as schemaObject) ->
+            match schemaObject["anyOf"], schemaObject["properties"], schemaObject["additionalProperties"] with
+            | (:? JsonArray as alternatives), _, _ ->
+                alternatives
+                |> Seq.exists (fun alternative -> schemaAllowsPath alternative path)
+            | _, (:? JsonObject as properties), _ when properties.ContainsKey segment -> schemaAllowsPath properties[segment] rest
+            | _, _, additionalProperties when not (isNull additionalProperties) -> schemaAllowsPath additionalProperties rest
+            | _, (:? JsonObject), _ -> false
+            | _ ->
+                match schemaObject["type"] with
+                | null -> true
+                | :? JsonArray as types ->
+                    types
+                    |> Seq.exists (fun typeName -> typeName.GetValue<string>() = "object")
+                | typeName -> typeName.GetValue<string>() = "object"
+        | _, (:? JsonValue as schemaValue) when schemaValue.GetValueKind() = JsonValueKind.False -> false
+        | _ -> true
+
+    /// Checks whether a command's declared `ReturnValue` could hold the property path, without running the command.
+    let returnValueAllowsPath (entry: CommandContractEntry) (path: string list) =
+        // Parse the text with default options. SerializeToNode would match property names in any case, but `--select` doesn't.
+        JsonSerializer.Serialize(entry.ReturnValueContract.Schema, Grace.Shared.Constants.JsonSerializerOptions)
+        |> JsonNode.Parse
+        |> fun schema -> schemaAllowsPath schema path
+
     /// Walks the live System.CommandLine tree and returns the identity of every leaf command a user can invoke.
     let discoverLeafCommands (rootCommand: Command) =
         /// Descends one command level, accumulating the group path until a leaf command is reached.

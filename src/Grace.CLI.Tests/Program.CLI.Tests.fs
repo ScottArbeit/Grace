@@ -2294,6 +2294,113 @@ module HelpDoesNotReadConfigTests =
             File.Exists(Path.Combine(root, ".grace", "graceconfig.json"))
             |> should equal false)
 
+    /// Runs the CLI with every command handler replaced by a fake that counts its calls and renders the given result. No
+    /// real handler runs, no request is sent, and no user configuration or history is read. Returns the exit code, stdout,
+    /// stderr, and the number of fake handler calls.
+    let private runWithFakeHandlers (result: GraceResult<'T>) (args: string array) =
+        let mutable handlerCalls = 0
+
+        /// Replaces the handler of every leaf command below the given command.
+        let rec replaceHandlers (command: CommandLine.Command) =
+            if command.Subcommands.Count = 0 then
+                command.SetAction (fun (parseResult: CommandLine.ParseResult) ->
+                    handlerCalls <- handlerCalls + 1
+                    Common.renderOutput parseResult result)
+            else
+                command.Subcommands |> Seq.iter replaceHandlers
+
+        /// Builds the real command tree for the requested top-level command, then replaces its handlers.
+        let buildCommands topLevelToken =
+            // Without a top-level command, the tree is shared with other tests and must not be changed.
+            topLevelToken
+            |> Option.isSome
+            |> should equal true
+
+            let rootCommand = GraceCommand.buildRootCommand topLevelToken
+            replaceHandlers rootCommand
+            rootCommand
+
+        let history: GraceCommand.InvocationHistory = { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> ()) }
+        let mutable exitCode = 0
+
+        let standardOut, standardError = captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.runWithCommands buildCommands history args)
+
+        exitCode, standardOut, standardError, handlerCalls
+
+    /// Verifies that a field missing from the command's declared result is refused before the command's handler runs.
+    [<TestCase("branch commit -m x", "NoSuchField")>]
+    [<TestCase("authenticate token create --name x", "NoSuchField")>]
+    [<TestCase("authenticate token create --name x", "Summary.NoSuchField")>]
+    [<TestCase("authenticate token create --name x", "summary")>]
+    [<TestCase("branch get", "BranchName.NoSuchField")>]
+    [<TestCase("branch get-commits", "BranchId")>]
+    [<TestCase("config write", "NoSuchField")>]
+    let ``unknown select field is refused before the command runs`` (command: string) (selector: string) =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let args =
+                [|
+                    yield! command.Split(' ')
+                    "--select"
+                    selector
+                |]
+
+            let exitCode, standardOut, standardError, handlerCalls = runWithFakeHandlers (Ok(GraceReturnValue.Create "done" "corr-fake-handler")) args
+
+            handlerCalls |> should equal 0
+            exitCode |> should equal -1
+
+            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+            |> should contain $"--select path '{selector}' was not found in ReturnValue.")
+
+    /// Verifies that a declared field still runs the command once and prints only that field.
+    [<TestCase("BranchName", "\"root\"")>]
+    [<TestCase("LatestPromotion.Class", "\"ReferenceDto\"")>]
+    let ``declared select field runs the command once and prints the field`` (selector: string) (expected: string) =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let exitCode, standardOut, standardError, handlerCalls =
+                runWithFakeHandlers
+                    (Ok(GraceReturnValue.Create Grace.Types.Branch.BranchDto.Default "corr-fake-handler"))
+                    [|
+                        "branch"
+                        "get"
+                        "--select"
+                        selector
+                    |]
+
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            standardOut.Trim() |> should equal expected)
+
+    /// Verifies that JSON output without a selection still runs the command once and prints the whole envelope.
+    [<Test>]
+    let ``json output without select runs the command once`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let exitCode, standardOut, _, handlerCalls =
+                runWithFakeHandlers
+                    (Ok(GraceReturnValue.Create Grace.Types.Branch.BranchDto.Default "corr-fake-handler"))
+                    [|
+                        "branch"
+                        "get"
+                        "--output"
+                        "Json"
+                    |]
+
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+
+            (assertGraceEnvelope standardOut)
+                .GetProperty("ReturnValue")
+                .GetProperty("BranchName")
+                .GetString()
+            |> should equal "root")
+
     /// Verifies that render output json error writes grace error envelope with shared field names.
     [<Test>]
     let ``renderOutput json error writes GraceError envelope with shared field names`` () =

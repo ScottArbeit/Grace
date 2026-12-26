@@ -259,6 +259,36 @@ module CommandOutputContractRegistryTests =
             document.Support.Select |> should equal true
         | None -> Assert.Fail("connect should have a registry entry.")
 
+    /// Verifies that `--select` may read every property in each command's example. The serializer writes the example, so this
+    /// catches a field the schema check would refuse even though the command returns it.
+    [<Test>]
+    let ``every property in a command example can be selected`` () =
+        /// Lists the path to every property that can be reached without passing through an array.
+        let rec propertyPaths path (element: JsonElement) =
+            [
+                if element.ValueKind = JsonValueKind.Object then
+                    for property in element.EnumerateObject() do
+                        let propertyPath = path @ [ property.Name ]
+                        yield propertyPath
+                        yield! propertyPaths propertyPath property.Value
+            ]
+
+        let checkedPaths =
+            [
+                for entry in CommandOutputContract.entries do
+                    if entry.SupportsSelect then
+                        let example = JsonSerializer.SerializeToElement(entry.ReturnValueContract.Example, Constants.JsonSerializerOptions)
+
+                        for path in propertyPaths [] example do
+                            yield entry.Identity.CommandId, String.Join(".", path), CommandOutputContract.returnValueAllowsPath entry path
+            ]
+
+        checkedPaths |> should not' (be Empty)
+
+        checkedPaths
+        |> List.filter (fun (_, _, allowed) -> not allowed)
+        |> should be Empty
+
     /// Verifies that the work item status change has only its explicit registry identity.
     [<Test>]
     let ``workitem set-status registry entry is the only status change identity`` () =
