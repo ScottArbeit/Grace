@@ -134,6 +134,7 @@
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
+    <Compile Include="PromotionSet.RecomputeTrees.Tests.fs" />
     <Compile Include="ApprovalRequest.Silo.Tests.fs" />
     <Compile Include="RepositoryPublication.Actor.Tests.fs" />
     <Compile Include="Repository.CreateRetry.Tests.fs" />
