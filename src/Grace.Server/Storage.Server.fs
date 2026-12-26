@@ -1596,7 +1596,7 @@ module Storage =
                                         task {
                                             let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto blobName correlationId
                                             ctx.SetStatusCode StatusCodes.Status200OK
-                                            return! ctx.WriteStringAsync $"{downloadUri}"
+                                            return! ctx.WriteTextAsync $"{downloadUri}"
                                         }
 
                                     return!
@@ -1649,7 +1649,7 @@ module Storage =
                                 | Ok uploadUri ->
                                     let uploadUri = appendShardEvidenceFragment route.Shard.StorageAccountName uploadUri
                                     context.SetStatusCode StatusCodes.Status200OK
-                                    return! context.WriteStringAsync uploadUri.AbsoluteUri
+                                    return! context.WriteTextAsync uploadUri.AbsoluteUri
                 with
                 | ex ->
                     context.SetStatusCode StatusCodes.Status500InternalServerError
@@ -1709,7 +1709,7 @@ module Storage =
                                             | Error error -> return! context |> result400BadRequest error
                                             | Ok downloadUri ->
                                                 context.SetStatusCode StatusCodes.Status200OK
-                                                return! context.WriteStringAsync downloadUri.AbsoluteUri
+                                                return! context.WriteTextAsync downloadUri.AbsoluteUri
                                         }
 
                                     return! authorize resource issue context
