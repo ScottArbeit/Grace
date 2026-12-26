@@ -348,6 +348,22 @@ module Diff =
         /// Stores a parsed command value for handler execution.
         member val public BranchName = BranchName String.Empty with get, set
 
+    /// Stops a JSON run if a step gathered errors about single files, so it never returns a diff that leaves a file out. Other
+    /// output prints those errors as they happen and gathers none, so it never stops here.
+    let private stopOnFileErrors (fileErrors: ConcurrentQueue<string>) =
+        if not fileErrors.IsEmpty then
+            let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
+            raise (InvalidOperationException($"The working directory could not be compared. {details}"))
+
+    /// Builds the new DirectoryVersions, which reads each changed file again, and stops before anything is uploaded or saved if
+    /// one of those reads failed. Takes the build step so a test can make a read fail there.
+    let internal buildDirectoryVersions (fileErrors: ConcurrentQueue<string>) (build: unit -> Task<'T>) =
+        task {
+            let! built = build ()
+            stopOnFileErrors fileErrors
+            return built
+        }
+
     /// Builds and runs the diff request for a specific reference type. JSON output runs the same steps as Normal and prints one
     /// document, either the server's DiffDto envelope or the first error.
     let private runDiffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
@@ -378,12 +394,6 @@ module Diff =
 
                     let fileErrors = ConcurrentQueue<string>()
                     use _fileErrors = if jsonOutput then collectFileErrors fileErrors else null
-
-                    /// Stops a JSON run if a step gathered errors about single files, so it never returns a diff that leaves a file out.
-                    let stopOnFileErrors () =
-                        if not fileErrors.IsEmpty then
-                            let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
-                            raise (InvalidOperationException($"The working directory could not be compared. {details}"))
 
                     do!
                         (progressForOutput parseResult)
@@ -432,14 +442,15 @@ module Diff =
                                         t0.Value <- 100.0
                                         t1.StartTask()
                                         let! differences = scanForDifferences previousGraceStatus
-                                        stopOnFileErrors ()
+                                        stopOnFileErrors fileErrors
                                         let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
-                                        stopOnFileErrors ()
+                                        stopOnFileErrors fileErrors
                                         t1.Value <- 100.0
 
                                         t2.StartTask()
 
-                                        let! (updatedGraceStatus, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                        let! (updatedGraceStatus, newDirectoryVersions) =
+                                            buildDirectoryVersions fileErrors (fun () -> getNewGraceStatusAndDirectoryVersions previousGraceStatus differences)
 
                                         rootDirectoryId <- updatedGraceStatus.RootDirectoryId
                                         rootDirectorySha256Hash <- updatedGraceStatus.RootDirectorySha256Hash
@@ -470,7 +481,7 @@ module Diff =
                                             match uploadResult with
                                             | Ok returnValue -> returnValue.ReturnValue
                                             | Error error ->
-                                                stopOnFileErrors ()
+                                                stopOnFileErrors fileErrors
                                                 raise (InvalidOperationException($"Failed to upload changed files to object storage. {error.Error}"))
 
                                         t3.Value <- 100.0

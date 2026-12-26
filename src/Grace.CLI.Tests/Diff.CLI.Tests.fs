@@ -183,6 +183,51 @@ type DiffCommandTests() =
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Contain $"    123: {text}{Environment.NewLine}")
 
+/// Checks what `grace diff` does when a changed file can't be read while its new DirectoryVersions are built. Everything around
+/// that step is made up, so no command, server, or repository is used.
+type DiffFileReadFailureTests() =
+
+    /// Builds made-up DirectoryVersions, then runs a made-up upload. Returns the result and whether the upload ran.
+    let buildThenUpload (readError: string option) =
+        let fileErrors = ConcurrentQueue<string>()
+        let mutable uploaded = false
+
+        /// Stands in for the step that reads each changed file again.
+        let build () =
+            readError |> Option.iter fileErrors.Enqueue
+            Task.FromResult "new DirectoryVersions"
+
+        let result =
+            try
+                let built =
+                    (Grace.CLI.Command.Diff.buildDirectoryVersions fileErrors build)
+                        .GetAwaiter()
+                        .GetResult()
+
+                uploaded <- true
+                Ok built
+            with
+            | :? InvalidOperationException as ex -> Error ex.Message
+
+        result, uploaded
+
+    /// A read that fails here must stop the diff, or the Save would leave the file out.
+    [<Test>]
+    member _.``a read failure while building DirectoryVersions stops before the upload``() =
+        let result, uploaded = buildThenUpload (Some "Could not read tracked.txt.")
+        Assert.That(uploaded, Is.False)
+
+        match result with
+        | Error message -> Assert.That(message, Does.Contain "Could not read tracked.txt.")
+        | Ok built -> Assert.Fail $"Continued with {built}."
+
+    /// Normal and Verbose output gather no errors, so they always continue.
+    [<Test>]
+    member _.``building DirectoryVersions without gathered errors continues to the upload``() =
+        let result, uploaded = buildThenUpload None
+        Assert.That(uploaded, Is.True)
+        Assert.That((result = Ok "new DirectoryVersions"), Is.True)
+
 /// Runs the `grace diff` commands that compare with a Reference, in this process, against made-up server responses.
 [<NonParallelizable>]
 type DiffWithReferenceCommandTests() =
