@@ -42,6 +42,7 @@ type IGatedQueueActor =
 /// Grain storage for the in-process silo: one JSON document per grain, written with Grace's JSON options.
 /// `BeforeWrite` runs before each write commits; throwing there models a write that never reached storage.
 /// `AfterWrite` runs after each write commits; throwing there models a write whose reply is lost.
+/// `BeforeClear` does for a clear what `BeforeWrite` does for a write.
 type SiloGrainStorage() =
     let documents = ConcurrentDictionary<GrainId, string>()
 
@@ -53,6 +54,9 @@ type SiloGrainStorage() =
 
     /// Runs after each write commits.
     member val AfterWrite: GrainId -> unit = ignore with get, set
+
+    /// Runs before each clear commits.
+    member val BeforeClear: GrainId -> unit = ignore with get, set
 
     /// Stores `state` as the grain's committed document.
     member _.Seed<'T>(grainId: GrainId, state: 'T) = documents[grainId] <- serialize state
@@ -73,7 +77,13 @@ type SiloGrainStorage() =
                 grainState.RecordExists <- true
                 grainState.ETag <- "stored"
             | _ ->
-                grainState.State <- Activator.CreateInstance<'T>()
+                // An F# record has no parameterless constructor. Orleans then hands the actor an uninitialized instance.
+                grainState.State <-
+                    if isNull (typeof<'T>.GetConstructor Type.EmptyTypes) then
+                        System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject typeof<'T> :?> 'T
+                    else
+                        Activator.CreateInstance<'T>()
+
                 grainState.RecordExists <- false
                 grainState.ETag <- null
 
@@ -90,11 +100,15 @@ type SiloGrainStorage() =
             with
             | ex -> Task.FromException ex
 
-        member _.ClearStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
-            documents.TryRemove grainId |> ignore
-            grainState.RecordExists <- false
-            grainState.ETag <- null
-            Task.CompletedTask
+        member this.ClearStateAsync<'T>(_stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
+            try
+                this.BeforeClear grainId
+                documents.TryRemove grainId |> ignore
+                grainState.RecordExists <- false
+                grainState.ETag <- null
+                Task.CompletedTask
+            with
+            | ex -> Task.FromException ex
 
 /// One Orleans 10 silo in the test process that hosts the real Branch and PromotionSet grains, so the Orleans runtime,
 /// not a simulation, decides which request may run while another is suspended. Its response timeout stands in for
@@ -148,8 +162,9 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
 
     /// Starts a localhost silo whose calls time out after `responseTimeout`. With `primary`, it joins that silo's cluster
-    /// and shares its grain storage. Otherwise it is a cluster of its own.
-    static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo) =
+    /// and shares its grain storage. Otherwise it is a cluster of its own. `configure` runs last, so it can replace a
+    /// registration.
+    static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo, ?configure: ISiloBuilder -> unit) =
         task {
             let freePort () =
                 use slot = new TcpListener(IPAddress.Loopback, 0)
@@ -178,8 +193,7 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
                     .AddOutgoingGrainCallFilter(OutgoingGrainCallFilterDelegate(fun context -> InProcessSilo.Outgoing.Invoke context))
                 |> ignore
 
-                silo.Services.AddKeyedSingleton<IGrainStorage>(Grace.Shared.Constants.GraceActorStorage, storage :> IGrainStorage)
-                |> ignore
+                Grace.Actors.RetireOnFailedSave.addStorage silo.Services Grace.Shared.Constants.GraceActorStorage (fun _ -> storage)
 
                 silo.Services.AddSingleton<Grace.Actors.IExactRelationshipStore>(
                     ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
@@ -204,7 +218,10 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
                         jsonSerializerOptions = Grace.Shared.Constants.JsonSerializerOptions
                     )
                     |> ignore)
-                |> ignore)
+                |> ignore
+
+                configure
+                |> Option.iter (fun configure -> configure silo))
             |> ignore
 
             let host = builder.Build()

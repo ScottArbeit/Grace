@@ -42,15 +42,16 @@ module RepositoryPermission =
 
             Task.CompletedTask
 
-        /// Persists the updated RepositoryPermission actor state through the Orleans storage provider.
+        /// Persists the updated RepositoryPermission actor state through the Orleans storage provider. If that fails, the storage provider
+        /// retires this activation, because the change is already in memory (RetireOnFailedSaveStorage).
         member private this.SaveState() =
             task {
                 state.State <- permissionState
 
                 if permissionState.PathPermissions |> List.isEmpty then
-                    do! DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> state.ClearStateAsync())
+                    do! state.ClearStateAsync()
                 else
-                    do! DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> state.WriteStateAsync())
+                    do! state.WriteStateAsync()
             }
 
         /// Stores upsert data in the RepositoryPermission actor state.

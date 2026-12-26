@@ -72,7 +72,7 @@ module Owner =
                         ownerDto.OwnerId
                     )
 
-                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                    do! state.WriteStateAsync()
 
                     if Option.isSome (PhysicalDeletionGuard.ownerDeletionEvent ownerEvent) then
                         this.ForgetCachedDeletedState()
