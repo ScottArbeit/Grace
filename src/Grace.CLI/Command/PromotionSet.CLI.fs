@@ -1131,6 +1131,10 @@ module PromotionSetCommand =
                         then
                             if returnValue.ReturnValue = "PromotionSet was already applied." then
                                 AnsiConsole.MarkupLine($"[green]PromotionSet was already applied.[/] {Markup.Escape(promotionSetId.ToString())}")
+
+                                match returnValue.Properties.TryGetValue(nameof ReferenceId) with
+                                | true, referenceId -> AnsiConsole.MarkupLine($"ReferenceId: {Markup.Escape(string referenceId)}")
+                                | _ -> ()
                             else
                                 AnsiConsole.MarkupLine($"[green]Requested apply for promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
 

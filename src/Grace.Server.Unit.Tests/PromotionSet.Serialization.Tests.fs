@@ -1243,6 +1243,10 @@ type PromotionSetQueueRecoveryTests() =
                         Assert.That(result.ReturnValue, Does.Contain("already applied"))
                         Assert.That(result.Properties["Status"], Is.EqualTo("Succeeded"))
 
+                        match command with
+                        | PromotionSetCommand.Apply _ -> Assert.That(string result.Properties[nameof ReferenceId], Is.EqualTo(string terminal))
+                        | _ -> ()
+
                 Assert.That(queues.Writes, Is.Zero)
 
                 let dispatch correlation =

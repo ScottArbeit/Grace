@@ -3226,7 +3226,15 @@ module PromotionSet =
                             else
                                 return this.BuildSuccess("Applied PromotionSet is no longer queued.", eventMetadata.CorrelationId)
                         | command when alreadyApplied promotionSetDto state.State command ->
-                            return this.BuildSuccess("PromotionSet was already applied.", eventMetadata.CorrelationId, PromotionSetStatus.Succeeded)
+                            let result = this.BuildSuccess("PromotionSet was already applied.", eventMetadata.CorrelationId, PromotionSetStatus.Succeeded)
+
+                            // A caller who lost the first response learns which Promotion the first Apply created.
+                            match command, committedTerminal with
+                            | PromotionSetCommand.Apply _, Some referenceId ->
+                                return
+                                    result
+                                    |> Result.map (fun returnValue -> returnValue.enhance (nameof ReferenceId, referenceId))
+                            | _ -> return result
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
                         | PromotionSetCommand.ResolveConflicts (stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))

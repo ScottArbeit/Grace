@@ -986,7 +986,8 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo arguments ->
                     match methodInfo.Name with
                     | "Get" when this.Overlap -> box (Task.FromResult versions[directoryVersionId])
-                    | "GetRecursiveDirectoryVersions" when this.Overlap -> box (Task.FromResult(Orleans.Concurrency.Immutable [| versions[directoryVersionId] |]))
+                    | "GetRecursiveDirectoryVersions" when this.Overlap ->
+                        box (Task.FromResult(Orleans.Concurrency.Immutable [| versions[directoryVersionId] |]))
                     | "Handle" when this.Overlap ->
                         match arguments[0] :?> Grace.Types.DirectoryVersion.DirectoryVersionCommand with
                         | Grace.Types.DirectoryVersion.DirectoryVersionCommand.Create (root, _) ->
@@ -1202,6 +1203,14 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
             let previousServices = Grace.Actors.Context.hostServiceProvider
             let previousServerServices = Grace.Server.ApplicationContext.serviceProvider
 
+            /// Stops one silo and waits for it. Declared outside `finally`, whose body the F# compiler emits twice.
+            let dispose (node: InProcessSilo) =
+                (node :> IAsyncDisposable)
+                    .DisposeAsync()
+                    .AsTask()
+                    .GetAwaiter()
+                    .GetResult()
+
             try
                 Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
                 Grace.Actors.Context.setCosmosContainer container
@@ -1240,14 +1249,6 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                 Grace.Server.ApplicationContext.serviceProvider <- previousServerServices
                 earlierSetRelease.TrySetResult() |> ignore
                 reminderRelease.TrySetResult() |> ignore
-
-                /// Stops one silo and waits for it.
-                let dispose (node: InProcessSilo) =
-                    (node :> IAsyncDisposable)
-                        .DisposeAsync()
-                        .AsTask()
-                        .GetAwaiter()
-                        .GetResult()
 
                 try
                     second |> Option.iter dispose
@@ -1769,6 +1770,11 @@ type BranchMarkForRecomputeSiloTests() =
 
                     if fault = "lost" then
                         Assert.That(message, Does.Contain("already applied"))
+
+                        match retry with
+                        | Ok result -> Assert.That(string result.Properties[nameof ReferenceId], Is.EqualTo(string (fixture.AppliedTerminal().ReferenceId)))
+                        | Error error -> Assert.Fail(error.Error)
+
                         Assert.That(fixture.Attempts.Count, Is.EqualTo(1))
                         Assert.That(fixture.Queued(), Does.Contain(fixture.AppliedSetId))
                     else
@@ -2501,6 +2507,7 @@ type BranchMarkForRecomputeSiloTests() =
                 | Ok result ->
                     Assert.That(result.ReturnValue, Does.Contain("already applied"))
                     Assert.That(string result.Properties["Status"], Is.EqualTo("Succeeded"))
+                    Assert.That(string result.Properties[nameof ReferenceId], Is.EqualTo(string terminal.ReferenceId))
 
                 let! succeeded = first.Get "after"
                 let! ready = next.Get "after"
@@ -2894,7 +2901,11 @@ type ReferenceRevealSiloTests() =
                     )
                 )
 
-                {| PromotionSetId = promotionSetId; Root = root; TerminalId = Grace.Actors.PromotionSet.buildPromotionReferenceId promotionSetId earlier.ReferenceId step true |}
+                {|
+                    PromotionSetId = promotionSetId
+                    Root = root
+                    TerminalId = Grace.Actors.PromotionSet.buildPromotionReferenceId promotionSetId earlier.ReferenceId step true
+                |}
 
             let named = seedPrivateWork "author"
             let unrelated = seedPrivateWork "other"
