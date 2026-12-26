@@ -61,7 +61,10 @@ public static class StandIn {
         else if (command.Contains("--show-toplevel")) Console.WriteLine(Environment.CurrentDirectory);
         else if (command.Contains("rev-parse")) Console.WriteLine(new string('a', 40));
         else if (command.Contains("worktree add")) {
-            var scripts = Path.Combine(args[Array.IndexOf(args, "--detach") + 1], "scripts");
+            var checkout = args[Array.IndexOf(args, "--detach") + 1];
+            var project = Directory.CreateDirectory(Path.Combine(checkout, "src", "Grace.Server.Tests"));
+            File.WriteAllText(Path.Combine(project.FullName, "Grace.Server.Tests.fsproj"), "");
+            var scripts = Path.Combine(checkout, "scripts");
             Directory.CreateDirectory(scripts);
             foreach (var file in new[] { "dotnet-test.ps1", "test-directory.ps1" })
                 File.Copy(Path.Combine(Environment.GetEnvironmentVariable("STANDIN_SCRIPTS"), file), Path.Combine(scripts, file));

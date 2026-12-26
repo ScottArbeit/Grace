@@ -15,7 +15,11 @@ checks the temporary directory again, more strictly, in each test process.
 param(
     # Without a path, this checks the temporary directory as the environment variables spell it. [IO.Path]::GetTempPath() would
     # look up short names on disk first.
-    [string]$Path = $(if (-not $IsWindows) { $env:TMPDIR ? $env:TMPDIR : '/tmp' } else { $env:TMP ? $env:TMP : $env:TEMP })
+    [string]$Path = $(if (-not $IsWindows) { $env:TMPDIR ? $env:TMPDIR : '/tmp' } else { $env:TMP ? $env:TMP : $env:TEMP }),
+
+    # A launcher can require a fresh name before creating a directory, then require that it exists before use.
+    [ValidateSet('Either', 'New', 'Existing')]
+    [string]$Require = 'Either'
 )
 
 Set-StrictMode -Version Latest
@@ -49,10 +53,16 @@ public static extern uint QueryDosDeviceW(string drive, [Out] char[] device, uin
 $directory = $IsWindows ? $Path.Substring(0, 3) : '/'
 foreach ($name in $names) {
     $directory = [IO.Path]::Combine($directory, $name)
-    # These are the link's own attributes. They are -1 when nothing is there.
-    $attributes = [IO.DirectoryInfo]::new($directory).Attributes
-    if ([int]$attributes -eq -1) { break }
+    # Only a missing entry allows creation. Other failures, including access denied, must stop the caller.
+    try {
+        $attributes = [IO.File]::GetAttributes($directory)
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        if ($Require -eq 'Existing') { Stop-Refused "is missing '$directory'" }
+        return $Path
+    }
     if ($attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { Stop-Refused "goes through a link at '$directory'" }
+    if (-not $attributes.HasFlag([IO.FileAttributes]::Directory)) { Stop-Refused "isn't a directory at '$directory'" }
 }
 
+if ($Require -eq 'New') { Stop-Refused 'already exists' }
 $Path
