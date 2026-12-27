@@ -382,15 +382,13 @@ module Diff =
                     // The diff is printed after the progress display closes.
                     let fetchedDiff = ref None
 
-                    // The first error of a JSON run, which becomes its result. Other output prints each error as it happens.
-                    let jsonError = ref None
+                    // A failed lookup leaves nothing to compare. JSON returns the first error after progress closes.
+                    let firstError = ref None
 
-                    /// Keeps a failed step's error for the JSON result, or prints it.
+                    /// Record the failure for the exit code and print human-readable errors as they happen.
                     let reportError (error: GraceError) message =
-                        if jsonOutput then
-                            if jsonError.Value.IsNone then jsonError.Value <- Some error
-                        else
-                            logToAnsiConsole Colors.Error message
+                        if firstError.Value.IsNone then firstError.Value <- Some error
+                        if not jsonOutput then logToAnsiConsole Colors.Error message
 
                     let fileErrors = ConcurrentQueue<string>()
                     use _fileErrors = if jsonOutput then collectFileErrors fileErrors else null
@@ -537,7 +535,7 @@ module Diff =
 
                                         t5.Value <- 100.0
 
-                                    // Check for latest reference of the given type from the server.
+                                    // GetTags has no name filter. A matching Tag can predate the newest one.
                                     t6.StartTask()
 
                                     let getReferencesParameters =
@@ -550,7 +548,7 @@ module Diff =
                                             RepositoryName = graceIds.RepositoryName,
                                             BranchId = graceIds.BranchIdString,
                                             BranchName = graceIds.BranchName,
-                                            MaxCount = 1,
+                                            MaxCount = (if referenceType = Tag then Int32.MaxValue else 1),
                                             CorrelationId = graceIds.CorrelationId
                                         )
 
@@ -593,33 +591,40 @@ module Diff =
                                                 return Ok(GraceReturnValue.Create (promotions.ToArray()) graceIds.CorrelationId)
                                         }
 
-                                    let latestReference =
+                                    let selectedReference =
                                         match getAReferenceResult with
                                         | Ok returnValue ->
-                                            // There should only be one reference, because we're using MaxCount = 1.
-                                            let references = returnValue.ReturnValue
+                                            let selected =
+                                                if referenceType = Tag then
+                                                    let name = parseResult.GetValue(Options.tag)
+                                                    // GetTags returns the selected window oldest first, with ReferenceId breaking ties.
+                                                    returnValue.ReturnValue
+                                                    |> Array.tryFindBack (fun reference -> reference.ReferenceText = name)
+                                                else
+                                                    returnValue.ReturnValue |> Array.tryHead
 
-                                            if references.Count() > 0 then
-                                                //logToAnsiConsole Colors.Verbose $"Got latest reference: {references.First().ReferenceText}; {references.First().CreatedAt}; {getShortenedSha256Hash (references.First().Sha256Hash)}; {references.First().DirectoryId}."
-                                                references.First()
-                                            else
-                                                let message = "Error getting latest reference. No matching references were found."
+                                            if selected.IsNone && firstError.Value.IsNone then
+                                                let message =
+                                                    if referenceType = Tag then
+                                                        $"No Tag named '{parseResult.GetValue(Options.tag)}' was found."
+                                                    else
+                                                        "Error getting latest reference. No matching references were found."
+
                                                 reportError (GraceError.Create message graceIds.CorrelationId) message
 
-                                                ReferenceDto.Default
+                                            selected
                                         | Error error ->
                                             reportError error $"Error getting latest reference: {Markup.Escape(error.Error)}."
-
-                                            ReferenceDto.Default
+                                            None
 
                                     t6.Value <- 100.0
 
                                     // Sending diff request to server.
                                     t7.StartTask()
 
-                                    // Without a Reference to compare with, a JSON run already has its error.
-                                    if jsonError.Value.IsNone then
-                                        //logToAnsiConsole Colors.Verbose $"latestReference.DirectoryId: {latestReference.DirectoryId}; rootDirectoryId: {rootDirectoryId}."
+                                    match selectedReference with
+                                    | None -> ()
+                                    | Some reference ->
                                         let getDiffParameters =
                                             GetDiffParameters(
                                                 OwnerId = graceIds.OwnerIdString,
@@ -628,7 +633,7 @@ module Diff =
                                                 OrganizationName = graceIds.OrganizationName,
                                                 RepositoryId = graceIds.RepositoryIdString,
                                                 RepositoryName = graceIds.RepositoryName,
-                                                DirectoryVersionId1 = latestReference.DirectoryId,
+                                                DirectoryVersionId1 = reference.DirectoryId,
                                                 DirectoryVersionId2 = rootDirectoryId,
                                                 CorrelationId = graceIds.CorrelationId
                                             )
@@ -648,11 +653,12 @@ module Diff =
                                 //AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
                                 })
 
-                    match jsonError.Value, fetchedDiff.Value with
-                    | Some error, _ ->
+                    match firstError.Value, fetchedDiff.Value with
+                    | Some error, _ when jsonOutput ->
                         return
                             (Error error: GraceResult<DiffDto>)
                             |> renderOutput parseResult
+                    | Some _, _ -> return 1
                     | None, Some returnValue when jsonOutput -> return Ok returnValue |> renderOutput parseResult
                     | None, returnValue ->
                         returnValue
@@ -665,7 +671,7 @@ module Diff =
             | Error error -> return (Error error) |> renderOutput parseResult
         }
 
-    /// Compares the working directory with the latest Reference of a type. System.CommandLine would send an exception to stderr
+    /// Compares the working directory with the named Tag or latest Reference. System.CommandLine would send an exception to stderr
     /// and leave stdout empty, so JSON output returns it as the command's error.
     let private diffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
         task {
@@ -734,6 +740,45 @@ module Diff =
                 let validateIncomingParameters = parseResult |> Validations.CommonValidations
 
                 match validateIncomingParameters with
+                | Ok _ when parseResult |> hasOutput ->
+                    let graceIds = getNormalizedIdsAndNames parseResult
+
+                    // An explicit pair needs no local state. Otherwise use the current Branch root without creating a Save.
+                    let! secondId =
+                        task {
+                            if
+                                parseResult.GetResult(Options.directoryVersionId2)
+                                <> null
+                            then
+                                return parseResult.GetValue(Options.directoryVersionId2)
+                            else
+                                match! getGraceWatchStatus () with
+                                | Some status -> return status.RootDirectoryId
+                                | None ->
+                                    let! status = readGraceStatusFile ()
+                                    return status.RootDirectoryId
+                        }
+
+                    let parameters =
+                        GetDiffParameters(
+                            OwnerId = graceIds.OwnerIdString,
+                            OwnerName = graceIds.OwnerName,
+                            OrganizationId = graceIds.OrganizationIdString,
+                            OrganizationName = graceIds.OrganizationName,
+                            RepositoryId = graceIds.RepositoryIdString,
+                            RepositoryName = graceIds.RepositoryName,
+                            DirectoryVersionId1 = parseResult.GetValue(Options.directoryVersionId1),
+                            DirectoryVersionId2 = secondId,
+                            CorrelationId = graceIds.CorrelationId
+                        )
+
+                    match! Diff.GetDiff parameters with
+                    | Ok value ->
+                        printDiffResults value.ReturnValue
+                        return 0
+                    | Error error ->
+                        logToAnsiConsole Colors.Error $"Error submitting diff: {error.Error}"
+                        return 1
                 | Ok _ -> return 0
                 | Error error -> return (Error error) |> renderOutput parseResult
             }
@@ -893,11 +938,15 @@ module Diff =
 
                                             t5.Value <- 100.0
 
-                                        // Check for latest reference of the given type from the server.
                                         t6.StartTask()
 
                                         let sha256Hash1 = parseResult.GetValue(Options.sha256Hash1)
-                                        let sha256Hash2 = parseResult.GetValue(Options.sha256Hash2)
+
+                                        let sha256Hash2 =
+                                            if parseResult.GetResult(Options.sha256Hash2) = null then
+                                                rootDirectorySha256Hash
+                                            else
+                                                parseResult.GetValue(Options.sha256Hash2)
 
                                         let getDiffBySha256HashParameters =
                                             GetDiffBySha256HashParameters(
@@ -921,9 +970,11 @@ module Diff =
                                         t6.Value <- 100.0
                                     })
 
-                        fetchedDiff.Value |> Option.iter printDiffResults
-
-                        return 0
+                        match fetchedDiff.Value with
+                        | Some diff ->
+                            printDiffResults diff
+                            return 0
+                        | None -> return 1
                     else
                         // Do the thing here
                         return 0
