@@ -228,8 +228,8 @@ module DirectoryVersionServerTestHelpers =
     let getZipFileResponseAsync (client: HttpClient) repositoryId directoryVersionId =
         client.PostAsync("/directory/getZipFile", createJsonContent (getZipFileParameters repositoryId directoryVersionId))
 
-    /// Builds a deterministic same SHA256 prefix directory pair for integration setup fixture for the server integration directory Version assertions.
-    let createSameSha256PrefixDirectoryPair repositoryId pathPrefix =
+    /// Returns the first pair of DirectoryVersions for each shared two-character SHA-256 prefix.
+    let sameSha256PrefixDirectoryPairs repositoryId pathPrefix =
         let candidates =
             [|
                 for index in 0..512 -> createDirectoryVersion (Guid.NewGuid()) repositoryId (RelativePath $"/{pathPrefix}/{index}/") []
@@ -239,7 +239,12 @@ module DirectoryVersionServerTestHelpers =
         |> Array.groupBy (fun directoryVersion ->
             (string directoryVersion.Sha256Hash)
                 .Substring(0, 2))
-        |> Array.tryPick (fun (sharedPrefix, matches) -> if matches.Length >= 2 then Some(matches[0], matches[1], sharedPrefix) else None)
+        |> Array.choose (fun (sharedPrefix, matches) -> if matches.Length >= 2 then Some(matches[0], matches[1], sharedPrefix) else None)
+
+    /// The ambiguity test needs only the first pair.
+    let createSameSha256PrefixDirectoryPair repositoryId pathPrefix =
+        sameSha256PrefixDirectoryPairs repositoryId pathPrefix
+        |> Array.tryHead
         |> function
             | Some pair -> pair
             | None -> failwith "Could not generate same-prefix SHA-256 directory versions for directory route tests."
@@ -1394,15 +1399,34 @@ type DirectoryVersionServer() =
             let! hiddenBranchReturnValue = deserializeContent<GraceReturnValue<Branch.BranchDto>> hiddenBranchResponse
             let hiddenBranch = hiddenBranchReturnValue.ReturnValue
 
-            let visibleRoot, hiddenRoot, sharedShaPrefix =
-                DirectoryVersionServerTestHelpers.createSameSha256PrefixDirectoryPair repositoryId $"visible-hidden-sha/{Guid.NewGuid():N}"
-
-            let visibleReferenceRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visibleRoot ]
-
-            let hiddenReferenceRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ hiddenRoot ]
-
             let _visibleBlakeChild, _visibleBlakeRoot, hiddenBlakeChild, hiddenBlakeRoot, _hiddenBlakePrefix =
-                BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId $"hidden-blake-only/{Guid.NewGuid():N}"
+                BranchServerTestHelpers.createSameBlake3PrefixRootPair repositoryId "hidden-blake-only"
+
+            // Use fixed RelativePaths so the same children share a prefix on every run.
+            // Exclude the initial Promotion's empty root and every other DirectoryVersion saved below.
+            let emptyRootHash = computeSha256ForDirectoryEntries Constants.RootDirectoryPath Seq.empty
+
+            let visibleRoot, hiddenRoot, visibleReferenceRoot, hiddenReferenceRoot, sharedShaPrefix =
+                DirectoryVersionServerTestHelpers.sameSha256PrefixDirectoryPairs repositoryId "visible-hidden-sha"
+                |> Array.tryPick (fun (visible, hidden, prefix) ->
+                    let publicRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ visible ]
+                    let privateRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ hidden ]
+
+                    let hasOtherMatch =
+                        [
+                            emptyRootHash
+                            publicRoot.Sha256Hash
+                            privateRoot.Sha256Hash
+                            hiddenBlakeChild.Sha256Hash
+                            hiddenBlakeRoot.Sha256Hash
+                        ]
+                        |> List.exists (fun hash -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+
+                    if visible.Sha256Hash = hidden.Sha256Hash || hasOtherMatch then
+                        None
+                    else
+                        Some(visible, hidden, publicRoot, privateRoot, prefix))
+                |> Option.defaultWith (fun () -> failwith "Could not isolate a SHA-256 prefix shared only by the visible and hidden children.")
 
             do!
                 BranchServerTestHelpers.saveDirectoryVersionsAsync
