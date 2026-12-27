@@ -1271,13 +1271,23 @@ type BranchActorReferenceRetryTests() =
         let older = { tag with ReferenceId = Guid.NewGuid(); CreatedAt = earlier }
 
         let lookup name =
-            let pages = Queue<ReferenceDto array>([ [| other; deleted; hidden |]; [| tag |]; [| winner; older |] ])
+            let pages =
+                Queue<ReferenceDto array>(
+                    [
+                        [| other; deleted; hidden |]
+                        [| tag |]
+                        [| winner; older |]
+                    ]
+                )
 
             let source: Grace.Actors.Services.ReferencePageSource =
                 { HasMoreResults = (fun () -> pages.Count > 0); ReadNextAsync = (fun () -> Task.FromResult(pages.Dequeue())) }
 
             let visible (reference: ReferenceDto) = Task.FromResult(reference.ReferenceId <> hidden.ReferenceId)
-            (Grace.Actors.Services.findNewestNamedTagAsync name visible source).GetAwaiter().GetResult()
+
+            (Grace.Actors.Services.findNewestNamedTagAsync name visible source)
+                .GetAwaiter()
+                .GetResult()
 
         Assert.That(lookup "Release", Is.EqualTo(Some winner))
         Assert.That(lookup "release", Is.EqualTo(Some other))

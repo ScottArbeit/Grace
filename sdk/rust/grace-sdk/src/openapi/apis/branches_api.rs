@@ -1394,7 +1394,7 @@ pub async fn list_branch_saves(configuration: &configuration::Configuration, get
     }
 }
 
-/// Gets the tag references for the specified branch.
+/// Lists Tags on the Branch. With TagName, returns the newest visible, nondeleted exact match or an empty array.
 pub async fn list_branch_tags(configuration: &configuration::Configuration, get_references_parameters: models::GetReferencesParameters) -> Result<models::ReferenceListReturnValue, Error<ListBranchTagsError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_references_parameters = get_references_parameters;

@@ -3810,7 +3810,9 @@ module Services =
                             .WithParameter("@partitionKey", repositoryId)
 
                     tagName
-                    |> Option.iter (fun name -> queryDefinition.WithParameter("@tagName", name) |> ignore)
+                    |> Option.iter (fun name ->
+                        queryDefinition.WithParameter("@tagName", name)
+                        |> ignore)
 
                     let! latestReference = search (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
@@ -3838,7 +3840,8 @@ module Services =
     let internal findNewestNamedTagAsync name canObserve source =
         findNewestQualifyingReferenceWithAsync
             (fun reference ->
-                if isNotDeletedReference reference && reference.ReferenceText = name then
+                if isNotDeletedReference reference
+                   && reference.ReferenceText = name then
                     canObserve reference
                 else
                     Task.FromResult(false))

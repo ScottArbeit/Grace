@@ -460,7 +460,11 @@ module BranchReferenceListHandlerChild =
 
     /// Reference-list cases share one root.
     let storedRowWith referenceType text =
-        storedReferenceRow referenceType text (Guid.Parse("00000000-0000-4000-8000-0000000000ff")) "0000000000000000000000000000000000000000000000000000000000001237"
+        storedReferenceRow
+            referenceType
+            text
+            (Guid.Parse("00000000-0000-4000-8000-0000000000ff"))
+            "0000000000000000000000000000000000000000000000000000000000001237"
 
     /// The stored facts of a Reference the caller can't see: private and contributor-owned, created by another user.
     let hiddenProperties () =
@@ -636,7 +640,8 @@ module BranchReferenceListHandlerChild =
             parameters.MaxCount <- maxCount
             parameters.CorrelationId <- correlationId
 
-            if route = "/branch/getTags" && selector <> String.Empty then
+            if route = "/branch/getTags"
+               && selector <> String.Empty then
                 parameters.TagName <- selector
 
             let context = DefaultHttpContext()
@@ -839,8 +844,12 @@ module BranchReferenceListHandlerChild =
 
                     fun _ ->
                         [
-                            [| box (tag (hiddenProperties ()) newer (boundarySecond.Plus(Duration.FromSeconds 1L))) |]
-                            [| box (tag (Dictionary()) whole boundarySecond) |]
+                            [|
+                                box (tag (hiddenProperties ()) newer (boundarySecond.Plus(Duration.FromSeconds 1L)))
+                            |]
+                            [|
+                                box (tag (Dictionary()) whole boundarySecond)
+                            |]
                         ]
                 | "/branch/getTags" -> answer ReferenceType.Tag maxCount
                 | _ -> answer ReferenceType.Save maxCount
@@ -976,7 +985,12 @@ type BranchReferenceListHandlerTests() =
 
     /// Omit TagName for ordinary listings. Hash lookups use the ambiguous prefix.
     let runChild route maxCount evaluation =
-        let selector = if route = "/branch/getTags" then String.Empty else BranchReferenceListHandlerChild.AmbiguousPrefix
+        let selector =
+            if route = "/branch/getTags" then
+                String.Empty
+            else
+                BranchReferenceListHandlerChild.AmbiguousPrefix
+
         runWithSelector route maxCount evaluation selector
 
     /// Runs one hash lookup and returns its status and body, with the prefix the caller sent and the time of the answer masked.
@@ -1235,8 +1249,14 @@ type BranchReferenceListHandlerTests() =
         use body = JsonDocument.Parse(response)
         let returned = body.RootElement.GetProperty("ReturnValue")
         Assert.That(returned.GetArrayLength(), Is.EqualTo 1)
-        Assert.That(returned[0].GetProperty("ReferenceId").GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.whole)
-        Assert.That(returned[0].GetProperty("ReferenceText").GetString(), Is.EqualTo name)
+        Assert.That(returned[ 0 ].GetProperty("ReferenceId").GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.whole)
+
+        Assert.That(
+            returned[0]
+                .GetProperty("ReferenceText")
+                .GetString(),
+            Is.EqualTo name
+        )
 
     /// At MaxCount 1 with the cutoff inside the newest second, the real getReferences handler still reads that whole second
     /// and returns its newest Reference, not the one whose stored text sorts first.

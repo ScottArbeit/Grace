@@ -602,7 +602,9 @@ module Diff =
                                             let selected =
                                                 returnValue.ReturnValue
                                                 |> Array.tryHead
-                                                |> Option.filter (fun reference -> referenceType <> Tag || reference.ReferenceText = getReferencesParameters.TagName)
+                                                |> Option.filter (fun reference ->
+                                                    referenceType <> Tag
+                                                    || reference.ReferenceText = getReferencesParameters.TagName)
 
                                             if selected.IsNone && firstError.Value.IsNone then
                                                 let message =
