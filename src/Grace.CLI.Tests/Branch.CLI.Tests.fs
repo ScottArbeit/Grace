@@ -344,6 +344,163 @@ module BranchCommandTests =
                 exitTempBranchSwitchRepo tempDir originalDir originalParseResult
         }
 
+    /// Runs the Rebase action and records which Branch reaches the status read and Reference creation.
+    let private runRebaseAction (selectors: string array) =
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                Array.append
+                    [|
+                        "branch"
+                        "rebase"
+                        "--output"
+                        "Json"
+                    |]
+                    selectors
+            )
+
+        Assert.That(parsed.Errors, Is.Empty)
+        let calls = ResizeArray<GraceIds>()
+
+        let action =
+            Branch.Rebase (fun ids _ ->
+                calls.Add ids
+                Task.FromResult 0)
+
+        let exitCode, output =
+            captureOutput (fun () ->
+                action
+                    .InvokeAsync(parsed, CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult())
+
+        exitCode, output, calls
+
+    /// Give the temporary Repository distinct Owner and Organization selectors for Rebase.
+    let private rebaseConfiguration () =
+        let current = Current()
+        current.OwnerId <- ownerId
+        current.OwnerName <- "owner"
+        current.OrganizationId <- organizationId
+        current.OrganizationName <- "organization"
+        current
+
+    /// A refused Rebase must leave even an existing Watch marker alone.
+    [<TestCase("id")>]
+    [<TestCase("name")>]
+    [<TestCase("conflicting name")>]
+    [<TestCase("conflicting id")>]
+    [<TestCase("--owner-id")>]
+    [<TestCase("--owner-name")>]
+    [<TestCase("--organization-id")>]
+    [<TestCase("--organization-name")>]
+    [<TestCase("--repository-id")>]
+    [<TestCase("--repository-name")>]
+    [<TestCase("conflicting repository name")>]
+    let ``rebase refuses another Branch before changing files or creating References`` selection =
+        withTempBranchSwitchRepo (fun () ->
+            let current = rebaseConfiguration ()
+            let otherId = string (Guid.NewGuid())
+
+            let selectors =
+                match selection with
+                | "id" -> [| "--branch-id"; otherId |]
+                | "name" -> [| "--branch-name"; "other" |]
+                | "conflicting name" ->
+                    [|
+                        "-i"
+                        string current.BranchId
+                        "-b"
+                        "other"
+                    |]
+                | "conflicting id" ->
+                    [|
+                        "-i"
+                        otherId
+                        "-b"
+                        current.BranchName
+                    |]
+                | "conflicting repository name" ->
+                    [|
+                        "-r"
+                        string current.RepositoryId
+                        "-n"
+                        "other"
+                        "-b"
+                        current.BranchName
+                    |]
+                | option ->
+                    let value = if option.EndsWith("-id", StringComparison.Ordinal) then otherId else "other"
+
+                    [|
+                        option
+                        value
+                        "--branch-name"
+                        current.BranchName
+                    |]
+
+            let marker = updateInProgressFileName ()
+            File.WriteAllText(marker, "already in progress")
+
+            try
+                let exitCode, output, calls = runRebaseAction selectors
+
+                Assert.Multiple (fun () ->
+                    Assert.That(exitCode, Is.Not.Zero)
+                    Assert.That(output, Does.Contain("configured Branch"))
+                    Assert.That(calls, Is.Empty)
+
+                    Assert.That(
+                        File.Exists(marker)
+                        && File.ReadAllText(marker) = "already in progress",
+                        Is.True
+                    ))
+            finally
+                File.Delete(marker))
+
+    /// The default Branch and explicit selectors for it must all use its configured ID for the Save and Rebase.
+    [<Test>]
+    let ``rebase passes the configured Branch ID to the handler for matching selectors`` () =
+        withTempBranchSwitchRepo (fun () ->
+            let current = rebaseConfiguration ()
+
+            for selectors in
+                [
+                    [||]
+                    [|
+                        "--branch-id"
+                        string current.BranchId
+                    |]
+                    [|
+                        "--branch-name"
+                        current.BranchName
+                    |]
+                    [|
+                        "--owner-id"
+                        string current.OwnerId
+                        "--organization-id"
+                        string current.OrganizationId
+                        "--repository-id"
+                        string current.RepositoryId
+                        "--branch-name"
+                        current.BranchName
+                    |]
+                    [|
+                        "--owner-name"
+                        current.OwnerName.ToUpperInvariant()
+                        "--organization-name"
+                        current.OrganizationName.ToUpperInvariant()
+                        "--repository-name"
+                        current.RepositoryName.ToUpperInvariant()
+                        "--branch-name"
+                        current.BranchName
+                    |]
+                ] do
+                let exitCode, output, calls = runRebaseAction selectors
+                Assert.That(exitCode, Is.Zero, output)
+                Assert.That(calls, Has.Count.EqualTo(1))
+                Assert.That(calls[0].BranchId, Is.EqualTo(current.BranchId))
+                Assert.That(calls[0].BranchIdString, Is.EqualTo(string current.BranchId)))
+
     /// Computes stable content hashes for the binary files served by the Save switch loopback fixture.
     let private switchFixtureHashes (bytes: byte array) =
         Sha256Hash(
