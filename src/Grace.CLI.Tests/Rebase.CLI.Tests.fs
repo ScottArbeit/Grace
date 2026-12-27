@@ -521,6 +521,11 @@ module RebaseTests =
                   "retry-before-commit",
                   "retry-save",
                   "retry-record",
+                  "retry-advanced-save",
+                  "retry-advanced-record",
+                  "retry-marker",
+                  "retry-unrelated",
+                  "retry-timer",
                   "retry-lost-save",
                   "retry-lost-record",
                   "retry-nested",
@@ -564,10 +569,13 @@ module RebaseTests =
 
             let saveFailure =
                 scenario = "retry-save"
+                || scenario = "retry-advanced-save"
+                || scenario = "retry-marker"
                 || scenario = "retry-lost-save"
 
             let recordFailure =
                 scenario = "retry-record"
+                || scenario = "retry-advanced-record"
                 || scenario = "retry-lost-record"
 
             let afterCommit = saveFailure || recordFailure
@@ -823,6 +831,22 @@ module RebaseTests =
                 )
 
             let mutable result = None
+            let mutable processed = false
+
+            /// Drive the same timer path as Watch without a watcher, transport or replay.
+            let timer () =
+                let idle () = Task.FromResult(())
+
+                Watch.processWatchTimerLocalRecoveryWithReplayForWatchTests
+                    idle
+                    (fun () ->
+                        Watch.withWorkingTreeCapture () (fun () ->
+                            processed <- true
+                            idle ()))
+                    idle
+                    (fun () -> true)
+                    (fun () -> false)
+                    (fun _ -> failwith "Unexpected replay")
 
             if interrupted then
                 /// Count only file replacements, as the update can create a directory first.
@@ -834,6 +858,10 @@ module RebaseTests =
                     { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
                         ThrowAt =
                             fun point ->
+                                if scenario = "retry-marker"
+                                   && point = WorkingDirectoryUpdate.BranchDirectoryVersion.AfterCommit then
+                                    raise (IOException "interrupted before marker cleanup")
+
                                 if scenario = "retry-before-commit"
                                    && point = WorkingDirectoryUpdate.BranchDirectoryVersion.BeforeCommit then
                                     raise (IOException "interrupted before commit")
@@ -858,6 +886,31 @@ module RebaseTests =
                     Assert.That(reason, Does.Contain(if saveFailure then "save failed" else "record failed"))
                     Assert.That(readStatusRoot (), Is.EqualTo uploadedRoot)
                     File.WriteAllText("a.txt", "later work")
+
+                    if scenario.StartsWith("retry-advanced", StringComparison.Ordinal) then
+                        let later =
+                            createRoot
+                                cfg
+                                (parent
+                                    .Add("draft.txt", draft)
+                                    .Add("a.txt", bytes "later work"))
+
+                        let laterIndex = GraceIndex()
+                        laterIndex[later.DirectoryVersionId] <- later
+
+                        let advanced =
+                            { initial with
+                                Index = laterIndex
+                                RootDirectoryId = later.DirectoryVersionId
+                                RootDirectorySha256Hash = later.Sha256Hash
+                                RootDirectoryBlake3Hash = later.Blake3Hash
+                            }
+
+                        (Services.writeGraceStatusFile advanced)
+                            .GetAwaiter()
+                            .GetResult()
+
+                        Assert.That(readStatusRoot (), Is.EqualTo later.DirectoryVersionId)
                 else
                     Assert.That(reason, Does.Contain "interrupted")
                     Assert.That(saves.Count, Is.EqualTo 1)
@@ -866,6 +919,19 @@ module RebaseTests =
                     let changed = changedFiles ()
                     Assert.That(changed, Has.Length.EqualTo(if scenario = "retry-before-commit" then 2 else 1))
                     if scenario = "retry-edited" then File.WriteAllText(changed.Head, "later work")
+
+                    if scenario = "retry-unrelated" then
+                        File.WriteAllText("draft.txt", "later work")
+
+                    if scenario = "retry-timer" && not automatic then
+                        (timer ()).GetAwaiter().GetResult()
+                        Assert.That(processed, Is.False, "Timer captured a partial Rebase")
+
+                        match (Branch.tryAcquireWorkingTreeCapture ()).Result with
+                        | Some lease ->
+                            use _capture = lease
+                            Assert.Fail "Save admitted a partial Rebase"
+                        | None -> ()
 
                 retryRoot <- uploadedRoot
 
@@ -915,11 +981,20 @@ module RebaseTests =
                     .Result
 
             let firstMarker = marker ()
-            if interrupted then Assert.That(firstMarker.IsSome, Is.EqualTo(not afterCommit))
+
+            if interrupted then
+                Assert.That(firstMarker.IsSome, Is.EqualTo(not afterCommit || scenario = "retry-marker"))
+
+            let mutable tick = Task.FromResult(())
+            let mutable ranDuringRebase = false
 
             /// Captures the shared result even when Watch discards the return value.
             let run status =
                 task {
+                    if scenario = "retry-timer" && automatic then
+                        tick <- timer ()
+                        ranDuringRebase <- processed || tick.IsCompleted
+
                     let! outcome = Branch.rebaseWith capture read download saveMerged record (Guid.NewGuid()) branch parentBranch status "test"
                     result <- Some outcome
                 }
@@ -956,6 +1031,11 @@ module RebaseTests =
 
             let outcome = Option.get result
 
+            if scenario = "retry-timer" && automatic then
+                Assert.That(ranDuringRebase, Is.False, "Timer did not wait for automatic Rebase")
+                Assert.That(tick.Wait(TimeSpan.FromSeconds 5.), Is.True)
+                Assert.That(processed, Is.True)
+
             let final =
                 (Services.readGraceStatusFile ())
                     .GetAwaiter()
@@ -990,16 +1070,23 @@ module RebaseTests =
                 )
 
             match scenario with
+            | "retry-advanced-save"
+            | "retry-advanced-record"
+            | "retry-marker"
             | "retry-save"
             | "retry-lost-save"
             | "retry-lost-record"
             | "retry-record" ->
                 Assert.That(outcome, Is.EqualTo(Ok(): Result<unit, string>))
                 Assert.That((disk = beforeRetry), Is.True)
-                Assert.That(final.RootDirectoryId, Is.EqualTo retryRoot)
+                Assert.That(final.RootDirectoryId, Is.EqualTo restart.RootDirectoryId)
+                Assert.That(saves[saves.Count - 1].DirectoryVersionId, Is.EqualTo retryRoot)
+                Assert.That((marker ()).IsNone, Is.True, "Committed Rebase marker survived completion")
 
                 let expected =
                     match scenario with
+                    | "retry-marker"
+                    | "retry-advanced-save"
                     | "retry-save" -> [| "save"; "rebase" |]
                     | "retry-lost-record" -> Array.empty
                     | _ -> [| "rebase" |]
@@ -1015,6 +1102,8 @@ module RebaseTests =
                 Assert.That(saves.Count, Is.EqualTo 1)
                 Assert.That(calls.Contains "upload" || calls.Contains "rebase", Is.False)
                 checkDraft ()
+            | "retry-timer"
+            | "retry-unrelated"
             | "retry-before-commit"
             | "retry-missing-tree"
             | "retry-changed-parent"
@@ -1031,7 +1120,9 @@ module RebaseTests =
                 Assert.That(outcome, Is.EqualTo(Ok(): Result<unit, string>))
 
                 let expected =
-                    if interrupted then
+                    if scenario = "retry-unrelated" then
+                        parent.Add("draft.txt", bytes "later work")
+                    elif interrupted then
                         parent.Add("draft.txt", draft)
                     elif scenario = "disjoint" || scenario = "saved" then
                         parent.Add("b.txt", working["b.txt"])
@@ -1065,7 +1156,17 @@ module RebaseTests =
 
                 Assert.That(calls[calls.Count - 1], Is.EqualTo "rebase")
                 Assert.That(saves[saves.Count - 1].DirectoryVersionId, Is.EqualTo final.RootDirectoryId)
-                Assert.That((Services.scanForDifferences final).Result, Is.Empty)
+                let differences = (Services.scanForDifferences final).Result
+
+                if scenario = "retry-unrelated" then
+                    Assert.That(
+                        differences
+                        |> Seq.map (fun d -> string d.RelativePath),
+                        Does.Contain "draft.txt"
+                    )
+                else
+                    Assert.That(differences, Is.Empty)
+
                 Assert.That(Services.wasLastScanForDifferencesSuccessful (), Is.True)
             | _ ->
                 let error =

@@ -5689,6 +5689,29 @@ module Watch =
         else
             Option.None
 
+    let private rebaseAndFileProcessing = new SemaphoreSlim(1, 1)
+
+    /// Serialize Watch's own Rebase and file processing, including the initial status read on either path.
+    let private withRebaseExclusion (work: unit -> Task<'a>) =
+        task {
+            do! rebaseAndFileProcessing.WaitAsync()
+
+            try
+                return! work ()
+            finally
+                rebaseAndFileProcessing.Release() |> ignore
+        }
+
+    /// A stopped Rebase leaves pending file events for a later pass. Do not scan or drain them yet.
+    let internal withWorkingTreeCapture deferred (work: unit -> Task<'a>) =
+        task {
+            match! Branch.tryAcquireWorkingTreeCapture () with
+            | None -> return deferred
+            | Some lease ->
+                use _capture = lease
+                return! work ()
+        }
+
     /// Runs the auto-rebase for a promotion of the trusted parent, unless Watch's branch identity changed first.
     let private rebaseAfterParentPromotion
         readStatus
@@ -5733,7 +5756,7 @@ module Watch =
                         tryParseAutomationEventGuidProperty "terminalPromotionReferenceId" envelope.DataJson
                         |> Option.filter (fun referenceId -> referenceId <> ReferenceId.Empty)
 
-                    do! rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId trustedSubscription
+                    do! withRebaseExclusion (fun () -> rebaseAfterParentPromotion readStatus rebaseCurrentBranch terminalReferenceId trustedSubscription)
                 | None -> ()
             with
             | ex -> logToAnsiConsole Colors.Error $"Failed to process automation event payload for {envelope.EventType}: {Markup.Escape(ex.Message)}."
@@ -9855,8 +9878,8 @@ module Watch =
             applyGraceStatusIncrementalClient
             updateGraceWatchInterprocessFileClient
 
-    /// Coordinates process changed files behavior for this CLI command path.
-    let processChangedFiles () =
+    /// Drain local file work while the working tree is available for capture.
+    let private processAvailableFiles () =
         processChangedFilesWithGuardedClients
             readGraceStatusMeta
             readGraceStatusFile
@@ -9866,6 +9889,9 @@ module Watch =
             updateGraceStatusFromDifferences
             applyGraceStatusIncrementalAndRecordRevision
             updateGraceWatchInterprocessFile
+
+    /// Keep the working-directory lease through the final status write, then release it before replay.
+    let processChangedFiles () = withWorkingTreeCapture () processAvailableFiles
 
     /// Coordinates queue startup difference for watch behavior for this CLI command path.
     let internal queueStartupDifferenceForWatch (difference: FileSystemDifference) =
@@ -10119,7 +10145,7 @@ module Watch =
 
                 if startupRecovery.CompatibleReplayRows.Length > 0 then
                     graceStatus <- GraceStatus.Default
-                    do! processChangedFilesClient ()
+                    do! withRebaseExclusion processChangedFilesClient
 
             if
                 attemptedStartupCompletion
@@ -10191,8 +10217,13 @@ module Watch =
             let localWorkWasPending = hasPendingWork ()
             let resyncWasPending = isResyncPending ()
 
-            do! refreshGraceStatusIfChanged ()
-            do! processChangedFilesClient ()
+            do!
+                withRebaseExclusion (fun () ->
+                    task {
+                        do! refreshGraceStatusIfChanged ()
+                        do! processChangedFilesClient ()
+                    })
+
             do! completeStartupRecovery ()
 
             if (localWorkWasPending && not (hasPendingWork ()))
@@ -10623,7 +10654,9 @@ module Watch =
 
                     let! startupScan =
                         if isGraceWatchScanLegal (currentGraceWatchRuntimeMode ()) then
-                            tryScanForDifferencesWithWatchIgnoreSnapshot graceStatus
+                            withRebaseExclusion (fun () ->
+                                withWorkingTreeCapture (Error "Rebase has not finished updating the working directory.") (fun () ->
+                                    tryScanForDifferencesWithWatchIgnoreSnapshot graceStatus))
                         else
                             logToAnsiConsole Colors.Verbose $"Grace Watch skipped startup scan while runtime mode is {currentGraceWatchRuntimeMode ()}."
 
@@ -10661,7 +10694,7 @@ module Watch =
                         task {
                             adoptSavedConfigurationVersion ()
                             use _ = holdConfigurationVersionForWatchStatus ()
-                            do! processChangedFiles ()
+                            do! withRebaseExclusion processChangedFiles
 
                             do!
                                 completeStartupRecoveryIfPendingWorkDrainedWithReplay

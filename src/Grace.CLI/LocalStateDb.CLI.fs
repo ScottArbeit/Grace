@@ -1400,7 +1400,22 @@ module LocalStateDb =
         use connection = openConnection dbPath
         readRecovery connection
 
-    /// Change only the exact operation and revision whose request returned.
+    /// Check for an incomplete file application without creating or migrating a database during Watch polling.
+    let internal rebaseApplicationPending dbPath =
+        if File.Exists dbPath then
+            use connection = openReadOnlyConnection dbPath (shouldUseImmutableReadOnlySnapshot dbPath)
+
+            readRecovery connection
+            |> Option.exists (fun pending -> not pending.Applied)
+        else
+            false
+
+    /// Only the committed file application allows later local work while an acknowledgement is outstanding.
+    let internal rebaseRevisionMatches (pending: RebaseRecovery) revision =
+        revision = pending.Revision
+        || (pending.Applied && revision > pending.Revision)
+
+    /// Change only the exact operation and step whose request returned. Never replace a later status.
     let private changeRebase dbPath (expected: RebaseRecovery) change =
         use connection = openConnection dbPath
         executeNonQuery connection "BEGIN IMMEDIATE;"
@@ -1413,7 +1428,7 @@ module LocalStateDb =
                 && actual.Applied = expected.Applied
                 && actual.Saved = expected.Saved
                 && actual.Revision = expected.Revision
-                && actual.Revision = readLocalStatusRevisionInternal connection
+                && rebaseRevisionMatches actual (readLocalStatusRevisionInternal connection)
                 ->
                 change connection actual
                 executeNonQuery connection "COMMIT;"

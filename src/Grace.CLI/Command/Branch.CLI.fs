@@ -1571,6 +1571,34 @@ module Branch =
             | Error error -> return Error error
         }
 
+    module Coordination = WorkingDirectoryUpdateCoordination
+
+    /// Serialize capture and publication of the Rebase plan with working-file application across processes.
+    let private acquireWorkingTreeLease () =
+        let config = Current()
+
+        let scope =
+            Coordination.Scope.create config.RepositoryId config.RootDirectory
+            |> Result.defaultWith invalidOp
+
+        Coordination.Lease.acquire scope CancellationToken.None
+
+    /// Hold the lease from the pending check through capture. A crashed Rebase releases its handle but leaves the plan.
+    let internal tryAcquireWorkingTreeCapture () =
+        task {
+            let! lease = acquireWorkingTreeLease ()
+            let mutable handedOff = false
+
+            try
+                if Grace.CLI.LocalStateDb.rebaseApplicationPending (Current().GraceStatusFile) then
+                    return None
+                else
+                    handedOff <- true
+                    return Some lease
+            finally
+                if not handedOff then (lease :> IDisposable).Dispose()
+        }
+
     /// Saves the working directory's changes and creates one Reference from them. Every output mode runs these same steps.
     /// Normal and Verbose print progress and errors about single files as they happen. The other modes print only their
     /// result, so there an error about a single file stops the save before it creates a Reference.
@@ -1585,6 +1613,19 @@ module Branch =
 
                 match (validateIncomingParameters, referenceMessage) with
                 | Ok _, Ok referenceMessage ->
+                    let! capture = tryAcquireWorkingTreeCapture ()
+
+                    use _lease =
+                        capture
+                        |> Option.defaultWith (fun () ->
+                            raise (
+                                SaveStopped(
+                                    GraceError.Create
+                                        "Rebase has not finished updating the working directory. Retry Rebase before saving."
+                                        (getCorrelationId parseResult)
+                                )
+                            ))
+
                     let! graceIds = getDirectoryWriteIds parseResult
 
                     let! libraries =
@@ -5570,7 +5611,6 @@ module Branch =
             }
 
     module Wdu = WorkingDirectoryUpdateContracts
-    module Coordination = WorkingDirectoryUpdateCoordination
 
     /// Stops at the first failed SDK operation. The shared caller reports the original message.
     let private rebaseValue (result: Result<'a, GraceError>) =
@@ -5736,6 +5776,11 @@ module Branch =
 
         status, uploads
 
+    /// Reconstruct the exact target, even when the local status has since advanced.
+    let private rebaseTarget (branch: BranchDto) (merged: GraceStatus) =
+        Wdu.Target.create branch.RepositoryId branch.BranchId merged.RootDirectoryId merged.RootDirectorySha256Hash merged.RootDirectoryBlake3Hash
+        |> Result.defaultWith invalidOp
+
     /// Seals the exact local revision and delegates all working-file writes and removals to WorkingDirectoryUpdate.
     let private applyRebase injection (branch: BranchDto) (pending: Grace.CLI.LocalStateDb.RebaseRecovery) fresh correlationId =
         task {
@@ -5749,9 +5794,7 @@ module Branch =
                 Wdu.AcceptedBranchPhase.noSave accepted revision branch.BranchId
                 |> Result.defaultWith invalidOp
 
-            let target =
-                Wdu.Target.create branch.RepositoryId branch.BranchId merged.RootDirectoryId merged.RootDirectorySha256Hash merged.RootDirectoryBlake3Hash
-                |> Result.defaultWith invalidOp
+            let target = rebaseTarget branch merged
 
             let current = rebaseFiles accepted
             let sources = Dictionary<string, string>(StringComparer.Ordinal)
@@ -5766,7 +5809,10 @@ module Branch =
                         for file in directory.Files do
                             sources.Add(
                                 file.RelativePath,
-                                if sameRebaseFile (current.TryFind file.RelativePath) (Some file) then
+                                // Application publishes all objects before the first mutation. Retry from those bytes,
+                                // leaving later working edits out of the original merged Save.
+                                if sameRebaseFile (current.TryFind file.RelativePath) (Some file)
+                                   && (fresh || not (File.Exists file.FullObjectPath)) then
                                     file.FullName
                                 else
                                     file.FullObjectPath
@@ -5949,14 +5995,44 @@ module Branch =
         }
 
     /// Bind the local plan to the same Branch operation that WorkingDirectoryUpdate verifies under its lease.
-    let private rebaseOperation (branch: BranchDto) (merged: GraceStatus) =
-        let target =
-            Wdu.Target.create branch.RepositoryId branch.BranchId merged.RootDirectoryId merged.RootDirectorySha256Hash merged.RootDirectoryBlake3Hash
-            |> Result.defaultWith invalidOp
-
-        Wdu.Operation.branchSwitchWithSelection branch.BranchId Wdu.BranchSelection.DirectoryVersion target
+    let private rebaseTargetOperation branchId target =
+        Wdu.Operation.branchSwitchWithSelection branchId Wdu.BranchSelection.DirectoryVersion target
         |> Result.defaultWith invalidOp
+
+    /// Derive the SQLite identity from the marker operation.
+    let private rebaseOperation (branch: BranchDto) (merged: GraceStatus) =
+        rebaseTarget branch merged
+        |> rebaseTargetOperation branch.BranchId
         |> Wdu.Operation.value
+
+    /// Retire only this committed Branch marker. Keep the SQLite receipt if cleanup needs another attempt.
+    let private completeLocalRebase dbPath branch (applied: Grace.CLI.LocalStateDb.RebaseRecovery) =
+        task {
+            let config = Current()
+
+            let scope =
+                Coordination.Scope.create applied.RepositoryId config.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            if Coordination.Scope.value scope <> applied.Scope
+               || config.GraceStatusFile <> dbPath then
+                invalidOp "The working directory changed while finishing Rebase."
+
+            use! _lease = Coordination.Lease.acquire scope CancellationToken.None
+            let target = rebaseTarget branch applied.Merged
+            let operation = rebaseTargetOperation applied.BranchId target
+
+            match! Coordination.Marker.inspect scope target operation with
+            | Coordination.Unreadable -> invalidOp "Could not read the completed Rebase marker. Retry Rebase."
+            | Coordination.ExactMatch ->
+                match! Coordination.Marker.tryRemoveTerminalEvidenceWithDelete scope applied.OperationId (Wdu.Target.canonical target) File.Delete with
+                | Coordination.ExactMatchCleaned
+                | Coordination.NoMarker -> ()
+                | _ -> invalidOp "Could not remove the completed Rebase marker. Retry Rebase."
+            | _ -> ()
+
+            Grace.CLI.LocalStateDb.advanceRebase dbPath applied
+        }
 
     /// Finish the saved operation even if the parent has since received a different Promotion.
     let private finishRebase
@@ -5984,7 +6060,15 @@ module Branch =
                 invalidOp "The pending Rebase does not match the committed local status."
 
             if not applied.Saved then
-                do! updateGraceWatchInterprocessFilePreservingLiveWorkState applied.Merged None
+                do!
+                    task {
+                        use! _lease = acquireWorkingTreeLease ()
+                        let! revision = Grace.CLI.LocalStateDb.readLocalStatusRevisionReadOnly dbPath
+
+                        if revision = applied.Revision then
+                            do! updateGraceWatchInterprocessFilePreservingLiveWorkState applied.Merged None
+                    }
+
                 let root = getRootDirectoryVersion applied.Merged
 
                 let alreadySaved =
@@ -6015,7 +6099,7 @@ module Branch =
                 | Error error -> invalidOp $"The updated files were saved, but recording the Rebase failed. {error.Error}"
                 | Ok () -> ()
 
-            Grace.CLI.LocalStateDb.advanceRebase dbPath { applied with Saved = true }
+            do! completeLocalRebase dbPath branch { applied with Saved = true }
             return Ok()
         }
 
@@ -6081,8 +6165,9 @@ module Branch =
                     let expected = if pending.Applied then pending.Merged else pending.Accepted
 
                     if
-                        revision <> pending.Revision
-                        || not (WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches expected current)
+                        not (Grace.CLI.LocalStateDb.rebaseRevisionMatches pending revision)
+                        || (revision = pending.Revision
+                            && not (WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches expected current))
                     then
                         invalidOp "Local status changed after the interrupted Rebase."
 
@@ -6171,7 +6256,12 @@ module Branch =
                         | Some (_, dirs, diffs) -> dirs, diffs
                         | None -> Seq.empty, Seq.empty
 
-                    let! acceptedRevision = Grace.CLI.LocalStateDb.beginRebase config.GraceStatusFile recovery dirs diffs
+                    let! acceptedRevision =
+                        task {
+                            use! _lease = acquireWorkingTreeLease ()
+                            return! Grace.CLI.LocalStateDb.beginRebase config.GraceStatusFile recovery dirs diffs
+                        }
+
                     return! finishRebase injection interrupted.IsNone branch { recovery with Revision = acceptedRevision } saveMerged record correlationId
             with
             | ex -> return Error ex.Message
