@@ -1894,62 +1894,52 @@ module Services =
                     .ToArray()
         }
 
-    /// Checks if the specified organization name is unique for the specified owner.
+    /// Checks the current name of each Organization under this Owner, including logically deleted Organizations.
     let organizationNameIsUnique<'T> (ownerId: string) (organizationName: string) (correlationId: CorrelationId) =
         task {
             match actorStateStorageProvider with
             | Unknown -> return Ok false
             | AzureCosmosDb ->
                 try
-                    let organizations = List<OrganizationDto>()
-
+                    // The first event identifies the Owner, but later NameSet events can replace the created name.
                     let queryDefinition =
                         QueryDefinition(
                             """
                             SELECT c.State
                             FROM c
-                            WHERE (STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
-                                OR STRINGEQUALS(c.State[0].Event.setName.organizationName, @organizationName, true))
-                                AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                            WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                 AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
-                            .WithParameter("@organizationName", organizationName)
                             .WithParameter("@ownerId", ownerId)
                             .WithParameter("@grainType", StateName.Organization)
                             .WithParameter("@partitionKey", StateName.Organization)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<OrganizationEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    let options = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
 
-                    while iterator.HasMoreResults do
-                        let! result = iterator.ReadNextAsync()
-                        let eventsForAllOrganizations = result.Resource
+                    options.PartitionKey <-
+                        PartitionKeyBuilder()
+                            .Add(StateName.Organization)
+                            .Add(StateName.Organization)
+                            .Build()
 
-                        eventsForAllOrganizations
-                        |> Seq.iter (fun eventsForOneOrganization ->
-                            let organizationDto =
-                                eventsForOneOrganization.State
-                                |> Seq.fold
-                                    (fun organizationDto organizationEvent ->
-                                        organizationDto
-                                        |> OrganizationDto.UpdateDto organizationEvent)
-                                    OrganizationDto.Default
+                    use iterator = cosmosContainer.GetItemQueryIterator<OrganizationEventValue>(queryDefinition, requestOptions = options)
+                    let mutable held = false
 
-                            organizations.Add(organizationDto))
+                    while not held && iterator.HasMoreResults do
+                        let! page = iterator.ReadNextAsync()
 
-                    let organizationWithName =
-                        organizations.FirstOrDefault(
-                            (fun o -> String.Equals(o.OrganizationName, organizationName, StringComparison.OrdinalIgnoreCase)),
-                            OrganizationDto.Default
-                        )
+                        held <-
+                            page.Resource
+                            |> Seq.exists (fun history ->
+                                let current =
+                                    history.State
+                                    |> Array.fold (fun dto event -> OrganizationDto.UpdateDto event dto) OrganizationDto.Default
 
-                    if String.IsNullOrEmpty(organizationWithName.OrganizationName) then
-                        // The organization name is unique.
-                        return Ok true
-                    else
-                        // The organization name is not unique.
-                        return Ok false
+                                String.Equals(current.OrganizationName, organizationName, StringComparison.OrdinalIgnoreCase))
+
+                    return Ok(not held)
                 with
                 | ex -> return Error $"{ExceptionResponse.Create ex}"
             | MongoDB -> return Ok false
