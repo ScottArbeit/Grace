@@ -708,7 +708,6 @@ module PromotionSet =
         static let actorName = ActorName.PromotionSet
         let log = loggerFactory.CreateLogger("PromotionSet.Actor")
 
-        let mutable currentCommand = String.Empty
         let mutable promotionSetDto = PromotionSetDto.Default
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
@@ -3219,7 +3218,6 @@ module PromotionSet =
                             creatorUserId
                         )
 
-                    currentCommand <- getDiscriminatedUnionCaseName command
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
@@ -3336,7 +3334,6 @@ module PromotionSet =
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 

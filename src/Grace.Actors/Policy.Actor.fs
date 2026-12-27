@@ -2,8 +2,6 @@ namespace Grace.Actors
 
 open Grace.Actors.Constants
 open Grace.Actors.Context
-open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -28,20 +26,13 @@ module Policy =
     type PolicyActor([<PersistentState(StateName.Policy, Constants.GraceActorStorage)>] state: IPersistentState<List<PolicyEvent>>) =
         inherit Grain()
 
-        static let actorName = ActorName.Policy
-
         let log = loggerFactory.CreateLogger("Policy.Actor")
-
-        let mutable currentCommand = String.Empty
 
         let mutable snapshots: PolicySnapshot list = []
 
         let mutable acknowledgements: PolicyAcknowledgement list = []
 
         let mutable repositoryId: RepositoryId = RepositoryId.Empty
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -142,20 +133,15 @@ module Policy =
         interface IPolicyActor with
             /// Returns current data from the Policy actor state or related storage.
             member this.GetCurrent correlationId =
-                this.correlationId <- correlationId
                 this.GetCurrentSnapshot() |> returnTask
 
             /// Returns snapshots data from the Policy actor state or related storage.
             member this.GetSnapshots correlationId =
-                this.correlationId <- correlationId
-
                 (snapshots :> IReadOnlyList<PolicySnapshot>)
                 |> returnTask
 
             /// Returns acknowledgements data from the Policy actor state or related storage.
             member this.GetAcknowledgements correlationId =
-                this.correlationId <- correlationId
-
                 (acknowledgements :> IReadOnlyList<PolicyAcknowledgement>)
                 |> returnTask
 
@@ -203,8 +189,6 @@ module Policy =
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
-                    this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
                     match! isValid command metadata with
