@@ -17,6 +17,62 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 
+/// Checks baseline ancestry using path strings and in-memory directory entries only.
+module LibraryBaselineParentTests =
+
+    /// Uses the host's path syntax without looking up a drive or mounting a volume.
+    let private driveRoot = if OperatingSystem.IsWindows() then @"Q:\" else "/"
+
+    /// Both a direct Library and a nested one must reach the working root without walking past it.
+    [<TestCase("")>]
+    [<TestCase("copy")>]
+    let ``baseline checks ordinary parents through the working root`` (copy: string) =
+        let root = Path.Combine(driveRoot, copy)
+        let parent = Path.Combine(root, "team")
+        let directories = set [ root; parent ]
+        let checkedPaths = ResizeArray<string>()
+
+        /// Records which directories were checked for links.
+        let attributes path =
+            checkedPaths.Add(path)
+            FileAttributes.Directory
+
+        LibraryBaseline.requireParentsWith directories.Contains attributes root (Path.Combine(root, "Library"))
+        Assert.That(checkedPaths, Has.Member(root))
+        checkedPaths.Clear()
+        LibraryBaseline.requireParentsWith directories.Contains attributes root (Path.Combine(parent, "Library"))
+        Assert.That(checkedPaths, Has.Member(parent))
+        Assert.That(checkedPaths, Has.Member(root))
+
+    /// A file or junction blocks onboarding even when the next ancestor is the drive root.
+    [<TestCase("")>]
+    [<TestCase("copy")>]
+    let ``baseline refuses files and links above a Library`` (copy: string) =
+        let root = Path.Combine(driveRoot, copy)
+        let parent = Path.Combine(root, "team")
+        let library = Path.Combine(parent, "Library")
+
+        /// Reports ordinary directories except for the specified file or directory link.
+        let refuse obstruction kind =
+            /// Supplies the attributes of the synthetic entry.
+            let attributes path = if path = obstruction then kind else FileAttributes.Directory
+
+            /// A regular file fails the directory check.
+            let exists path =
+                (attributes path)
+                    .HasFlag(FileAttributes.Directory)
+
+            Assert.Throws<InvalidOperationException>(Action(fun () -> LibraryBaseline.requireParentsWith exists attributes root library))
+            |> ignore
+
+        let link =
+            FileAttributes.Directory
+            ||| FileAttributes.ReparsePoint
+
+        refuse parent FileAttributes.Normal
+        refuse parent link
+        refuse root link
+
 /// Exercises production baseline orchestration against real SQLite and Windows filesystem effects.
 /// Uses real SQLite and Windows publication plus controlled remote DTO responses. Keep its transaction interruptions
 /// and partial-installation capture controls distinct from the actual hosted CLI scenario in
