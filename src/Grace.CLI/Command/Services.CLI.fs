@@ -1297,8 +1297,6 @@ module Services =
 
             shouldIgnoreThisFile
 
-    let private notString = "not "
-
     /// Checks whether a repository directory should be skipped by Grace indexing.
     let shouldIgnoreDirectory (directoryPath: string) =
         let mutable shouldIgnore = false
