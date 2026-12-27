@@ -1447,7 +1447,7 @@ module Branch =
                     // Create shares one error case for these two checks. Visibility is checked first.
                     let errorMessage =
                         match error, (parameters :> BranchParameters) with
-                        | BranchError.InvalidReferenceType, (:? CreateBranchParameters as create) ->
+                        | Some BranchError.InvalidReferenceType, (:? CreateBranchParameters as create) ->
                             if acceptsVisibility create.Visibility then
                                 "The Branch ownership is invalid."
                             else

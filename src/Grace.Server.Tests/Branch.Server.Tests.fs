@@ -3627,6 +3627,8 @@ type BranchServer() =
 
             let! responseBody = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), responseBody)
+            let error = deserialize<GraceError> responseBody
+            Assert.That(error.Error, Is.EqualTo("No root DirectoryVersion matched the supplied ID or hash."), responseBody)
 
             let! afterBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
             Assert.That(afterBranch.LatestPromotion.ReferenceId, Is.EqualTo(beforeBranch.LatestPromotion.ReferenceId))
