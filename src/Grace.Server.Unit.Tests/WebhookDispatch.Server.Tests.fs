@@ -1152,12 +1152,21 @@ type WebhookDispatchUnitTests() =
                     Receive =
                         fun _ ->
                             task {
-                                /// Simulate peek-lock settlement separately from reading.
-                                let complete () =
+                                /// Apply both changes together, as the queue transaction does.
+                                let settle replacement (token: CancellationToken) =
+                                    token.ThrowIfCancellationRequested()
                                     pending.Dequeue() |> ignore
+                                    replacement |> Option.iter (fun (body, _) -> pending.Enqueue body)
                                     Task.CompletedTask
 
-                                return if pending.Count = 0 then None else Some(pending.Peek(), complete)
+                                if pending.Count = 0 then return None
+                                else
+                                    return Some {
+                                        Body = pending.Peek()
+                                        LockedUntil = fun () -> DateTimeOffset.UtcNow.AddMinutes(1.0)
+                                        Renew = fun _ -> failwith "Unexpected renewal"
+                                        Settle = settle
+                                    }
                             }
                 }
 
@@ -1203,6 +1212,137 @@ type WebhookDispatchUnitTests() =
             Assert.That(transport.Requests[1].DeliveryId, Is.EqualTo(transport.Requests[0].DeliveryId))
             Assert.That(transport.Requests[1].PayloadJson, Is.EqualTo(transport.Requests[0].PayloadJson))
             Assert.That(transport.Requests[1].Headers["x-grace-webhook-signature-key-id"], Is.EqualTo("rotated"))
+        }
+
+    /// Replay on the same server must retry the enqueue without repeating the POST.
+    [<Test>]
+    member _.FailedEnqueueReusesWaitingDelivery() =
+        task {
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) None
+            let scope = rule.Scope
+            let event = WebhookDispatchTestHelpers.appliedEvent scope.OwnerId scope.OrganizationId scope.RepositoryId (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid())
+            let transport = WebhookDispatchTestHelpers.RecordingTransport([ TransientFailure(Some 503, "busy") ])
+            let ids = ResizeArray<Guid>()
+            let queue: RetryQueue =
+                {
+                    Receive = fun _ -> failwith "Unexpected receive"
+                    Schedule =
+                        fun body _ _ ->
+                            ids.Add((decodeRetry body).Delivery.WebhookDeliveryId)
+                            if ids.Count = 1 then raise (TimeoutException())
+                            Task.CompletedTask
+                }
+
+            /// Replay exactly the same event and rule.
+            let dispatch () =
+                dispatchCommittedEventAsyncWithCurrentVisibility
+                    (Some queue)
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    WebhookDispatchTestHelpers.sourceVisible
+                    (Some true)
+                    [| rule |]
+                    event
+                    CancellationToken.None
+
+            let! _ = Assert.ThrowsAsync<RetryScheduleFailed>(Func<Task>(fun () -> dispatch () :> Task))
+            let! _ = dispatch ()
+            Assert.That(transport.Requests, Has.Length.EqualTo(1))
+            Assert.That(ids.ToArray(), Is.EqualTo([| transport.Requests[0].DeliveryId; transport.Requests[0].DeliveryId |]))
+        }
+
+    /// A lost lock rolls back the replacement. Shutdown after POST still permits settlement.
+    [<TestCase("lost")>]
+    [<TestCase("shutdown")>]
+    [<TestCase("zero")>]
+    [<TestCase("missing")>]
+    [<TestCase("renew")>]
+    member _.QueueSettlementPreservesOneChain(scenario: string) =
+        task {
+            use shutdown = new CancellationTokenSource()
+            let original = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) None
+            let rule = { original with RetryPolicy = { original.RetryPolicy with InitialDelaySeconds = 0 } }
+            let delivery =
+                { WebhookDelivery.Default with
+                    WebhookDeliveryId = Guid.NewGuid()
+                    WebhookRuleId = rule.WebhookRuleId
+                    EventName = rule.EventName
+                    EventVersion = rule.EventVersion
+                    AttemptCount = 1
+                    Status = WebhookDeliveryStatus.RetryScheduled
+                    NextAttemptAt = Some(getCurrentInstant ())
+                }
+
+            let body = encodeRetry { Delivery = delivery; Scope = rule.Scope; PayloadJson = "{}" }
+            let mutable pending = Some body
+            let mutable posts = 0
+            let mutable renewals = 0
+            let mutable settlements = 0
+            let transport =
+                { new IOutboundWebhookTransport with
+                    member _.SendAsync(_, _) =
+                        posts <- posts + 1
+                        if scenario = "shutdown" then shutdown.Cancel()
+                        if scenario = "shutdown" || scenario = "renew" then Task.FromResult(Succeeded 200)
+                        else Task.FromResult(TransientFailure(Some 503, "busy")) }
+
+            /// Simulate a rejected completion after staging the replacement.
+            let settle replacement (token: CancellationToken) =
+                token.ThrowIfCancellationRequested()
+                settlements <- settlements + 1
+                if scenario = "lost" then
+                    Assert.That(Option.isSome replacement, Is.True)
+                    raise (InvalidOperationException("lock lost"))
+                pending <- Option.map fst replacement
+                Task.CompletedTask
+
+            let queue: RetryQueue =
+                {
+                    Schedule = fun _ _ _ -> failwith "Replacement outside settlement"
+                    Receive =
+                        fun _ ->
+                            pending
+                            |> Option.map (fun bytes ->
+                                {
+                                    Body = bytes
+                                    LockedUntil = fun () -> DateTimeOffset.UtcNow.AddSeconds(if scenario = "renew" && renewals = 0 then 1.0 else 60.0)
+                                    Renew =
+                                        fun _ ->
+                                            renewals <- renewals + 1
+                                            Task.CompletedTask
+                                    Settle = settle
+                                })
+                            |> Task.FromResult
+                }
+
+            /// Allow enough receives to expose immediate replay in the same pass.
+            let drain () =
+                drainQueueOnceAsync
+                    queue
+                    (fun _ _ -> Task.FromResult(if scenario = "missing" then [||] else [| rule |]))
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    WebhookDispatchTestHelpers.sourceVisible
+                    10
+                    shutdown.Token
+
+            if scenario = "lost" then
+                let! _ = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(fun () -> drain () :> Task))
+                Assert.That(pending.Value, Is.EqualTo(body))
+            else
+                let! _ = drain ()
+                if scenario = "zero" then
+                    Assert.That((decodeRetry pending.Value).Delivery.AttemptCount, Is.EqualTo(2))
+                else
+                    Assert.That(pending.IsNone, Is.True)
+
+            Assert.That(settlements, Is.EqualTo(1))
+            Assert.That(posts, Is.EqualTo(if scenario = "missing" then 0 else 1))
+            Assert.That(renewals, Is.EqualTo(if scenario = "renew" then 1 else 0))
         }
 
     /// A large body must survive compression byte for byte.
