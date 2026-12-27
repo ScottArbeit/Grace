@@ -17,6 +17,7 @@
     <Compile Include="DirectoryVersionZip.Tests.fs" />
     <Compile Include="EventPublication.Server.Tests.fs" />
     <Compile Include="DirectoryVersionSizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="DirectoryVersionWrite.Tests.fs" />
     <Compile Include="TextContentSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="ArtifactSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="LibrarySizeDiagnosis.Server.Tests.fs" />
@@ -133,7 +134,9 @@
     <Compile Include="Branch.PromotionMode.Routes.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
+    <Compile Include="DirectoryVersion.IncompleteTree.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
+    <Compile Include="PromotionSet.RecomputeTrees.Tests.fs" />
     <Compile Include="ApprovalRequest.Silo.Tests.fs" />
     <Compile Include="RepositoryPublication.Actor.Tests.fs" />
     <Compile Include="Repository.CreateRetry.Tests.fs" />
@@ -144,10 +147,13 @@
     <Compile Include="WorkItem.SummaryRetry.Silo.Tests.fs" />
     <Compile Include="WorkItem.CreateRace.Silo.Tests.fs" />
     <Compile Include="Artifact.DeletionRetry.Silo.Tests.fs" />
+    <Compile Include="ArtifactSizeDiagnosis.Silo.Tests.fs" />
     <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
+    <Compile Include="WorkItem.RepositoryKey.Silo.Tests.fs" />
     <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="WebhookRules.Actor.Tests.fs" />
+    <Compile Include="ValidationSet.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />
     <Compile Include="ServerContract.Unit.Tests.fs" />

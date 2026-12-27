@@ -84,7 +84,7 @@ type WorkItemSummaryRetrySiloTests() =
                     }
 
                 let artifactGrainId = GrainExtensions.GetGrainId(silo.GrainFactory.GetGrain<IArtifactActor>(artifactId))
-                let workItemGrainId = GrainExtensions.GetGrainId(silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId))
+                let workItemGrainId = GrainExtensions.GetGrainId(silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId))
 
                 silo.Storage.Seed(
                     workItemGrainId,
@@ -112,7 +112,7 @@ type WorkItemSummaryRetrySiloTests() =
                         elif kind = typeof<IArtifactActor> then
                             box (silo.GrainFactory.GetGrain<IArtifactActor>(unbox<Guid> key))
                         elif kind = typeof<IWorkItemActor> then
-                            box (silo.GrainFactory.GetGrain<IWorkItemActor>(unbox<Guid> key))
+                            box (silo.GrainFactory.GetGrain<IWorkItemActor>(unbox<Guid> key, string repositoryId))
                         else
                             failwith $"Unexpected grain {kind.Name}/{key}.")
 

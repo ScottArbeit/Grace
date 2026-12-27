@@ -140,7 +140,7 @@ module Diff =
 
                 match belongsToRepository, createdAt with
                 | true, Some timestamp ->
-                    // Traversal can return a partial tree after a child read fails.
+                    // A failed read raises, but a tree can still name a DirectoryVersion that doesn't exist.
                     match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete directoryId directories correlationId with
                     | Error error -> return invalidOp error.Error
                     | Ok _ -> return Some(graceIndex, timestamp)
