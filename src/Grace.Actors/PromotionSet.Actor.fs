@@ -118,6 +118,19 @@ module PromotionSet =
         | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option * details: BlockedDetails
         | Failed of reason: string
 
+    /// Check the total time once before starting a step. An expired budget must skip even the first Reference read.
+    let internal hydrateWithinRecomputeBudget
+        (elapsedMilliseconds: int64)
+        (limitMilliseconds: int)
+        (correlationId: CorrelationId)
+        (hydrate: unit -> Task<Result<PromotionSetStep, GraceError>>)
+        =
+        if elapsedMilliseconds > int64 limitMilliseconds then
+            let reason = $"Recompute exceeded total time budget ({elapsedMilliseconds} ms > {limitMilliseconds} ms)."
+            Task.FromResult(Error(GraceError.Create reason correlationId))
+        else
+            hydrate ()
+
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
 
     /// Indexes one tree's DirectoryVersions and their files by RelativePath. A later DirectoryVersion replaces an earlier one
@@ -2414,17 +2427,13 @@ module PromotionSet =
 
                                 while index < orderedSteps.Length
                                       && recomputeFailure.IsNone do
-                                    if recomputeStopwatch.ElapsedMilliseconds > int64 maxTotalTimeMilliseconds then
-                                        recomputeFailure <-
-                                            Option.Some(
-                                                Failed(
-                                                    $"Recompute exceeded total time budget ({recomputeStopwatch.ElapsedMilliseconds} ms > {maxTotalTimeMilliseconds} ms)."
-                                                )
-                                            )
-
+                                    let elapsedMilliseconds = recomputeStopwatch.ElapsedMilliseconds
                                     let currentStep = orderedSteps[index]
                                     let stepStopwatch = Stopwatch.StartNew()
-                                    let! hydratedStepResult = this.HydrateStepProvenance currentStep
+
+                                    let! hydratedStepResult =
+                                        hydrateWithinRecomputeBudget elapsedMilliseconds maxTotalTimeMilliseconds metadata.CorrelationId (fun () ->
+                                            this.HydrateStepProvenance currentStep)
 
                                     match hydratedStepResult with
                                     | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)

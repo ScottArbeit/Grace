@@ -670,6 +670,30 @@ module RecomputeCases =
         |> fst
         |> List.rev
 
+/// Checks the total time limit before a step can issue its first Reference read.
+type PromotionSetRecomputeBudgetTests() =
+
+    /// A failed read must never replace an expired budget. At the exact limit the read still runs.
+    [<TestCase(101L, 0, "Recompute exceeded total time budget (101 ms > 100 ms).")>]
+    [<TestCase(100L, 1, "Reference unavailable")>]
+    [<TestCase(99L, 1, "Reference unavailable")>]
+    member _.ChecksBudgetBeforeReadingProvenance(elapsed: int64, expectedReads: int, expectedReason: string) =
+        task {
+            let mutable reads = 0
+
+            // A Reference read would fail if the step started.
+            let hydrate () =
+                reads <- reads + 1
+                Task.FromResult(Error(GraceError.Create "Reference unavailable" "budget"))
+
+            let! result = hydrateWithinRecomputeBudget elapsed 100 "budget" hydrate
+            Assert.That(reads, Is.EqualTo(expectedReads))
+
+            match result with
+            | Error error -> Assert.That(error.Error, Is.EqualTo(expectedReason))
+            | Ok _ -> Assert.Fail("Expected the budget or the Reference read to fail.")
+        }
+
 /// Computes PromotionSets whose steps start from many different Promotions, through real PromotionSet and
 /// DirectoryVersion grains.
 type PromotionSetRecomputeTreesTests() =
