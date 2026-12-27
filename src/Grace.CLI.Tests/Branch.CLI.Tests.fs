@@ -3101,6 +3101,164 @@ module BranchCommandTests =
         Branch.formatListContentsVersionHash displayMode directoryBlake3Hash directorySha256Hash
         |> should equal $"{directoryBlake3Hash} (SHA-256 {directorySha256Hash})"
 
+    /// Check Create's output, cached configuration and saved bytes against a synthetic reply.
+    [<TestCase("other", "Normal")>]
+    [<TestCase("other-id", "Json")>]
+    [<TestCase("other-owner", "Json")>]
+    [<TestCase("other-organization", "Json")>]
+    [<TestCase("conflicting-name", "Json")>]
+    [<TestCase("conflicting-name", "Normal")>]
+    [<TestCase("conflicting-name", "Verbose")>]
+    [<TestCase("matching-name", "Json")>]
+    [<TestCase("local", "Json")>]
+    [<TestCase("no-switch", "Json")>]
+    [<TestCase("failure", "Json")>]
+    let ``branch create selects only a successful local Branch when switching is enabled`` scenario outputMode =
+        withTempBranchSwitchRepo (fun () ->
+            let current = Current()
+            current.OwnerId <- ownerId
+            current.OrganizationId <- organizationId
+            let path = Path.Combine(current.ConfigurationDirectory, Constants.GraceConfigFileName)
+            saveConfigFile path current
+            let before = File.ReadAllBytes(path)
+            let originalName = current.BranchName
+            let originalRepository = current.RepositoryName
+            let switchExpected = scenario = "local" || scenario = "matching-name"
+
+            let options =
+                match scenario with
+                | "other" -> [| "--repository-name"; "other" |]
+                | "other-id" -> [| "-r"; string (Guid.NewGuid()) |]
+                | "other-owner" ->
+                    [|
+                        "--owner-name"
+                        "other"
+                        "-n"
+                        originalRepository
+                    |]
+                | "other-organization" ->
+                    [|
+                        "--organization-id"
+                        string (Guid.NewGuid())
+                        "-r"
+                        string repositoryId
+                    |]
+                | "conflicting-name" ->
+                    [|
+                        "-r"
+                        string repositoryId
+                        "-n"
+                        "other"
+                    |]
+                | "matching-name" ->
+                    [|
+                        "-n"
+                        originalRepository.ToUpperInvariant()
+                    |]
+                | "no-switch" -> [| "--do-not-switch" |]
+                | _ -> [||]
+
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    Array.append
+                        [|
+                            "branch"
+                            "create"
+                            "-b"
+                            "dev"
+                            "--output"
+                            outputMode
+                            "--correlation-id"
+                            correlationId
+                        |]
+                        options
+                )
+
+            Assert.That(parsed.Errors, Is.Empty)
+            let requests = ResizeArray<CreateBranchParameters>()
+
+            /// The parent choice is outside this test. Supply a Branch that accepts Promotions if Create asks.
+            let getBranch (_: GetBranchParameters) =
+                let parent = { BranchDto.Default with BranchId = branchId; BranchName = originalName; PromotionEnabled = true }
+                Task.FromResult(Ok(GraceReturnValue.Create parent correlationId))
+
+            /// Record the request before returning the new Branch's identity or a synthetic refusal.
+            let createBranch (request: CreateBranchParameters) =
+                requests.Add request
+
+                if scenario = "failure" then
+                    Task.FromResult(Error(GraceError.Create "Create refused" correlationId))
+                else
+                    let reply = GraceReturnValue.Create "Branch created" correlationId
+                    reply.Properties[ nameof BranchId ] <- request.BranchId
+                    reply.Properties[ nameof BranchName ] <- request.BranchName
+                    Task.FromResult(Ok reply)
+
+            let action = Branch.Create(getBranch, createBranch)
+
+            let exitCode, output =
+                captureOutput (fun () ->
+                    action
+                        .InvokeAsync(parsed, CancellationToken.None)
+                        .GetAwaiter()
+                        .GetResult())
+
+            let request = Seq.exactlyOne requests
+            Assert.That(request.BranchName, Is.EqualTo("dev"))
+
+            if scenario = "failure" then
+                Assert.That(exitCode, Is.Not.Zero)
+                Assert.That(output, Does.Contain("Create refused"))
+            else
+                Assert.That(exitCode, Is.Zero, output)
+
+            let after = File.ReadAllBytes(path)
+            let cached = Current()
+            let saved = deserialize<GraceConfiguration> (File.ReadAllText(path))
+
+            if outputMode = "Json" then
+                use document = JsonDocument.Parse(output)
+
+                Assert.That(
+                    document
+                        .RootElement
+                        .GetProperty("CorrelationId")
+                        .GetString(),
+                    Is.EqualTo(correlationId)
+                )
+
+            Assert.Multiple (fun () ->
+                if scenario = "other" then
+                    Assert.That(request.RepositoryName, Is.EqualTo("other"))
+                    Assert.That(request.RepositoryId, Is.Empty)
+
+                if scenario = "conflicting-name" then
+                    Assert.That(request.RepositoryId, Is.EqualTo(string repositoryId))
+                    Assert.That(request.RepositoryName, Is.EqualTo("other"))
+
+                if outputMode <> "Json" then
+                    // A matching ID can still put the new Branch in the configured Repository.
+                    Assert.That(output, Does.Contain("selectors do not match"))
+                    Assert.That(output, Does.Contain("did not switch"))
+                    Assert.That(output, Does.Not.Contain("another Repository"))
+
+                if not switchExpected then
+                    Assert.That((after = before), Is.True, "Create rewrote graceconfig.json.")
+                    Assert.That(File.Exists(path + ".backup"), Is.False)
+
+                for configuration in [ cached; saved ] do
+                    Assert.That(configuration.OwnerId, Is.EqualTo(ownerId))
+                    Assert.That(configuration.OrganizationId, Is.EqualTo(organizationId))
+                    Assert.That(configuration.RepositoryId, Is.EqualTo(repositoryId))
+                    Assert.That(configuration.RepositoryName, Is.EqualTo(originalRepository))
+
+                    if switchExpected then
+                        Assert.That(configuration.BranchId, Is.EqualTo(Guid.Parse(request.BranchId)))
+                        Assert.That(configuration.BranchName, Is.EqualTo("dev"))
+                    else
+                        Assert.That(configuration.BranchId, Is.EqualTo(branchId))
+                        Assert.That(configuration.BranchName, Is.EqualTo(originalName))))
+
     /// Verifies that list contents formatter shows unavailable for missing blake3.
     [<Test>]
     let ``list contents formatter shows unavailable for missing BLAKE3`` () =
@@ -3109,6 +3267,105 @@ module BranchCommandTests =
 
         Branch.formatListContentsVersionHash displayMode (Blake3Hash String.Empty) directorySha256Hash
         |> should equal Common.HashOptions.MissingVersionHashText
+
+    /// A Repository name must replace the implicit Repository ID without losing the rest of the Create request.
+    [<Test>]
+    let ``branch create in another Repository sends only its name and keeps the supplied ReferenceId`` () =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            configuration.OwnerId <- ownerId
+            configuration.OrganizationId <- organizationId
+            let referenceId = Guid.NewGuid()
+
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "branch"
+                        "create"
+                        "-b"
+                        "dev"
+                        "--repository-name"
+                        "other"
+                        "--reference-id"
+                        string referenceId
+                        "--correlation-id"
+                        correlationId
+                    |]
+                )
+
+            Assert.That(parsed.Errors, Is.Empty)
+            let ids = Common.resolveCreateGraceIds Text.OptionName.BranchId parsed
+            let request = Branch.buildCreateParameters parsed ids String.Empty String.Empty
+            let newBranchId = Guid.Parse(request.BranchId)
+
+            Assert.Multiple (fun () ->
+                Assert.That(request.OwnerId, Is.EqualTo(string ownerId))
+                Assert.That(request.OrganizationId, Is.EqualTo(string organizationId))
+                Assert.That(request.RepositoryName, Is.EqualTo("other"))
+                Assert.That(request.RepositoryId, Is.Empty)
+                Assert.That(request.BranchName, Is.EqualTo("dev"))
+
+                Assert.That(newBranchId, Is.Not.EqualTo(branchId))
+                Assert.That(newBranchId, Is.Not.EqualTo(Guid.Empty))
+                Assert.That(request.ReferenceId, Is.EqualTo(referenceId))
+                Assert.That(request.CorrelationId, Is.EqualTo(correlationId))))
+
+    /// Explicit References and invalid inputs must not look up a Branch.
+    let private unexpectedBranchLookup (_: GetBranchParameters) = failwith "Unexpected Branch lookup."
+
+    /// A missing or inconsistent latest Reference must stop Annotate before capture or submission.
+    [<TestCase("lookup error")>]
+    [<TestCase("no latest")>]
+    [<TestCase("wrong branch")>]
+    [<TestCase("wrong reference")>]
+    [<TestCase("wrong repository")>]
+    let ``branch annotate stops when the requested Branch has no usable latest Reference`` scenario =
+        withTempBranchSwitchRepo (fun () ->
+            let current = Current()
+            current.OwnerId <- ownerId
+            current.OrganizationId <- organizationId
+
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "branch"
+                        "annotate"
+                        "-b"
+                        "main"
+                        "--path"
+                        "src/App.fs"
+                    |]
+                )
+
+            Assert.That(parsed.Errors, Is.Empty)
+            let selectedId = Guid.NewGuid()
+            let main = branchSelectorDto selectedId "main" (Guid.NewGuid()) (Guid.NewGuid())
+
+            let selected =
+                match scenario with
+                | "no latest" -> { main with LatestReference = ReferenceDto.Default }
+                | "wrong branch" -> { main with BranchName = "other" }
+                | "wrong reference" -> { main with LatestReference = { main.LatestReference with BranchId = branchId } }
+                | "wrong repository" ->
+                    let otherId = Guid.NewGuid()
+                    { main with RepositoryId = otherId; LatestReference = { main.LatestReference with RepositoryId = otherId } }
+                | _ -> main
+
+            /// Simulate a failed lookup or a successful response with inconsistent identity.
+            let lookup (parameters: GetBranchParameters) =
+                if scenario = "lookup error" then
+                    Task.FromResult(Error(GraceError.Create "lookup failed" parameters.CorrelationId))
+                else
+                    Task.FromResult(Ok(GraceReturnValue.Create selected parameters.CorrelationId))
+
+            let result =
+                Branch.annotateHandlerWith (fun _ -> failwith "Unexpected annotation.") (fun _ _ -> failwith "Unexpected local capture.") lookup parsed
+                |> fun task -> task.GetAwaiter().GetResult()
+
+            match result with
+            | Ok _ -> Assert.Fail("Annotation succeeded without a matching Reference.")
+            | Error error when scenario = "lookup error" -> Assert.That(error.Error, Is.EqualTo("lookup failed"))
+            | Error error -> Assert.That(error.Error, Is.Not.Empty))
 
     /// Verifies that annotate handler maps options to parameters.
     [<Test>]
@@ -3146,7 +3403,7 @@ module BranchCommandTests =
             Task.FromResult(Ok targetReferenceResult)
 
         let result =
-            (Branch.annotateHandlerWith annotate resolveTargetReference parseResult)
+            (Branch.annotateHandlerWith annotate resolveTargetReference unexpectedBranchLookup parseResult)
                 .Result
 
         match result with
@@ -3197,7 +3454,7 @@ module BranchCommandTests =
             Task.FromResult(Ok targetReferenceResult)
 
         let result =
-            (Branch.annotateHandlerWith annotate resolveTargetReference parseResult)
+            (Branch.annotateHandlerWith annotate resolveTargetReference unexpectedBranchLookup parseResult)
                 .Result
 
         match result with
@@ -3224,7 +3481,7 @@ module BranchCommandTests =
             Task.FromResult(Ok targetReferenceResult)
 
         let result =
-            (Branch.annotateHandlerWith annotate resolveTargetReference parseResult)
+            (Branch.annotateHandlerWith annotate resolveTargetReference unexpectedBranchLookup parseResult)
                 .Result
 
         match result with
@@ -3255,7 +3512,7 @@ module BranchCommandTests =
             Task.FromResult(Ok targetReferenceResult)
 
         let result =
-            (Branch.annotateHandlerWith annotate resolveTargetReference parseResult)
+            (Branch.annotateHandlerWith annotate resolveTargetReference unexpectedBranchLookup parseResult)
                 .Result
 
         match result with
@@ -3267,35 +3524,40 @@ module BranchCommandTests =
     /// Verifies that annotate handler defaults omitted end line to start line.
     [<Test>]
     let ``annotate handler defaults omitted end line to start line`` () =
-        /// Tracks captured changes so this scenario can assert the resulting side effect explicitly.
-        let mutable captured = Unchecked.defaultof<AnnotateParameters>
+        withTempBranchSwitchRepo (fun () ->
+            let current = Current()
+            current.OwnerId <- ownerId
+            current.OrganizationId <- organizationId
 
-        let parseResult =
-            parse [| "branch"
-                     "annotate"
-                     "--path"
-                     "src/App.fs"
-                     "--start-line"
-                     "5" |]
+            /// Tracks captured changes so this scenario can assert the resulting side effect explicitly.
+            let mutable captured = Unchecked.defaultof<AnnotateParameters>
 
-        /// Applies annotation command options so branch command assertions can inspect the resulting request.
-        let annotate (parameters: AnnotateParameters) : Task<GraceResult<BranchAnnotationDto>> =
-            captured <- parameters
-            Task.FromResult(Ok(GraceReturnValue.Create sampleAnnotation correlationId))
+            let parseResult =
+                parse [| "branch"
+                         "annotate"
+                         "--path"
+                         "src/App.fs"
+                         "--start-line"
+                         "5" |]
 
-        /// Resolves the branch target reference supplied by the CLI scenario under test.
-        let resolveTargetReference (_: ReferenceId option) (_: CorrelationId) : Task<Result<CliCurrentStateCaptureResult, GraceError>> =
-            Task.FromResult(Ok targetReferenceResult)
+            /// Applies annotation command options so branch command assertions can inspect the resulting request.
+            let annotate (parameters: AnnotateParameters) : Task<GraceResult<BranchAnnotationDto>> =
+                captured <- parameters
+                Task.FromResult(Ok(GraceReturnValue.Create sampleAnnotation correlationId))
 
-        let result =
-            (Branch.annotateHandlerWith annotate resolveTargetReference parseResult)
-                .Result
+            /// Resolves the branch target reference supplied by the CLI scenario under test.
+            let resolveTargetReference (_: ReferenceId option) (_: CorrelationId) : Task<Result<CliCurrentStateCaptureResult, GraceError>> =
+                Task.FromResult(Ok targetReferenceResult)
 
-        match result with
-        | Ok _ ->
-            captured.StartLine |> should equal 5
-            captured.EndLine |> should equal 5
-        | Error error -> Assert.Fail($"Expected omitted end line success, got: {error.Error}")
+            let result =
+                (Branch.annotateHandlerWith annotate resolveTargetReference unexpectedBranchLookup parseResult)
+                    .Result
+
+            match result with
+            | Ok _ ->
+                captured.StartLine |> should equal 5
+                captured.EndLine |> should equal 5
+            | Error error -> Assert.Fail($"Expected omitted end line success, got: {error.Error}"))
 
     /// Verifies that annotate handler rejects reference type typo.
     [<Test>]
@@ -3317,7 +3579,7 @@ module BranchCommandTests =
             Task.FromResult(Ok targetReferenceResult)
 
         let result =
-            (Branch.annotateHandlerWith annotate resolveTargetReference parseResult)
+            (Branch.annotateHandlerWith annotate resolveTargetReference unexpectedBranchLookup parseResult)
                 .Result
 
         match result with

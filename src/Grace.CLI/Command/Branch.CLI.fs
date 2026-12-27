@@ -789,6 +789,23 @@ module Branch =
             let referenceId = parseResult.GetValue(Options.referenceId)
             if referenceId = ReferenceId.Empty then ReferenceId.NewGuid() else referenceId
 
+    /// A name alone clears the implicit ID. If the caller supplied both, both must match.
+    let private matchesConfiguredSelector parseResult idOption (id, name) (configuredId, configuredName) =
+        (isOptionResultImplicit parseResult idOption
+         || id = configuredId)
+        && (isNull name
+            || String.Equals(name, configuredName, StringComparison.OrdinalIgnoreCase))
+
+    /// Only a Branch in the working directory's Repository can use or replace its local state.
+    let private matchesConfiguredRepository parseResult (ids: GraceIds) (current: GraceConfiguration) =
+        matchesConfiguredSelector parseResult OptionName.OwnerId (ids.OwnerId, ids.OwnerName) (current.OwnerId, current.OwnerName)
+        && matchesConfiguredSelector
+            parseResult
+            OptionName.OrganizationId
+            (ids.OrganizationId, ids.OrganizationName)
+            (current.OrganizationId, current.OrganizationName)
+        && matchesConfiguredSelector parseResult OptionName.RepositoryId (ids.RepositoryId, ids.RepositoryName) (current.RepositoryId, current.RepositoryName)
+
     /// Builds the branch create request from the single identity resolved for verbose output and server submission.
     let internal buildCreateParameters (parseResult: ParseResult) (graceIds: GraceIds) (parentBranchId: string) (parentBranchName: string) =
         let initialPermissions =
@@ -816,8 +833,11 @@ module Branch =
 
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
-    type Create() =
+    type Create internal (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>, createBranch: CreateBranchParameters -> Task<GraceResult<string>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Production calls use the SDK for both operations.
+        new() = Create(Branch.Get, Branch.Create)
 
         /// Runs the asynchronous create action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -886,7 +906,7 @@ module Branch =
                                                     CorrelationId = graceIds.CorrelationId
                                                 )
 
-                                            match! Branch.Get(currentBranchParameters) with
+                                            match! getBranch currentBranchParameters with
                                             | Ok returnValue ->
                                                 let currentBranch = returnValue.ReturnValue
                                                 // If current branch supports promotions, use it as parent
@@ -917,14 +937,27 @@ module Branch =
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! response = Branch.Create(parameters)
+                                            let! response = createBranch parameters
                                             t0.Increment(100.0)
                                             return response
                                         })
                             else
-                                Branch.Create(parameters)
+                                createBranch parameters
 
                         match result with
+                        | Ok _ when
+                            not (parseResult.GetValue(Options.doNotSwitch))
+                            && not (matchesConfiguredRepository parseResult graceIds (Current()))
+                            ->
+                            if
+                                hasOutput parseResult
+                                && not (hasSelect parseResult)
+                            then
+                                AnsiConsole.WriteLine(
+                                    $"Created Branch {parameters.BranchName}. This working copy did not switch because the supplied selectors do not match its configuration."
+                                )
+
+                            return result |> renderOutput parseResult
                         | Ok returnValue ->
                             if not <| parseResult.GetValue(Options.doNotSwitch) then
                                 let newConfig = Current()
@@ -2408,10 +2441,62 @@ module Branch =
 
             AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {annotation.Spans.Length} annotation spans.[/]")
 
-    /// Runs the annotate handler flow with an injected service function so tests can exercise the command without the real SDK call.
+    /// Resolve a different Branch once and bind the annotation to the exact Reference returned by that lookup.
+    let private latestAnnotationReference (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>) (ids: GraceIds) =
+        task {
+            let parameters =
+                GetBranchParameters(
+                    OwnerId = ids.OwnerIdString,
+                    OwnerName = ids.OwnerName,
+                    OrganizationId = ids.OrganizationIdString,
+                    OrganizationName = ids.OrganizationName,
+                    RepositoryId = ids.RepositoryIdString,
+                    RepositoryName = ids.RepositoryName,
+                    BranchId = ids.BranchIdString,
+                    BranchName = ids.BranchName,
+                    CorrelationId = ids.CorrelationId
+                )
+
+            match! getBranch parameters with
+            | Error error -> return Error error
+            | Ok response ->
+                let selected = response.ReturnValue
+
+                /// A name-only selector leaves its ID empty until the lookup returns.
+                let resolvedId requested resolved = if requested = Guid.Empty then resolved else requested
+
+                let ownerId = resolvedId ids.OwnerId selected.OwnerId
+                let organizationId = resolvedId ids.OrganizationId selected.OrganizationId
+                let repositoryId = resolvedId ids.RepositoryId selected.RepositoryId
+
+                match tryCreateBranchSelectorReferenceTarget ownerId organizationId repositoryId ids.BranchId ids.BranchName selected with
+                | Error message -> return Error(GraceError.Create message ids.CorrelationId)
+                | Ok _ when
+                    not (isNull ids.BranchName)
+                    && not (String.Equals(ids.BranchName, selected.BranchName, StringComparison.OrdinalIgnoreCase))
+                    ->
+                    return Error(GraceError.Create "The selected Branch response does not match the requested Branch name." ids.CorrelationId)
+                | Ok reference ->
+                    let resolved =
+                        { ids with
+                            OwnerId = ownerId
+                            OwnerIdString = string ownerId
+                            OrganizationId = organizationId
+                            OrganizationIdString = string organizationId
+                            RepositoryId = repositoryId
+                            RepositoryIdString = string repositoryId
+                            BranchId = selected.BranchId
+                            BranchIdString = string selected.BranchId
+                        }
+
+                    return Ok(resolved, reference.ReferenceId)
+        }
+
+    /// Validate the request before resolving a Reference or capturing the working directory.
     let internal annotateHandlerWith
         (annotateCommand: BranchAnnotateCommand)
         (resolveTargetReference: BranchAnnotateTargetReferenceResolver)
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
         (parseResult: ParseResult)
         =
         task {
@@ -2463,9 +2548,29 @@ module Branch =
                 let errorText = String.Join(" ", errors)
                 return Error(GraceError.Create $"Invalid --max-references: {errorText}" correlationId)
             | Ok path, Ok lineRange, Ok referenceTypes, Ok () ->
-                match! resolveTargetReference explicitReferenceId correlationId with
+                /// Only the configured Branch can use a Save made from the working directory.
+                let usesConfiguredBranch () =
+                    let current = Current()
+
+                    matchesConfiguredRepository parseResult graceIds current
+                    && matchesConfiguredSelector parseResult OptionName.BranchId (graceIds.BranchId, graceIds.BranchName) (current.BranchId, current.BranchName)
+
+                let! selection =
+                    task {
+                        if explicitReferenceId.IsSome
+                           || usesConfiguredBranch () then
+                            let! capture = resolveTargetReference explicitReferenceId correlationId
+
+                            return
+                                capture
+                                |> Result.map (fun value -> graceIds, value.TargetReferenceId)
+                        else
+                            return! latestAnnotationReference getBranch graceIds
+                    }
+
+                match selection with
                 | Error error -> return Error error
-                | Ok targetReference ->
+                | Ok (graceIds, referenceId) ->
                     let parameters =
                         AnnotateParameters(
                             OwnerId = graceIds.OwnerIdString,
@@ -2476,7 +2581,7 @@ module Branch =
                             RepositoryName = graceIds.RepositoryName,
                             BranchId = graceIds.BranchIdString,
                             BranchName = graceIds.BranchName,
-                            TargetReferenceId = targetReference.TargetReferenceId,
+                            TargetReferenceId = referenceId,
                             Path = path,
                             StartLine = lineRange.StartLine,
                             EndLine = lineRange.EndLine,
@@ -2499,8 +2604,7 @@ module Branch =
                 try
                     if parseResult |> verbose then printParseResult parseResult
 
-                    let! result =
-                        annotateHandlerWith (fun parameters -> Branch.Annotate parameters) resolveCliCurrentStateTargetReferenceForBranchAnnotate parseResult
+                    let! result = annotateHandlerWith Branch.Annotate resolveCliCurrentStateTargetReferenceForBranchAnnotate Branch.Get parseResult
 
                     let rendered = result |> renderOutput parseResult
 
