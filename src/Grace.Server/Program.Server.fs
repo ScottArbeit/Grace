@@ -502,7 +502,7 @@ module Program =
                                 let cosmosClientOptions = CosmosClientOptions()
                                 cosmosClientOptions.ApplicationName <- "Grace.Server"
                                 cosmosClientOptions.LimitToEndpoint <- false
-                                cosmosClientOptions.UseSystemTextJsonSerializerWithOptions <- Grace.Shared.Constants.JsonSerializerOptions
+                                cosmosClientOptions.UseSystemTextJsonSerializerWithOptions <- Grace.Actors.BranchStorage.options
 
                                 // If we're doing local debugging, and not using managed identity, we assume we're using the Cosmos DB emulator.
                                 // The emulator uses a self-signed certificate, so we need to bypass certificate validation.

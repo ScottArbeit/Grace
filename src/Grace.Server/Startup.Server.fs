@@ -2415,7 +2415,7 @@ module Application =
                 let options = CosmosClientOptions()
                 options.ApplicationName <- "Grace.Server"
                 options.LimitToEndpoint <- false
-                options.UseSystemTextJsonSerializerWithOptions <- Constants.JsonSerializerOptions
+                options.UseSystemTextJsonSerializerWithOptions <- Grace.Actors.BranchStorage.options
 
                 if isLocal
                    && not

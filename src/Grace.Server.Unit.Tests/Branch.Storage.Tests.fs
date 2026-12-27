@@ -38,8 +38,14 @@ type BranchStorageTests() =
     let all = entry """{"revealed":{"operationId":"op","revealAllReferences":true,"sourceReferenceId":null}}"""
     let one = entry """{"revealed":{"operationId":"op","revealAllReferences":false,"sourceReferenceId":"11111111-1111-4111-8111-111111111111"}}"""
     let disabled = entry """{"enabledSave":false}"""
+    // Created stores the initial Reference as a JSON string inside Properties. The reducer reads it on replay.
+    let initialReference =
+        """{"Class":"ReferenceDto","ReferenceId":"00000000-0000-0000-0000-000000000000","OwnerId":"00000000-0000-0000-0000-000000000000","OrganizationId":"00000000-0000-0000-0000-000000000000","RepositoryId":"00000000-0000-0000-0000-000000000000","BranchId":"00000000-0000-0000-0000-000000000000","DirectoryId":"00000000-0000-0000-0000-000000000000","Sha256Hash":"","Blake3Hash":"","ReferenceType":"save","ReferenceText":"","Links":[],"Visibility":"private","Ownership":"repositoryOwned","CreatedAt":"2026-01-01T00:00:00Z","DeleteReason":""}"""
+
     let created =
         entry """{"created":{"branchId":"22222222-2222-4222-8222-222222222222","branchName":"demo","parentBranchId":"00000000-0000-0000-0000-000000000000","basedOn":"00000000-0000-0000-0000-000000000000","ownerId":"44444444-4444-4444-8444-444444444444","organizationId":"55555555-5555-4555-8555-555555555555","repositoryId":"33333333-3333-4333-8333-333333333333","initialPermissions":["save"],"visibility":"private","ownership":"repositoryOwned","creatorUserId":"user:test"}}"""
+
+        |> fun json -> json.Replace("\"Properties\":{", "\"Properties\":{\"basedOnReferenceDto\":" + JsonSerializer.Serialize(initialReference) + ",")
 
     /// Reads a single event through the same options used for a Cosmos document.
     let read (json: string) = JsonSerializer.Deserialize<BranchEvent>(json, BranchStorage.options)
@@ -70,6 +76,7 @@ type BranchStorageTests() =
         let cutoff = (read all).Metadata.Timestamp
         Assert.That(cutoff, Is.EqualTo(Instant.FromUtc(2026, 1, 2, 3, 4, 5)))
 
+        /// Ask the production Reveal selection code about a private Save on either side of the cutoff.
         let eligible time =
             let metadata = { (read all).Metadata with Timestamp = time }
             metadata.Properties["InheritedVisibility"] <- "Private"
@@ -82,7 +89,7 @@ type BranchStorageTests() =
             Grace.Actors.Types.BranchRevealHistory.tryGetEligibleReferenceId cutoff [| { Event = event; Metadata = metadata } |]
 
         Assert.That(eligible (cutoff - Duration.Epsilon), Is.EqualTo(Some source))
-        Assert.That(eligible cutoff, Is.EqualTo(None: Guid option))
+        Assert.That((eligible cutoff).IsNone, Is.True)
         Assert.Throws<JsonException>(fun () -> encode (CopyOnly Guid.Empty) |> ignore) |> ignore
 
         for choice, id in [ true, Some source; false, None ] do
@@ -152,8 +159,9 @@ type BranchStorageTests() =
         let state = after.GetProperty "State"
         Assert.That(state.GetArrayLength(), Is.EqualTo 3)
 
+        let originalState = before.GetProperty "State"
         for index in 0..1 do
-            Assert.That(JsonElement.DeepEquals(state[index], (before.GetProperty "State")[index]), Is.True)
+            Assert.That(JsonElement.DeepEquals(state[index], originalState[index]), Is.True)
 
         Assert.That(state[0].GetProperty("Event").GetProperty("created").GetProperty("branchId").GetGuid(), Is.EqualTo branch)
         Assert.That(state[1].GetProperty("Event").GetProperty("revealed").GetProperty("sourceReferenceId").GetGuid(), Is.EqualTo source)
@@ -175,6 +183,7 @@ type BranchStorageTests() =
         let restore = ServiceBusPublishers.redirect sender
 
         try
+            /// An unsupported event must abort this operation while loading the saved list.
             let activateAndSave () =
                 let grain = Grace.Actors.Branch.BranchActor(stored.Activate())
                 let factory = ActorTestHarness.grainFactory (fun _ _ -> failwith "Unexpected grain.")
