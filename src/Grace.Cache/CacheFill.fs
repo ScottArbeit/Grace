@@ -3,8 +3,10 @@ namespace Grace.Cache
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Net
 open System.Net.Http
 open System.Net.Http.Json
+open System.Net.Sockets
 open System.Security.Cryptography
 open System.Text
 open System.Threading
@@ -53,6 +55,7 @@ type CacheFillError =
     | CapacityExceeded
     | RedemptionFailed
     | SourceFailed
+    | SourceUnavailable
     | IntegrityFailed
     | TupleConflict
     | RecoveryRequired
@@ -85,6 +88,17 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
 
         operation.Value
 
+    /// Only transient source statuses warrant preparing a new permit and trying the download again.
+    let sourceError status =
+        match status with
+        | HttpStatusCode.RequestTimeout
+        | HttpStatusCode.TooManyRequests
+        | HttpStatusCode.InternalServerError
+        | HttpStatusCode.BadGateway
+        | HttpStatusCode.ServiceUnavailable
+        | HttpStatusCode.GatewayTimeout -> SourceUnavailable
+        | _ -> SourceFailed
+
     /// Recheck after joining so late redemptions reuse verified bytes. Only a new download takes one of the limited places, and
     /// callers that join it share its result. Publication owns recovery decisions.
     let retrieve (source: DirectoryVersionZipFillSource) tuple =
@@ -102,7 +116,7 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                             use! sourceResponse = httpClient.GetAsync(Uri(source.SourceUri), HttpCompletionOption.ResponseHeadersRead)
 
                             if not sourceResponse.IsSuccessStatusCode then
-                                return Error SourceFailed
+                                return Error(sourceError sourceResponse.StatusCode)
                             else
                                 use! sourceStream = sourceResponse.Content.ReadAsStreamAsync()
 
@@ -117,7 +131,11 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                                     | CacheArtifactOutcome.Rejected _
                                     | CacheArtifactOutcome.Absent -> return Error IntegrityFailed
                         with
+                        // HttpClient wraps a header timeout in cancellation. A canceled waiter detaches separately in Fill.
+                        | :? OperationCanceledException as ex when (ex.InnerException :? TimeoutException) -> return Error SourceUnavailable
                         | :? HttpRequestException
+                        | :? HttpIOException -> return Error SourceUnavailable
+                        | :? IOException as ex when (ex.InnerException :? SocketException) -> return Error SourceUnavailable
                         | :? IOException -> return Error SourceFailed
                     finally
                         capacity.Release() |> ignore

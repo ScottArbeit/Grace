@@ -81,13 +81,16 @@ public sealed class CacheFillCoordinatorTests
         });
     }
 
-    /// <summary>A canceled caller leaves the shared failed download running and a later attempt can retry.</summary>
-    [Test]
-    public async Task FailedDownloadCanRetryAfterCallerDetaches()
+    /// <summary>Detaching a waiter preserves the source result for its peers and releases the slot for a fresh permit.</summary>
+    [TestCase("headers", "SourceUnavailable")]
+    [TestCase("gateway", "SourceUnavailable")]
+    [TestCase("missing", "SourceFailed")]
+    [TestCase("io", "SourceFailed")]
+    public async Task FailedDownloadCanRetryAfterCallerDetaches(string failure, string expected)
     {
-        using var fixture = FillCoordinatorFixture.Create(3);
+        using var fixture = FillCoordinatorFixture.Create(1);
         using var cancellation = new CancellationTokenSource();
-        fixture.Handler.FailSource = true;
+        fixture.Handler.SourceFailure = failure;
         var first = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "one", cancellation.Token);
         await fixture.Handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var second = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "two");
@@ -95,9 +98,10 @@ public sealed class CacheFillCoordinatorTests
         await Assert.ThrowsAsync<TaskCanceledException>(async () => await first);
         fixture.Handler.ReleaseSource.TrySetResult();
         var failed = await second;
-        Assert.That(failed.IsError && failed.ErrorValue.IsSourceFailed, Is.True);
-        fixture.Handler.FailSource = false;
-        var retry = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "two");
+        Assert.That(failed.IsError, Is.True);
+        Assert.That(failed.ErrorValue.ToString(), Is.EqualTo(expected));
+        fixture.Handler.SourceFailure = null;
+        var retry = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "three");
         Assert.That(retry.IsOk, Is.True);
         Assert.That(fixture.Handler.RedemptionCount, Is.EqualTo(3));
         Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
@@ -231,7 +235,7 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
     private int redemptionCount;
     private int sourceCount;
     internal bool WrongHash { get; set; }
-    internal bool FailSource { get; set; }
+    internal string? SourceFailure { get; set; }
 
     // The artifact that the next redeemed permit authorizes.
     internal string RepositoryId { get; set; } = "4cb5fa2c-a145-4c6b-98d7-ee2274230f3e";
@@ -272,8 +276,15 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
             Interlocked.Increment(ref sourceCount);
             SourceStarted.TrySetResult();
             await ReleaseSource.Task.WaitAsync(cancellationToken);
-            if (FailSource) return new HttpResponseMessage(HttpStatusCode.BadGateway);
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) };
+            return SourceFailure switch
+            {
+                "headers" => throw new TaskCanceledException("Source headers timed out.", new TimeoutException()),
+                "gateway" => new HttpResponseMessage(HttpStatusCode.BadGateway),
+                "missing" => new HttpResponseMessage(HttpStatusCode.NotFound),
+                "io" => throw new IOException("Local I/O failure."),
+                null => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) },
+                _ => throw new InvalidOperationException("Unknown source failure.")
+            };
         }
 
         return new HttpResponseMessage(HttpStatusCode.NotFound);
