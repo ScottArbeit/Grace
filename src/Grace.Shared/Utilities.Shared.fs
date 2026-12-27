@@ -16,31 +16,9 @@ open System.Threading.Tasks
 open System.Net.Http
 open System.Net.Security
 open System.Net
-open System
-open System.Reflection
 open System.Collections.Concurrent
 open System.Buffers
 open Microsoft.Extensions.ObjectPool
-
-/// Contains combinators helpers.
-module Combinators =
-    /// Applies the success or error continuation for a Result value.
-    let either okFunc errorFunc graceResult =
-        match graceResult with
-        | Result.Ok s -> okFunc s
-        | Result.Error f -> errorFunc f
-
-    /// Wraps a value in a successful Result.
-    let ok x = Result.Ok x
-    /// Wraps a value in a failed Result.
-    let error x = Result.Error x
-
-    /// Chains a Result-producing function only when the previous result succeeded.
-    let bind f = either f error
-
-    let (>>=) x f = bind f x
-
-    let (>=>) s1 s2 = s1 >> bind s2
 
 /// Contains utilities helpers.
 module Utilities =
@@ -80,30 +58,12 @@ module Utilities =
     /// Example: "2031-06-15T13:45:30.9040833Z".
     let getCurrentInstantExtended () = getCurrentInstant () |> formatInstantExtended
 
-    /// Formats an instant as a string in General format.
-    ///
-    /// Example: "2019-06-15T13:45:30Z".
-    let formatInstantGeneral (instant: Instant) = instant.ToString(InstantPattern.General.PatternText, CultureInfo.InvariantCulture)
-
-    /// Gets a future Instant, by adding the provided duration to the current time, and outputs it as a string in ExtendedIso format.
-    ///
-    /// Example output: "2024-06-01T08:27:04.3273839Z"
-    let formatFutureInstantExtended (duration: Duration) = formatInstantExtended (getCurrentInstant().Plus(duration))
-
-    /// Gets the current instant as a string in General format.
-    ///
-    /// Example: "2019-06-15T13:45:30Z".
-    let getCurrentInstantGeneral () = getCurrentInstant () |> formatInstantGeneral
-
     /// Converts an Instant to local time, and produces a string in short date/time format, using the CurrentUICulture.
     let instantToLocalTime (instant: Instant) =
         instant
             .ToDateTimeUtc()
             .ToLocalTime()
             .ToString("g", CultureInfo.CurrentUICulture)
-
-    /// Gets the current instant in local time as a string in short date/time format, using the CurrentUICulture.
-    let getCurrentInstantLocal () = getCurrentInstant () |> instantToLocalTime
 
     /// Ensures that the DateTime is printed in exactly the same number of characters, so the output is aligned.
     let formatDateTimeAligned (dateTime: DateTime) =
@@ -394,16 +354,6 @@ module Utilities =
             sb.ToString()
         finally
             stringBuilderPool.Return(sb)
-
-    /// Serializes any value to JSON using Grace's default JsonSerializerOptions, and then converts the JSON string to a byte array.
-    let toByteArray<'T> (value: 'T) =
-        let json = serialize value
-        Encoding.UTF8.GetBytes json
-
-    /// Deserializes a byte array to a value of type 'T' using Grace's default JsonSerializerOptions.
-    let fromByteArray<'T> (bytes: ReadOnlySpan<byte>) =
-        let json = Encoding.UTF8.GetString(bytes)
-        deserialize<'T> json
 
     /// The universal Grace exception response type
     type ExceptionResponse =

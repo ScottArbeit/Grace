@@ -1171,21 +1171,18 @@ module Common =
         | Error error ->
             renderLifecycleWarningOnce parseResult outputFormat error.Properties
 
-            let json =
-                if error.Error.Contains("Stack trace") then
-                    Uri.UnescapeDataString(error.Error)
-                else
-                    Uri.UnescapeDataString(serialize error)
+            let hasStackTrace = error.Error.Contains("Stack trace")
 
+            // The SDK supplies JSON or plain text. Percent escapes in either form belong to the message.
             let errorText =
-                if error.Error.Contains("Stack trace") then
+                if hasStackTrace then
                     try
                         let exceptionResponse = deserialize<ExceptionResponse> error.Error
-                        Uri.UnescapeDataString($"{exceptionResponse}")
+                        $"{exceptionResponse}"
                     with
-                    | ex -> Uri.UnescapeDataString(error.Error)
+                    | _ -> error.Error
                 else
-                    Uri.UnescapeDataString(error.Error)
+                    error.Error
 
             match outputFormat with
             | _ when parseResult |> hasSelect -> writeJsonErrorStdout error
@@ -1196,13 +1193,12 @@ module Common =
                 AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(errorText)}[/]")
                 AnsiConsole.WriteLine()
 
-                let sanitizedError = { error with Properties = sanitizeLifecyclePropertiesForHumanOutput error.Properties }
-
                 let verboseJson =
-                    if error.Error.Contains("Stack trace") then
-                        json
+                    if hasStackTrace then
+                        error.Error
                     else
-                        Uri.UnescapeDataString(serialize sanitizedError)
+                        let sanitizedError = { error with Properties = sanitizeLifecyclePropertiesForHumanOutput error.Properties }
+                        serialize sanitizedError
 
                 AnsiConsole.MarkupLine($"[{Colors.Verbose}]{Markup.Escape(verboseJson)}[/]")
                 AnsiConsole.WriteLine()
