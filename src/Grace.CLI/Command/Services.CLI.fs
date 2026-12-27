@@ -4205,8 +4205,9 @@ module Services =
                 graceWatchStatusWriteGate.Release() |> ignore
         }
 
-    /// Writes Grace Watch IPC content after converting the current Grace status snapshot.
-    let private writeGraceWatchInterprocessFileSnapshotUnderGate
+    /// Watch can create its status file. Rebase can only refresh an existing file.
+    let private writeWatchSnapshotUnderGate
+        fileMode
         persistedModeOverride
         pendingWorkOverride
         (graceStatus: GraceStatus)
@@ -4216,7 +4217,7 @@ module Services =
         //logToAnsiConsole Colors.Important $"In updateGraceWatchStatus. newGraceWatchStatus.UpdatedAt: {newGraceWatchStatus.UpdatedAt.ToString(InstantPattern.ExtendedIso.PatternText, CultureInfo.InvariantCulture)}."
         //logToAnsiConsole Colors.Highlighted $"{Markup.Escape(EnhancedStackTrace.Current().ToString())}"
 
-        writeGraceWatchStatusWithPersistedModeCore persistedModeOverride FileMode.Create newGraceWatchStatus
+        writeGraceWatchStatusWithPersistedModeCore persistedModeOverride fileMode newGraceWatchStatus
 
     /// Writes Grace Watch IPC content after converting the current Grace status snapshot.
     let private updateGraceWatchInterprocessFileCore persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride =
@@ -4225,7 +4226,7 @@ module Services =
                 do! graceWatchStatusWriteGate.WaitAsync()
 
                 try
-                    do! writeGraceWatchInterprocessFileSnapshotUnderGate persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
+                    do! writeWatchSnapshotUnderGate FileMode.Create persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
                 finally
                     graceWatchStatusWriteGate.Release() |> ignore
 
@@ -4283,7 +4284,7 @@ module Services =
 
         persistedModeOverride, pendingWorkOverride
 
-    /// Updates Watch IPC identity fields without turning live Watch pending or recovery state into a clean shortcut.
+    /// Refreshes a running Watch's root only when its mode and pending work can be read.
     let private updateGraceWatchInterprocessFilePreservingLiveWorkStateCore beforeWriteBoundary graceStatus directoryIdsOverride =
         task {
             let! _ = inspectGraceWatchStatus ()
@@ -4295,13 +4296,16 @@ module Services =
                     beforeWriteBoundary ()
 
                     let! boundaryInspection = inspectGraceWatchStatus ()
-                    let persistedModeOverride, pendingWorkOverride = liveWorkPreservationFromInspection boundaryInspection
 
-                    do! writeGraceWatchInterprocessFileSnapshotUnderGate persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
+                    if boundaryInspection.WatchIsRunning
+                       && boundaryInspection.Status.IsSome then
+                        let persistedModeOverride, pendingWorkOverride = liveWorkPreservationFromInspection boundaryInspection
+
+                        // Watch can delete its status after the lock check. Never recreate it on Watch's behalf.
+                        do! writeWatchSnapshotUnderGate FileMode.Truncate persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
+                        logToAnsiConsole Colors.Important $"Wrote inter-process communication file."
                 finally
                     graceWatchStatusWriteGate.Release() |> ignore
-
-                logToAnsiConsole Colors.Important $"Wrote inter-process communication file."
             with
             | ex ->
                 logToAnsiConsole Colors.Error $"Exception in updateGraceWatchInterprocessFile."
@@ -4309,7 +4313,7 @@ module Services =
                 logToAnsiConsole Colors.Error $"ex.Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"
         }
 
-    /// Updates Watch IPC identity fields without turning live Watch pending or recovery state into a clean shortcut.
+    /// Refreshes the running Watch's root after Rebase while preserving pending work and recovery mode.
     let updateGraceWatchInterprocessFilePreservingLiveWorkState (graceStatus: GraceStatus) (directoryIdsOverride: HashSet<DirectoryVersionId> option) =
         updateGraceWatchInterprocessFilePreservingLiveWorkStateCore ignore graceStatus directoryIdsOverride
 
