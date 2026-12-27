@@ -3582,9 +3582,6 @@ module Services =
     let getCommits = getReferencesByType ReferenceType.Commit
     let getCheckpoints = getReferencesByType ReferenceType.Checkpoint
     let getSaves = getReferencesByType ReferenceType.Save
-    let getTags = getReferencesByType ReferenceType.Tag
-    let getExternals = getReferencesByType ReferenceType.External
-    let getRebases = getReferencesByType ReferenceType.Rebase
 
     /// Gets the latest reference for a given ReferenceType in a branch.
     let getLatestReferenceByReferenceTypes (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
@@ -3955,15 +3952,6 @@ module Services =
 
     /// Gets the latest checkpoint from a branch.
     let getLatestCheckpoint = getLatestReferenceByType ReferenceType.Checkpoint
-
-    /// Gets the latest save from a branch.
-    let getLatestSave = getLatestReferenceByType ReferenceType.Save
-
-    /// Gets the latest tag from a branch.
-    let getLatestTag = getLatestReferenceByType ReferenceType.Tag
-
-    /// Gets the latest external from a branch.
-    let getLatestExternal = getLatestReferenceByType ReferenceType.External
 
     /// Gets the latest rebase from a branch.
     let getLatestRebase = getLatestReferenceByType ReferenceType.Rebase
@@ -5061,13 +5049,6 @@ module Services =
             (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Sha256Hash)
             correlationId
 
-    /// Gets a Root DirectoryVersion by searching using a Sha256Hash value.
-    let getRootDirectoryVersionBySha256Hash (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) correlationId =
-        task {
-            let! resolution = getRootDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
-
     /// Resolves a Root DirectoryVersion by searching using a Blake3Hash value.
     let getRootDirectoryVersionResolutionByBlake3Hash (repositoryId: RepositoryId) (blake3Hash: Blake3Hash) correlationId =
         getRootDirectoryVersionResolutionByHashPrefix
@@ -5076,13 +5057,6 @@ module Services =
             blake3Hash
             (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Blake3Hash)
             correlationId
-
-    /// Gets a Root DirectoryVersion by searching using a Blake3Hash value.
-    let getRootDirectoryVersionByBlake3Hash (repositoryId: RepositoryId) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let! resolution = getRootDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
 
     /// Returns root directory version resolution by hash prefixes data from Services storage or actor state.
     let private getRootDirectoryVersionResolutionByHashPrefixes repositoryId (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
@@ -5315,51 +5289,6 @@ module Services =
             let! referenceDto = referenceActorProxy.Get correlationId
 
             return! getRootDirectoryVersionByDirectoryVersionId repositoryId referenceDto.DirectoryId correlationId
-        }
-
-    /// Checks if all of the supplied DirectoryVersionIds exist.
-    let directoryVersionIdsExist (repositoryId: RepositoryId) (directoryVersionIds: IEnumerable<DirectoryVersionId>) correlationId =
-        task {
-            match actorStateStorageProvider with
-            | Unknown -> return false
-            | AzureCosmosDb ->
-                let mutable requestCharge = 0.0
-                let mutable allExist = true
-                let directoryVersionIdQueue = Queue<DirectoryVersionId>(directoryVersionIds)
-
-                while directoryVersionIdQueue.Count > 0 && allExist do
-                    let directoryVersionId = directoryVersionIdQueue.Dequeue()
-
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT c.State
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.DirectoryVersionId, @directoryVersionId, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
-                        )
-                            .WithParameter("@directoryVersionId", $"{directoryVersionId}")
-                            .WithParameter("@grainType", StateName.DirectoryVersion)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let iterator = cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                    while iterator.HasMoreResults do
-                        let! results = iterator.ReadNextAsync()
-                        requestCharge <- requestCharge + results.RequestCharge
-
-                        if not <| results.Resource.Any() then allExist <- false
-
-                Activity
-                    .Current
-                    .SetTag("allExist", $"{allExist}")
-                    .SetTag("totalRequestCharge", $"{requestCharge}")
-                |> ignore
-
-                return allExist
-            | MongoDB -> return false
         }
 
     /// Gets a list of ReferenceDtos based on ReferenceIds. The list is returned in the same order as the supplied ReferenceIds.
