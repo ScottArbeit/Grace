@@ -179,6 +179,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
     /// The Promotion that the receiving Branch currently holds.
     member val Main = ReferenceDto.Default with get, set
 
+    /// Observe actual Reference calls, including a read that would fail before returning a value.
+    member val OnReferenceRead: ReferenceId -> unit = ignore with get, set
+
     /// The PromotionSet's saved events.
     member _.PromotionSetDocument = promotionSetDocument
 
@@ -419,7 +422,9 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
                 |> ActorTestHarness.turnGated<IFirstBlockedRepositoryActor> turns grainId
                 |> box
             elif kind = typeof<IReferenceActor> then
-                ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ -> box (Task.FromResult references[key]))
+                ActorTestHarness.dispatchProxy<IReferenceActor> (fun _ _ ->
+                    this.OnReferenceRead key
+                    box (Task.FromResult references[key]))
                 |> ActorTestHarness.turnGated<IFirstBlockedReferenceActor> turns grainId
                 |> box
             elif kind = typeof<IReminderActor> then
@@ -692,6 +697,76 @@ type PromotionSetRecomputeBudgetTests() =
             match result with
             | Error error -> Assert.That(error.Error, Is.EqualTo(expectedReason))
             | Ok _ -> Assert.Fail("Expected the budget or the Reference read to fail.")
+        }
+
+    /// The first step consumes the budget. Only a computation still within the limit may read the second Promotion.
+    [<TestCase(11L, false)>]
+    [<TestCase(10L, true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ChecksTotalBudgetBetweenSteps(firstStepMilliseconds: int64, expectSecondRead: bool) =
+        task {
+            use! blobs = InMemoryBlobServer.Start()
+            let repository = RecomputeRepository blobs
+
+            // Each Promotion changes a different file, so both steps can complete without conflict.
+            let original = Map.ofList [ "a.txt", "old"; "b.txt", "old" ]
+            let main = repository.Promote(repository.SaveTree(original, true), Option.None)
+            let first = repository.Promote(repository.SaveTree(original.Add("a.txt", "first"), true), Some main)
+            let second = repository.Promote(repository.SaveTree(original.Add("b.txt", "second"), true), Some main)
+            repository.Main <- main
+            repository.AllowConflicts false
+
+            let inputs =
+                [ first; second ]
+                |> List.map (fun reference -> { BranchId = reference.BranchId; ReferenceId = reference.ReferenceId; DirectoryVersionId = reference.DirectoryId })
+                |> PromotionSetCommand.UpdateInputPromotions
+
+            let reads = ResizeArray<ReferenceId>()
+            let mutable elapsed = 0L
+
+            repository.OnReferenceRead <-
+                fun id ->
+                    reads.Add id
+                    if id = first.ReferenceId then elapsed <- firstStepMilliseconds
+
+            do!
+                repository.Run (fun factory _ ->
+                    task {
+                        let! actor = repository.ActivatePromotionSet factory
+                        let grain = actor :?> PromotionSetActor
+                        grain.RecomputeBudgetOverride <- Some(10, (fun () -> elapsed))
+                        let! answer = actor.Handle inputs (EventMetadata.New "budget" "alice")
+                        let document = repository.PromotionSetDocument
+                        let events = document.Activate().State
+
+                        let failures =
+                            events
+                            |> Seq.choose (fun stored ->
+                                match stored.Event with
+                                | PromotionSetEventType.RecomputeFailed (reason, _) -> Some reason
+                                | _ -> Option.None)
+                            |> Seq.toList
+
+                        Assert.That(reads.Contains first.ReferenceId, Is.True)
+                        Assert.That(reads.Contains second.ReferenceId, Is.EqualTo(expectSecondRead))
+                        // InputPromotionsUpdated, RecomputeStarted and one terminal event.
+                        Assert.That(document.Writes, Is.EqualTo(3))
+
+                        let! reloaded = repository.ActivatePromotionSet factory
+                        let! dto = reloaded.Get "read-budget"
+
+                        if expectSecondRead then
+                            Assert.That(Result.isOk answer, Is.True, $"%A{answer}")
+                            Assert.That(failures, Is.Empty)
+                            Assert.That(dto.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
+                            Assert.That(dto.Steps.Length, Is.EqualTo(2))
+                        else
+                            let reason = "Recompute exceeded total time budget (11 ms > 10 ms)."
+                            Assert.That(Result.isError answer, Is.True)
+                            Assert.That(failures, Is.EqualTo([ reason ]))
+                            Assert.That(dto.StepsComputationStatus, Is.EqualTo StepsComputationStatus.ComputeFailed)
+                            Assert.That(dto.StepsComputationError, Is.EqualTo(Some reason))
+                    })
         }
 
 /// Computes PromotionSets whose steps start from many different Promotions, through real PromotionSet and

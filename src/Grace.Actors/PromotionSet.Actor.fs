@@ -750,6 +750,9 @@ module PromotionSet =
 
         let maxFilesPerStep = getIntEnvironmentSetting "grace__promotionset__recompute__max_files_per_step" 20000
 
+        /// In-process tests can advance this activation's total budget clock without changing process-wide settings.
+        member val internal RecomputeBudgetOverride: (int * (unit -> int64)) option = Option.None with get, set
+
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
@@ -2427,12 +2430,16 @@ module PromotionSet =
 
                                 while index < orderedSteps.Length
                                       && recomputeFailure.IsNone do
-                                    let elapsedMilliseconds = recomputeStopwatch.ElapsedMilliseconds
+                                    let struct (limitMilliseconds, elapsedMilliseconds) =
+                                        match this.RecomputeBudgetOverride with
+                                        | Some (limit, elapsed) -> struct (limit, elapsed ())
+                                        | Option.None -> struct (maxTotalTimeMilliseconds, recomputeStopwatch.ElapsedMilliseconds)
+
                                     let currentStep = orderedSteps[index]
                                     let stepStopwatch = Stopwatch.StartNew()
 
                                     let! hydratedStepResult =
-                                        hydrateWithinRecomputeBudget elapsedMilliseconds maxTotalTimeMilliseconds metadata.CorrelationId (fun () ->
+                                        hydrateWithinRecomputeBudget elapsedMilliseconds limitMilliseconds metadata.CorrelationId (fun () ->
                                             this.HydrateStepProvenance currentStep)
 
                                     match hydratedStepResult with
