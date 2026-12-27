@@ -135,8 +135,6 @@ module internal BranchRelationships =
                 if not keys.IsEmpty then raise HasChildren
             | BranchCommand.DeleteLogical (force, _, reassign, destination) ->
                 requireLive ()
-                if force && reassign then
-                    raise (Refused(BranchError.getErrorMessage BranchError.CannotSpecifyBothForceAndReassignChildBranches))
                 let! keys = children id
                 if not keys.IsEmpty then
                     if force then

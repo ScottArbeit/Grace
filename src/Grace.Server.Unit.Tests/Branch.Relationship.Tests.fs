@@ -117,6 +117,16 @@ module BranchRelationshipTests =
         Assert.That(steps |> List.map fst, Is.EqualTo([ c; b ]))
         Assert.That(queries, Is.EqualTo(2))
 
+    /// HTTP callers can supply both flags. Force deletes C before B even when A is named for reassignment.
+    [<Test>]
+    let forceTakesPrecedenceOverReassignment () =
+        let command = BranchCommand.DeleteLogical(true, "delete", true, Some a)
+        let steps, _, _ = run moved b command
+        match steps with
+        | [ (child, BranchCommand.DeleteLogical (true, _, false, None)); (parent, BranchCommand.DeleteLogical (true, _, _, _)) ] ->
+            Assert.That((child, parent), Is.EqualTo((c, b)))
+        | _ -> Assert.Fail($"Expected forced deletion of C then B. Got {steps}.")
+
     /// Retry after moving D. A new child has arrived since the interruption.
     [<Test>]
     let retryReplansMembership () =
