@@ -59,9 +59,6 @@ module ApplicationContext =
     /// Logger factory instance
     let mutable loggerFactory: ILoggerFactory = null
 
-    /// Grace Server's universal .NET memory cache
-    let mutable memoryCache: IMemoryCache = null
-
     /// CosmosDB container instance (set during startup).
     let mutable cosmosContainer: Container = null
 
