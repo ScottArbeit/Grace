@@ -1410,10 +1410,8 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
-    /// Routes the assign command from parsed options through validation, the SDK call, and result rendering.
-    let private assignImpl (parseResult: ParseResult) : Tasks.Task<int> =
-        if parseResult |> verbose then printParseResult parseResult
-
+    /// Validates the parsed options and builds the request for branch assign.
+    let internal buildAssignParameters (parseResult: ParseResult) =
         let graceIds = parseResult |> getNormalizedIdsAndNames
         let correlationId = getCorrelationId parseResult
         let validateIncomingParameters = parseResult |> CommonValidations
@@ -1430,11 +1428,7 @@ module Branch =
 
         match validateIncomingParameters, requiredInputs with
         | Error error, _
-        | _, Error error ->
-            Task.FromResult(
-                GraceResult.Error error
-                |> renderOutput parseResult
-            )
+        | _, Error error -> Error error
         | Ok _, Ok _ ->
             let directoryVersionId =
                 if isNull (parseResult.GetResult(Options.directoryVersionId)) then
@@ -1446,7 +1440,7 @@ module Branch =
 
             let blake3Hash = getBlake3HashPrefix parseResult
 
-            let parameters =
+            Ok(
                 Parameters.Branch.AssignParameters(
                     OwnerId = graceIds.OwnerIdString,
                     OwnerName = graceIds.OwnerName,
@@ -1460,9 +1454,22 @@ module Branch =
                     DirectoryVersionId = directoryVersionId,
                     Sha256Hash = sha256Hash,
                     Blake3Hash = blake3Hash,
+                    Message = valueOrEmpty (parseResult.GetValue(Options.message)),
                     CorrelationId = correlationId
                 )
+            )
 
+    /// Sends a valid assign request and renders the result.
+    let private assignImpl (parseResult: ParseResult) : Tasks.Task<int> =
+        if parseResult |> verbose then printParseResult parseResult
+
+        match buildAssignParameters parseResult with
+        | Error error ->
+            Task.FromResult(
+                GraceResult.Error error
+                |> renderOutput parseResult
+            )
+        | Ok parameters ->
             task {
                 let! result =
                     if parseResult |> hasOutput then
