@@ -151,11 +151,11 @@ type SiloGrainStorage() =
                     this.Documents
                     |> List.choose (fun (scope, key, json) ->
                         if partition <> scope || key.Type <> grain.Type then
-                            None
+                            Option.None
                         else
                             let events = deserialize<BranchEvent array> json
                             let row = Grace.Actors.BranchRelationships.fold repository (key.GetGuidKey()) null events
-                            if row.Parent = id && not row.Deleted then Some row.Id else None)
+                            if row.Parent = id && not row.Deleted then Some row.Id else Option.None)
 
                 do! this.AfterChildQuery id
                 return children

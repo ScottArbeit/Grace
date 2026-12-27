@@ -235,7 +235,7 @@ module BranchRelationshipTests =
             reads <- reads + 1
             Task.FromResult(if reads = 1 then version else "winner")
 
-        let fence original =
+        let fence (original: string) =
             writes <- writes + 1
             Assert.That(original, Is.EqualTo(version))
             Task.FromException<string>(TimeoutException())
