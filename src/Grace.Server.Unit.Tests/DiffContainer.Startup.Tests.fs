@@ -175,7 +175,7 @@ type DiffContainerStartupTests() =
             let options = BlobClientOptions(Transport = new HttpClientTransport(handler))
             options.Retry.MaxRetries <- 0
             let client = BlobServiceClient(Uri "http://blobs.invalid", options)
-            let storage = DiffBlobGrainStorage("diff-storage", client, containerName) :> IGrainStorage
+            let storage = DiffBlobGrainStorage(client, containerName) :> IGrainStorage
             let firstGrain = GrainId.Parse "diffactor/first"
             let secondGrain = GrainId.Parse "diffactor/second"
 

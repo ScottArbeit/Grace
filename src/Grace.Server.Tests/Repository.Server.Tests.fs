@@ -422,7 +422,7 @@ type Repository() =
         task {
             let! repositoryId = createRepositoryAsync ()
             let parameters = Parameters.Repository.SetRepositoryDescriptionParameters()
-            let expectedDescription = $"Description set at {getCurrentInstantGeneral ()}."
+            let expectedDescription = $"Description set at {getCurrentInstantExtended ()}."
 
             parameters.Description <- expectedDescription
             parameters.OwnerId <- ownerId
@@ -447,7 +447,7 @@ type Repository() =
     member public this.SetDescriptionWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryDescriptionParameters()
-            parameters.Description <- $"Description set at {getCurrentInstantGeneral ()}."
+            parameters.Description <- $"Description set at {getCurrentInstantExtended ()}."
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- "not a guid"

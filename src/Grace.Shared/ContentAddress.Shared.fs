@@ -9,9 +9,6 @@ open System.Text.RegularExpressions
 /// Contains content address helpers.
 module ContentAddress =
     [<Literal>]
-    let AddressHexLength = 64
-
-    [<Literal>]
     let private ContentBlockPreimageHeader = "grace.cas.v1.content-block"
 
     [<Literal>]
