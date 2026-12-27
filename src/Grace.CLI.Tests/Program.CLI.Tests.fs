@@ -3967,3 +3967,118 @@ module ClientIdentityTests =
             | other -> Assert.Fail($"Expected CLI client identity, got {other}.")
         finally
             Grace.SDK.ClientIdentity.clear ()
+
+namespace Grace.CLI.Tests
+
+open FsUnit
+open Grace.Shared
+open Grace.Shared.Client.Configuration
+open Grace.Types.Common
+open NUnit.Framework
+open System
+
+/// Checks the local switch after repository create using only in-memory values.
+module RepositoryCreateConfigurationTests =
+    let private ownerId = Guid.NewGuid()
+    let private organizationId = Guid.NewGuid()
+    let private repositoryId = Guid.NewGuid()
+    let private branchId = Guid.NewGuid()
+
+    /// Includes names that the server ignores when resolving a parent by ID.
+    let private request () =
+        Parameters.Repository.CreateRepositoryParameters(
+            OwnerId = string ownerId,
+            OwnerName = "OwnerB",
+            OrganizationId = string organizationId,
+            OrganizationName = "OrganizationB",
+            RepositoryId = string repositoryId,
+            RepositoryName = "RepoB"
+        )
+
+    /// Supplies the properties returned when the Repository and its initial Branch were created.
+    let private response () =
+        (GraceReturnValue.Create "ok" "test")
+            .enhance(nameof OwnerId, ownerId)
+            .enhance(nameof OrganizationId, organizationId)
+            .enhance(nameof RepositoryId, repositoryId)
+            .enhance(nameof RepositoryName, "RepoB")
+            .enhance(nameof BranchId, branchId)
+            .enhance(nameof BranchName, "main")
+
+    /// Starts in a different Organization under another Owner.
+    let private current () =
+        GraceConfiguration(OwnerId = Guid.NewGuid(), OwnerName = "OwnerA", OrganizationId = Guid.NewGuid(), OrganizationName = "OrganizationA")
+
+    /// Captures the single configuration passed to the writer.
+    let private switch configuration parameters =
+        let saved = ResizeArray<GraceConfiguration>()
+
+        Grace.CLI.Command.Repository.saveCreatedRepository false (fun () -> configuration) saved.Add parameters (response ())
+        |> should equal (Ok(): Result<unit, string>)
+
+        saved.Count |> should equal 1
+        saved[0]
+
+    /// A switch by ID drops both stale names and unchecked request names.
+    [<Test>]
+    let ``repository create saves both changed parents with the Repository and Branch`` () =
+        let saved = switch (current ()) (request ())
+        saved.OwnerId |> should equal ownerId
+        saved.OwnerName |> should equal String.Empty
+        saved.OrganizationId |> should equal organizationId
+        saved.OrganizationName |> should equal String.Empty
+        saved.RepositoryId |> should equal repositoryId
+        saved.RepositoryName |> should equal "RepoB"
+        saved.BranchId |> should equal branchId
+        saved.BranchName |> should equal "main"
+        saved.DefaultBranchName |> should equal "main"
+        saved.ObjectStorageProvider |> should equal ObjectStorageProvider.AzureBlobStorage
+
+    /// Creating in another Organization can leave the Owner unchanged.
+    [<Test>]
+    let ``repository create keeps the configured Owner name when only the Organization changes`` () =
+        let configuration = current ()
+        configuration.OwnerId <- ownerId
+        let saved = switch configuration (request ())
+        saved.OwnerName |> should equal "OwnerA"
+        saved.OrganizationId |> should equal organizationId
+        saved.OrganizationName |> should equal String.Empty
+
+    /// Name-only requests identify the parents by the supplied names.
+    [<Test>]
+    let ``repository create saves names used to resolve changed parents`` () =
+        let parameters = request ()
+        parameters.OwnerId <- String.Empty
+        parameters.OrganizationId <- String.Empty
+        let saved = switch (current ()) parameters
+        saved.OwnerName |> should equal "OwnerB"
+        saved.OrganizationName |> should equal "OrganizationB"
+
+    /// Refuse an incomplete or inconsistent response before touching the shared configuration.
+    [<TestCase("OwnerId", "invalid")>]
+    [<TestCase("OrganizationId", "00000000-0000-0000-0000-000000000000")>]
+    [<TestCase("RepositoryId", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("BranchId", "")>]
+    [<TestCase("OwnerId", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("OrganizationId", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("OrganizationId", null)>]
+    [<TestCase("BranchName", null)>]
+    [<TestCase("RepositoryName", "")>]
+    let ``repository create rejects unusable identities before switching`` (key: string) (value: string) =
+        let returned = response ()
+        if isNull value then
+            returned.Properties.Remove(key) |> ignore
+        else
+            returned.Properties[key] <- value
+
+        match Grace.CLI.Command.Repository.saveCreatedRepository false (fun () -> failwith "read") (fun _ -> failwith "write") (request ()) returned with
+        | Error message -> message |> should haveSubstring key
+        | Ok () -> Assert.Fail("Expected the switch to fail.")
+
+    /// The caller can opt out even if the response has no configuration properties.
+    [<Test>]
+    let ``repository create do-not-switch skips the configuration update`` () =
+        let returned = GraceReturnValue.Create "ok" "test"
+
+        Grace.CLI.Command.Repository.saveCreatedRepository true (fun () -> failwith "read") (fun _ -> failwith "write") (request ()) returned
+        |> should equal (Ok(): Result<unit, string>)
