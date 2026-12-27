@@ -1217,9 +1217,9 @@ module Branch =
                         branchEvent.Metadata.Properties[ "basedOnReferenceDto" ] <- serialize basedOnReferenceDto
                     | _ -> ()
 
-                    // Update the branchDto with the event.
-                    branchDto <- branchDto |> BranchDto.UpdateDto branchEvent
-                    branchEvent.Metadata.Properties[ nameof RepositoryId ] <- $"{branchDto.RepositoryId}"
+                    // Keep the current projection until storage accepts the complete event and metadata.
+                    let nextBranch = branchDto |> BranchDto.UpdateDto branchEvent
+                    branchEvent.Metadata.Properties[ nameof RepositoryId ] <- $"{nextBranch.RepositoryId}"
 
                     // Record the identity the subscriber needs for this event. Reference actors publish their own events.
                     match branchEvent.Event with
@@ -1232,8 +1232,13 @@ module Branch =
                     | ExternalCreated (referenceDto, _, _, _, _) -> branchEvent.Metadata.Properties[ nameof ReferenceId ] <- $"{referenceDto.ReferenceId}"
                     | Rebased referenceId -> applyReferenceIdMetadata branchEvent.Metadata.Properties referenceId
                     // Watch subscribes to the child. The event case itself names only the new parent.
-                    | ParentBranchUpdated _ -> branchEvent.Metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
+                    | ParentBranchUpdated _ -> branchEvent.Metadata.Properties[ nameof BranchId ] <- $"{nextBranch.BranchId}"
                     | _ -> ()
+
+                    if shouldPersistAndPublishBranchEvent branchEvent.Event then
+                        BranchStorage.prepare branchEvent
+
+                    branchDto <- nextBranch
 
                     // Physical deletion already cleared storage. Publish the event without recreating the record.
                     if branchEvent.Event <> PhysicalDeleted
@@ -1854,6 +1859,8 @@ module Branch =
                 let processCommand (command: BranchCommand) (metadata: EventMetadata) referenceDisposition =
                     task {
                         try
+                            BranchStorage.validateInputs command metadata
+
                             //logToConsole
                             //    $"In BranchActor.Handle.processCommand: command: {getDiscriminatedUnionFullName command}; metadata: {serialize metadata}."
 

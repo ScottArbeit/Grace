@@ -89,32 +89,50 @@ type BranchStorageTests() =
             Assert.Throws<JsonException>(fun () -> BranchStorage.prepare invalid) |> ignore
             Assert.Throws<JsonException>(fun () -> JsonSerializer.Serialize(invalid, BranchStorage.options) |> ignore) |> ignore
 
-    [<Test>]
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.CosmosStoresVersionedEventsAndPublicationKeepsItsOwnShape() =
-        let deleted =
-            entry """{"logicalDeleted":{"force":false,"DeleteReason":"cleanup","reassignedChildBranches":false,"childrenReassignedTo":null}}"""
-            |> fun json -> json.Replace("\"ClientType\":null", "\"ClientType\":\"1.2.3\"")
+        let factory = ActorTestHarness.grainFactory (fun _ _ -> failwith "Unexpected grain.")
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let deleted =
+                    entry """{"logicalDeleted":{"force":false,"DeleteReason":"cleanup","reassignedChildBranches":false,"childrenReassignedTo":null}}"""
+                    |> fun json -> json.Replace("\"ClientType\":null", "\"ClientType\":\"1.2.3\"")
 
-        let saved = read deleted |> fresh
-        Assert.That(saved.Event, Is.EqualTo(BranchEventType.LogicalDeleted(false, "cleanup", false, None)))
-        Assert.That(saved.Metadata.ClientType, Is.EqualTo(Some(ClientType.CLI "1.2.3")))
-        let serializer = (Grace.Server.ActorStorage.clientOptions ()).Serializer
-        let history = List<BranchEvent>([ read created |> fresh; read all |> fresh; saved ])
-        let raw = ActorTestHarness.toCosmosGrainDocumentWith serializer history
-        let state = (JsonElement.Parse raw).GetProperty "State"
-        Assert.That(JsonElement.DeepEquals(state[1], JsonElement.Parse all), Is.True)
-        Assert.That(JsonElement.DeepEquals(state[2], JsonElement.Parse deleted), Is.True)
-        let nested = state[0].GetProperty("Metadata").GetProperty("Properties").GetProperty("basedOnReferenceDto").GetString()
-        Assert.That(JsonElement.DeepEquals(JsonElement.Parse nested, JsonElement.Parse initialReference), Is.True)
-        let loaded = ActorTestHarness.fromCosmosGrainDocumentWith<List<BranchEvent>> serializer raw
-        Assert.That((Services.foldPersistedBranchEvents loaded).DeletedAt.IsSome, Is.True)
+                let saved = read deleted |> fresh
+                Assert.That(saved.Event, Is.EqualTo(BranchEventType.LogicalDeleted(false, "cleanup", false, None)))
+                Assert.That(saved.Metadata.ClientType, Is.EqualTo(Some(ClientType.CLI "1.2.3")))
+                let serializer = (Grace.Server.ActorStorage.clientOptions ()).Serializer
+                let history = List<BranchEvent>([ read created |> fresh; read all |> fresh; saved ])
+                let raw = ActorTestHarness.toCosmosGrainDocumentWith serializer history
+                let state = (JsonElement.Parse raw).GetProperty "State"
+                Assert.That(JsonElement.DeepEquals(state[1], JsonElement.Parse all), Is.True)
+                Assert.That(JsonElement.DeepEquals(state[2], JsonElement.Parse deleted), Is.True)
+                let nested = state[0].GetProperty("Metadata").GetProperty("Properties").GetProperty("basedOnReferenceDto").GetString()
+                Assert.That(JsonElement.DeepEquals(JsonElement.Parse nested, JsonElement.Parse initialReference), Is.True)
+                let loaded = ActorTestHarness.fromCosmosGrainDocumentWith<List<BranchEvent>> serializer raw
+                Assert.That((Services.foldPersistedBranchEvents loaded).DeletedAt.IsSome, Is.True)
 
-        let message = Grace.Types.Events.GraceEvent.BranchEvent loaded[2]
-        let published = JsonSerializer.SerializeToElement(message, Grace.Shared.Constants.JsonSerializerOptions)
-        let expected =
-            """{"branchEvent":{"Event":{"logicalDeleted":{"force":false,"DeleteReason":"cleanup","reassignedChildBranches":false,"childrenReassignedTo":null}},"Metadata":"""
-            + metadata.Replace("\"ClientType\":null", "\"ClientType\":\"1.2.3\"") + "}}"
-        Assert.That(JsonElement.DeepEquals(published, JsonElement.Parse expected), Is.True)
+                // Capture the actual publisher's bytes. The external contract still uses the shared domain serializer.
+                let sent = ResizeArray<JsonElement>()
+                let sender =
+                    { new Azure.Messaging.ServiceBus.ServiceBusSender() with
+                        override _.SendMessageAsync(message: Azure.Messaging.ServiceBus.ServiceBusMessage, _: CancellationToken) =
+                            sent.Add(JsonElement.Parse(message.Body.ToString()))
+                            System.Threading.Tasks.Task.CompletedTask
+                    }
+
+                let restore = ServiceBusPublishers.redirect sender
+                try
+                    let message = Grace.Types.Events.GraceEvent.BranchEvent loaded[2]
+                    let! accepted = Services.tryPublishGraceEvent message loaded[2].Metadata
+                    Assert.That(accepted, Is.True)
+                    let expected = JsonSerializer.SerializeToElement(Grace.Types.Events.GraceEvent.BranchEvent saved, Grace.Shared.Constants.JsonSerializerOptions)
+                    let published = sent |> Seq.exactlyOne
+                    Assert.That(JsonElement.DeepEquals(published, expected), Is.True)
+                    Assert.That(published.GetProperty("branchEvent").TryGetProperty("Revision") |> fst, Is.False)
+                finally
+                    restore ()
+            })
 
     [<Test>]
     member _.CreatedRequiresAnUnambiguousStoredReference() =
@@ -238,35 +256,39 @@ type BranchStorageTests() =
         Assert.That(state[1].GetProperty("Event").GetProperty("revealed").GetProperty("sourceReferenceId").GetGuid(), Is.EqualTo source)
         Assert.That(JsonElement.DeepEquals(state[2], JsonElement.Parse disabled), Is.True)
         let events = JsonSerializer.Deserialize<BranchEvent array>(state, BranchStorage.options)
-        Assert.That((Services.foldPersistedBranchEvents events).SaveEnabled, Is.False)
+        let replayed = events |> Array.fold (fun dto event -> BranchDto.UpdateDto event dto) BranchDto.Default
+        Assert.That(replayed.SaveEnabled, Is.False)
 
-    [<Test>]
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.FutureRevisionStopsActivationBeforeWriteOrPublication() =
-        let stored =
-            StoredGrainDocument<List<BranchEvent>>(
-                (fun events -> box (JsonSerializer.Serialize(events, BranchStorage.options))),
-                (fun value -> JsonSerializer.Deserialize<List<BranchEvent>>(unbox<string> value, BranchStorage.options)),
-                (fun () -> List<BranchEvent>())
-            )
+        let factory = ActorTestHarness.grainFactory (fun _ _ -> failwith "Unexpected grain.")
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let stored =
+                    StoredGrainDocument<List<BranchEvent>>(
+                        (fun events -> box (JsonSerializer.Serialize(events, BranchStorage.options))),
+                        (fun value -> JsonSerializer.Deserialize<List<BranchEvent>>(unbox<string> value, BranchStorage.options)),
+                        (fun () -> List<BranchEvent>())
+                    )
 
-        stored.Document <- Some(box ("[" + created + "," + one + "," + disabled.Replace("\"Revision\":1", "\"Revision\":99") + "]"))
-        let sender = RecordingServiceBusSender(0)
-        let restore = ServiceBusPublishers.redirect sender
+                stored.Document <- Some(box ("[" + created + "," + one + "," + disabled.Replace("\"Revision\":1", "\"Revision\":99") + "]"))
+                let sender = RecordingServiceBusSender(0)
+                let restore = ServiceBusPublishers.redirect sender
 
-        try
-            /// An unsupported event must abort this operation while loading the saved list.
-            let activateAndSave () =
-                let grain = Grace.Actors.Branch.BranchActor(stored.Activate())
-                let factory = ActorTestHarness.grainFactory (fun _ _ -> failwith "Unexpected grain.")
-                let id = GrainId.Create(GrainType.Create "branch", GrainIdKeyExtensions.CreateGuidKey branch)
-                ActorTestHarness.attachGrain grain id factory ignore
-                grain.OnActivateAsync(CancellationToken.None).GetAwaiter().GetResult()
-                let handled = (grain :> Grace.Actors.Interfaces.IBranchActor).Handle (BranchCommand.EnableSave true) (EventMetadata.New "test" "user:test")
-                handled.GetAwaiter().GetResult() |> ignore
+                try
+                    /// An unsupported event must abort this operation while loading the saved list.
+                    let activateAndSave () =
+                        let grain = Grace.Actors.Branch.BranchActor(stored.Activate())
+                        let id = GrainId.Create(GrainType.Create "branch", GrainIdKeyExtensions.CreateGuidKey branch)
+                        ActorTestHarness.attachGrain grain id factory ignore
+                        grain.OnActivateAsync(CancellationToken.None).GetAwaiter().GetResult()
+                        let handled = (grain :> Grace.Actors.Interfaces.IBranchActor).Handle (BranchCommand.EnableSave true) (EventMetadata.New "test" "user:test")
+                        handled.GetAwaiter().GetResult() |> ignore
 
-            let error = Assert.Throws<JsonException>(fun () -> activateAndSave ())
-            Assert.That(error.Message, Does.Contain "99")
-            Assert.That(stored.Writes, Is.Zero)
-            Assert.That(sender.Accepted, Is.Empty)
-        finally
-            restore ()
+                    let error = Assert.Throws<JsonException>(fun () -> activateAndSave ())
+                    Assert.That(error.Message, Does.Contain "99")
+                    Assert.That(stored.Writes, Is.Zero)
+                    Assert.That(sender.Accepted, Is.Empty)
+                finally
+                    restore ()
+            })

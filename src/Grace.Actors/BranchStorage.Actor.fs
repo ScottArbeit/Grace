@@ -68,7 +68,7 @@ module internal BranchStorage =
             Timestamp = read (value.GetProperty "Timestamp")
             CorrelationId = read (value.GetProperty "CorrelationId")
             Principal = read (value.GetProperty "Principal")
-            ClientType = optional (value.GetProperty "ClientType")
+            ClientType = optional<string> (value.GetProperty "ClientType") |> Option.map ClientType.CLI
             Properties = read (value.GetProperty "Properties")
         }
 
@@ -142,6 +142,98 @@ module internal BranchStorage =
 
     /// JsonElement preserves false and explicit nulls even when the shared options omit default record fields.
     let private fields (items: (string * JsonElement) list) = scalar (dict items)
+
+    /// Created carries the initial Reference as a string. Its v1 field names belong to Branch storage.
+    /// Only the reducer and publication use the current domain encoding of that string.
+    let private readInitialReference (json: string) : Grace.Types.Reference.ReferenceDto =
+        if isNull json then raise (JsonException("Missing initial Reference."))
+        let value = JsonElement.Parse json
+        checkNames value
+        if value.ValueKind <> JsonValueKind.Object then raise (JsonException("Expected an initial Reference."))
+        let remaining = HashSet<string>(value.EnumerateObject() |> Seq.map (fun property -> property.Name))
+
+        /// Read one required v1 value without relying on domain record defaults.
+        let field (name: string) =
+            if not (remaining.Remove name) then raise (JsonException($"Missing initial Reference field {name}."))
+            read (value.GetProperty name)
+
+        /// Absent optional values and explicit null both represent None.
+        let opt (name: string) =
+            if remaining.Remove name then optional (value.GetProperty name) else None
+
+        let dto: Grace.Types.Reference.ReferenceDto =
+            {
+                Class = field "Class"
+                ReferenceId = field "ReferenceId"
+                OwnerId = field "OwnerId"
+                OrganizationId = field "OrganizationId"
+                RepositoryId = field "RepositoryId"
+                BranchId = field "BranchId"
+                DirectoryId = field "DirectoryId"
+                Sha256Hash = field "Sha256Hash"
+                Blake3Hash = field "Blake3Hash"
+                ReferenceType = field "ReferenceType"
+                ReferenceText = field "ReferenceText"
+                Links = field "Links"
+                Visibility = field "Visibility"
+                Ownership = field "Ownership"
+                CreatedAt = field "CreatedAt"
+                DeleteReason = field "DeleteReason"
+                CreatorUserId = opt "CreatorUserId"
+                LastRevealOperationId = opt "LastRevealOperationId"
+                RevealedBy = opt "RevealedBy"
+                RevealedAt = opt "RevealedAt"
+                RevealReason = opt "RevealReason"
+                CreatedBy = opt "CreatedBy"
+                UpdatedAt = opt "UpdatedAt"
+                DeletedAt = opt "DeletedAt"
+            }
+        if remaining.Count > 0 then raise (JsonException("Unknown initial Reference field."))
+        dto
+
+    /// Emit only present optional values, retaining the existing string-valued property.
+    let private writeInitialReference (dto: Grace.Types.Reference.ReferenceDto) =
+        if isNull (box dto) then raise (JsonException("Null initial Reference."))
+        let values =
+            [
+                yield "Class", scalar dto.Class
+                yield "ReferenceId", scalar dto.ReferenceId
+                yield "OwnerId", scalar dto.OwnerId
+                yield "OrganizationId", scalar dto.OrganizationId
+                yield "RepositoryId", scalar dto.RepositoryId
+                yield "BranchId", scalar dto.BranchId
+                yield "DirectoryId", scalar dto.DirectoryId
+                yield "Sha256Hash", scalar dto.Sha256Hash
+                yield "Blake3Hash", scalar dto.Blake3Hash
+                yield "ReferenceType", scalar dto.ReferenceType
+                yield "ReferenceText", scalar dto.ReferenceText
+                yield "Links", scalar dto.Links
+                yield "Visibility", scalar dto.Visibility
+                yield "Ownership", scalar dto.Ownership
+                yield "CreatedAt", scalar dto.CreatedAt
+                yield "DeleteReason", scalar dto.DeleteReason
+                if dto.CreatorUserId.IsSome then yield "CreatorUserId", scalar dto.CreatorUserId
+                if dto.LastRevealOperationId.IsSome then yield "LastRevealOperationId", scalar dto.LastRevealOperationId
+                if dto.RevealedBy.IsSome then yield "RevealedBy", scalar dto.RevealedBy
+                if dto.RevealedAt.IsSome then yield "RevealedAt", scalar dto.RevealedAt
+                if dto.RevealReason.IsSome then yield "RevealReason", scalar dto.RevealReason
+                if dto.CreatedBy.IsSome then yield "CreatedBy", scalar dto.CreatedBy
+                if dto.UpdatedAt.IsSome then yield "UpdatedAt", scalar dto.UpdatedAt
+                if dto.DeletedAt.IsSome then yield "DeletedAt", scalar dto.DeletedAt
+            ]
+        (fields values).GetRawText()
+
+    /// Replace only the nested representation. Leave the caller's metadata and the original JSON untouched.
+    let private mapInitialReference event convert (metadata: EventMetadata) =
+        match event with
+        | Created _ ->
+            match metadata.Properties.TryGetValue "basedOnReferenceDto" with
+            | true, json when not (isNull json) ->
+                let properties = Dictionary<string, string>(metadata.Properties)
+                properties["basedOnReferenceDto"] <- convert json
+                { metadata with Properties = properties }
+            | _ -> raise (JsonException("Missing basedOnReferenceDto."))
+        | _ -> metadata
 
     /// Spell out v1 query paths and keep new domain cases subject to exhaustive matching.
     let private writeCase (event: BranchEventType) =
@@ -219,50 +311,96 @@ module internal BranchStorage =
         | PhysicalDeleted -> scalar "physicalDeleted"
         | Undeleted -> scalar "undeleted"
 
+    /// Both directions use this check so a new entry can always be replayed.
+    let private decode (json: JsonElement) : BranchEvent =
+        checkNames json
+        requireFields json [ "Revision"; "Event"; "Metadata" ]
+        let number = json.GetProperty "Revision"
+        if number.ValueKind <> JsonValueKind.Number then
+            raise (JsonException("Expected numeric Branch revision."))
+
+        let revision = read<int> number
+        if revision <> 1 then
+            raise (JsonException($"Unsupported Branch revision {revision}."))
+
+        let event = readCase (json.GetProperty "Event")
+        let metadata =
+            readMetadata (json.GetProperty "Metadata")
+            |> mapInitialReference event (readInitialReference >> Grace.Shared.Utilities.serialize)
+
+        { Event = event; Metadata = metadata }
+
+    let private originals = ConditionalWeakTable<BranchEvent, Original>()
+
+    /// Reject missing inputs before Create writes a Reference or deletion changes children, reminders or storage.
+    let validateInputs command (metadata: EventMetadata) =
+        if isNull metadata.CorrelationId || isNull metadata.Principal || isNull metadata.Properties then
+            raise (JsonException("Incomplete Branch metadata."))
+
+        match metadata.ClientType with
+        | Some (ClientType.CLI version) when isNull version -> raise (JsonException("Null CLI version."))
+        | _ -> ()
+
+        match command with
+        | BranchCommand.Create (_, name, _, _, _, _, _, _, permissions, _, _, creator) when
+            isNull name || isNull creator || isNull permissions ->
+            raise (JsonException("Incomplete Branch creation."))
+        | BranchCommand.DeleteLogical (_, null, _, _)
+        | BranchCommand.SetName null -> raise (JsonException("Null Branch command field."))
+        | _ -> ()
+
+    /// Validate the complete entry before mutating actor state. The Cosmos writer reuses this exact JSON.
+    let private originalFor (saved: BranchEvent) =
+        if isNull (box saved) then raise (JsonException("Null Branch event."))
+        originals.GetValue(
+            saved,
+            fun entry ->
+                if isNull (box entry.Metadata) || isNull entry.Metadata.Properties || isNull (box entry.Event) then
+                    raise (JsonException("Incomplete Branch event."))
+
+                let metadata =
+                    entry.Metadata
+                    |> mapInitialReference entry.Event (Grace.Shared.Utilities.deserialize<Grace.Types.Reference.ReferenceDto> >> writeInitialReference)
+
+                let client =
+                    match metadata.ClientType with
+                    | Some (ClientType.CLI version) when isNull version -> raise (JsonException("Null CLI version."))
+                    | Some (ClientType.CLI version) -> scalar version
+                    | None -> scalar (null: string)
+
+                let json =
+                    fields [
+                        "Revision", scalar 1
+                        "Event", writeCase entry.Event
+                        "Metadata", fields [
+                            "Timestamp", scalar metadata.Timestamp
+                            "CorrelationId", scalar metadata.CorrelationId
+                            "Principal", scalar metadata.Principal
+                            "ClientType", client
+                            "Properties", scalar metadata.Properties
+                        ]
+                    ]
+
+                decode json |> ignore
+                Original(json)
+        )
+
+    /// Refuse unreadable values before calling the store or publisher.
+    let prepare saved = originalFor saved |> ignore
+
     /// Orleans still owns the document, its partition keys and the outer State list.
     type private EventConverter() =
         inherit JsonConverter<BranchEvent>()
-        let originals = ConditionalWeakTable<BranchEvent, Original>()
 
         override _.HandleNull = true
 
         override _.Read(reader, _, _) =
             let json = JsonElement.ParseValue(&reader)
-            checkNames json
-            requireFields json [ "Revision"; "Event"; "Metadata" ]
-            let number = json.GetProperty "Revision"
-            if number.ValueKind <> JsonValueKind.Number then
-                raise (JsonException("Expected numeric Branch revision."))
-
-            let revision = read<int> number
-            if revision <> 1 then
-                raise (JsonException($"Unsupported Branch revision {revision}."))
-
-            let saved: BranchEvent = { Event = readCase (json.GetProperty "Event"); Metadata = readMetadata (json.GetProperty "Metadata") }
+            let saved = decode json
             originals.Add(saved, Original(json))
             saved
 
-        override _.Write(writer, saved, _) =
-            if isNull (box saved) then raise (JsonException("Null Branch event."))
-            match originals.TryGetValue saved with
-            | true, original -> original.Json.WriteTo writer
-            | _ ->
-                let metadata = saved.Metadata
-                let json =
-                    fields [
-                        "Revision", scalar 1
-                        "Event", writeCase saved.Event
-                        "Metadata", fields [
-                            "Timestamp", scalar metadata.Timestamp
-                            "CorrelationId", scalar metadata.CorrelationId
-                            "Principal", scalar metadata.Principal
-                            "ClientType", scalar metadata.ClientType
-                            "Properties", scalar metadata.Properties
-                        ]
-                    ]
-                // Freeze new entries too. Publication can still use the mutable domain metadata afterwards.
-                let original = originals.GetValue(saved, fun _ -> Original(json))
-                original.Json.WriteTo writer
+        override _.Write(writer, saved, _) = (originalFor saved).Json.WriteTo writer
 
     /// Use these settings for both grain persistence and direct Cosmos projections, never HTTP or publication.
     let options =
