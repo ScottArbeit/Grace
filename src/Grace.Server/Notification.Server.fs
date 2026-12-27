@@ -545,6 +545,8 @@ module Notification =
         abstract member NotifyRepository: RepositoryId * ReferenceId -> Task
         /// Defines the coarse library wake hint for implementers.
         abstract member NotifyLibraryContentAvailable: LibraryContentAvailable -> Task
+        /// Ask Repository readers to refresh Library roots even when Library sync is paused or disabled.
+        abstract member NotifyLibraryCatalogChanged: RepositoryId -> Task
         /// Defines the notify current branch reference operation for implementers.
         abstract member NotifyCurrentBranchReference: Reference.CurrentBranchReferenceNotification -> Task
         /// Tells Watch to look up the current parent of its registered Branch.
@@ -925,6 +927,19 @@ module Notification =
                     logToConsole $"No SignalR clients connected."
             }
             :> Task
+
+    /// An accepted Add or Remove has committed. A lost hint is covered by polling and a replay can safely repeat it.
+    let internal notifyLibraryCatalogChanged (clients: unit -> IHubClients<IGraceClientConnection>) repositoryId outcome =
+        task {
+            if outcome = OutcomeKind.Accepted then
+                try
+                    do!
+                        clients()
+                            .Group(repositoryGroupKey repositoryId)
+                            .NotifyLibraryCatalogChanged(repositoryId)
+                with
+                | ex -> log.LogWarning(ex, "Library catalog notification failed for RepositoryId {RepositoryId}.", repositoryId)
+        }
 
     /// Attempts one repository-scoped library wake without making live delivery part of durable success.
     let internal notifyLibraryContentAvailableClients (hubContext: IHubContext<NotificationHub, IGraceClientConnection>) (payload: LibraryContentAvailable) =

@@ -230,6 +230,81 @@ module LibraryWatchTests =
             Log = calls.Logs.Add
         }
 
+    /// Miss both Add and Remove notifications. Content pulls continue between catalog reads.
+    [<Test>]
+    let ``Watch polls empty and populated catalogs every minute and pulls content every five seconds`` () =
+        task {
+            let! configuration, populated = workingCopy "enabled"
+            let empty = catalog configuration.RepositoryId [||]
+            let calls = Calls()
+            let mutable now = DateTime.UnixEpoch
+            let mutable remote = populated
+            let timer = ports configuration (fun () -> now) calls (fun () -> Task.FromResult remote) (fun () -> Task.CompletedTask)
+            let mutable state = LibraryWatch.initialState now empty
+
+            for second in 0..125 do
+                now <- DateTime.UnixEpoch.AddSeconds(float second)
+                if second = 61 then remote <- empty
+                let! next = LibraryWatch.tick timer CancellationToken.None false false state
+                state <- next
+                Assert.That(calls.CatalogReads, Is.EqualTo(second / 60), $"second {second}")
+                Assert.That(calls.Runs, Is.EqualTo(1 + second / 5), $"second {second}")
+                Assert.That(state.Catalog, Is.EqualTo(if second >= 60 && second < 120 then populated else empty))
+        }
+
+    /// A Repository hint during a failed read must survive that read. Reconnect also bypasses the polling deadline.
+    [<TestCase("disabled"); TestCase("paused"); TestCase("enabled")>]
+    let ``catalog hints and reconnect refresh exclusions independently of sync`` participation =
+        task {
+            let! configuration, populated = workingCopy participation
+            let empty = catalog configuration.RepositoryId [||]
+            let refresh = LibraryWatch.CatalogRefresh(configuration.RepositoryId)
+            let calls = Calls()
+            let mutable registrations = 0
+            let mutable now = DateTime.UnixEpoch
+
+            let read () =
+                if calls.CatalogReads = 2 then
+                    refresh.Changed(configuration.RepositoryId)
+                    Task.FromException<LibraryCatalogDto>(HttpRequestException("offline"))
+                else
+                    Task.FromResult(if calls.CatalogReads = 1 then populated else empty)
+
+            let timer =
+                { ports configuration (fun () -> now) calls read (fun () -> Task.CompletedTask) with
+                    EnsureRegistered =
+                        fun () ->
+                            registrations <- registrations + 1
+                            Task.CompletedTask
+                }
+
+            let tick state =
+                now <- now.AddSeconds(1.0)
+                LibraryWatch.tick timer CancellationToken.None false false (refresh.BeforeTick state)
+
+            refresh.Changed(Guid.NewGuid())
+            let! unchanged = tick (LibraryWatch.initialState now empty)
+            Assert.That(calls.CatalogReads, Is.Zero)
+            refresh.Changed(configuration.RepositoryId)
+            refresh.Changed(configuration.RepositoryId)
+            let! added = tick unchanged
+            Assert.That(added.Catalog, Is.EqualTo(populated))
+            let! quiet = tick added
+            Assert.That(calls.CatalogReads, Is.EqualTo(1))
+            refresh.Reconnected()
+            let! failed = tick quiet
+            Assert.That(failed.CatalogFailures, Is.EqualTo(1))
+            Assert.That(failed.Catalog, Is.EqualTo(populated))
+            let! removed = tick failed
+            Assert.That(removed.Catalog, Is.EqualTo(empty))
+            Assert.That(removed.CatalogFailures, Is.Zero)
+            Assert.That(calls.CatalogReads, Is.EqualTo(3))
+
+            if participation <> "enabled" then
+                Assert.That(registrations, Is.Zero)
+                Assert.That(calls.Runs, Is.Zero)
+        }
+
     /// Watch must reach capture on the same tick even when one observed file can't be read.
     [<Test>]
     let ``a locked observation lets Watch capture other edits on the same tick`` () =
@@ -324,7 +399,7 @@ module LibraryWatchTests =
             let tickPorts = ports configuration (fun () -> now.Value) calls readCatalog (fun () -> Task.CompletedTask)
 
             let initial = LibraryWatch.initialState now.Value startup
-            now.Value <- now.Value + LibraryWatch.pullInterval
+            now.Value <- now.Value.AddSeconds(60.0)
             let! failed = LibraryWatch.tick tickPorts CancellationToken.None false false initial
 
             Assert.That(calls.CatalogReads, Is.EqualTo(1))
@@ -566,8 +641,7 @@ module LibraryWatchTests =
             let now = DateTime.UtcNow
             let changed = catalog configuration.RepositoryId [| "Library"; "Added" |]
 
-            let tickPorts =
-                ports configuration (fun () -> now + LibraryWatch.pullInterval) calls (fun () -> Task.FromResult changed) (fun () -> Task.CompletedTask)
+            let tickPorts = ports configuration (fun () -> now.AddSeconds(60.0)) calls (fun () -> Task.FromResult changed) (fun () -> Task.CompletedTask)
 
             let! next = LibraryWatch.tick tickPorts CancellationToken.None false false (LibraryWatch.initialState now startup)
             Assert.That(next.Catalog, Is.EqualTo(changed))

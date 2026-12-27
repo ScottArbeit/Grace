@@ -1297,8 +1297,6 @@ module Services =
 
             shouldIgnoreThisFile
 
-    let private notString = "not "
-
     /// Checks whether a repository directory should be skipped by Grace indexing.
     let shouldIgnoreDirectory (directoryPath: string) =
         let mutable shouldIgnore = false
@@ -2067,7 +2065,7 @@ module Services =
     [<Literal>]
     let private MaximumConcurrentDownloads = 16
 
-    /// Downloads one file into the object cache. The file gets its final name only when it is complete.
+    /// Downloads one file into the object cache. The file gets its final name only when it is complete and its content hash is right.
     let private downloadFileToObjectCache
         (manifestDownload: ManifestDownload.ManifestDownloadRequest -> Task<GraceResult<ManifestDownload.ManifestDownloadResult>>)
         (wholeFileDownload: GetDownloadUriParameters -> FileVersion -> string -> Task<GraceResult<string>>)
@@ -2129,8 +2127,20 @@ module Services =
                         return Error error
                     | Ok returnValue when returnValue.ReturnValue.UsedManifestDownload ->
                         outputStream.Dispose()
-                        File.Move(temporaryPath, objectFilePath, overwrite = true)
-                        return Ok(GraceReturnValue.Create "Retrieved manifest-backed file from object storage." correlationId)
+
+                        // The manifest download has already checked the bytes it wrote against the manifest's hash. They are the right bytes
+                        // for this file when the FileVersion has the same hash, so the file isn't read again.
+                        let isExpectedContent =
+                            match returnValue.ReturnValue.Manifest with
+                            | Some manifest -> String.Equals(manifest.FileContentHash, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)
+                            | None -> false
+
+                        if isExpectedContent then
+                            File.Move(temporaryPath, objectFilePath, overwrite = true)
+                            return Ok(GraceReturnValue.Create "Retrieved manifest-backed file from object storage." correlationId)
+                        else
+                            deleteTemporaryFile ()
+                            return Error(GraceError.Create $"The downloaded content of {fileVersion.RelativePath} does not match its hash." correlationId)
                     | Ok _ ->
                         outputStream.Dispose()
                         deleteTemporaryFile ()
@@ -5679,7 +5689,7 @@ module Services =
             if ids.BranchId <> Guid.Empty then
                 return ids
             elif not ids.HasBranch then
-                // update-index and diff sha operate on the configured working tree.
+                // update-index, diff sha and single-ID diff directoryid operate on the configured working tree.
                 let branchId = Current().BranchId
                 return { ids with BranchId = branchId; BranchIdString = string branchId; HasBranch = true }
             elif String.IsNullOrWhiteSpace ids.BranchName then

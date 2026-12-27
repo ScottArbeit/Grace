@@ -1339,6 +1339,7 @@ module GraceCommand =
 
         match identity.CommandId with
         | "watch" -> isGraceWatchForeground parseResult
+        | "diff.directoryid" -> Command.Diff.directoryIdUsesWorkingTree parseResult
         | "owner.create"
         | "organization.create"
         | "repository.create"
