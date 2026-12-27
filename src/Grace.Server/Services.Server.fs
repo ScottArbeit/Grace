@@ -164,11 +164,18 @@ module Services =
     let internal logRequestFailure (context: HttpContext) (route: string) (failure: string) =
         task {
             try
-                let logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Grace.Server")
+                let logger =
+                    context
+                        .RequestServices
+                        .GetRequiredService<ILoggerFactory>()
+                        .CreateLogger("Grace.Server")
+
                 let id = getCorrelationId context
 
                 let correlation =
-                    if not (String.IsNullOrEmpty id) && id.Length <= 64 && String.forall (fun c -> Constants.CorrelationIdAlphabet.Contains(c)) id then
+                    if not (String.IsNullOrEmpty id)
+                       && id.Length <= 64
+                       && String.forall (fun c -> Constants.CorrelationIdAlphabet.Contains(c)) id then
                         id
                     else
                         "[redacted]"
@@ -179,7 +186,7 @@ module Services =
                 let write =
                     use _flow = System.Threading.ExecutionContext.SuppressFlow()
 
-                    Task.Run(fun () ->
+                    Task.Run (fun () ->
                         let previous = Activity.Current
 
                         try

@@ -268,7 +268,8 @@ module Owner =
         (maxCount: int)
         (query: QueryResult<IOwnerActor, 'U>)
         =
-        processQueryAnswering "/owner/listOrganizations" context parameters validations maxCount query (fun queryResult context -> context |> result200Ok queryResult)
+        processQueryAnswering "/owner/listOrganizations" context parameters validations maxCount query (fun queryResult context ->
+            context |> result200Ok queryResult)
 
     /// Create an owner.
     let Create: HttpHandler =

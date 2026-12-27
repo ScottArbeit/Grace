@@ -695,10 +695,12 @@ type PermissionUnavailableTests() =
             context.Request.Method <- "POST"
             context.Request.Path <- PathString("/private-path")
             context.Request.ContentType <- "application/json"
-            context.Request.Headers["Authorization"] <- Microsoft.Extensions.Primitives.StringValues("Bearer private-credential")
+            context.Request.Headers[ "Authorization" ] <- Microsoft.Extensions.Primitives.StringValues("Bearer private-credential")
             context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes """{"private-body":""")
-            context.Items[Constants.CorrelationId] <- id
-            if route <> "/diff/getDiff" then context.Request.Headers[Constants.CorrelationIdHeaderKey] <- Microsoft.Extensions.Primitives.StringValues(id)
+            context.Items[ Constants.CorrelationId ] <- id
+
+            if route <> "/diff/getDiff" then
+                context.Request.Headers[ Constants.CorrelationIdHeaderKey ] <- Microsoft.Extensions.Primitives.StringValues(id)
 
             /// Stop inside the shared Owner query processor before it creates an actor proxy.
             let failValidation (_: Grace.Shared.Parameters.Owner.GetOwnerParameters) =
@@ -720,9 +722,27 @@ type PermissionUnavailableTests() =
             let! status, body = run handler context
             Assert.That(status, Is.EqualTo 500)
             use response = JsonDocument.Parse body
-            Assert.That(response.RootElement.GetProperty("CorrelationId").GetString(), Is.EqualTo id)
+
+            Assert.That(
+                response
+                    .RootElement
+                    .GetProperty("CorrelationId")
+                    .GetString(),
+                Is.EqualTo id
+            )
+
             let entry = Encoding.UTF8.GetString(output.ToArray())
-            Assert.That(entry.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries).Length, Is.EqualTo 1)
+
+            Assert.That(
+                entry
+                    .Split(
+                        Environment.NewLine,
+                        StringSplitOptions.RemoveEmptyEntries
+                    )
+                    .Length,
+                Is.EqualTo 1
+            )
+
             Assert.That(entry, Does.Contain "[Error]")
             Assert.That(entry, Does.Contain route)
             Assert.That(entry, Does.Not.Contain "private-")
