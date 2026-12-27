@@ -2245,8 +2245,6 @@ module Application =
 
                         traceBuilder.AddOtlpExporter(fun options -> options.Endpoint <- Uri(tracingOtlpEndpoint))
                         |> ignore
-                    else
-                        traceBuilder.AddConsoleExporter() |> ignore
 
                     if
                         not
