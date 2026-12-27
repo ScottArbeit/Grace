@@ -24,9 +24,7 @@
   <Project Path="Grace.Server.Tests/Grace.Server.Tests.fsproj" />
   <Project Path="Grace.Server.Unit.Tests/Grace.Server.Unit.Tests.fsproj" />
   <Project Path="Grace.Types.Tests/Grace.Types.Tests.fsproj" />
-  <Project Path="Grace.Server/Grace.Server.fsproj">
-    <BuildDependency Project="Grace.Shared/Grace.Shared.fsproj" />
-  </Project>
+  <Project Path="Grace.Server/Grace.Server.fsproj" />
   <Project Path="Grace.Shared/Grace.Shared.fsproj" />
   <Project Path="Grace.Types/Grace.Types.fsproj" />
 </Solution>
