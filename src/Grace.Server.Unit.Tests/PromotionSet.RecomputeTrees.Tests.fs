@@ -407,7 +407,11 @@ type RecomputeRepository(blobServer: InMemoryBlobServer) =
             let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 60.0)
 
             if kind = typeof<IBranchActor> then
-                ActorTestHarness.dispatchProxy<IBranchActor> (fun _ _ -> box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = this.Main }))
+                ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetLatestPromotion" -> box (Task.FromResult ReferenceDto.Default)
+                    | "Get" -> box (Task.FromResult { Grace.Types.Branch.BranchDto.Default with BasedOn = this.Main })
+                    | name -> failwith $"Unexpected Branch call {name}.")
                 |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
                 |> box
             elif kind = typeof<IRepositoryActor> then
