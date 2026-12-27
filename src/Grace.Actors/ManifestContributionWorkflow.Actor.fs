@@ -163,19 +163,6 @@ module ManifestContributionWorkflow =
         events
         |> List.fold (fun current event -> ManifestContributionWorkflowDto.UpdateDto event current) workflow
 
-    /// Coordinates pending ranges logic for the ManifestContributionWorkflow actor.
-    let pendingRanges (workflow: ManifestContributionWorkflowDto) =
-        workflow.Ranges
-        |> Array.filter (fun range ->
-            workflow.CompletedRanges
-            |> Array.exists (fun completed -> completed.Range = range)
-            |> not)
-
-    /// Checks whether blocks unsafe deletion is true for the ManifestContributionWorkflow actor state.
-    let blocksUnsafeDeletion (workflow: ManifestContributionWorkflowDto) range =
-        workflow.LifecycleState = ManifestContributionWorkflowLifecycleState.InProgress
-        && pendingRanges workflow |> Array.exists ((=) range)
-
     /// Checks whether the contribution range belongs to the active workflow.
     let private isKnownRange (workflow: ManifestContributionWorkflowDto) range = workflow.Ranges |> Array.exists ((=) range)
 

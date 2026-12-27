@@ -827,7 +827,9 @@ type SaveBoundaryActorTests() =
             match workflowDecision with
             | Ok decision ->
                 Assert.That(decision.Workflow.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
-                Assert.That(ManifestContributionWorkflowActor.pendingRanges decision.Workflow, Has.Length.EqualTo(manifest.Blocks.Count))
+                Assert.That(decision.Workflow.Ranges, Has.Length.EqualTo(manifest.Blocks.Count))
+                Assert.That(decision.Workflow.Ranges, Is.EqualTo(plan.WorkflowRanges))
+                Assert.That(decision.Workflow.CompletedRanges, Is.Empty)
             | Error error -> Assert.Fail($"Expected contribution workflow start to succeed, got {error.Error}.")
         | None -> Assert.Fail("Expected increment intent to start manifest contribution workflow fan-out.")
 
@@ -901,7 +903,10 @@ type SaveBoundaryActorTests() =
             match workflowDecision with
             | Ok decision ->
                 Assert.That(decision.Workflow.Direction, Is.EqualTo(ManifestContributionDirection.Decrement))
-                Assert.That(ManifestContributionWorkflowActor.pendingRanges decision.Workflow, Has.Length.EqualTo(manifest.Blocks.Count))
+                Assert.That(decision.Workflow.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
+                Assert.That(decision.Workflow.Ranges, Has.Length.EqualTo(manifest.Blocks.Count))
+                Assert.That(decision.Workflow.Ranges, Is.EqualTo(decrementPlan.WorkflowRanges))
+                Assert.That(decision.Workflow.CompletedRanges, Is.Empty)
             | Error error -> Assert.Fail($"Expected save expiry decrement workflow to start, got {error.Error}.")
         | None -> Assert.Fail("Expected decrement intent to start manifest contribution workflow fan-out.")
 
@@ -1029,9 +1034,9 @@ type SaveBoundaryActorTests() =
             | None -> Assert.Fail("Expected replayed zero-crossing counter removal to restart decrement workflow fan-out.")
         | Error error -> Assert.Fail($"Expected save expiry counter retry to be idempotent, got {error.Error}.")
 
-    /// Verifies that pending Save Expiry Decrement Blocks Unsafe Gc Until Range Completes.
+    /// The Save expiry decrement completes when its only range succeeds.
     [<Test>]
-    member _.PendingSaveExpiryDecrementBlocksUnsafeGcUntilRangeCompletes() =
+    member _.SaveExpiryDecrementCompletesWhenItsRangeSucceeds() =
         let manifest = finalizedManifest ()
         let savePlan = singleBlockPlan manifest
 
@@ -1065,7 +1070,10 @@ type SaveBoundaryActorTests() =
                 ManifestContributionWorkflowDto.Default
 
         let range = decrementPlan.WorkflowRanges[0]
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion started range, Is.True)
+        Assert.That(started.Direction, Is.EqualTo(ManifestContributionDirection.Decrement))
+        Assert.That(started.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
+        Assert.That(started.Ranges, Is.EqualTo([| range |]))
+        Assert.That(started.CompletedRanges, Is.Empty)
 
         let completed =
             match
@@ -1086,7 +1094,9 @@ type SaveBoundaryActorTests() =
                 Assert.Fail($"Expected decrement range completion to succeed, got {error.Error}.")
                 started
 
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion completed range, Is.False)
+        Assert.That(completed.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
+        Assert.That(completed.CompletedRanges, Has.Length.EqualTo(1))
+        Assert.That(completed.CompletedRanges[0].Range, Is.EqualTo(range))
 
     /// Verifies that recursive Directory Traversal Completeness Rejects Missing Declared Child Before Cache Write.
     [<Test>]
