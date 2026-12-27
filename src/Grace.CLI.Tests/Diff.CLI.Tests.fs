@@ -120,6 +120,41 @@ type DiffCommandTests() =
             FileDiffs = List [ FileDiff.Create path hash now hash now false (List [ lines ]) (List()) (List()) ]
         }
 
+    /// A BLAKE3 failure keeps literal brackets in the message and returns the existing exit code for each output mode.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Json")>]
+    member _.``BLAKE3 errors preserve literal brackets``(mode: string) =
+        let command = System.CommandLine.Command("blake3")
+        command.Options.Add(Common.Options.output)
+        let parseResult = command.Parse([| "--output"; mode |])
+        let error = GraceError.Create "Cannot read app/[id].tsx [red]draft[/] [[copy]]." "diff-error-test"
+        let savedOut = Console.Out
+        let savedConsole = AnsiConsole.Console
+        use output = new StringWriter()
+
+        try
+            Console.SetOut output
+
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
+            AnsiConsole.Console.Profile.Width <- 512
+            let exitCode = Command.Diff.renderBlake3Error parseResult error
+            let text = output.ToString()
+
+            if mode = "Json" then
+                Assert.That(exitCode, Is.EqualTo(-1))
+                Assert.That(text.TrimEnd(), Is.EqualTo(serialize error))
+            else
+                Assert.That(exitCode, Is.EqualTo(1))
+                Assert.That(text, Does.Contain $"Failed to get diff by BLAKE3 hash. {error.Error}")
+                Assert.That(text.Contains(error.CorrelationId), Is.EqualTo((mode = "Verbose")))
+        finally
+            AnsiConsole.Console <- savedConsole
+            Console.SetOut savedOut
+
     /// Other people write the files in a diff, so nothing in their text or paths may reach the terminal as a command.
     [<Test>]
     member _.``control characters in a file and its path are printed as visible text``() =
