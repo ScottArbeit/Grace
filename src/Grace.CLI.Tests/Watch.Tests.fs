@@ -21128,7 +21128,11 @@ module WatchTests =
         withTempRepo (fun root ->
             let path = Path.Combine(root, "busy.txt")
             File.WriteAllText(path, "ready after close")
+            activateWatchIgnoreSnapshot ()
+            let previous = graceStatusTracking [||] [||]
+            let savedRoot = (Services.getRootDirectoryVersion previous).ToDirectoryVersion
             let effects = List<string>()
+
             let clients: Watch.WatchSaveClients =
                 {
                     BuildUpdatedGraceStatus = fun status changes -> Services.getNewGraceStatusAndDirectoryVersions status changes
@@ -21143,7 +21147,7 @@ module WatchTests =
                             NewDirectoryVersionId = Guid.NewGuid
                             GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read."
                         }
-                    ReadSavedTree = fun _ -> Task.FromResult(Ok Array.empty)
+                    ReadSavedTree = fun _ -> Task.FromResult(Ok [| savedRoot |])
                     CreateSaveReference =
                         fun _ _ ->
                             effects.Add("save")
@@ -21157,16 +21161,13 @@ module WatchTests =
                 }
 
             /// Each attempt starts from the persisted empty root.
-            let read () = Task.FromResult(graceStatusTracking [||] [||])
+            let read () = Task.FromResult(previous)
 
             /// Record the actual bytes Watch can open on retry.
             let upload _ filePath =
                 recordUploadedFileVersion filePath
                 effects.Add("upload")
                 Task.FromResult(())
-
-            /// Watch lists additions without opening them.
-            let scan _ = Task.FromResult(List([ FileSystemDifference.Create Add FileSystemEntryType.File "busy.txt" ]))
 
             /// Run one resync pass with the production status update and local substitutes for publication.
             let pass () =
@@ -21175,7 +21176,7 @@ module WatchTests =
                     read
                     upload
                     (fun status _ -> Task.FromResult(Some status))
-                    scan
+                    Watch.scanForDifferencesWithWatchIgnoreSnapshotForWatchTests
                     (Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests (fun () -> true) clients)
                     (fun _ _ _ -> Task.FromResult(()))
                     (fun _ _ -> Task.FromResult(())))
