@@ -93,6 +93,57 @@ type BranchStorageTests() =
         let saved: BranchEvent = { Event = BranchEventType.Revealed("op", choice, id); Metadata = (read all).Metadata }
         JsonSerializer.SerializeToElement(saved, BranchStorage.options)
 
+    /// Only the synthetic writer can emit a record (v2) or a named mode (v3).
+    let versioned (revision: int) payload =
+        (entry payload)
+            .Replace("\"Revision\":1", $"\"Revision\":{revision}")
+
+    /// Project newer settings onto the Boolean understood by the shipped reducer. Keep the stored JSON separate.
+    let decodeSetting v3Only (saved: JsonElement) =
+        let revision = saved.GetProperty("Revision").GetInt32()
+        let payload = saved.GetProperty("Event")
+
+        match payload.TryGetProperty "enabledSave" with
+        | true, _ when v3Only && revision <> 3 -> raise (JsonException("This reader requires v3 EnabledSave."))
+        | true, body when revision = 2 || revision = 3 ->
+            let enabled =
+                if revision = 2 then
+                    body.GetProperty("enabled").GetBoolean()
+                else
+                    match body.GetProperty("mode").GetString() with
+                    | "enabled" -> true
+                    | "disabled" -> false
+                    | _ -> raise (JsonException("Unknown EnabledSave mode."))
+
+            JsonSerializer.Serialize({| Revision = 1; Event = {| enabledSave = enabled |}; Metadata = saved.GetProperty "Metadata" |})
+            |> read
+        | _ -> read (saved.GetRawText())
+
+    /// Load every event before replacing State. Reuse the production writer for v1 and retain newer JSON verbatim.
+    let appendSetting replace enabled (before: JsonElement array) =
+        let prior =
+            before
+            |> Array.map (fun saved ->
+                let event = decodeSetting false saved
+
+                if saved.GetProperty("Revision").GetInt32() = 1 then
+                    JsonSerializer.SerializeToElement(event, BranchStorage.options)
+                else
+                    saved)
+
+        let mode = if enabled then "enabled" else "disabled"
+        let added = versioned 3 (JsonSerializer.Serialize({| enabledSave = {| mode = mode |} |}))
+
+        Array.append prior [| JsonElement.Parse added |]
+        |> JsonSerializer.Serialize
+        |> fun (json: string) -> JsonSerializer.Deserialize<JsonElement array>(json)
+        |> replace
+
+    /// Compare every earlier value at its original index, including the nested initial Reference string.
+    let preservesHistory (before: JsonElement array) (after: JsonElement array) =
+        after.Length = before.Length + 1
+        && Array.forall2 (fun old saved -> JsonElement.DeepEquals(old, saved)) before after[.. before.Length - 1]
+
     [<Test>]
     member _.BaselineReaderReplaysIndependentBooleanChanges() =
         let saved = history [ saveV1 false; saveV1 true ]
@@ -112,6 +163,95 @@ type BranchStorageTests() =
                 .SaveEnabled,
             Is.True
         )
+
+    [<Test>]
+    member _.CompatibleReaderPreservesEachHistoryAcrossAnOppositeChange() =
+        let v1 = saveV1 true
+        let v2 = versioned 2 """{"enabledSave":{"enabled":false}}"""
+        let v3 = versioned 3 """{"enabledSave":{"mode":"enabled"}}"""
+
+        for settings, expected in
+            [
+                [ saveV1 false ], [ false ]
+                [ v2 ], [ false ]
+                [
+                    versioned 2 """{"enabledSave":{"enabled":true}}"""
+                ],
+                [ true ]
+                [ v3 ], [ true ]
+                [
+                    versioned 3 """{"enabledSave":{"mode":"disabled"}}"""
+                ],
+                [ false ]
+                [ v1; v2; v3 ], [ true; false; true ]
+            ] do
+            let before = history settings
+            let changes = ResizeArray<JsonElement array>()
+            let loaded = before |> Array.map (decodeSetting false)
+            let reveal = loaded[1]
+
+            Assert.That(reveal.Event, Is.EqualTo(BranchEventType.Revealed("op", false, Some source)))
+            Assert.That(reveal.Metadata.Timestamp, Is.EqualTo(Instant.FromUtc(2026, 1, 2, 3, 4, 1)))
+
+            for index, enabled in List.indexed expected do
+                let dto = Services.foldPersistedBranchEvents loaded[.. index + 2]
+                Assert.That(dto.BranchId, Is.EqualTo branch)
+                Assert.That(dto.SaveEnabled, Is.EqualTo enabled)
+
+            let requested = not (List.last expected)
+            appendSetting changes.Add requested before
+            let after = Seq.exactlyOne changes
+            Assert.That(preservesHistory before after, Is.True)
+            let added = Array.last after
+            Assert.That(added.GetProperty("Revision").GetInt32(), Is.EqualTo 3)
+            Assert.That((decodeSetting true added).Event, Is.EqualTo(BranchEventType.EnabledSave requested))
+
+            let reread =
+                after
+                |> Array.map (decodeSetting false)
+                |> Services.foldPersistedBranchEvents
+
+            Assert.That(reread.SaveEnabled, Is.EqualTo requested)
+
+    [<Test>]
+    member _.IncompatibleReadersAndLossyReplacementAreDetected() =
+        let before = history [ saveV1 true ]
+        let error = Assert.Throws<JsonException>(fun () -> decodeSetting true before[2] |> ignore)
+        Assert.That(error.Message, Does.Contain "requires v3")
+
+        for revision, body in
+            [
+                2, """{"enabledSave":{"enabled":false}}"""
+                3, """{"enabledSave":{"mode":"enabled"}}"""
+            ] do
+            let rejected = Assert.Throws<JsonException>(fun () -> read (versioned revision body) |> ignore)
+            Assert.That(rejected.Message, Does.Contain $"revision {revision}")
+
+        let changes = ResizeArray<JsonElement array>()
+        appendSetting changes.Add false before
+        let after = Seq.exactlyOne changes
+        let lost = System.Text.Json.Nodes.JsonNode.Parse(after[ 1 ].GetRawText())
+
+        Assert.That(
+            (lost["Event"]["revealed"])
+                .AsObject()
+                .Remove("sourceReferenceId"),
+            Is.True
+        )
+
+        after[1] <- JsonElement.Parse(lost.ToJsonString())
+        Assert.That(preservesHistory before after, Is.False)
+
+    [<Test>]
+    member _.UnknownModePreventsReplacementEvenWhenFollowedByAKnownSetting() =
+        let before =
+            history [ versioned 3 """{"enabledSave":{"mode":"future"}}"""
+                      saveV1 true ]
+
+        let changes = ResizeArray<JsonElement array>()
+        let error = Assert.Throws<JsonException>(fun () -> appendSetting changes.Add false before)
+        Assert.That(error.Message, Does.Contain "Unknown EnabledSave mode")
+        Assert.That(changes, Is.Empty)
 
     [<Test>]
     member _.RejectUnreadableValuesBeforeTheStoreOrPublisherReceivesThem() =
