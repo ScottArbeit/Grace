@@ -193,6 +193,7 @@ module Owner =
     /// Runs an Owner query after its validations pass and sends `answer`'s body as the response's only body.
     /// Validation failures answer 400 and exceptions answer 500, each with a GraceError.
     let private processQueryAnswering<'T, 'U when 'T :> OwnerParameters>
+        (route: string)
         (context: HttpContext)
         (parameters: 'T)
         (validations: Validations<'T>)
@@ -235,6 +236,7 @@ module Owner =
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance ("Path", context.Request.Path.Value)
 
+                do! logRequestFailure context route (ex.GetType().Name)
                 return! context |> result500ServerError graceError
         }
 
@@ -246,7 +248,7 @@ module Owner =
         (maxCount: int)
         (query: QueryResult<IOwnerActor, 'U>)
         =
-        processQueryAnswering context parameters validations maxCount query (fun queryResult context ->
+        processQueryAnswering "/owner/get" context parameters validations maxCount query (fun queryResult context ->
             let graceIds = getGraceIds context
 
             let graceReturnValue =
@@ -266,7 +268,8 @@ module Owner =
         (maxCount: int)
         (query: QueryResult<IOwnerActor, 'U>)
         =
-        processQueryAnswering context parameters validations maxCount query (fun queryResult context -> context |> result200Ok queryResult)
+        processQueryAnswering "/owner/listOrganizations" context parameters validations maxCount query (fun queryResult context ->
+            context |> result200Ok queryResult)
 
     /// Create an owner.
     let Create: HttpHandler =
@@ -415,6 +418,8 @@ module Owner =
                     return! processRawQuery context parameters validations 1 query
                 with
                 | ex ->
+                    do! logRequestFailure context "/owner/listOrganizations" (ex.GetType().Name)
+
                     return!
                         context
                         |> result500ServerError (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
