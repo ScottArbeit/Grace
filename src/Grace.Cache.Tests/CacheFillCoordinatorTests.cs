@@ -81,6 +81,39 @@ public sealed class CacheFillCoordinatorTests
         });
     }
 
+    /// <summary>A source that sends no headers must fail before either caller's independent fill deadline.</summary>
+    [Test]
+    public async Task MissingHeadersReachInitiatorAndJoinerBeforeTheirFillDeadlines()
+    {
+        using var fixture = FillCoordinatorFixture.Create(1);
+        var coordinator = fixture.Coordinator;
+        var repository = fixture.RepositoryId;
+        var version = fixture.DirectoryVersionId;
+        using var initiator = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var first = coordinator.Fill(repository, version, "one");
+        await fixture.Handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var joiner = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var second = coordinator.Fill(repository, version, "two");
+
+        // Leave the handler blocked. Only the source request's own cancellation can release it.
+        try
+        {
+            var results = await Task.WhenAll(first.WaitAsync(initiator.Token), second.WaitAsync(joiner.Token));
+            Assert.That(results.All(result => result.IsError && result.ErrorValue.IsSourceUnavailable), Is.True);
+            Assert.That(fixture.Handler.SourceCount, Is.EqualTo(1));
+        }
+        finally
+        {
+            fixture.Handler.ReleaseSource.TrySetResult();
+            await Task.WhenAll(first, second);
+        }
+
+        Assert.That((await coordinator.Fill(repository, version, "three")).IsOk, Is.True);
+        Assert.That((await coordinator.Fill(repository, version, "four")).IsOk, Is.True);
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
+        Assert.That(fixture.Handler.RedemptionCount, Is.EqualTo(4));
+    }
+
     /// <summary>Detaching a waiter preserves the source result for its peers and releases the slot for a fresh permit.</summary>
     [TestCase("headers", "SourceUnavailable")]
     [TestCase("gateway", "SourceUnavailable")]

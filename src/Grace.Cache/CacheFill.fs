@@ -99,6 +99,23 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
         | HttpStatusCode.GatewayTimeout -> SourceUnavailable
         | _ -> SourceFailed
 
+    /// The initiating fill POST is already waiting when the source GET starts. Use the 15-second connectivity
+    /// timeout from Utilities.getHttpClient for headers only, so the Cache can reply before the POST times out.
+    let getSourceHeaders (uri: Uri) =
+        task {
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
+
+            try
+                let! response = httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                return Some response
+            with
+            | :? OperationCanceledException as ex when
+                timeout.IsCancellationRequested
+                || (ex.InnerException :? TimeoutException)
+                ->
+                return None
+        }
+
     /// Recheck after joining so late redemptions reuse verified bytes. Only a new download takes one of the limited places, and
     /// callers that join it share its result. Publication owns recovery decisions.
     let retrieve (source: DirectoryVersionZipFillSource) tuple =
@@ -113,26 +130,27 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
                 else
                     try
                         try
-                            use! sourceResponse = httpClient.GetAsync(Uri(source.SourceUri), HttpCompletionOption.ResponseHeadersRead)
+                            match! getSourceHeaders (Uri(source.SourceUri)) with
+                            | None -> return Error SourceUnavailable
+                            | Some response ->
+                                use sourceResponse = response
 
-                            if not sourceResponse.IsSuccessStatusCode then
-                                return Error(sourceError sourceResponse.StatusCode)
-                            else
-                                use! sourceStream = sourceResponse.Content.ReadAsStreamAsync()
+                                if not sourceResponse.IsSuccessStatusCode then
+                                    return Error(sourceError sourceResponse.StatusCode)
+                                else
+                                    use! sourceStream = sourceResponse.Content.ReadAsStreamAsync()
 
-                                match CacheArtifactStore.stage store tuple sourceStream with
-                                | Error _ -> return Error IntegrityFailed
-                                | Ok staged ->
-                                    match CacheArtifactStore.publishStaged store staged with
-                                    | Filled
-                                    | Hit _ -> return Ok artifact
-                                    | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
-                                    | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
-                                    | CacheArtifactOutcome.Rejected _
-                                    | CacheArtifactOutcome.Absent -> return Error IntegrityFailed
+                                    match CacheArtifactStore.stage store tuple sourceStream with
+                                    | Error _ -> return Error IntegrityFailed
+                                    | Ok staged ->
+                                        match CacheArtifactStore.publishStaged store staged with
+                                        | Filled
+                                        | Hit _ -> return Ok artifact
+                                        | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
+                                        | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
+                                        | CacheArtifactOutcome.Rejected _
+                                        | CacheArtifactOutcome.Absent -> return Error IntegrityFailed
                         with
-                        // HttpClient wraps a header timeout in cancellation. A canceled waiter detaches separately in Fill.
-                        | :? OperationCanceledException as ex when (ex.InnerException :? TimeoutException) -> return Error SourceUnavailable
                         | :? HttpRequestException
                         | :? HttpIOException -> return Error SourceUnavailable
                         | :? IOException as ex when (ex.InnerException :? SocketException) -> return Error SourceUnavailable
