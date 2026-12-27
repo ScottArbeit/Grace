@@ -10,19 +10,13 @@ open Grace.Server.ApplicationContext
 open Grace.Shared
 open Grace.Shared.Constants
 open Grace.Shared.Parameters.Common
-open Grace.Shared.Resources.Text
 open Grace.Types.Common
 open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Http
-open Microsoft.Extensions.Caching.Memory
-open Microsoft.Extensions.Logging
-open NodaTime
 open Orleans
 open System
-open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
-open System.Linq
 open System.Net
 open System.Threading.Tasks
 open System.Text
@@ -30,8 +24,6 @@ open System.Text.Json
 
 /// Contains Grace Server services behavior and supporting helpers.
 module Services =
-
-    let log = ApplicationContext.loggerFactory.CreateLogger("Server.Services")
 
     /// Defines the type of all server queries in Grace.
     ///
