@@ -323,13 +323,14 @@ module Branch =
 
         let blake3Hash = HashOptions.blake3HashOption "The full or partial BLAKE3 hash value of the version."
 
+        // System.CommandLine gives Option<bool> an implicit default of false, which defeats Required. Nullable<bool> has none.
         let enabled =
-            new Option<bool>(
+            new Option<Nullable<bool>>(
                 OptionName.Enabled,
                 [||],
-                Required = false,
+                Required = true,
                 Description = "True to enable the feature; false to disable it.",
-                DefaultValueFactory = (fun _ -> false)
+                Arity = ArgumentArity.ZeroOrOne
             )
 
         let includeDeleted =
@@ -2551,7 +2552,7 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableAssign(parameters) }
 
@@ -2572,7 +2573,7 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnablePromotion(parameters) }
 
@@ -2593,7 +2594,7 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableCommit(parameters) }
 
@@ -2614,7 +2615,7 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableCheckpoint(parameters) }
 
@@ -2635,7 +2636,7 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableSave(parameters) }
 
@@ -2656,7 +2657,7 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableTag(parameters) }
 
@@ -2677,7 +2678,7 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableExternal(parameters) }
 
@@ -2698,7 +2699,7 @@ module Branch =
             task {
                 try
                     let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let enabled = parseResult.GetValue(Options.enabled)
+                    let enabled = parseResult.GetValue(Options.enabled).Value
                     /// Delegates parsed parameters to the SDK operation owned by this subcommand.
                     let command (parameters: EnableFeatureParameters) = task { return! Branch.EnableAutoRebase(parameters) }
 
