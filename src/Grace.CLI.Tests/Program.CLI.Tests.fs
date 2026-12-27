@@ -7,6 +7,42 @@ open Grace.Shared
 open NUnit.Framework
 open System
 
+/// Checks the parent columns using only the Branches returned in one listing.
+[<TestFixture>]
+module RepositoryBranchTableTests =
+    open Grace.Types.Branch
+    open Grace.Types.Reference
+
+    /// A count limit can omit a parent while leaving other families in the same result.
+    [<Test>]
+    let ``get-branches keeps rows with missing parents and compares available promotions`` () =
+        let promotion = { ReferenceDto.Default with ReferenceId = Guid.NewGuid() }
+
+        let root = { BranchDto.Default with BranchId = Guid.NewGuid(); BranchName = "main"; LatestPromotion = promotion }
+
+        let child = { BranchDto.Default with BranchId = Guid.NewGuid(); BranchName = "current"; ParentBranchId = root.BranchId; BasedOn = promotion }
+
+        let truncated = { child with BranchId = Guid.NewGuid(); BranchName = "partial"; ParentBranchId = Guid.NewGuid() }
+        let behind = { child with BranchId = Guid.NewGuid(); BranchName = "behind"; BasedOn = ReferenceDto.Default }
+
+        let rows =
+            Command.Repository.branchTableRows [ truncated
+                                                 child
+                                                 behind
+                                                 root ]
+            |> Seq.map (fun (branch, parentName, latest) -> branch.BranchName, parentName, latest)
+            |> Seq.toList
+
+        let expected =
+            [
+                "partial", "unknown", None
+                "current", "main", Some true
+                "behind", "main", Some false
+                "main", "root", Some false
+            ]
+
+        Assert.That(rows, Is.EqualTo(box expected))
+
 /// Groups command parsing coverage for the CLI test project.
 [<TestFixture>]
 [<NonParallelizable>]
