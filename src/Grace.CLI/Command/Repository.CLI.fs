@@ -1641,15 +1641,6 @@ module Repository =
                             (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
             }
 
-    // Enable promotion type subcommands
-    /// Models enable promotion type command values passed between the parser and repository handlers.
-    type EnablePromotionTypeCommand = EnablePromotionTypeParameters -> Task<GraceResult<string>>
-
-    /// Executes the enable promotion parameters command by binding ParseResult values to the SDK request and CLI output contract.
-    type EnablePromotionParameters() =
-        /// Stores a parsed command value for handler execution.
-        member val public Enabled = false with get, set
-
     // Set-DefaultServerApiVersion subcommand
     /// Repository.SetDefaultServerApiVersion subcommand definition
     type SetDefaultServerApiVersion() =
