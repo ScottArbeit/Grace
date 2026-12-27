@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <Compile Include="UserDirectoryIsolation.Tests.fs" />
+    <Compile Include="UserConfigurationParsing.Tests.fs" />
     <Compile Include="SyntheticWatchLock.Tests.fs" />
     <Compile Include="WatchSession.CLI.Tests.fs" />
     <Compile Include="Agent.CLI.Parsing.Tests.fs" />
