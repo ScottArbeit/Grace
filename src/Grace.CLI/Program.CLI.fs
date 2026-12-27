@@ -1549,7 +1549,7 @@ module GraceCommand =
                             | None -> ()
 
                         if not (parseResult |> isGraceDoctor) then
-                            LocalStateDb.setVerbose (parseResult |> verbose)
+                            LocalStateDb.setVerbose (verbose parseResult && not (hasSelect parseResult))
 
                     let helpAction =
                         match parseResult.Action with

@@ -856,9 +856,9 @@ module Common =
             finally
                 stringBuilderPool.Return sb
 
-    /// Prints the ParseResult with symbolic implicit GUIDs and optional command-resolved hierarchy values.
+    /// Prints parsed and resolved values unless stdout is reserved for a JSON selection.
     let printParseResultWithResolvedValues (parseResult: ParseResult) (resolvedGraceIds: GraceIds option) =
-        if not <| isNull parseResult then
+        if not (isNull parseResult) && not (hasSelect parseResult) then
             let sb = stringBuilderPool.Get()
 
             try
