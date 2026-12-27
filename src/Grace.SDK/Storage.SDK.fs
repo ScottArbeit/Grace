@@ -25,6 +25,7 @@ open System.Linq
 open System.Net
 open System.Net.Http
 open System.Net.Http.Json
+open System.Threading
 open System.Threading.Tasks
 open System.Text
 open Grace.Shared.Parameters.Storage
@@ -179,6 +180,23 @@ module Storage =
                 return! readStringResponseWithLifecycle response correlationId (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage)
         }
 
+    /// Decompresses a downloaded gzip file into another file, and closes both.
+    let private decompressFile (compressedPath: string) (targetPath: string) =
+        task {
+            use compressedStream = File.Open(compressedPath, fileStreamOptionsRead)
+            use gzStream = new GZipStream(compressedStream, CompressionMode.Decompress)
+            use fileWriter = File.Open(targetPath, fileStreamOptionsWrite)
+            do! gzStream.CopyToAsync(fileWriter)
+        }
+
+    /// Deletes a temporary file if it exists. One that can't be deleted is harmless, because its name is never used again.
+    let private deleteTemporaryFile (path: string) =
+        try
+            File.Delete(path)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> ()
+
     /// Gets a file from object storage and saves it to the local object directory.
     let GetFileFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId =
         task {
@@ -197,67 +215,45 @@ module Storage =
                         let blobUriWithSasToken = downloadUriReturnValue.ReturnValue
                         //logToConsole $"response.StatusCode: {response.StatusCode}; blobUriWithSasToken: {blobUriWithSasToken}"
 
-                        let relativeDirectory =
-                            if fileVersion.RelativeDirectory = Constants.RootDirectoryPath then
-                                String.Empty
-                            else
-                                getNativeFilePath fileVersion.RelativeDirectory
+                        let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, getLocalObjectCacheFileName fileVersion)
 
-                        let localObjectCacheFileName = getLocalObjectCacheFileName fileVersion
-
-                        let tempFilePath = Path.Combine(Path.GetTempPath(), relativeDirectory, localObjectCacheFileName)
-
-                        let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, localObjectCacheFileName)
-
-                        let tempFileInfo = FileInfo(tempFilePath)
-                        let objectFileInfo = FileInfo(objectFilePath)
-
-                        Directory.CreateDirectory(tempFileInfo.Directory.FullName)
+                        Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath))
                         |> ignore
 
-                        Directory.CreateDirectory(objectFileInfo.Directory.FullName)
-                        |> ignore
-                        //logToConsole $"tempFilePath: {tempFilePath}; objectFilePath: {objectFilePath}"
+                        // Every later command trusts a file that has its final name in the object cache. So the file gets that name only
+                        // when it is complete, even if this process is killed.
+                        let downloadPath = getTemporarySiblingPath objectFilePath
+                        let decompressedPath = getTemporarySiblingPath objectFilePath
 
-                        // Download the file from object storage.
-                        let blobClient = BlobClient(Uri(blobUriWithSasToken))
-                        let! azureResponse = blobClient.DownloadToAsync(tempFilePath)
+                        try
+                            // Download the file from object storage.
+                            let blobClient = BlobClient(Uri(blobUriWithSasToken))
+                            let! azureResponse = blobClient.DownloadToAsync(downloadPath)
 
-                        if not <| azureResponse.IsError then
-                            //File.Move(tempFilePath, objectFilePath, overwrite = true)
-                            if fileVersion.IsBinary then
-                                File.Move(tempFilePath, objectFilePath, overwrite = true)
+                            if not <| azureResponse.IsError then
+                                if fileVersion.IsBinary then
+                                    File.Move(downloadPath, objectFilePath, overwrite = true)
+                                else
+                                    do! decompressFile downloadPath decompressedPath
+                                    File.Move(decompressedPath, objectFilePath, overwrite = true)
+
+                                return
+                                    GraceReturnValue.Create "Retrieved all files from object storage." correlationId
+                                    |> fun value ->
+                                        value.enhance downloadUriReturnValue.Properties
+                                        |> Ok
                             else
-                                use tempFileStream = tempFileInfo.OpenRead()
-                                use gzStream = new GZipStream(tempFileStream, CompressionMode.Decompress, leaveOpen = false)
-                                use fileWriter = objectFileInfo.OpenWrite()
+                                let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
 
-                                do! gzStream.CopyToAsync(fileWriter)
-                                //logToConsole $"In GetFileFromObjectStorage: After CopyToAsync(). {fileVersion.RelativePath}"
+                                error.Properties.Add("StatusCode", $"HTTP {azureResponse.Status}")
+                                error.Properties.Add("ReasonPhrase", $"Reason: {azureResponse.ReasonPhrase}")
 
-                                do! fileWriter.FlushAsync()
-                            //logToConsole $"In GetFileFromObjectStorage: After FlushAsync(). {fileVersion.RelativePath}"
-
-                            //logToConsole $"After tempFileInfo.Delete(). {fileVersion.RelativePath}"
-
-                            tempFileInfo.Delete()
-
-                            return
-                                GraceReturnValue.Create "Retrieved all files from object storage." correlationId
-                                |> fun value ->
-                                    value.enhance downloadUriReturnValue.Properties
-                                    |> Ok
-                        else
-                            tempFileInfo.Delete()
-
-                            let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
-
-                            error.Properties.Add("StatusCode", $"HTTP {azureResponse.Status}")
-                            error.Properties.Add("ReasonPhrase", $"Reason: {azureResponse.ReasonPhrase}")
-
-                            return
-                                error.enhance downloadUriReturnValue.Properties
-                                |> Error
+                                return
+                                    error.enhance downloadUriReturnValue.Properties
+                                    |> Error
+                        finally
+                            deleteTemporaryFile downloadPath
+                            deleteTemporaryFile decompressedPath
                     | Error error -> return Error error
                 | AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | GoogleCloudStorage -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
@@ -335,7 +331,6 @@ module Storage =
                 metadata[nameof RepositoryId] <- $"{Current().RepositoryId}"
                 metadata[nameof Sha256Hash] <- fileVersion.Sha256Hash
                 metadata[nameof Blake3Hash] <- fileVersion.Blake3Hash
-                metadata["UncompressedSize"] <- $"{fileInfo.Length}"
 
                 match Current().ObjectStorageProvider with
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
@@ -398,9 +393,14 @@ module Storage =
                                     // If the file is not a binary file, gzip it, and stream the compressed file to Blob Storage.
                                     blobUploadOptions.HttpHeaders.ContentEncoding <- "gzip"
                                     use memoryStream = new MemoryStream(64 * 1024) // Setting initial capacity larger than most files will need.
-                                    use gzipStream = new GZipStream(stream = memoryStream, compressionLevel = CompressionLevel.SmallestSize, leaveOpen = false)
-                                    do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
-                                    do! gzipStream.FlushAsync()
+
+                                    // GZipStream writes the last block and the checksum only when it is disposed, so dispose it before uploading.
+                                    do!
+                                        task {
+                                            use gzipStream = new GZipStream(memoryStream, CompressionLevel.SmallestSize, leaveOpen = true)
+                                            do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
+                                        }
+
                                     memoryStream.Position <- 0
 
                                     if memoryStream.Length > 1024L * 1024L then
@@ -464,22 +464,50 @@ module Storage =
     let SaveFileToObjectStorage (repositoryId: RepositoryId) (fileVersion: FileVersion) (blobUriWithSasToken: Uri) correlationId =
         SaveFileToObjectStorageWithMetadata repositoryId fileVersion blobUriWithSasToken (Dictionary<string, string>()) correlationId
 
+    /// The slowest rate, in bytes per second, at which one ContentBlock may still finish uploading before its request times
+    /// out. Four blocks share the link, so this allows about 0.25 Mbps in total.
+    [<Literal>]
+    let private SlowestContentBlockUploadRate = 8192.0
+
+    /// Extra time for a small request that Grace sends while other ContentBlocks of the file upload. On a slow link the
+    /// request waits behind their bytes: three blocks of 700 KB take 17 seconds at 1 Mbps.
+    let private timeToShareLink = TimeSpan.FromSeconds 60.0
+
+    /// Extra time that all attempts to upload one ContentBlock share. The Azure client tries up to six times. Every attempt may
+    /// take as long as the block's size allows, but together they get that time once, plus this allowance. That is usually
+    /// enough to send the block again after a dropped connection, and dead storage is reported in minutes. On the slowest links,
+    /// a connection that drops near the end of a large block can still run out of time.
+    let private contentBlockRetryAllowance = TimeSpan.FromSeconds 60.0
+
     /// Uploads an encoded ContentBlock payload directly to object storage and returns its placement metadata.
     let SaveContentBlockToObjectStorage (contentBlockAddress: ContentBlockAddress) (payload: byte array) (blobUriWithSasToken: Uri) correlationId =
         task {
+            use deadline = new CancellationTokenSource()
+
             try
                 match Current().ObjectStorageProvider with
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | ObjectStorageProvider.AzureBlobStorage ->
                     // This client talks directly to Azure Blob Storage, not the Grace API, so it intentionally omits Grace client identity headers.
-                    use transport = new HttpClientTransport(getHttpClient correlationId)
+                    let httpClient = getHttpClient correlationId
+
+                    // HttpClient's timeout covers sending the payload. Allow for its size, and still end a dead connection.
+                    httpClient.Timeout <-
+                        httpClient.Timeout
+                        + TimeSpan.FromSeconds(
+                            float payload.Length
+                            / SlowestContentBlockUploadRate
+                        )
+
+                    use transport = new HttpClientTransport(httpClient)
 
                     let blobClientOptions = BlobClientOptions(Transport = transport)
                     blobClientOptions.Retry.NetworkTimeout <- TimeSpan.FromMinutes(60.0)
 
                     let blockBlobClient = BlockBlobClient(blobUriWithSasToken, blobClientOptions)
                     use payloadStream = new MemoryStream(payload, writable = false)
-                    let! response = blockBlobClient.UploadAsync(payloadStream)
+                    deadline.CancelAfter(httpClient.Timeout + contentBlockRetryAllowance)
+                    let! response = blockBlobClient.UploadAsync(payloadStream, cancellationToken = deadline.Token)
 
                     return Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken (Some(response.Value.ETag.ToString()))) correlationId)
                 | ObjectStorageProvider.AWSS3 -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
@@ -487,6 +515,14 @@ module Storage =
             with
             | :? RequestFailedException as ex when isExistingContentBlockUploadConflict ex ->
                 return Ok(GraceReturnValue.Create (contentBlockPlacementFromUri blobUriWithSasToken None) correlationId)
+            // The Azure client wraps a cancelled retry in an exception about its retry settings, so check the deadline instead of the type.
+            | _ when deadline.IsCancellationRequested ->
+                return
+                    Error(
+                        GraceError.Create
+                            $"Object storage did not confirm ContentBlock {contentBlockAddress} ({payload.Length / 1024} KB) in time. Save again to retry."
+                            correlationId
+                    )
             | ex ->
                 let exceptionResponse = ExceptionResponse.Create ex
                 return Error(GraceError.Create (exceptionResponse.ToString()) correlationId)
@@ -569,6 +605,7 @@ module Storage =
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId)
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
+                    httpClient.Timeout <- httpClient.Timeout + timeToShareLink
                     do! Auth.addAuthorizationHeader httpClient
                     let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockUploadUri"
                     let jsonContent = createJsonContent parameters
@@ -657,14 +694,19 @@ module Storage =
 
     /// Confirms the object-storage placement for a ContentBlock payload uploaded by the SDK.
     let ConfirmContentBlockUpload (parameters: ConfirmContentBlockUploadParameters) =
-        Common.postServer<ConfirmContentBlockUploadParameters, UploadSessionDecision> (
-            parameters |> Common.ensureCorrelationIdIsSet,
-            "storage/confirmContentBlockUpload"
-        )
+        Common.postServerWithExtraTime<ConfirmContentBlockUploadParameters, UploadSessionDecision>
+            timeToShareLink
+            (parameters |> Common.ensureCorrelationIdIsSet, "storage/confirmContentBlockUpload")
 
-    /// Finalizes a manifest upload session after all reused and uploaded blocks are accounted for.
+    /// Finalizes a manifest upload session after all reused and uploaded blocks are accounted for. The server reads back and
+    /// verifies every block of the file first, so the response may take an extra second per MiB.
     let FinalizeManifestUpload (parameters: FinalizeManifestUploadParameters) =
-        Common.postServer<FinalizeManifestUploadParameters, UploadSessionDecision> (
-            parameters |> Common.ensureCorrelationIdIsSet,
-            "storage/finalizeManifestUpload"
-        )
+        let extraTime =
+            if isNull (box parameters.Manifest) then
+                TimeSpan.Zero
+            else
+                TimeSpan.FromSeconds(float parameters.Manifest.Size / 1048576.0)
+
+        Common.postServerWithExtraTime<FinalizeManifestUploadParameters, UploadSessionDecision>
+            extraTime
+            (parameters |> Common.ensureCorrelationIdIsSet, "storage/finalizeManifestUpload")
