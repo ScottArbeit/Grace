@@ -445,7 +445,7 @@ module WebhookDispatch =
         deserialize<WaitingRetry> (reader.ReadToEnd())
 
     /// The authenticated queue carries mutable attempt state. The immutable original stays in Blob storage.
-    type RetryReference = { Delivery: WebhookDelivery; Scope: WebhookScope; Length: int; Digest: string }
+    type RetryReference = { Delivery: WebhookDelivery; Scope: WebhookScope; Length: int; Digest: string; ExpiresAt: Instant }
 
     let private referenceMarker = Encoding.ASCII.GetBytes("GraceWebhookBlob1:")
 
@@ -454,11 +454,11 @@ module WebhookDispatch =
         $"webhook-retries/{reference.Scope.RepositoryId:N}/{reference.Delivery.WebhookDeliveryId:N}/{reference.Digest}"
 
     /// Keep references distinct from the existing compressed inline encoding.
-    let private encodeReference (reference: RetryReference) =
+    let internal encodeReference (reference: RetryReference) =
         Array.append referenceMarker (Encoding.UTF8.GetBytes(serialize reference))
 
     /// Validate the only non-Guid path component before constructing a Blob client.
-    let private readReference (body: byte array) =
+    let internal readReference (body: byte array) =
         if body.Length >= referenceMarker.Length && body[0 .. referenceMarker.Length - 1] = referenceMarker then
             let reference = deserialize<RetryReference> (Encoding.UTF8.GetString(body, referenceMarker.Length, body.Length - referenceMarker.Length))
             if String.IsNullOrEmpty reference.Digest || reference.Digest.Length <> 64
@@ -478,6 +478,7 @@ module WebhookDispatch =
                     Scope = retry.Scope
                     Length = body.Length
                     Digest = Convert.ToHexString(SHA256.HashData body)
+                    ExpiresAt = (getCurrentInstant ()).Plus(Duration.FromDays(7))
                 }
 
             do! blobs.Write (blobName reference) body token
@@ -1064,26 +1065,57 @@ module WebhookDispatch =
         && before.AttemptCount <= current.AttemptCount
         && current.Status = WebhookDeliveryStatus.RetryScheduled
 
-    /// A transient download failure escapes without settlement. Never delete unverified content.
-    let private resolveRetry (blobs: RetryBlobs) body reference token =
+    /// Distinguish a temporary storage outage from a missing or invalid payload.
+    let rec private transientDownloadFailure (error: exn) =
+        match error with
+        | :? Azure.RequestFailedException as failure ->
+            failure.Status = 0 || failure.Status = 408 || failure.Status = 429 || failure.Status >= 500
+        | :? TimeoutException
+        | :? OperationCanceledException
+        | :? HttpRequestException
+        | :? IO.IOException -> true
+        | :? AggregateException as failures -> failures.InnerExceptions |> Seq.forall transientDownloadFailure
+        | _ -> false
+
+    /// Only an unavailable payload can be retried. A rejected payload must never be sent.
+    type private PayloadFailure =
+        | PayloadUnavailable
+        | PayloadRejected of string
+
+    /// Keep the broker delivery count separate from storage availability. Never delete unverified content.
+    let private resolveRetry (blobs: RetryBlobs) body reference (token: CancellationToken) =
         task {
             match reference with
             | None -> return decodeRetry body, None, None
             | Some pointer ->
                 let path = blobName pointer
-                let! stored = blobs.Read path token
                 let empty = { Delivery = pointer.Delivery; Scope = pointer.Scope; PayloadJson = "" }
+                let! stored =
+                    task {
+                        if pointer.ExpiresAt <= getCurrentInstant () then
+                            return Error(PayloadRejected "Webhook payload expired")
+                        else
+                            try
+                                let! content = blobs.Read path token
+                                return Ok content
+                            with error when transientDownloadFailure error ->
+                                token.ThrowIfCancellationRequested()
+                                return Error PayloadUnavailable
+                    }
+
+                token.ThrowIfCancellationRequested()
                 match stored with
-                | None -> return empty, None, Some "Missing webhook payload"
-                | Some (content, etag, created) ->
+                | Error reason -> return empty, None, Some reason
+                | Ok None -> return empty, None, Some(PayloadRejected "Missing webhook payload")
+                | Ok (Some (content, etag, created)) ->
                     if content.Length <> pointer.Length || Convert.ToHexString(SHA256.HashData content) <> pointer.Digest then
-                        return empty, None, Some "Webhook payload integrity failure"
+                        return empty, None, Some(PayloadRejected "Webhook payload integrity failure")
                     else
                         let original = decodeRetry content
                         if not (matchesReference pointer original) then
-                            return empty, None, Some "Webhook payload identity mismatch"
-                        elif created.AddDays(7.0) <= DateTimeOffset.UtcNow then
-                            return empty, Some(path, etag), Some "Webhook payload expired"
+                            return empty, None, Some(PayloadRejected "Webhook payload identity mismatch")
+                        elif created.AddDays(7.0) <= DateTimeOffset.UtcNow || pointer.ExpiresAt <= getCurrentInstant () then
+                            return empty, Some(path, etag), Some(PayloadRejected "Webhook payload expired")
                         else
                             return { original with Delivery = pointer.Delivery }, Some(path, etag), None
         }
@@ -1156,7 +1188,16 @@ module WebhookDispatch =
                         task {
                             let! retry, cleanup, failure = resolveRetry queue.Blobs locked.Body reference workToken
                             match failure with
-                            | Some reason ->
+                            | Some PayloadUnavailable ->
+                                let due = (getCurrentInstant ()).Plus(Duration.FromSeconds(float WebhookRetryPolicy.Default.InitialDelaySeconds))
+                                let waiting = { retry.Delivery with NextAttemptAt = Some due }
+                                logger.LogWarning(
+                                    "Deferring webhook delivery {WebhookDeliveryId} for rule {WebhookRuleId} because Blob storage is unavailable.",
+                                    waiting.WebhookDeliveryId,
+                                    waiting.WebhookRuleId
+                                )
+                                return retry, waiting, None, true
+                            | Some (PayloadRejected reason) ->
                                 let stopped =
                                     { retry.Delivery with
                                         Status = WebhookDeliveryStatus.DeadLettered
@@ -1179,6 +1220,12 @@ module WebhookDispatch =
                             let later = if nextPass > now then nextPass else now.Plus(interval)
                             { outcome with NextAttemptAt = Some(max due later) }
                         | _ -> outcome
+
+                    // Never move a replacement past the original upload deadline, even during a prolonged outage.
+                    let updated =
+                        match reference, updated.NextAttemptAt with
+                        | Some pointer, Some due -> { updated with NextAttemptAt = Some(min due pointer.ExpiresAt) }
+                        | _ -> updated
 
                     let replacement =
                         match reference, updated.NextAttemptAt with

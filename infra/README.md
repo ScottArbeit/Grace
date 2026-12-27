@@ -22,6 +22,20 @@ Redis database disables access-key authentication and grants that identity the s
 which intentionally permits all Redis commands and keys for this Product V1 slice. Private networking and environment-specific
 reliability decisions remain separate work.
 
+## Deployment hold for existing storage accounts
+
+**Before any deployment to an existing account, export its current lifecycle policy.** Keep the export with the deployment
+records. If the account has no policy, record that result. If you can't read the policy, stop.
+
+Azure replaces the entire account policy when you deploy [storage.bicep](modules/storage.bicep). The template contains
+only the webhook retry rule. Preserve every existing rule in the proposed policy before deployment.
+
+1. Review the complete `what-if` result against the export. Stop if any unrelated rule would change or disappear.
+1. Verify that `expireWebhookRetries` deletes only block Blobs under `zipfiles/webhook-retries/` after seven days.
+   Regular ZIPs use `Grace-ZipFiles/`.
+1. After an authorized deployment, read back the account policy. Compare it with the export and the reviewed change.
+   Confirm that every unrelated rule is unchanged before enabling oversized retries.
+
 ## Build and deploy Grace Server
 
 The production container listens for HTTP on port 5000. Container Apps terminates public HTTPS and forwards requests to
@@ -125,7 +139,7 @@ month after the allowance is consumed.
 
 The lab profile creates these top-level billable resources in one disposable resource group:
 
-- Standard LRS StorageV2 account and Grace blob containers
+- Standard LRS StorageV2 account, Grace blob containers and the seven-day webhook retry lifecycle policy
 - Cosmos DB for NoSQL serverless account, database, and a MultiHash v2 container with ordered paths
   `/PartitionKey`, `/PartitionKey2`, and `/PartitionKey3`. For a fresh pre-production store, set
   `primaryContainerName` to an unused name such as `grace-events-hpk` in the lab or production template.

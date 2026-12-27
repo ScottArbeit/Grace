@@ -1395,6 +1395,24 @@ type WebhookDispatchUnitTests() =
             Assert.That(renewals, Is.EqualTo(if List.contains scenario [ "renew"; "during"; "failed" ] then 1 else 0))
         }
 
+    /// A failed upload must not produce a reference or try to delete an ambiguously committed Blob.
+    [<Test>]
+    member _.OversizedUploadFailureLeavesCleanupToLifecycle() =
+        task {
+            let mutable writes = 0
+            let blobs =
+                { WebhookDispatchTestHelpers.noBlobs with
+                    Write =
+                        fun _ _ _ ->
+                            writes <- writes + 1
+                            Task.FromException(TimeoutException())
+                }
+
+            let body = encodeRetry { Delivery = WebhookDelivery.Default; Scope = WebhookScope.Default; PayloadJson = "{}" }
+            let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> offloadRetry blobs body CancellationToken.None :> Task))
+            Assert.That(writes, Is.EqualTo(1))
+        }
+
     /// A replacement carries the same reference. Only confirmed terminal settlement permits deletion.
     [<TestCase("success")>]
     [<TestCase("missing")>]
@@ -1404,6 +1422,9 @@ type WebhookDispatchUnitTests() =
     [<TestCase("settlement")>]
     [<TestCase("disabled")>]
     [<TestCase("read-failure")>]
+    [<TestCase("identity")>]
+    [<TestCase("cleanup")>]
+    [<TestCase("deadline")>]
     member _.OversizedRetryOwnsOneBlob(scenario: string) =
         task {
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) None
@@ -1442,7 +1463,8 @@ type WebhookDispatchUnitTests() =
                             let content = Array.copy body
                             match scenario with
                             | "missing" -> Task.FromResult None
-                            | "read-failure" -> raise (TimeoutException())
+                            | "read-failure" when calls.Count = 2 -> raise (TimeoutException())
+                            | "deadline" -> failwith "An expired reference must not start a download."
                             | "expired" -> Task.FromResult(Some(content, "etag", DateTimeOffset.UtcNow.AddDays(-8.0)))
                             | "truncated" -> Task.FromResult(Some(content[1..], "etag", DateTimeOffset.UtcNow))
                             | _ ->
@@ -1452,12 +1474,18 @@ type WebhookDispatchUnitTests() =
                         fun name etag _ ->
                             Assert.That((name, etag), Is.EqualTo((path, "etag")))
                             calls.Add "delete"
+                            if scenario = "cleanup" then raise (TimeoutException())
                             Task.CompletedTask
                 }
 
             let! reference = offloadRetry blobs body CancellationToken.None
             Assert.That(reference.Length, Is.LessThan(256 * 1024))
-            let mutable pending = Some reference
+            let pointer = readReference reference |> Option.get
+            let mutable pending =
+                match scenario with
+                | "identity" -> Some(encodeReference { pointer with Delivery = { delivery with WebhookRuleId = Guid.NewGuid() } })
+                | "deadline" -> Some(encodeReference { pointer with ExpiresAt = Instant.MinValue })
+                | _ -> Some reference
             let queue: RetryQueue =
                 {
                     Blobs = blobs
@@ -1481,7 +1509,10 @@ type WebhookDispatchUnitTests() =
                             |> Task.FromResult
                 }
 
-            let transport = WebhookDispatchTestHelpers.RecordingTransport([ TransientFailure(Some 503, "busy"); Succeeded 200 ])
+            let replies =
+                if scenario = "success" || scenario = "settlement" then [ TransientFailure(Some 503, "busy"); Succeeded 200 ]
+                else [ Succeeded 200 ]
+            let transport = WebhookDispatchTestHelpers.RecordingTransport(replies)
             let current = if scenario = "disabled" then { rule with Status = WebhookRuleStatus.Disabled } else rule
 
             /// One queue pass per simulated server.
@@ -1490,13 +1521,27 @@ type WebhookDispatchUnitTests() =
                     WebhookDispatchTestHelpers.configuration WebhookDispatchTestHelpers.hostEnvironment transport
                     WebhookDispatchTestHelpers.sourceVisible 1 CancellationToken.None
 
-            if scenario = "settlement" || scenario = "read-failure" then
+            if scenario = "settlement" then
                 let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> drain () :> Task))
                 Assert.That(pending.Value, Is.EqualTo(reference))
                 Assert.That(calls, Does.Not.Contain("delete"))
             else
                 let! first = drain ()
-                if scenario = "success" then
+                if scenario = "read-failure" then
+                    Assert.That(first.SkippedCount, Is.EqualTo(1))
+                    Assert.That(transport.Requests, Is.Empty)
+                    let deferred = readReference pending.Value |> Option.get
+                    Assert.That(deferred.Delivery.AttemptCount, Is.EqualTo(1))
+                    Assert.That(deferred.Delivery.NextAttemptAt.Value, Is.GreaterThan(delivery.NextAttemptAt.Value))
+                    Assert.That({ deferred with Delivery = { deferred.Delivery with NextAttemptAt = pointer.Delivery.NextAttemptAt } }, Is.EqualTo(pointer))
+                    let! recovered = drain ()
+                    Assert.That(recovered.DeliveredCount, Is.EqualTo(1))
+                    Assert.That(transport.Requests[0].DeliveryId, Is.EqualTo(delivery.WebhookDeliveryId))
+                    Assert.That(calls.ToArray(), Is.EqualTo([| "write"; "read"; "settle"; "read"; "settle"; "delete" |]))
+                elif scenario = "cleanup" then
+                    Assert.That(first.DeliveredCount, Is.EqualTo(1))
+                    Assert.That(calls.ToArray(), Is.EqualTo([| "write"; "read"; "settle"; "delete" |]))
+                elif scenario = "success" then
                     Assert.That(first.RescheduledCount, Is.EqualTo(1))
                     Assert.That(pending.Value.Length, Is.LessThan(256 * 1024))
                     let! last = drain ()
