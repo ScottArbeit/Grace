@@ -1001,6 +1001,21 @@ module Maintenance =
                 | ex -> return renderMaintenanceError parseResult $"Exception in ShowJournal: {ExceptionResponse.Create ex}"
             }
 
+    /// Gets the reason that the Watch journal can't be cleared now, or None when clearing may go ahead.
+    let internal journalClearRefusal () =
+        task {
+            let! inspection = inspectGraceWatchStatus ()
+
+            if watchBlocksLocalStateChange (Current().RootDirectory) inspection.IsLiveProcess then
+                return Some "Grace Watch is running; stop grace watch before clearing the durable Watch journal."
+            elif inspection.Exists && inspection.ReadError.IsSome then
+                return
+                    Some
+                        "Grace Watch status exists but could not be read; stop grace watch or remove stale Watch IPC before clearing the durable Watch journal."
+            else
+                return None
+        }
+
     /// Executes the clear journal command while refusing to race a live Watch process.
     type ClearJournal() =
         inherit AsynchronousCommandLineAction()
@@ -1011,16 +1026,9 @@ module Maintenance =
                 try
                     if parseResult |> verbose then printParseResult parseResult
 
-                    let! inspection = inspectGraceWatchStatus ()
-
-                    if inspection.IsLiveProcess then
-                        return renderMaintenanceError parseResult "Grace Watch is running; stop grace watch before clearing the durable Watch journal."
-                    elif inspection.Exists && inspection.ReadError.IsSome then
-                        return
-                            renderMaintenanceError
-                                parseResult
-                                "Grace Watch status exists but could not be read; stop grace watch or remove stale Watch IPC before clearing the durable Watch journal."
-                    else
+                    match! journalClearRefusal () with
+                    | Some reason -> return renderMaintenanceError parseResult reason
+                    | None ->
                         let! result = Grace.CLI.LocalStateDb.clearWatchJournal (Current().GraceStatusFile)
                         let dto = toClearJournalDto result
 

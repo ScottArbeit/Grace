@@ -1786,10 +1786,7 @@ module Application =
                                |> addMetadata typeof<Review.ReviewCheckpointParameters>
 
                                route "/resolve" Review.ResolveFinding
-                               |> addMetadata typeof<Review.ResolveFindingParameters>
-
-                               route "/deepen" Review.Deepen
-                               |> addMetadata typeof<Review.DeepenReviewParameters> ]
+                               |> addMetadata typeof<Review.ResolveFindingParameters> ]
                     ]
                 subRoute
                     "/queue"
