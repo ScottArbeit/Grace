@@ -1410,10 +1410,8 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
-    /// Routes the assign command from parsed options through validation, the SDK call, and result rendering.
-    let private assignImpl (parseResult: ParseResult) : Tasks.Task<int> =
-        if parseResult |> verbose then printParseResult parseResult
-
+    /// Validates the parsed options and builds the request for branch assign.
+    let internal buildAssignParameters (parseResult: ParseResult) =
         let graceIds = parseResult |> getNormalizedIdsAndNames
         let correlationId = getCorrelationId parseResult
         let validateIncomingParameters = parseResult |> CommonValidations
@@ -1430,11 +1428,7 @@ module Branch =
 
         match validateIncomingParameters, requiredInputs with
         | Error error, _
-        | _, Error error ->
-            Task.FromResult(
-                GraceResult.Error error
-                |> renderOutput parseResult
-            )
+        | _, Error error -> Error error
         | Ok _, Ok _ ->
             let directoryVersionId =
                 if isNull (parseResult.GetResult(Options.directoryVersionId)) then
@@ -1446,7 +1440,7 @@ module Branch =
 
             let blake3Hash = getBlake3HashPrefix parseResult
 
-            let parameters =
+            Ok(
                 Parameters.Branch.AssignParameters(
                     OwnerId = graceIds.OwnerIdString,
                     OwnerName = graceIds.OwnerName,
@@ -1460,9 +1454,22 @@ module Branch =
                     DirectoryVersionId = directoryVersionId,
                     Sha256Hash = sha256Hash,
                     Blake3Hash = blake3Hash,
+                    Message = valueOrEmpty (parseResult.GetValue(Options.message)),
                     CorrelationId = correlationId
                 )
+            )
 
+    /// Sends a valid assign request and renders the result.
+    let private assignImpl (parseResult: ParseResult) : Tasks.Task<int> =
+        if parseResult |> verbose then printParseResult parseResult
+
+        match buildAssignParameters parseResult with
+        | Error error ->
+            Task.FromResult(
+                GraceResult.Error error
+                |> renderOutput parseResult
+            )
+        | Ok parameters ->
             task {
                 let! result =
                     if parseResult |> hasOutput then
@@ -1947,8 +1954,17 @@ module Branch =
             | ex -> return Error(saveFailureError ex (parseResult |> getCorrelationId))
         }
 
-    /// Routes the promotion command from parsed options through validation, the SDK call, and result rendering.
-    let private promotionHandler (parseResult: ParseResult) (message: string) =
+    /// Validates Promote, promotes to the parent Branch and rebases the current Branch using the supplied operations.
+    let internal promotionHandlerWith
+        (readStatus: unit -> Task<GraceStatus>)
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        (getParent: GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        (getReferences: Parameters.Repository.GetReferencesByReferenceIdParameters -> Task<GraceResult<seq<ReferenceDto>>>)
+        (promote: PromoteParameters -> Task<GraceResult<string>>)
+        (rebase: RebaseParameters -> Task<GraceResult<string>>)
+        (parseResult: ParseResult)
+        (message: string)
+        =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
@@ -1961,194 +1977,202 @@ module Branch =
                 | Ok _ ->
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
-                    if parseResult |> hasOutput then
-                        return!
-                            progress
-                                .Columns(progressColumns)
-                                .StartAsync(fun progressContext ->
-                                    task {
-                                        let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Reading Grace status file.[/]")
+                    return!
+                        (progressForOutput parseResult)
+                            .Columns(progressColumns)
+                            .StartAsync(fun progressContext ->
+                                task {
+                                    let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Reading Grace status file.[/]")
 
-                                        let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]Checking if the promotion is valid.[/]", autoStart = false)
+                                    let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]Checking if the promotion is valid.[/]", autoStart = false)
 
-                                        let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]", autoStart = false)
+                                    let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]", autoStart = false)
 
-                                        // Read Grace status file.
-                                        let! graceStatus = readGraceStatusFile ()
-                                        let rootDirectoryId = graceStatus.RootDirectoryId
-                                        let rootDirectorySha256Hash = graceStatus.RootDirectorySha256Hash
-                                        t0.Value <- 100.0
+                                    // Read Grace status file.
+                                    let! graceStatus = readStatus ()
+                                    let rootDirectoryId = graceStatus.RootDirectoryId
+                                    let rootDirectorySha256Hash = graceStatus.RootDirectorySha256Hash
+                                    t0.Value <- 100.0
 
-                                        // Check if the promotion is valid; i.e. it's allowed by the ReferenceTypes enabled in the repository.
-                                        t1.StartTask()
-                                        // For single-step promotion, the current branch's latest commit will become the parent branch's next promotion.
-                                        // If our current state is not the latest commit, print a warning message.
+                                    // Check if the promotion is valid; i.e. it's allowed by the ReferenceTypes enabled in the repository.
+                                    t1.StartTask()
+                                    // For single-step promotion, the current branch's latest commit will become the parent branch's next promotion.
+                                    // If our current state is not the latest commit, print a warning message.
 
-                                        // Get the Dto for the current branch. That will have its latest commit.
-                                        let branchGetParameters =
-                                            GetBranchParameters(
-                                                BranchId = graceIds.BranchIdString,
-                                                BranchName = graceIds.BranchName,
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OwnerName = graceIds.OwnerName,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                OrganizationName = graceIds.OrganizationName,
-                                                RepositoryId = graceIds.RepositoryIdString,
-                                                RepositoryName = graceIds.RepositoryName,
-                                                CorrelationId = graceIds.CorrelationId
-                                            )
+                                    // Get the Dto for the current branch. That will have its latest commit.
+                                    let branchGetParameters =
+                                        GetBranchParameters(
+                                            BranchId = graceIds.BranchIdString,
+                                            BranchName = graceIds.BranchName,
+                                            OwnerId = graceIds.OwnerIdString,
+                                            OwnerName = graceIds.OwnerName,
+                                            OrganizationId = graceIds.OrganizationIdString,
+                                            OrganizationName = graceIds.OrganizationName,
+                                            RepositoryId = graceIds.RepositoryIdString,
+                                            RepositoryName = graceIds.RepositoryName,
+                                            CorrelationId = graceIds.CorrelationId
+                                        )
 
-                                        //logToAnsiConsole
-                                        //    Colors.Verbose
-                                        //    $"In promotionHandler: branchGetParameters:{Environment.NewLine}{serialize branchGetParameters}"
+                                    //logToAnsiConsole
+                                    //    Colors.Verbose
+                                    //    $"In promotionHandler: branchGetParameters:{Environment.NewLine}{serialize branchGetParameters}"
 
-                                        let! branchResult = Branch.Get(branchGetParameters)
+                                    let! branchResult = getBranch branchGetParameters
 
-                                        match branchResult with
-                                        | Ok branchReturnValue ->
-                                            // If we succeeded, get the parent branch Dto. That will have its latest promotion.
-                                            let! parentBranchResult = Branch.GetParentBranch(branchGetParameters)
+                                    match branchResult with
+                                    | Ok branchReturnValue ->
+                                        // If we succeeded, get the parent branch Dto. That will have its latest promotion.
+                                        let! parentBranchResult = getParent branchGetParameters
 
-                                            match parentBranchResult with
-                                            | Ok parentBranchReturnValue ->
-                                                // Yay, we have both Dto's.
-                                                let branchDto = branchReturnValue.ReturnValue
+                                        match parentBranchResult with
+                                        | Ok parentBranchReturnValue ->
+                                            // Yay, we have both Dto's.
+                                            let branchDto = branchReturnValue.ReturnValue
 
-                                                //logToAnsiConsole Colors.Verbose $"In promotionHandler: branchDto:{Environment.NewLine}{serialize branchDto}"
+                                            //logToAnsiConsole Colors.Verbose $"In promotionHandler: branchDto:{Environment.NewLine}{serialize branchDto}"
 
-                                                let parentBranchDto = parentBranchReturnValue.ReturnValue
+                                            let parentBranchDto = parentBranchReturnValue.ReturnValue
 
-                                                let referenceIds =
-                                                    concreteReferenceIds [ branchDto.LatestCommit
-                                                                           branchDto.LatestPromotion ]
+                                            let referenceIds =
+                                                concreteReferenceIds [ branchDto.LatestCommit
+                                                                       branchDto.LatestPromotion ]
 
-                                                if referenceIds.Length > 0 then
-                                                    let getReferencesByReferenceIdParameters =
-                                                        Parameters.Repository.GetReferencesByReferenceIdParameters(
-                                                            OwnerId = graceIds.OwnerIdString,
-                                                            OwnerName = graceIds.OwnerName,
-                                                            OrganizationId = graceIds.OrganizationIdString,
-                                                            OrganizationName = graceIds.OrganizationName,
-                                                            RepositoryId = graceIds.RepositoryIdString,
-                                                            RepositoryName = graceIds.RepositoryName,
-                                                            ReferenceIds = referenceIds,
-                                                            CorrelationId = graceIds.CorrelationId
-                                                        )
+                                            if referenceIds.Length > 0 then
+                                                let getReferencesByReferenceIdParameters =
+                                                    Parameters.Repository.GetReferencesByReferenceIdParameters(
+                                                        OwnerId = graceIds.OwnerIdString,
+                                                        OwnerName = graceIds.OwnerName,
+                                                        OrganizationId = graceIds.OrganizationIdString,
+                                                        OrganizationName = graceIds.OrganizationName,
+                                                        RepositoryId = graceIds.RepositoryIdString,
+                                                        RepositoryName = graceIds.RepositoryName,
+                                                        ReferenceIds = referenceIds,
+                                                        CorrelationId = graceIds.CorrelationId
+                                                    )
 
-                                                    //logToAnsiConsole
-                                                    //    Colors.Verbose
-                                                    //    $"In promotionHandler: getReferencesByReferenceIdParameters:{Environment.NewLine}{serialize getReferencesByReferenceIdParameters}"
+                                                //logToAnsiConsole
+                                                //    Colors.Verbose
+                                                //    $"In promotionHandler: getReferencesByReferenceIdParameters:{Environment.NewLine}{serialize getReferencesByReferenceIdParameters}"
 
-                                                    match! Repository.GetReferencesByReferenceId(getReferencesByReferenceIdParameters) with
-                                                    | Ok returnValue ->
-                                                        let references = returnValue.ReturnValue
+                                                match! getReferences getReferencesByReferenceIdParameters with
+                                                | Ok returnValue ->
+                                                    let references = returnValue.ReturnValue
 
-                                                        let latestPromotableReference =
-                                                            references
-                                                                .OrderByDescending(fun reference -> reference.CreatedAt)
-                                                                .First()
-                                                        // If the current branch's latest reference is not the latest commit - i.e. they've done more work in the branch
-                                                        //   after the commit they're expecting to promote - print a warning.
-                                                        //match getReferencesByReferenceIdResult with
-                                                        //| Ok returnValue ->
-                                                        //    let references = returnValue.ReturnValue
-                                                        //    if referenceDto.DirectoryId <> graceStatus.RootDirectoryId then
-                                                        //        logToAnsiConsole Colors.Important $"Note: the branch has been updated since the latest commit."
-                                                        //| Error error -> () // I don't really care if this call fails, it's just a warning message.
-                                                        t1.Value <- 100.0
+                                                    let latestPromotableReference =
+                                                        references
+                                                            .OrderByDescending(fun reference -> reference.CreatedAt)
+                                                            .First()
+                                                    // If the current branch's latest reference is not the latest commit - i.e. they've done more work in the branch
+                                                    //   after the commit they're expecting to promote - print a warning.
+                                                    //match getReferencesByReferenceIdResult with
+                                                    //| Ok returnValue ->
+                                                    //    let references = returnValue.ReturnValue
+                                                    //    if referenceDto.DirectoryId <> graceStatus.RootDirectoryId then
+                                                    //        logToAnsiConsole Colors.Important $"Note: the branch has been updated since the latest commit."
+                                                    //| Error error -> () // I don't really care if this call fails, it's just a warning message.
+                                                    t1.Value <- 100.0
 
-                                                        // If the current branch is based on the parent's latest promotion, then we can proceed with the promotion.
-                                                        if branchDto.BasedOn.ReferenceId = parentBranchDto.LatestPromotion.ReferenceId then
-                                                            t2.StartTask()
+                                                    // If the current branch is based on the parent's latest promotion, then we can proceed with the promotion.
+                                                    if branchDto.BasedOn.ReferenceId = parentBranchDto.LatestPromotion.ReferenceId then
+                                                        t2.StartTask()
 
-                                                            let promotionParameters =
-                                                                Parameters.Branch.PromoteParameters(
-                                                                    BranchId = $"{parentBranchDto.BranchId}",
+                                                        let promotionParameters =
+                                                            Parameters.Branch.PromoteParameters(
+                                                                BranchId = $"{parentBranchDto.BranchId}",
+                                                                OwnerId = graceIds.OwnerIdString,
+                                                                OwnerName = graceIds.OwnerName,
+                                                                OrganizationId = graceIds.OrganizationIdString,
+                                                                OrganizationName = graceIds.OrganizationName,
+                                                                RepositoryId = graceIds.RepositoryIdString,
+                                                                RepositoryName = graceIds.RepositoryName,
+                                                                ReferenceId = newPromotionReferenceId,
+                                                                DirectoryVersionId = latestPromotableReference.DirectoryId,
+                                                                Sha256Hash = latestPromotableReference.Sha256Hash,
+                                                                Blake3Hash = latestPromotableReference.Blake3Hash,
+                                                                Message = sanitizedMessage,
+                                                                SourceBranchId = branchDto.BranchId,
+                                                                BasedOn = branchDto.BasedOn.ReferenceId,
+                                                                CorrelationId = graceIds.CorrelationId
+                                                            )
+
+                                                        let! promotionResult = promote promotionParameters
+
+                                                        match promotionResult with
+                                                        | Ok returnValue ->
+                                                            //logToAnsiConsole Colors.Verbose $"Succeeded doing promotion."
+
+                                                            //logToAnsiConsole
+                                                            //    Colors.Verbose
+                                                            //    $"{serialize (returnValue.Properties.OrderBy(fun kvp -> kvp.Key))}"
+
+                                                            let promotionReferenceId = returnValue.Properties[ "ReferenceId" ].ToString()
+                                                            //let promotionReferenceId = returnValue.Properties.Item(nameof ReferenceId) :?> string
+
+                                                            let rebaseParameters =
+                                                                Parameters.Branch.RebaseParameters(
+                                                                    BranchId = $"{branchDto.BranchId}",
+                                                                    RepositoryId = $"{branchDto.RepositoryId}",
                                                                     OwnerId = graceIds.OwnerIdString,
                                                                     OwnerName = graceIds.OwnerName,
                                                                     OrganizationId = graceIds.OrganizationIdString,
                                                                     OrganizationName = graceIds.OrganizationName,
-                                                                    RepositoryId = graceIds.RepositoryIdString,
-                                                                    RepositoryName = graceIds.RepositoryName,
-                                                                    ReferenceId = newPromotionReferenceId,
-                                                                    DirectoryVersionId = latestPromotableReference.DirectoryId,
-                                                                    Sha256Hash = latestPromotableReference.Sha256Hash,
-                                                                    Blake3Hash = latestPromotableReference.Blake3Hash,
-                                                                    Message = sanitizedMessage,
-                                                                    SourceBranchId = branchDto.BranchId,
-                                                                    BasedOn = branchDto.BasedOn.ReferenceId,
-                                                                    CorrelationId = graceIds.CorrelationId
+                                                                    ReferenceId = buildPromotionRebaseReferenceId newPromotionReferenceId,
+                                                                    BasedOn = Guid.Parse(promotionReferenceId)
                                                                 )
 
-                                                            let! promotionResult = Branch.Promote(promotionParameters)
+                                                            let! rebaseResult = rebase rebaseParameters
+                                                            t2.Value <- 100.0
 
-                                                            match promotionResult with
+                                                            match rebaseResult with
                                                             | Ok returnValue ->
-                                                                //logToAnsiConsole Colors.Verbose $"Succeeded doing promotion."
+                                                                //logToAnsiConsole Colors.Verbose $"Succeeded doing rebase."
 
-                                                                //logToAnsiConsole
-                                                                //    Colors.Verbose
-                                                                //    $"{serialize (returnValue.Properties.OrderBy(fun kvp -> kvp.Key))}"
+                                                                return promotionResult
+                                                            | Error error -> return Error error
+                                                        | Error error ->
+                                                            t2.Value <- 100.0
+                                                            return Error error
 
-                                                                let promotionReferenceId = returnValue.Properties[ "ReferenceId" ].ToString()
-                                                                //let promotionReferenceId = returnValue.Properties.Item(nameof ReferenceId) :?> string
-
-                                                                let rebaseParameters =
-                                                                    Parameters.Branch.RebaseParameters(
-                                                                        BranchId = $"{branchDto.BranchId}",
-                                                                        RepositoryId = $"{branchDto.RepositoryId}",
-                                                                        OwnerId = graceIds.OwnerIdString,
-                                                                        OwnerName = graceIds.OwnerName,
-                                                                        OrganizationId = graceIds.OrganizationIdString,
-                                                                        OrganizationName = graceIds.OrganizationName,
-                                                                        ReferenceId = buildPromotionRebaseReferenceId newPromotionReferenceId,
-                                                                        BasedOn = Guid.Parse(promotionReferenceId)
-                                                                    )
-
-                                                                let! rebaseResult = Branch.Rebase(rebaseParameters)
-                                                                t2.Value <- 100.0
-
-                                                                match rebaseResult with
-                                                                | Ok returnValue ->
-                                                                    //logToAnsiConsole Colors.Verbose $"Succeeded doing rebase."
-
-                                                                    return promotionResult
-                                                                | Error error -> return Error error
-                                                            | Error error ->
-                                                                t2.Value <- 100.0
-                                                                return Error error
-
-                                                        else
-                                                            return
-                                                                Error(
-                                                                    GraceError.Create
-                                                                        (getErrorMessage BranchError.BranchIsNotBasedOnLatestPromotion)
-                                                                        (parseResult |> getCorrelationId)
-                                                                )
-                                                    | Error error ->
-                                                        t2.Value <- 100.0
-                                                        return Error error
-                                                else
-                                                    return
-                                                        Error(
-                                                            GraceError.Create
-                                                                (getErrorMessage BranchError.PromotionNotAvailableBecauseThereAreNoPromotableReferences)
-                                                                (parseResult |> getCorrelationId)
-                                                        )
-                                            | Error error ->
-                                                t1.Value <- 100.0
-                                                return Error error
+                                                    else
+                                                        return
+                                                            Error(
+                                                                GraceError.Create
+                                                                    (getErrorMessage BranchError.BranchIsNotBasedOnLatestPromotion)
+                                                                    (parseResult |> getCorrelationId)
+                                                            )
+                                                | Error error ->
+                                                    t2.Value <- 100.0
+                                                    return Error error
+                                            else
+                                                return
+                                                    Error(
+                                                        GraceError.Create
+                                                            (getErrorMessage BranchError.PromotionNotAvailableBecauseThereAreNoPromotableReferences)
+                                                            (parseResult |> getCorrelationId)
+                                                    )
                                         | Error error ->
                                             t1.Value <- 100.0
                                             return Error error
-                                    })
-                    else
-                        // Same result, with no output.
-                        return Error(GraceError.Create "Need to implement the else clause." (parseResult |> getCorrelationId))
+                                    | Error error ->
+                                        t1.Value <- 100.0
+                                        return Error error
+                                })
                 | Error error -> return Error error
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
+
+    /// Runs Promote with the current status and the Branch and Repository SDK operations.
+    let private promotionHandler parseResult message =
+        promotionHandlerWith
+            readGraceStatusFile
+            Branch.Get
+            Branch.GetParentBranch
+            Repository.GetReferencesByReferenceId
+            Branch.Promote
+            Branch.Rebase
+            parseResult
+            message
 
     /// Executes the promote command by binding ParseResult values to the SDK request and CLI output contract.
     type Promote() =

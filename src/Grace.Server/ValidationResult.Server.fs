@@ -165,6 +165,7 @@ module ValidationResult =
                             let graceError =
                                 GraceError.Create (ValidationResultError.getErrorMessage ValidationResultError.FailedWhileApplyingEvent) correlationId
 
+                            do! logRequestFailure context "/validation-result/record" "Saved validation result was missing"
                             return! context |> result500ServerError graceError
                         else
                             let graceReturnValue =

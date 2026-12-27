@@ -15,6 +15,7 @@ open Grace.Types.Common
 open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Caching.Memory
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open NodaTime
 open Orleans
@@ -157,6 +158,47 @@ module Services =
 
     /// Adds common attributes to the current OpenTelemetry activity, and returns the result with a 500 Internal server error status.
     let result500ServerError<'T> = returnResult<'T> StatusCodes.Status500InternalServerError
+
+    /// Log a previously unreported 500 using the handler's fixed route and failure description.
+    /// Keep ordinary correlation IDs searchable while excluding unrestricted header text from the log.
+    let internal logRequestFailure (context: HttpContext) (route: string) (failure: string) =
+        task {
+            try
+                let logger =
+                    context
+                        .RequestServices
+                        .GetRequiredService<ILoggerFactory>()
+                        .CreateLogger("Grace.Server")
+
+                let id = getCorrelationId context
+
+                let correlation =
+                    if not (String.IsNullOrEmpty id)
+                       && id.Length <= 64
+                       && String.forall (fun c -> Constants.CorrelationIdAlphabet.Contains(c)) id then
+                        id
+                    else
+                        "[redacted]"
+
+                // Keep the original span for logging providers without forwarding scopes containing the raw request path.
+                let activity = Activity.Current
+
+                let write =
+                    use _flow = System.Threading.ExecutionContext.SuppressFlow()
+
+                    Task.Run (fun () ->
+                        let previous = Activity.Current
+
+                        try
+                            Activity.Current <- activity
+                            logger.LogError("HTTP 500 at {Route}: {Failure}. CorrelationId: {CorrelationId}", route, failure, correlation)
+                        finally
+                            Activity.Current <- previous)
+
+                do! write
+            with
+            | _ -> () // A logging failure must not change the response or trigger an outer handler's error log.
+        }
 
     /// Returns the first of the paths that the repository's current Library catalog owns. A save or reference checks
     /// every path it holds, so this reads the catalog once and judges the paths in memory. A request with no paths

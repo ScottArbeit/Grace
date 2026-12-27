@@ -129,9 +129,6 @@ module DedupeIndex =
             IsAuthoritative = false
         }
 
-    /// Derives the repository-scoped dedupe StoragePool identifier from the repository id.
-    let storagePoolIdForRepositoryId (repositoryId: RepositoryId) = StoragePoolRouting.repositoryDedupeStoragePoolId repositoryId
-
     /// Reads the configured repository StoragePool id and fails closed when routing is unsupported.
     let storagePoolIdForRepository (repositoryDto: RepositoryDto) =
         if isNull (box repositoryDto) then

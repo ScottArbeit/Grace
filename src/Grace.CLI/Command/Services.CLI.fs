@@ -4263,6 +4263,14 @@ module Services =
     /// Reads Watch IPC status for diagnostics without logging file paths, stack traces, or raw JSON.
     let inspectGraceWatchStatus () = inspectGraceWatchStatusAtPath (IpcFileName())
 
+    /// Reports whether a command must leave local state alone because a status it already read may belong to a running Watch.
+    /// This looks at the lock again, because WatchIsRunning was read before the status and can miss a Watch that is starting.
+    let internal watchBlocksLocalStateChange rootDirectory statusReportsLiveWatch =
+        WatchSession.mustRefuse statusReportsLiveWatch (fun () ->
+            IpcFileNameForRootDirectory rootDirectory
+            |> watchLockFileName
+            |> watchLockOperations.Observe)
+
     /// Builds the persisted Grace Watch status snapshot used by check and startup coordination.
     let private createGraceWatchStatusWithPendingWork
         (pendingWorkOverride: bool option)
@@ -4367,8 +4375,9 @@ module Services =
                 graceWatchStatusWriteGate.Release() |> ignore
         }
 
-    /// Writes Grace Watch IPC content after converting the current Grace status snapshot.
-    let private writeGraceWatchInterprocessFileSnapshotUnderGate
+    /// Watch can create its status file. Rebase can only refresh an existing file.
+    let private writeWatchSnapshotUnderGate
+        fileMode
         persistedModeOverride
         pendingWorkOverride
         (graceStatus: GraceStatus)
@@ -4378,7 +4387,7 @@ module Services =
         //logToAnsiConsole Colors.Important $"In updateGraceWatchStatus. newGraceWatchStatus.UpdatedAt: {newGraceWatchStatus.UpdatedAt.ToString(InstantPattern.ExtendedIso.PatternText, CultureInfo.InvariantCulture)}."
         //logToAnsiConsole Colors.Highlighted $"{Markup.Escape(EnhancedStackTrace.Current().ToString())}"
 
-        writeGraceWatchStatusWithPersistedModeCore persistedModeOverride FileMode.Create newGraceWatchStatus
+        writeGraceWatchStatusWithPersistedModeCore persistedModeOverride fileMode newGraceWatchStatus
 
     /// Writes Grace Watch IPC content after converting the current Grace status snapshot.
     let private updateGraceWatchInterprocessFileCore persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride =
@@ -4387,7 +4396,7 @@ module Services =
                 do! graceWatchStatusWriteGate.WaitAsync()
 
                 try
-                    do! writeGraceWatchInterprocessFileSnapshotUnderGate persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
+                    do! writeWatchSnapshotUnderGate FileMode.Create persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
                 finally
                     graceWatchStatusWriteGate.Release() |> ignore
 
@@ -4445,7 +4454,7 @@ module Services =
 
         persistedModeOverride, pendingWorkOverride
 
-    /// Updates Watch IPC identity fields without turning live Watch pending or recovery state into a clean shortcut.
+    /// Refreshes a running Watch's root only when its mode and pending work can be read.
     let private updateGraceWatchInterprocessFilePreservingLiveWorkStateCore beforeWriteBoundary graceStatus directoryIdsOverride =
         task {
             let! _ = inspectGraceWatchStatus ()
@@ -4457,13 +4466,16 @@ module Services =
                     beforeWriteBoundary ()
 
                     let! boundaryInspection = inspectGraceWatchStatus ()
-                    let persistedModeOverride, pendingWorkOverride = liveWorkPreservationFromInspection boundaryInspection
 
-                    do! writeGraceWatchInterprocessFileSnapshotUnderGate persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
+                    if boundaryInspection.WatchIsRunning
+                       && boundaryInspection.Status.IsSome then
+                        let persistedModeOverride, pendingWorkOverride = liveWorkPreservationFromInspection boundaryInspection
+
+                        // Watch can delete its status after the lock check. Never recreate it on Watch's behalf.
+                        do! writeWatchSnapshotUnderGate FileMode.Truncate persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
+                        logToAnsiConsole Colors.Important $"Wrote inter-process communication file."
                 finally
                     graceWatchStatusWriteGate.Release() |> ignore
-
-                logToAnsiConsole Colors.Important $"Wrote inter-process communication file."
             with
             | ex ->
                 logToAnsiConsole Colors.Error $"Exception in updateGraceWatchInterprocessFile."
@@ -4471,7 +4483,7 @@ module Services =
                 logToAnsiConsole Colors.Error $"ex.Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"
         }
 
-    /// Updates Watch IPC identity fields without turning live Watch pending or recovery state into a clean shortcut.
+    /// Refreshes the running Watch's root after Rebase while preserving pending work and recovery mode.
     let updateGraceWatchInterprocessFilePreservingLiveWorkState (graceStatus: GraceStatus) (directoryIdsOverride: HashSet<DirectoryVersionId> option) =
         updateGraceWatchInterprocessFilePreservingLiveWorkStateCore ignore graceStatus directoryIdsOverride
 
@@ -5195,7 +5207,7 @@ module Services =
         else
             localRootBlake3
 
-    /// Reads sync grace status with uploaded directory versions data needed by the command workflow without changing remote state.
+    /// Updates Annotate's local index and root hashes after applying the uploaded file metadata.
     let private syncGraceStatusWithUploadedDirectoryVersions
         (updatedGraceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
@@ -5209,15 +5221,13 @@ module Services =
         let syncedDirectoryVersions =
             uploadedDirectoryVersions
             |> Seq.map (fun uploadedDirectoryVersion ->
-                let mutable localDirectoryVersion = Unchecked.defaultof<LocalDirectoryVersion>
-
-                let lastWriteTimeUtc =
-                    if localDirectoryVersionsById.TryGetValue(uploadedDirectoryVersion.DirectoryVersionId, &localDirectoryVersion) then
-                        localDirectoryVersion.LastWriteTimeUtc
-                    else
-                        DateTime.UtcNow
-
-                uploadedDirectoryVersion.ToLocalDirectoryVersion lastWriteTimeUtc)
+                match localDirectoryVersionsById.TryGetValue uploadedDirectoryVersion.DirectoryVersionId with
+                | true, localDirectoryVersion ->
+                    // The upload step already paired each uploaded file with the write time recorded before hashing it.
+                    let synced = uploadedDirectoryVersion.ToLocalDirectoryVersion localDirectoryVersion.LastWriteTimeUtc
+                    synced.Files <- List<LocalFileVersion>(localDirectoryVersion.Files)
+                    synced
+                | _ -> uploadedDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
             |> Seq.toList
 
         let syncedIndex = GraceIndex()

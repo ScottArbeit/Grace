@@ -11,10 +11,6 @@
     </PropertyGroup>
 
     <ItemGroup>
-      <EmbeddedResource Remove="Actors\**" />
-    </ItemGroup>
-
-    <ItemGroup>
         <Compile Include="..\Grace.Shared\Constants.Shared.fs" Link="Constants.Shared.fs" />
         <Compile Include="..\Grace.Shared\ApiContractVersion.Shared.fs" Link="ApiContractVersion.Shared.fs" />
         <Compile Include="..\Grace.Shared\Utilities.Shared.fs" Link="Utilities.Shared.fs" />

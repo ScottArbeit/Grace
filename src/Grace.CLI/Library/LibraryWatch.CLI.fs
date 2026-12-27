@@ -14,8 +14,8 @@ open System.Threading.Tasks
 /// Version-control work runs on the same tick whatever happens here. Only cancellation of Watch itself propagates.
 module internal LibraryWatch =
 
-    /// The ordinary interval between Library content pulls.
-    let pullInterval = TimeSpan.FromSeconds 5.0
+    /// Recover missed content hints and local edits when the last sync caught up.
+    let private idleSyncInterval = TimeSpan.FromSeconds 60.0
 
     /// Recover missed Repository notifications even when Library sync is disabled or paused.
     let private catalogInterval = TimeSpan.FromSeconds 60.0
@@ -101,11 +101,14 @@ module internal LibraryWatch =
         }
 
     /// Coalesce hints for this Watch connection. Only the timer reads the catalog and updates exclusions.
-    type CatalogRefresh(repositoryId: Guid) =
+    type CatalogRefresh(repositoryId: Guid, wakeSync: unit -> unit) =
         let mutable pending = 0
 
-        /// Ignore notifications for other Repositories.
-        member _.Changed(id: Guid) = if id = repositoryId then Interlocked.Exchange(&pending, 1) |> ignore
+        /// Refresh exclusions on every copy and let participating copies adopt added roots promptly.
+        member _.Changed(id: Guid) =
+            if id = repositoryId then
+                Interlocked.Exchange(&pending, 1) |> ignore
+                wakeSync ()
 
         /// A catalog change may have occurred while the connection was down.
         member _.Reconnected() = Interlocked.Exchange(&pending, 1) |> ignore
@@ -151,7 +154,7 @@ module internal LibraryWatch =
             elif paths.SetEquals state.LockedPaths then state.LockAttempts + 1
             else 1
 
-        let delay = if attempts = 0 then pullInterval else retryDelay attempts
+        let delay = if attempts = 0 then idleSyncInterval else retryDelay attempts
         { state with SyncFailures = 0; LockedPaths = paths; LockAttempts = attempts; NextSync = now + delay }
 
     /// Reports whether an exception means Watch itself is stopping, which is the only thing allowed to propagate.
@@ -223,15 +226,21 @@ module internal LibraryWatch =
 
                     if status.Enabled && not status.Paused then
                         do! ports.EnsureRegistered()
-                        do! ports.Classify()
-                        state <- clearIfNeeded ports SyncFailureSource.Watch state
 
-                        runDue <-
+                        let needsSync =
                             state.SyncFailures > 0
                             || woke
                             || observed
                             || status.State <> "current"
+                            || status.PendingOperationCount > 0
                             || now >= state.NextSync
+
+                        // An edit can arrive after the timer sampled the queue. Leave it queued on idle ticks.
+                        if needsSync then
+                            do! ports.Classify()
+                            runDue <- true
+
+                        state <- clearIfNeeded ports SyncFailureSource.Watch state
                     else
                         // A paused or disabled copy has nothing to retry.
                         state <- clearIfNeeded ports SyncFailureSource.Watch { state with SyncFailures = 0; LockedPaths = noLocks; LockAttempts = 0 }

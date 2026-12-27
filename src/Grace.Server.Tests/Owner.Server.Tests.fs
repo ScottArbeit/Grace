@@ -183,12 +183,11 @@ type Owner() =
 
     /// Verifies the set description with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithValidValues() =
         task {
             let! createdOwnerId = createOwnerAsync ()
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
-            let expectedDescription = $"Description set at {getCurrentInstantGeneral ()}."
+            let expectedDescription = $"Description set at {getCurrentInstantExtended ()}."
 
             parameters.Description <- expectedDescription
             parameters.OwnerId <- createdOwnerId
@@ -206,7 +205,6 @@ type Owner() =
 
     /// Verifies the set type to public scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetTypeToPublic() =
         task {
             let parameters = Parameters.Owner.SetOwnerTypeParameters()
@@ -221,7 +219,6 @@ type Owner() =
 
     /// Verifies the set type to private scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetTypeToPrivate() =
         task {
             let parameters = Parameters.Owner.SetOwnerTypeParameters()
@@ -236,7 +233,6 @@ type Owner() =
 
     /// Verifies the set type to invalid type scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetTypeToInvalidType() =
         task {
             let parameters = Parameters.Owner.SetOwnerTypeParameters()
@@ -250,7 +246,6 @@ type Owner() =
 
     /// Verifies the set type to empty type scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetTypeToEmptyType() =
         task {
             let parameters = Parameters.Owner.SetOwnerTypeParameters()
@@ -264,7 +259,6 @@ type Owner() =
 
     /// Verifies the set description with invalid description scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithInvalidDescription() =
         task {
             let! createdOwnerId = createOwnerAsync ()
@@ -294,12 +288,11 @@ type Owner() =
 
     /// Verifies the set description with invalid owner ID scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithInvalidOwnerId() =
         task {
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
 
-            parameters.Description <- $"Description set at {getCurrentInstantGeneral ()}."
+            parameters.Description <- $"Description set at {getCurrentInstantExtended ()}."
             parameters.OwnerId <- "this is not an owner id"
 
             let! response = Client.PostAsync("/owner/setDescription", createJsonContent parameters)
@@ -310,7 +303,6 @@ type Owner() =
 
     /// Verifies the set description with empty description scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithEmptyDescription() =
         task {
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
@@ -327,11 +319,10 @@ type Owner() =
 
     /// Verifies the set description with empty owner ID scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithEmptyOwnerId() =
         task {
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
-            parameters.Description <- $"Description set at {getCurrentInstantGeneral ()}."
+            parameters.Description <- $"Description set at {getCurrentInstantExtended ()}."
             parameters.OwnerId <- ""
             let! response = Client.PostAsync("/owner/setDescription", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
@@ -342,7 +333,6 @@ type Owner() =
 
     /// Verifies the set search visibility to visible scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSearchVisibilityToVisible() =
         task {
             let! createdOwnerId = createOwnerAsync ()
@@ -362,7 +352,6 @@ type Owner() =
 
     /// Verifies the set search visibility to not visible scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSearchVisibilityToNotVisible() =
         task {
             let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
@@ -377,7 +366,6 @@ type Owner() =
 
     /// Verifies the set search visibility to invalid visibility scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSearchVisibilityToInvalidVisibility() =
         task {
             let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
@@ -391,7 +379,6 @@ type Owner() =
 
     /// Verifies the set search visibility to empty visibility scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSearchVisibilityToEmptyVisibility() =
         task {
             let parameters = Parameters.Owner.SetOwnerSearchVisibilityParameters()
@@ -405,7 +392,6 @@ type Owner() =
 
     /// Verifies the set name to valid name scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetNameToValidName() =
         task {
             let! createdOwnerId = createOwnerAsync ()
@@ -425,7 +411,6 @@ type Owner() =
 
     /// Verifies the set name to invalid name scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetNameToInvalidName() =
         task {
             let parameters = Parameters.Owner.SetOwnerNameParameters()
@@ -439,7 +424,6 @@ type Owner() =
 
     /// Verifies the set name to empty name scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetNameToEmptyName() =
         task {
             let parameters = Parameters.Owner.SetOwnerNameParameters()
