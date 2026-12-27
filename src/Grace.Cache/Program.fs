@@ -1,6 +1,7 @@
 namespace Grace.Cache
 
 open System
+open System.IO
 open System.Net
 open System.Net.Http
 open Grace.Cache.Storage
@@ -183,8 +184,11 @@ module Host =
                                     "CacheArtifactGrantValidationKeyUnavailable"
                                     "The Server validation key is unavailable."
                         | Ok artifact ->
-                            match CacheArtifactStore.inspect artifacts (tupleForArtifact artifact) with
-                            | Hit finalPath -> return Results.File(finalPath, "application/zip")
+                            match CacheArtifactStore.locateForGet artifacts (tupleForArtifact artifact) with
+                            | Hit finalPath ->
+                                // Keep this response on its open file while a repair renames a verified ZIP into place.
+                                let stream = File.Open(finalPath, FileMode.Open, FileAccess.Read, FileShare.Read ||| FileShare.Delete)
+                                return Results.File(stream, "application/zip")
                             | Rejected message -> return problem StatusCodes.Status400BadRequest "CacheRequestInvalid" message
                             | _ -> return Results.NotFound()
                     | _ -> return problem StatusCodes.Status400BadRequest "CacheRequestInvalid" "Repository and directory version identities must be GUIDs."
@@ -208,16 +212,17 @@ module Host =
                         return problem StatusCodes.Status400BadRequest "CachePermitInvalid" "A fill permit is required."
                     else
                         match! coordinator.Fill(repositoryId, directoryVersionId, request.Permit, context.RequestAborted) with
-                        | Ok artifact ->
-                            match CacheArtifactStore.inspect artifacts (tupleForArtifact artifact) with
-                            | Hit _ -> return Results.NoContent()
-                            | _ -> return problem StatusCodes.Status502BadGateway "CachePostFillVerificationFailed" "The committed artifact did not verify."
+                        | Ok _ -> return Results.NoContent()
                         | Error CapacityExceeded ->
                             return problem StatusCodes.Status429TooManyRequests "CacheFillCapacityExceeded" "Distinct fill capacity is full."
                         | Error TupleConflict ->
                             return problem StatusCodes.Status409Conflict "CacheArtifactConflict" "A conflicting immutable tuple already owns this artifact."
                         | Error CacheFillError.RecoveryRequired ->
-                            return problem StatusCodes.Status409Conflict "CacheRecoveryRequired" "Local Cache state requires an explicit reset."
+                            return
+                                problem
+                                    StatusCodes.Status409Conflict
+                                    "CacheRecoveryRequired"
+                                    "The Cache could not store the ZIP. Retry the request. If it still fails, check local Cache storage."
                         | Error RedemptionFailed ->
                             return problem StatusCodes.Status403Forbidden "CachePermitRedemptionFailed" "Grace Server rejected the fill permit."
                         | Error SourceUnavailable ->

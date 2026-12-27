@@ -10,6 +10,7 @@ open Microsoft.Data.Sqlite
 open SQLitePCL
 
 [<assembly: InternalsVisibleTo("Grace.Cache.Storage.Tests")>]
+[<assembly: InternalsVisibleTo("Grace.Cache")>]
 do ()
 
 /// Reports the SQLite settings verified whenever a storage store gains process ownership.

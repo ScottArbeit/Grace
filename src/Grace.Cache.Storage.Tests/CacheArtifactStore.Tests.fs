@@ -147,6 +147,124 @@ type private ConflictControlExpectation =
 [<TestFixture>]
 type CacheArtifactStoreTests() =
 
+    /// Model replacement errors on either side of publication using only this test's files.
+    [<TestCase("missing")>]
+    [<TestCase("damaged")>]
+    [<TestCase("installed")>]
+    member _.``failed repair recovers only verified final bytes after restart``(residue: string) =
+        let databasePath, managedRoot, store, artifacts = CacheArtifactStoreTestSupport.createSession ()
+        let payload = CacheArtifactStoreTestSupport.payload
+        let tuple = CacheArtifactStoreTestSupport.createTuple "failed-repair" payload
+        let path = CacheArtifactStore.finalPathForTest artifacts tuple
+
+        try
+            use source = CacheArtifactStoreTestSupport.source payload
+
+            CacheArtifactStore.commit artifacts tuple source
+            |> CacheArtifactStoreTestSupport.requireOutcome Filled
+
+            File.WriteAllBytes(path, Array.zeroCreate payload.Length)
+            let outcome, damaged = CacheArtifactStore.inspectForFill artifacts tuple
+            CacheArtifactStoreTestSupport.requireOutcome Absent outcome
+
+            /// Download a fresh copy through the same staged publication path as the coordinator.
+            let stage current =
+                use input = CacheArtifactStoreTestSupport.source payload
+
+                CacheArtifactStore.stage current tuple input
+                |> CacheArtifactStoreTestSupport.requireStaged
+
+            /// Leave the old file, neither file at the destination, or the installed file before reporting failure.
+            let failReplacement staged final =
+                match residue with
+                | "missing" -> File.Delete(final)
+                | "installed" -> File.Move(staged, final, true)
+                | _ -> ()
+
+                raise (IOException("Simulated replacement failure."))
+
+            match CacheArtifactStore.publishWithReplacement failReplacement artifacts damaged (stage artifacts) with
+            | RecoveryRequired _ -> ()
+            | other -> Assert.Fail($"Expected a failed repair, got {other}.")
+
+            CacheStore.disposeStore store
+            let reopened, current = CacheArtifactStoreTestSupport.reopen databasePath managedRoot
+
+            try
+                match residue, CacheArtifactStore.locateForGet current tuple with
+                | "installed", Hit found -> Assert.That(found, Is.EqualTo(path))
+                | ("missing"
+                  | "damaged"),
+                  Absent ->
+                    let next, previous = CacheArtifactStore.inspectForFill current tuple
+                    CacheArtifactStoreTestSupport.requireOutcome Absent next
+
+                    CacheArtifactStore.publishAfterInspection current previous (stage current)
+                    |> CacheArtifactStoreTestSupport.requireOutcome Filled
+                | _, other -> Assert.Fail($"Unexpected GET after {residue} replacement error: {other}.")
+
+                Assert.That(File.ReadAllBytes(path), Is.EqualTo<byte>(payload))
+
+                CacheArtifactStore.inspect current tuple
+                |> CacheArtifactStoreTestSupport.requireOutcome (Hit path)
+            finally
+                CacheStore.disposeStore reopened
+        finally
+            CacheArtifactStoreTestSupport.closeSession databasePath store
+
+    /// A GET may locate a Complete ZIP even when the test holds the only handle allowed to read its contents.
+    [<Test>]
+    member _.``GET locates an exact Complete ZIP without opening its bytes``() =
+        let databasePath, _, store, artifacts = CacheArtifactStoreTestSupport.createSession ()
+        let payload = CacheArtifactStoreTestSupport.payload
+        let tuple = CacheArtifactStoreTestSupport.createTuple "granted-get" payload
+
+        try
+            use source = CacheArtifactStoreTestSupport.source payload
+
+            CacheArtifactStore.commit artifacts tuple source
+            |> CacheArtifactStoreTestSupport.requireOutcome Filled
+
+            let path = CacheArtifactStore.finalPathForTest artifacts tuple
+            use held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None)
+
+            CacheArtifactStore.locateForGet artifacts tuple
+            |> CacheArtifactStoreTestSupport.requireOutcome (Hit path)
+
+            held.Dispose()
+            File.Delete(path)
+
+            match CacheArtifactStore.locateForGet artifacts tuple with
+            | RecoveryRequired _ -> ()
+            | other -> Assert.Fail($"Missing ZIP returned {other}.")
+        finally
+            CacheArtifactStoreTestSupport.closeSession databasePath store
+
+    /// Verify the file that will be renamed even when the source stream matched the expected hash.
+    [<Test>]
+    member _.``changed staged bytes cannot be published``() =
+        let databasePath, _, store, artifacts = CacheArtifactStoreTestSupport.createSession ()
+        let payload = CacheArtifactStoreTestSupport.payload
+        let tuple = CacheArtifactStoreTestSupport.createTuple "changed-stage" payload
+
+        try
+            use source = CacheArtifactStoreTestSupport.source payload
+
+            let staged =
+                CacheArtifactStore.stage artifacts tuple source
+                |> CacheArtifactStoreTestSupport.requireStaged
+
+            File.WriteAllBytes(staged.Path, Array.zeroCreate payload.Length)
+
+            match CacheArtifactStore.publishStaged artifacts staged with
+            | Rejected _ -> ()
+            | other -> Assert.Fail($"Unexpected publication result {other}.")
+
+            CacheArtifactStore.inspect artifacts tuple
+            |> CacheArtifactStoreTestSupport.requireOutcome Absent
+        finally
+            CacheArtifactStoreTestSupport.closeSession databasePath store
+
     /// Confirms two network-stage equivalents may overlap before short serialized publication.
     [<Test>]
     member _.``independent staging overlaps and publication serializes exact commits``() =

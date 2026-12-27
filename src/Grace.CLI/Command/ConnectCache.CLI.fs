@@ -214,22 +214,24 @@ module internal ConnectCache =
     let private problemError correlationId operation (problem: CacheProblem) =
         GraceError.Create $"{operation} failed: {problem.Code}: {problem.Detail}" correlationId
 
-    /// Caps exponential backoff for both kinds of fill retry at two seconds.
-    let private retryDelay attempt =
-        let milliseconds = min 2000 (100 * (1 <<< min attempt 5))
-        TimeSpan.FromMilliseconds(float milliseconds)
+    /// A full Cache delays the next attempt without spending a download retry.
+    type private FillRetry = { Elapsed: unit -> TimeSpan; Attempt: int; DownloadRetries: int; Code: string }
 
-    /// Both problems share the first rejection's clock. Only source failures spend a source retry.
-    type private FillRetry = { Elapsed: unit -> TimeSpan; Attempt: int; SourceRetries: int; Code: string }
+    /// Carry the first retry's deadline through preparation, fill and GET.
+    let private retryBudget = TimeSpan.FromSeconds(60.0)
 
-    /// Match the status and code together so an unrelated 503 never starts a retry.
-    let private nextFillRetry dependencies (retry: FillRetry option) status code =
-        let attempt, sourceRetries =
+    /// Source failures and hash mismatches spend the same two retries. Capacity only advances backoff.
+    let private nextRetry dependencies (retry: FillRetry option) code =
+        let attempt, downloads =
             match retry with
-            | Some state -> state.Attempt, state.SourceRetries
+            | Some state -> state.Attempt, state.DownloadRetries
             | None -> 0, 0
 
-        let next count =
+        let capacity = code = "CacheFillCapacityExceeded"
+
+        if not capacity && downloads >= 2 then
+            None
+        else
             Some
                 {
                     Elapsed =
@@ -237,14 +239,19 @@ module internal ConnectCache =
                         |> Option.map (fun state -> state.Elapsed)
                         |> Option.defaultWith dependencies.StartTimer
                     Attempt = attempt + 1
-                    SourceRetries = count
+                    DownloadRetries = if capacity then downloads else downloads + 1
                     Code = code
                 }
 
-        match status, code with
-        | HttpStatusCode.TooManyRequests, "CacheFillCapacityExceeded" -> next sourceRetries
-        | HttpStatusCode.ServiceUnavailable, "CacheSourceUnavailable" when sourceRetries < 2 -> next (sourceRetries + 1)
-        | _ -> None
+    /// Cap exponential backoff at two seconds and never wait past the last permitted retry.
+    let private backoff dependencies retry cancellationToken =
+        let milliseconds = min 2000 (100 * (1 <<< min (retry.Attempt - 1) 5))
+        let remaining = retryBudget - retry.Elapsed()
+
+        if remaining <= TimeSpan.Zero then
+            Task.CompletedTask
+        else
+            dependencies.Delay (min remaining (TimeSpan.FromMilliseconds(float milliseconds))) cancellationToken
 
     /// Reads the current Cache process public key from its loopback endpoint.
     let private readPublicKey dependencies cacheUri correlationId cancellationToken =
@@ -274,7 +281,7 @@ module internal ConnectCache =
 
         dependencies.Prepare parameters
 
-    /// Waits cancellably for Server preparation and limits retry preparation to the remaining time.
+    /// Wait cancellably for Server preparation within any remaining retry budget.
     let private awaitPreparation
         dependencies
         repositoryId
@@ -299,7 +306,7 @@ module internal ConnectCache =
                 | :? TimeoutException -> return Error()
         }
 
-    /// Obtain a fresh permit for each retry. The deadline limits when a fill may start, not how long it may run.
+    /// The deadline limits when a fill may start. A fill that has already started may finish.
     let rec private fillUntilAvailable
         (dependencies: Dependencies)
         (cacheUri: Uri)
@@ -313,22 +320,22 @@ module internal ConnectCache =
         =
         task {
             cancellationToken.ThrowIfCancellationRequested()
-            let budget = TimeSpan.FromSeconds(60.0)
 
             let remaining =
                 retry
-                |> Option.map (fun state -> budget - state.Elapsed())
+                |> Option.map (fun state -> retryBudget - state.Elapsed())
 
-            let expired code = Error(GraceError.Create $"{code} retry budget expired after 60 seconds." correlationId)
-
-            let lastCode =
+            let code =
                 retry
                 |> Option.map (fun state -> state.Code)
                 |> Option.defaultValue "Cache fill"
 
+            /// Name the failure that started this retry.
+            let expired () = Error(GraceError.Create $"{code} retry budget expired after 60 seconds." correlationId)
+
             if remaining
                |> Option.exists (fun value -> value <= TimeSpan.Zero) then
-                return expired lastCode
+                return expired ()
             else
                 let! awaitedPreparation =
                     match prepared with
@@ -336,51 +343,54 @@ module internal ConnectCache =
                     | None -> awaitPreparation dependencies repositoryId directoryVersionId publicKey correlationId remaining cancellationToken
 
                 match awaitedPreparation with
-                | Error () -> return expired lastCode
+                | Error () -> return expired ()
                 | Ok _ when
                     retry
-                    |> Option.exists (fun state -> state.Elapsed() >= budget)
+                    |> Option.exists (fun state -> state.Elapsed() >= retryBudget)
                     ->
-                    return expired lastCode
+                    return expired ()
                 | Ok (Error error) -> return Error error
                 | Ok (Ok preparation) ->
                     use! fillResponse =
                         sendFill dependencies (fillUri cacheUri repositoryId directoryVersionId) preparation.ReturnValue.Permit cancellationToken
 
                     if fillResponse.StatusCode = HttpStatusCode.NoContent then
-                        return Ok preparation
+                        return Ok(preparation, retry)
                     elif fillResponse.StatusCode = HttpStatusCode.TooManyRequests
                          || fillResponse.StatusCode = HttpStatusCode.ServiceUnavailable then
-                        let! problemResult = readProblem fillResponse correlationId cancellationToken
-
-                        match problemResult with
+                        match! readProblem fillResponse correlationId cancellationToken with
                         | Error error -> return Error error
-                        | Ok problem ->
-                            match nextFillRetry dependencies retry fillResponse.StatusCode problem.Code with
+                        | Ok problem when
+                            (fillResponse.StatusCode = HttpStatusCode.TooManyRequests && problem.Code = "CacheFillCapacityExceeded")
+                            || (fillResponse.StatusCode = HttpStatusCode.ServiceUnavailable && problem.Code = "CacheSourceUnavailable")
+                            ->
+                            match nextRetry dependencies retry problem.Code with
                             | None -> return Error(problemError correlationId "Cache fill" problem)
                             | Some next ->
-                                let remaining = budget - next.Elapsed()
+                                do! backoff dependencies next cancellationToken
 
-                                if remaining <= TimeSpan.Zero then
-                                    return expired problem.Code
-                                else
-                                    let delay = min remaining (retryDelay (next.Attempt - 1))
-                                    do! dependencies.Delay delay cancellationToken
-
-                                    return!
-                                        fillUntilAvailable
-                                            dependencies
-                                            cacheUri
-                                            repositoryId
-                                            directoryVersionId
-                                            publicKey
-                                            correlationId
-                                            cancellationToken
-                                            (Some next)
-                                            None
+                                return!
+                                    fillUntilAvailable
+                                        dependencies
+                                        cacheUri
+                                        repositoryId
+                                        directoryVersionId
+                                        publicKey
+                                        correlationId
+                                        cancellationToken
+                                        (Some next)
+                                        None
+                        | Ok problem -> return Error(problemError correlationId "Cache fill" problem)
                     else
                         return Error(unexpectedStatus correlationId "Cache fill" fillResponse.StatusCode)
         }
+
+    /// Only a complete response with a mismatched hash warrants a report.
+    type private Download<'T> =
+        | Verified of 'T
+        | Missing
+        | Mismatch of GraceError
+        | GetFailed of GraceError
 
     /// Stages the complete Cache response, verifies only BLAKE3, then permits downstream ZIP consumption.
     let private consumeResponse (response: HttpResponseMessage) expectedBlake3 correlationId (cancellationToken: CancellationToken) consume =
@@ -395,75 +405,106 @@ module internal ConnectCache =
                 let! observedBlake3 = Services.computeBlake3ForFile staged
 
                 if observedBlake3 <> expectedBlake3 then
-                    return Error(GraceError.Create "Cache artifact BLAKE3 verification failed before Connect consumed the ZIP." correlationId)
+                    return Mismatch(GraceError.Create "Cache artifact BLAKE3 verification failed before Connect consumed the ZIP." correlationId)
                 else
                     staged.Position <- 0L
                     let! result = consume (staged :> Stream)
-                    return Ok result
+                    return Verified result
             finally
                 if File.Exists(temporaryPath) then File.Delete(temporaryPath)
         }
 
-    /// Supplies one exact verified Cache GET stream to the caller while its HTTP response remains alive.
+    /// A fresh permit must still identify the ZIP whose GET failed, including its original BLAKE3.
+    let private forArtifact dependencies artifact correlationId =
+        { dependencies with
+            Prepare =
+                fun parameters ->
+                    task {
+                        match! dependencies.Prepare parameters with
+                        | Ok prepared when prepared.ReturnValue.Artifact <> artifact ->
+                            return Error(GraceError.Create "Cache preparation changed the requested ZIP during recovery." correlationId)
+                        | result -> return result
+                    }
+        }
+
+    /// Dispose the previous response and temporary file before asking for another fill.
+    let private download dependencies uri grant expectedBlake3 correlationId cancellationToken consume initial =
+        task {
+            use! response = send dependencies HttpMethod.Get uri (Some grant) cancellationToken
+
+            if response.StatusCode = HttpStatusCode.OK then
+                return! consumeResponse response expectedBlake3 correlationId cancellationToken consume
+            elif initial
+                 && response.StatusCode = HttpStatusCode.NotFound then
+                return Missing
+            else
+                let operation = if initial then "Cache GET" else "Post-fill Cache GET"
+                return GetFailed(unexpectedStatus correlationId operation response.StatusCode)
+        }
+
+    /// Report a mismatch through the permit-only fill route. All retries share the first failure's clock.
+    let private retrieve
+        dependencies
+        cacheUri
+        repositoryId
+        directoryVersionId
+        publicKey
+        correlationId
+        (cancellationToken: CancellationToken)
+        (preparation: GraceReturnValue<DirectoryVersionZipPreparation>)
+        consume
+        =
+        let uri = artifactUri cacheUri repositoryId directoryVersionId
+        let artifact = preparation.ReturnValue.Artifact
+        let dependencies = forArtifact dependencies artifact correlationId
+
+        /// A miss can use the original permit. Each mismatch needs a fresh permit, even after a successful fill.
+        let rec get (current: GraceReturnValue<DirectoryVersionZipPreparation>) initial retry =
+            task {
+                let! result = download dependencies uri current.ReturnValue.ArtifactGrant artifact.Blake3Hash correlationId cancellationToken consume initial
+
+                match result with
+                | Verified value -> return Ok value
+                | GetFailed error -> return Error error
+                | Missing -> return! fill retry (Some current)
+                | Mismatch error ->
+                    cancellationToken.ThrowIfCancellationRequested()
+
+                    match nextRetry dependencies retry "Cache artifact BLAKE3 verification failed" with
+                    | None -> return Error error
+                    | Some next ->
+                        do! backoff dependencies next cancellationToken
+                        return! fill (Some next) None
+            }
+
+        /// Keep the same retry state after a successful fill and refresh an expired grant before the GET.
+        and fill retry prepared =
+            task {
+                let! result = fillUntilAvailable dependencies cacheUri repositoryId directoryVersionId publicKey correlationId cancellationToken retry prepared
+
+                match result with
+                | Error error -> return Error error
+                | Ok (used, state) when dependencies.UtcNow() < used.ReturnValue.ArtifactGrantExpiresAt -> return! get used false state
+                | Ok (_, state) ->
+                    match! awaitPreparation dependencies repositoryId directoryVersionId publicKey correlationId None cancellationToken with
+                    | Error () -> return Error(GraceError.Create "Cache grant refresh timed out." correlationId)
+                    | Ok (Error error) -> return Error error
+                    | Ok (Ok refreshed) -> return! get refreshed false state
+            }
+
+        get preparation true None
+
+    /// Supplies only a complete, verified Cache GET stream to the caller.
     let internal useVerifiedZipWith (dependencies: Dependencies) cacheUri repositoryId directoryVersionId correlationId cancellationToken consume =
         task {
-            let uri = artifactUri cacheUri repositoryId directoryVersionId
-            let! publicKeyResult = readPublicKey dependencies cacheUri correlationId cancellationToken
-
-            match publicKeyResult with
+            match! readPublicKey dependencies cacheUri correlationId cancellationToken with
             | Error error -> return Error error
             | Ok publicKey ->
-                let! initialPreparation = awaitPreparation dependencies repositoryId directoryVersionId publicKey correlationId None cancellationToken
-
-                match initialPreparation with
+                match! awaitPreparation dependencies repositoryId directoryVersionId publicKey correlationId None cancellationToken with
                 | Error () -> return Error(GraceError.Create "Cache fill preparation timed out." correlationId)
                 | Ok (Error error) -> return Error error
                 | Ok (Ok preparation) ->
-                    use! response = send dependencies HttpMethod.Get uri (Some preparation.ReturnValue.ArtifactGrant) cancellationToken
-
-                    if response.StatusCode = HttpStatusCode.OK then
-                        return! consumeResponse response preparation.ReturnValue.Artifact.Blake3Hash correlationId cancellationToken consume
-                    elif response.StatusCode = HttpStatusCode.NotFound then
-                        let! fillResult =
-                            fillUntilAvailable
-                                dependencies
-                                cacheUri
-                                repositoryId
-                                directoryVersionId
-                                publicKey
-                                correlationId
-                                cancellationToken
-                                None
-                                (Some preparation)
-
-                        match fillResult with
-                        | Error error -> return Error error
-                        | Ok usedPreparation ->
-                            let! postFillPreparation =
-                                if dependencies.UtcNow()
-                                   >= usedPreparation.ReturnValue.ArtifactGrantExpiresAt then
-                                    prepareFill dependencies repositoryId directoryVersionId publicKey correlationId
-                                else
-                                    Task.FromResult(Ok usedPreparation)
-
-                            match postFillPreparation with
-                            | Error error -> return Error error
-                            | Ok currentPreparation ->
-                                use! verifiedResponse =
-                                    send dependencies HttpMethod.Get uri (Some currentPreparation.ReturnValue.ArtifactGrant) cancellationToken
-
-                                if verifiedResponse.StatusCode <> HttpStatusCode.OK then
-                                    return Error(unexpectedStatus correlationId "Post-fill Cache GET" verifiedResponse.StatusCode)
-                                else
-                                    return!
-                                        consumeResponse
-                                            verifiedResponse
-                                            currentPreparation.ReturnValue.Artifact.Blake3Hash
-                                            correlationId
-                                            cancellationToken
-                                            consume
-                    else
-                        return Error(unexpectedStatus correlationId "Cache GET" response.StatusCode)
+                    return! retrieve dependencies cacheUri repositoryId directoryVersionId publicKey correlationId cancellationToken preparation consume
         }
 
     let private httpClient = new HttpClient()
