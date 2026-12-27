@@ -71,9 +71,6 @@ module ReviewCommand =
 
         let note = new Option<string>("--note", Required = false, Description = "Optional note for the resolution.", Arity = ArgumentArity.ExactlyOne)
 
-        let chapterId =
-            new Option<string>("--chapter", Required = false, Description = "Chapter ID <Sha256Hash> for targeted deepening.", Arity = ArgumentArity.ExactlyOne)
-
         let candidateId =
             new Option<string>(
                 "--candidate",
@@ -552,55 +549,6 @@ module ReviewCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the deepen command from parsed options through validation, the SDK call, and result rendering.
-    let private deepenHandler (parseResult: ParseResult) =
-        task {
-            try
-                if parseResult |> verbose then printParseResult parseResult
-                let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                let promotionSetIdRaw =
-                    parseResult.GetValue(Options.promotionSetId)
-                    |> Option.ofObj
-                    |> Option.defaultValue String.Empty
-
-                match tryParseGuid promotionSetIdRaw ReviewError.InvalidPromotionSetId parseResult with
-                | Error error -> return Error error
-                | Ok promotionSetId ->
-                    let chapterId =
-                        parseResult.GetValue(Options.chapterId)
-                        |> Option.ofObj
-                        |> Option.defaultValue String.Empty
-
-                    let parameters =
-                        Parameters.Review.DeepenReviewParameters(
-                            PromotionSetId = promotionSetId.ToString(),
-                            ChapterId = chapterId,
-                            OwnerId = graceIds.OwnerIdString,
-                            OwnerName = graceIds.OwnerName,
-                            OrganizationId = graceIds.OrganizationIdString,
-                            OrganizationName = graceIds.OrganizationName,
-                            RepositoryId = graceIds.RepositoryIdString,
-                            RepositoryName = graceIds.RepositoryName,
-                            CorrelationId = graceIds.CorrelationId
-                        )
-
-                    return! Review.Deepen(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
-        }
-
-    /// Executes the deepen command by binding ParseResult values to the SDK request and CLI output contract.
-    type Deepen() =
-        inherit AsynchronousCommandLineAction()
-
-        /// Runs the asynchronous deepen action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
-            task {
-                let! result = deepenHandler parseResult
-                return result |> renderOutput parseResult
-            }
-
     /// Prints a fetched report as Markdown for human output, and returns it in the JSON export's order for JSON output.
     let internal completeReportShow (parseResult: ParseResult) (result: GraceResult<ReviewReportResult>) =
         match result with
@@ -774,15 +722,6 @@ module ReviewCommand =
 
         resolveCommand.Action <- new Resolve()
         reviewCommand.Subcommands.Add(resolveCommand)
-
-        let deepenCommand =
-            new Command("deepen", Description = "Request deeper analysis (stub).")
-            |> addOption Options.promotionSetId
-            |> addOption Options.chapterId
-            |> addCommonOptions
-
-        deepenCommand.Action <- new Deepen()
-        reviewCommand.Subcommands.Add(deepenCommand)
 
         let reportCommand = new Command("report", Description = "Generate candidate-first unified review reports.")
 
