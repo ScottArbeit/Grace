@@ -1787,6 +1787,95 @@ module CurrentStateCaptureCliTests =
             appliedStatus |> should equal true
         | Error error -> Assert.Fail($"Expected auto-save success, got: {error.Error}")
 
+    /// Annotate's implicit Save must preserve the times of both uploaded files and unchanged siblings for the next scan.
+    [<Test>]
+    let ``scan after annotate skips unchanged files and finds edits to either size or write time`` () =
+        withTempRepo (fun root configuration ->
+            let sibling = Path.Combine(root, "sibling.txt")
+            let added = Path.Combine(root, "added.txt")
+            let firstWrite = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+            File.WriteAllText(sibling, "first")
+            File.SetLastWriteTimeUtc(sibling, firstWrite)
+
+            let previousStatus =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            let savedRoot =
+                (getRootDirectoryVersion previousStatus)
+                    .ToDirectoryVersion
+
+            File.WriteAllText(added, "second")
+            File.SetLastWriteTimeUtc(added, firstWrite.AddMinutes(1.0))
+            let siblingTime = File.GetLastWriteTimeUtc sibling
+            let addedTime = File.GetLastWriteTimeUtc added
+            let mutable appliedStatus = GraceStatus.Default
+            let mutable appliedRoot = LocalDirectoryVersion.Default
+
+            let operations =
+                { defaultOperations (branch true ReferenceDto.Default) with
+                    ReadGraceStatus = fun () -> Task.FromResult(previousStatus)
+                    ScanForDifferences = scanForDifferences
+                    BuildUpdatedGraceStatus = getNewGraceStatusAndDirectoryVersions
+                    UploadFileVersions =
+                        fun files ->
+                            Task.FromResult(
+                                Ok(
+                                    files
+                                    |> Seq.map (fun file -> file.ToFileVersion)
+                                    |> Seq.toArray
+                                )
+                            )
+                    GetSavedDirectoryVersions = fun _ -> Task.FromResult(Ok [| savedRoot |])
+                    ApplyGraceStatusIncremental =
+                        fun status versions _ ->
+                            appliedStatus <- status
+                            appliedRoot <- Seq.exactlyOne versions
+                            Task.FromResult(())
+                }
+
+            match (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
+                .GetAwaiter()
+                .GetResult()
+                with
+            | Error error -> Assert.Fail(error.Error)
+            | Ok captured -> Assert.That(captured.Source, Is.EqualTo(CreatedSave))
+
+            for directory in
+                [
+                    appliedRoot
+                    getRootDirectoryVersion appliedStatus
+                ] do
+                let times =
+                    directory.Files
+                    |> Seq.map (fun file -> file.RelativePath, file.LastWriteTimeUtc)
+                    |> dict
+
+                Assert.That(times[RelativePath "added.txt"], Is.EqualTo(addedTime))
+                Assert.That(times[RelativePath "sibling.txt"], Is.EqualTo(siblingTime))
+
+            let whileLocked =
+                use _added = new FileStream(added, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                use _sibling = new FileStream(sibling, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                scanReadOnly configuration appliedStatus
+
+            Assert.That(whileLocked, Is.Empty)
+            File.WriteAllText(added, "edited")
+            File.SetLastWriteTimeUtc(added, addedTime.AddMinutes(1.0))
+            File.WriteAllText(sibling, "longer")
+            File.SetLastWriteTimeUtc(sibling, siblingTime)
+
+            Assert.That(
+                scanReadOnly configuration appliedStatus,
+                Is.EquivalentTo(
+                    [|
+                        DifferenceType.Change, RelativePath "added.txt"
+                        DifferenceType.Change, RelativePath "sibling.txt"
+                    |]
+                )
+            ))
+
     /// Verifies that delete only file changes create save after directory upload and then apply local status.
     [<Test>]
     let ``delete-only file changes create save after directory upload and then apply local status`` () =

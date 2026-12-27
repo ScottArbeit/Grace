@@ -4917,7 +4917,7 @@ module Services =
         else
             localRootBlake3
 
-    /// Reads sync grace status with uploaded directory versions data needed by the command workflow without changing remote state.
+    /// Updates Annotate's local index and root hashes after applying the uploaded file metadata.
     let private syncGraceStatusWithUploadedDirectoryVersions
         (updatedGraceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
@@ -4931,15 +4931,13 @@ module Services =
         let syncedDirectoryVersions =
             uploadedDirectoryVersions
             |> Seq.map (fun uploadedDirectoryVersion ->
-                let mutable localDirectoryVersion = Unchecked.defaultof<LocalDirectoryVersion>
-
-                let lastWriteTimeUtc =
-                    if localDirectoryVersionsById.TryGetValue(uploadedDirectoryVersion.DirectoryVersionId, &localDirectoryVersion) then
-                        localDirectoryVersion.LastWriteTimeUtc
-                    else
-                        DateTime.UtcNow
-
-                uploadedDirectoryVersion.ToLocalDirectoryVersion lastWriteTimeUtc)
+                match localDirectoryVersionsById.TryGetValue uploadedDirectoryVersion.DirectoryVersionId with
+                | true, localDirectoryVersion ->
+                    // The upload step already paired each uploaded file with the write time recorded before hashing it.
+                    let synced = uploadedDirectoryVersion.ToLocalDirectoryVersion localDirectoryVersion.LastWriteTimeUtc
+                    synced.Files <- List<LocalFileVersion>(localDirectoryVersion.Files)
+                    synced
+                | _ -> uploadedDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
             |> Seq.toList
 
         let syncedIndex = GraceIndex()
