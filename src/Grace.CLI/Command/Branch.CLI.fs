@@ -690,6 +690,18 @@ module Branch =
     /// Selects the Reference-only WDU admission from the current Branch Save capability.
     let internal referenceOnlySwitchRoute saveEnabled = if saveEnabled then ReferenceWithSave else ReferenceWithoutSave
 
+    /// If Save was disabled after selection, keep the bound Reference and use the normal no-Save workflow
+    /// before reading status or preparing a Save. A Branch selector must not resolve a second latest Reference.
+    let internal runSwitchAfterBranchRead
+        (selection: ReferenceSwitchTarget option)
+        (currentBranch: BranchDto)
+        (withoutSave: ReferenceSwitchTarget -> 'T)
+        (continueSwitch: unit -> 'T)
+        =
+        match selection with
+        | Some selected when not currentBranch.SaveEnabled -> withoutSave selected
+        | _ -> continueSwitch ()
+
     /// Persists the server-saved status, rereads its complete SQLite graph and revision, and seals the WDU admission before target preparation.
     let internal sealSavedBranchPhase
         (configuration: GraceConfiguration)
@@ -5126,8 +5138,14 @@ module Branch =
                                             Colors.Verbose
                                             $"In updateWorkingDirectory: newDirectoryVersions.Count: {newDirectoryVersionDtos.Count()}."
 
-                                    let graceStatusWithNewDirectoryVersionsFromServer =
-                                        updateGraceStatusWithNewDirectoryVersionsFromServer newGraceStatus newDirectoryVersionDtos
+                                    let selected = updateGraceStatusWithNewDirectoryVersionsFromServer newGraceStatus newDirectoryVersionDtos
+
+                                    // The missing-only response can reuse local entries, but must still cover the selected version.
+                                    if Seq.tryHead directoryIds
+                                       <> Some selected.RootDirectoryId
+                                       || directoryIds
+                                          |> Seq.exists (selected.Index.ContainsKey >> not) then
+                                        raise (ReferenceSwitchValidationFailure "The server did not return the complete selected DirectoryVersion graph.")
 
                                     let mutable isError = false
 
@@ -5187,7 +5205,7 @@ module Branch =
                                                         do!
                                                             updateWorkingDirectory
                                                                 newGraceStatus
-                                                                graceStatusWithNewDirectoryVersionsFromServer
+                                                                selected
                                                                 newDirectoryVersionDtos
                                                                 getDownloadUriParameters.ReferenceId
                                                                 (getCorrelationId parseResult)
@@ -5196,13 +5214,13 @@ module Branch =
                                                         // Save the new Grace Status.
                                                         do!
                                                             applyBranchSwitchLocalState
-                                                                (fun () -> writeGraceStatusFile graceStatusWithNewDirectoryVersionsFromServer)
+                                                                (fun () -> writeGraceStatusFile selected)
                                                                 (fun () ->
                                                                     let configuration = Current()
                                                                     configuration.BranchId <- newBranch.BranchId
                                                                     configuration.BranchName <- newBranch.BranchName
                                                                     updateConfigurationForCommand configuration)
-                                                                (fun () -> upsertObjectCache graceStatusWithNewDirectoryVersionsFromServer.Index.Values)
+                                                                (fun () -> upsertObjectCache selected.Index.Values)
 
                                                         t |> setProgressTaskValue showOutput 100.0
                                                     })
@@ -5210,7 +5228,7 @@ module Branch =
                                         match workingTreeUpdateResult with
                                         | Error error -> return Error error
                                         | Ok () ->
-                                            newGraceStatus <- graceStatusWithNewDirectoryVersionsFromServer
+                                            newGraceStatus <- selected
                                             rootDirectoryId <- newGraceStatus.RootDirectoryId
                                             rootDirectorySha256Hash <- newGraceStatus.RootDirectorySha256Hash
                                             directoryIdsInNewGraceStatus <- newGraceStatus.Index.Keys.ToHashSet()
@@ -5229,14 +5247,20 @@ module Branch =
                                     return Error(GraceError.Create $"{error}" (parseResult |> getCorrelationId))
                         }
 
-                    /// Coordinates generate result behavior for this CLI command path.
-                    let generateResult (progressTasks: ProgressTask array) =
+                    /// Render failures from either the current Branch read or the remaining switch steps.
+                    let reportSwitchError (error: GraceError) =
+                        if parseResult |> verbose then
+                            AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
+                        else
+                            AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
+
+                        -1
+
+                    /// Continues with the Branch already read under the workflow lease.
+                    let continueSwitch (progressTasks: ProgressTask array) state =
                         task {
                             let! result =
-                                (showOutput, parseResult, switchParameters)
-                                |> validateIncomingParameters
-                                >>=! getCurrentBranch progressTasks[0]
-                                >>=! readGraceStatusFile progressTasks[1]
+                                readGraceStatusFile progressTasks[1] state
                                 >>=! scanForDifferences progressTasks[2]
                                 >>=! getNewGraceStatusAndDirectoryVersions progressTasks[3]
                                 >>=! uploadChangedFilesToObjectStorage progressTasks[4]
@@ -5249,13 +5273,26 @@ module Branch =
 
                             match result with
                             | Ok _ -> return 0
-                            | Error error ->
-                                if parseResult |> verbose then
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
-                                else
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
+                            | Error error -> return reportSwitchError error
+                        }
 
-                                return -1
+                    /// Use the second current Branch read to choose the workflow before any local changes.
+                    let generateResult (progressTasks: ProgressTask array) =
+                        task {
+                            let! current =
+                                (showOutput, parseResult, switchParameters)
+                                |> validateIncomingParameters
+                                >>=! getCurrentBranch progressTasks[0]
+
+                            match current with
+                            | Error error -> return reportSwitchError error
+                            | Ok ((_, _, _, currentBranch) as state) ->
+                                return!
+                                    runSwitchAfterBranchRead
+                                        resolvedReferenceTarget
+                                        currentBranch
+                                        (fun selected -> referenceSelectedHandler selected parseResult cancellationToken)
+                                        (fun () -> continueSwitch progressTasks state)
                         }
 
                     if showOutput then

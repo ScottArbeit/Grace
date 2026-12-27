@@ -49,6 +49,60 @@ module BranchCommandTests =
         Branch.referenceOnlySwitchRoute true
         |> should equal Branch.ReferenceWithSave
 
+    /// A second Branch read can disable Save after Switch has bound an exact Reference.
+    [<TestCase(true, false)>]
+    [<TestCase(false, false)>]
+    [<TestCase(true, true)>]
+    let ``second Branch read preserves the selection and uses the current Save setting`` (byBranch: bool, stillEnabled: bool) =
+        let first = { BranchDto.Default with BranchId = branchId; SaveEnabled = true }
+        let second = { first with SaveEnabled = stillEnabled }
+        let destinationId = BranchId.NewGuid()
+
+        let reference =
+            { ReferenceDto.Default with
+                OwnerId = ownerId
+                OrganizationId = organizationId
+                RepositoryId = repositoryId
+                BranchId = destinationId
+                ReferenceId = targetReferenceId
+                DirectoryId = DirectoryVersionId.NewGuid()
+            }
+
+        let destination =
+            { BranchDto.Default with
+                OwnerId = ownerId
+                OrganizationId = organizationId
+                RepositoryId = repositoryId
+                BranchId = destinationId
+                BranchName = "other"
+                LatestReference = reference
+            }
+
+        let selected: Branch.ReferenceSwitchTarget =
+            if byBranch then
+                Branch.tryCreateBranchSelectorReferenceTarget ownerId organizationId repositoryId BranchId.Empty "other" destination
+                |> Result.defaultWith invalidOp
+            else
+                { ReferenceId = targetReferenceId; SelectedBranchId = None }
+
+        Branch.referenceOnlySwitchRoute first.SaveEnabled
+        |> should equal Branch.ReferenceWithSave
+
+        let result = Branch.runSwitchAfterBranchRead (Some selected) second Some (fun () -> None)
+
+        if stillEnabled then
+            result
+            |> should equal (None: Branch.ReferenceSwitchTarget option)
+        else
+            Assert.That(result.IsSome, Is.True, "Switch continued into the incremental updater after Save was disabled.")
+            let actual = Option.get result
+
+            actual.ReferenceId
+            |> should equal targetReferenceId
+
+            actual.SelectedBranchId
+            |> should equal (if byBranch then Some destinationId else None)
+
     /// Proves initial and resumed Reference output share one stable JSON field set.
     [<Test>]
     let ``reference switch output serializes one stable shape`` () =
@@ -470,12 +524,63 @@ module BranchCommandTests =
         let error = Assert.Throws<InvalidOperationException>(fun () -> mergeSwitchStatus initial [| root |] |> ignore)
         Assert.That(error.Message, Does.Contain(string child.DirectoryVersionId))
 
-    /// Serves the Save switch control-plane and direct binary Azure Blob exchanges through one loopback listener.
+    /// A local child with the requested ID must still match the hashes in the fetched root.
+    [<Test>]
+    let ``incremental switch rejects inconsistent shared content before preparing files`` () =
+        let configuration = GraceConfiguration(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId)
+        let directory = switchFixtureDirectoryVersion configuration
+        let child = directory (DirectoryVersionId.NewGuid()) "kept" Array.empty "kept/file.bin" [| 1uy |]
+        let oldRoot = directory (DirectoryVersionId.NewGuid()) "." [| child |] "old.bin" [| 2uy |]
+
+        let current =
+            Branch.selectedReferenceTargetStatus GraceStatus.Default [| oldRoot; child |]
+            |> Result.defaultWith invalidOp
+
+        let differentChild = directory child.DirectoryVersionId "kept" Array.empty "kept/file.bin" [| 3uy |]
+        let root = directory (DirectoryVersionId.NewGuid()) "." [| differentChild |] "new.bin" [| 4uy |]
+        let error = Assert.Throws<InvalidOperationException>(fun () -> mergeSwitchStatus current [| root |] |> ignore)
+        Assert.That(error.Message, Does.Contain("does not match its complete child graph"))
+
+    /// A recursive response must include shared descendants even when the old index contains them.
+    [<Test>]
+    let ``selected tree rejects a missing shared subtree before preparing files`` () =
+        let configuration = GraceConfiguration(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId)
+        let directory path children file = switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) path children file [| 1uy |]
+        let child = directory "kept/shared" Array.empty "kept/shared/file.bin"
+        let kept = directory "kept" [| child |] "kept/file.bin"
+        let oldRoot = directory "." [| kept |] "old.bin"
+        let root = directory "." [| kept |] "new.bin"
+
+        let current =
+            Branch.selectedReferenceTargetStatus GraceStatus.Default [| oldRoot; kept; child |]
+            |> Result.defaultWith invalidOp
+
+        let dto (value: LocalDirectoryVersion) = { DirectoryVersionDto.Default with DirectoryVersion = value.ToDirectoryVersion }
+
+        match Branch.validatedSelectedTreeStatus current [| dto root |] with
+        | Ok _ -> Assert.Fail("Switch accepted a root without its shared subtree.")
+        | Error message -> Assert.That(message, Does.Contain(string kept.DirectoryVersionId))
+
+        let complete =
+            Branch.validatedSelectedTreeStatus current [| dto root; dto kept; dto child |]
+            |> Result.defaultWith invalidOp
+
+        Assert.That(
+            complete.Index.Keys,
+            Is.EquivalentTo(
+                [|
+                    root.DirectoryVersionId
+                    kept.DirectoryVersionId
+                    child.DirectoryVersionId
+                |]
+            )
+        )
+
+    /// Serves the switch control-plane and direct binary Azure Blob exchanges through one loopback listener.
     /// GetVersion names the selected tree, whose first entry is its root, and `unreadableIds`; the recursive read leaves those out and still answers 200, as
     /// the server does for a directory it could not read.
-    let private withSaveSwitchLoopback
-        (currentBranch: BranchDto)
-        (selectedBranch: BranchDto)
+    let private withSwitchLoopback
+        (branchAtRead: int -> BranchDto)
         (selectedReference: ReferenceDto)
         (selectedDirectories: LocalDirectoryVersion array)
         (unreadableIds: DirectoryVersionId array)
@@ -631,7 +736,7 @@ module BranchCommandTests =
                                 200, "application/octet-stream", targetBytes
                             elif line.Contains("/branch/Get ") then
                                 branchGetCount <- branchGetCount + 1
-                                200, "application/json", envelope (if branchGetCount < 3 then currentBranch else selectedBranch)
+                                200, "application/json", envelope (branchAtRead branchGetCount)
                             elif line.Contains("/libraries/catalog/get ") then
                                 200, "application/json", envelope (LibraryCatalogDto.CreateInitial(repositoryId, getCurrentInstant (), "principal"))
                             elif line.Contains("/directory/GetDirectoryVersionsRecursive ") then
@@ -699,6 +804,9 @@ module BranchCommandTests =
             cancellation.Cancel()
             listener.Stop()
             server.Wait(TimeSpan.FromSeconds(5.0)) |> ignore
+
+    /// Save-enabled switches read the current Branch twice before resolving the selected Branch.
+    let private withSaveSwitchLoopback currentBranch selectedBranch = withSwitchLoopback (fun read -> if read < 3 then currentBranch else selectedBranch)
 
     /// Identifies the platform-specific OIDC discovery request that precedes SDK route calls on Linux.
     let private oidcDiscoveryRequest = "GET /authenticate/oidc/config HTTP/1.1"
@@ -1716,12 +1824,15 @@ module BranchCommandTests =
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
-    /// Checks that switching to a version without a nested directory removes the whole directory from disk and local status,
-    /// keeps a DirectoryVersion both versions share, and that switching back restores every file. Save is off for each selector.
-    [<TestCase("--blake3-hash")>]
-    [<TestCase("--reference-id")>]
-    [<TestCase("--to-branch-name")>]
-    let ``Branch switch removes and restores nested directories the selected version does not have`` (selector: string) =
+    /// Checks both directions on disk and in SQLite. A switch that loses Save must protect edits just like a switch that started without Save.
+    [<TestCase("--blake3-hash", false, false)>]
+    [<TestCase("--reference-id", false, false)>]
+    [<TestCase("--to-branch-name", false, false)>]
+    [<TestCase("--reference-id", true, false)>]
+    [<TestCase("--to-branch-name", true, false)>]
+    [<TestCase("--to-branch-name", false, true)>]
+    [<TestCase("--to-branch-name", true, true)>]
+    let ``Branch switch removes and restores nested directories the selected version does not have`` (selector: string, disableSave: bool, edited: bool) =
         withTempBranchSwitchRepo (fun () ->
             let configuration = Current()
             let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
@@ -1731,7 +1842,11 @@ module BranchCommandTests =
                 let file = if path = Constants.RootDirectoryPath then "file.bin" else $"{path}/file.bin"
                 switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) path children file bytes
 
-            let kept = directory "kept" Array.empty
+            let originalId, originalName = configuration.BranchId, configuration.BranchName
+            let byName = selector = "--to-branch-name"
+            let otherId, otherName = if byName then BranchId.NewGuid(), "smaller" else originalId, originalName
+            let shared = directory "kept/shared" Array.empty
+            let kept = directory "kept" [| shared |]
             let deepest = directory "a/b/c" Array.empty
             let middle = directory "a/b" [| deepest |]
             let top = directory "a" [| middle |]
@@ -1743,12 +1858,14 @@ module BranchCommandTests =
                     middle
                     deepest
                     kept
+                    shared
                 |]
 
             let smallerTree =
                 [|
                     directory Constants.RootDirectoryPath [| kept |]
                     kept
+                    shared
                 |]
 
             let initialIndex = GraceIndex()
@@ -1767,14 +1884,16 @@ module BranchCommandTests =
             let onDisk relativePath = Path.Combine(configuration.RootDirectory, relativePath)
 
             /// Switches to one tree with the selector under test, then checks the saved status and the shared file.
-            let switchTo (tree: LocalDirectoryVersion array) =
+            let switchTo destinationId destinationName (tree: LocalDirectoryVersion array) =
+                let sourceId = Current().BranchId
+
                 let reference =
                     { ReferenceDto.Default with
                         ReferenceId = ReferenceId.NewGuid()
                         OwnerId = configuration.OwnerId
                         OrganizationId = configuration.OrganizationId
                         RepositoryId = configuration.RepositoryId
-                        BranchId = configuration.BranchId
+                        BranchId = destinationId
                         DirectoryId = tree[0].DirectoryVersionId
                     }
 
@@ -1783,10 +1902,27 @@ module BranchCommandTests =
                         OwnerId = configuration.OwnerId
                         OrganizationId = configuration.OrganizationId
                         RepositoryId = configuration.RepositoryId
-                        BranchId = configuration.BranchId
-                        BranchName = BranchName configuration.BranchName
+                        BranchId = destinationId
+                        BranchName = destinationName
                         LatestReference = reference
                     }
+
+                // Name resolution reads the destination before the two current Branch reads.
+                let firstCurrentRead = if byName then 2 else 1
+
+                let branchAtRead read =
+                    if read = firstCurrentRead
+                       || (disableSave && read = firstCurrentRead + 1) then
+                        { BranchDto.Default with
+                            OwnerId = configuration.OwnerId
+                            OrganizationId = configuration.OrganizationId
+                            RepositoryId = configuration.RepositoryId
+                            BranchId = sourceId
+                            BranchName = if sourceId = originalId then originalName else otherName
+                            SaveEnabled = disableSave && read = firstCurrentRead
+                        }
+                    else
+                        branch
 
                 let selectorValue =
                     match selector with
@@ -1794,9 +1930,8 @@ module BranchCommandTests =
                     | "--reference-id" -> $"{reference.ReferenceId}"
                     | _ -> $"{branch.BranchName}"
 
-                withSaveSwitchLoopback
-                    branch
-                    branch
+                withSwitchLoopback
+                    branchAtRead
                     reference
                     tree
                     Array.empty
@@ -1821,25 +1956,50 @@ module BranchCommandTests =
                                     .GetAwaiter()
                                     .GetResult())
 
-                        if exitCode <> 0 then
-                            Assert.Fail($"{output}{Environment.NewLine}{String.Join(Environment.NewLine, requests)}"))
+                        if edited then
+                            exitCode |> should not' (equal 0)
+                            output |> should contain "a/b/c/file.bin"
+                        elif exitCode <> 0 then
+                            Assert.Fail($"{output}{Environment.NewLine}{String.Join(Environment.NewLine, requests)}")
+
+                        if disableSave then
+                            requests
+                            |> Seq.filter (fun line -> line.Contains("/branch/Get "))
+                            |> Seq.length
+                            |> should equal (firstCurrentRead + 2)
+
+                            requests
+                            |> Seq.exists (fun line -> line.Contains("/branch/Save "))
+                            |> should equal false
+
+                            requests
+                            |> Seq.exists (fun line -> line.Contains("/directory/GetDirectoryVersionsRecursive "))
+                            |> should equal true)
+
+                let expected = if edited then nestedTree else tree
+
+                Current().BranchId
+                |> should equal (if edited then sourceId else destinationId)
 
                 let savedStatus =
                     LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
                     |> fun task -> task.GetAwaiter().GetResult()
 
                 savedStatus.RootDirectoryId
-                |> should equal tree[0].DirectoryVersionId
+                |> should equal expected[0].DirectoryVersionId
 
                 savedStatus.Index.Keys
                 |> Set.ofSeq
                 |> should
                     equal
-                    (tree
+                    (expected
                      |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
                      |> Set.ofSeq)
 
                 File.ReadAllBytes(onDisk "kept/file.bin")
+                |> should equal bytes
+
+                File.ReadAllBytes(onDisk "kept/shared/file.bin")
                 |> should equal bytes
 
             try
@@ -1859,10 +2019,13 @@ module BranchCommandTests =
                 LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
                 |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
-                switchTo smallerTree
-                Directory.Exists(onDisk "a") |> should equal false
+                let edit = [| 9uy; 8uy; 7uy |]
+                if edited then File.WriteAllBytes(onDisk "a/b/c/file.bin", edit)
+                switchTo otherId otherName smallerTree
 
-                switchTo nestedTree
+                if not edited then
+                    Directory.Exists(onDisk "a") |> should equal false
+                    switchTo originalId originalName nestedTree
 
                 for path in
                     [
@@ -1871,7 +2034,7 @@ module BranchCommandTests =
                         "a/b/c/file.bin"
                     ] do
                     File.ReadAllBytes(onDisk path)
-                    |> should equal bytes
+                    |> should equal (if edited && path = "a/b/c/file.bin" then edit else bytes)
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 

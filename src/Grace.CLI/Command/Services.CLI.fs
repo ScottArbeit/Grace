@@ -4501,6 +4501,10 @@ module Services =
                 LastSuccessfulFileUpload = graceStatus.LastSuccessfulFileUpload
             }
 
+        // Reused local descendants must match the fetched parents before Switch changes any files.
+        LocalStateDb.validateCompleteStatusTree newGraceStatus
+        |> Result.defaultWith invalidOp
+
         if parseResult |> isOutputFormat "Verbose" then
             logToAnsiConsole
                 Colors.Verbose
