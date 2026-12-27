@@ -5658,7 +5658,7 @@ module Services =
             if ids.BranchId <> Guid.Empty then
                 return ids
             elif not ids.HasBranch then
-                // update-index and diff sha operate on the configured working tree.
+                // update-index, diff sha and single-ID diff directoryid operate on the configured working tree.
                 let branchId = Current().BranchId
                 return { ids with BranchId = branchId; BranchIdString = string branchId; HasBranch = true }
             elif String.IsNullOrWhiteSpace ids.BranchName then

@@ -36,6 +36,7 @@ module Synthetic =
     let mutable latestSave = Some recordedRootId
     let mutable rejectLookup = false
     let mutable rejectSave = false
+    let mutable rejectRead = false
     let mutable editPending: bool option = None
     let mutable workingTreeAccesses = 0
 
@@ -168,10 +169,15 @@ module Services =
     /// Supply a stable request identifier.
     let getCorrelationId _ = "selectors"
 
-    /// No file reads occur while Watch supplies the current root.
-    let collectFileErrors _ =
+    let mutable private fileErrors: System.Collections.Concurrent.ConcurrentQueue<string> option = None
+
+    /// Route synthetic read errors to the current comparison until it finishes.
+    let collectFileErrors errors =
+        let previous = fileErrors
+        fileErrors <- Some errors
+
         { new System.IDisposable with
-            member _.Dispose() = ()
+            member _.Dispose() = fileErrors <- previous
         }
 
     /// Supply the current root only when the synthetic Watch is running.
@@ -196,6 +202,11 @@ module Services =
     /// Report one pending edit until Grace Status records the new root.
     let scanForDifferences _ =
         if watchRunning then unexpected ()
+
+        if rejectRead then
+            fileErrors
+            |> Option.iter (fun errors -> errors.Enqueue "Unreadable edit")
+
         Task.FromResult(Option.defaultWith unexpected editPending)
 
     /// Supply a changed file without using an object cache.

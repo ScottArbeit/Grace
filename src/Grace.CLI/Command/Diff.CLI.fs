@@ -733,6 +733,11 @@ module Diff =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task { return! diffToReferenceType parseResult ReferenceType.Tag }
 
+    /// The filtered working copy check and the handler must agree about which comparisons can create a Save.
+    let internal directoryIdUsesWorkingTree (parseResult: ParseResult) =
+        hasOutput parseResult
+        && isNull (parseResult.GetResult(Options.directoryVersionId2))
+
     /// A single DirectoryVersionId and a SHA-256 comparison use the same working copy.
     module private WorkingTreeDiff =
         /// Select the SDK request after the working copy is ready.
@@ -764,7 +769,7 @@ module Diff =
                 match Validations.CommonValidations parseResult with
                 | Error error -> return (Error error) |> renderOutput parseResult
                 | Ok _ when comparison = ById && not (hasOutput parseResult) -> return 0
-                | Ok _ when comparison = ById && parseResult.GetResult(Options.directoryVersionId2) <> null ->
+                | Ok _ when comparison = ById && not (directoryIdUsesWorkingTree parseResult) ->
                     let secondId = parseResult.GetValue(Options.directoryVersionId2)
 
                     match! compareIds parseResult (getNormalizedIdsAndNames parseResult) secondId with
@@ -974,7 +979,7 @@ module Diff =
                 try
                     return! WorkingTreeDiff.run parseResult WorkingTreeDiff.ById
                 with
-                | ex when parseResult.GetResult(Options.directoryVersionId2) = null ->
+                | ex when directoryIdUsesWorkingTree parseResult ->
                     logToAnsiConsole Colors.Error (ex.GetBaseException().Message)
                     return 1
             }

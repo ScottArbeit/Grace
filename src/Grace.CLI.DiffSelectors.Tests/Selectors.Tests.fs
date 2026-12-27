@@ -36,7 +36,12 @@ module Selectors =
             secondHash
         |]
 
-    let private oneId = [| "directoryid"; "--directory-version-id-1"; string firstId |]
+    let private oneId =
+        [|
+            "directoryid"
+            "--directory-version-id-1"
+            string firstId
+        |]
 
     let private twoIds =
         [|
@@ -94,6 +99,7 @@ module Selectors =
             editPending <- None
             rejectLookup <- false
             rejectSave <- false
+            rejectRead <- false
             latestSave <- Some recordedRootId
             statusRoot <- recordedRootId
 
@@ -293,6 +299,20 @@ module Selectors =
     [<Test>]
     let ``one DirectoryVersion compares with the current root`` () = expectDiff oneId (ById(firstId, rootId))
 
+    /// Filtered working copies must refuse commands that can save, while explicit pairs remain read-only.
+    [<Test>]
+    let ``only a single DirectoryVersion needs a writable working copy`` () =
+        let savedOutput = jsonOutput
+
+        try
+            jsonOutput <- false
+            Assert.That(Diff.directoryIdUsesWorkingTree (Diff.Build.Parse oneId), Is.True)
+            Assert.That(Diff.directoryIdUsesWorkingTree (Diff.Build.Parse twoIds), Is.False)
+            jsonOutput <- true
+            Assert.That(Diff.directoryIdUsesWorkingTree (Diff.Build.Parse oneId), Is.False)
+        finally
+            jsonOutput <- savedOutput
+
     /// An explicit pair must not acquire a lease, resolve a write Branch or inspect pending edits.
     [<Test>]
     let ``two DirectoryVersions compare the named versions`` () =
@@ -312,10 +332,30 @@ module Selectors =
         withoutWatch true (fun () ->
             let code, output = run false oneId
             Assert.That(code, Is.Zero, output)
-            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId; ById(firstId, rootId) |], output)
+
+            Assert.That(
+                requests.ToArray(),
+                Is.EqualTo [| UploadFiles
+                              UploadDirectories
+                              CreateSave rootId
+                              ById(firstId, rootId) |],
+                output
+            )
+
             Assert.That(output, Does.Contain "Change from-diff.txt")
             Assert.That(statusRoot, Is.EqualTo rootId)
             expectDiff oneId (ById(firstId, rootId)))
+
+    /// A failed scan cannot silently omit an edit from a Save or a comparison.
+    [<Test>]
+    let ``one DirectoryVersion stops before uploading an unreadable edit`` () =
+        withoutWatch true (fun () ->
+            rejectRead <- true
+            let code, output = run false oneId
+            Assert.That(code, Is.Not.Zero, output)
+            Assert.That(output, Does.Contain "Unreadable edit")
+            Assert.That(requests, Is.Empty)
+            Assert.That(statusRoot, Is.EqualTo recordedRootId))
 
     /// A rejected Save cannot leave a comparison against the stale root or advance Grace Status.
     [<Test>]
@@ -323,7 +363,14 @@ module Selectors =
         withoutWatch true (fun () ->
             rejectSave <- true
             let code, output = run false oneId
-            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId |])
+
+            Assert.That(
+                requests.ToArray(),
+                Is.EqualTo [| UploadFiles
+                              UploadDirectories
+                              CreateSave rootId |]
+            )
+
             Assert.That(code, Is.Not.Zero, output)
             Assert.That(output, Does.Contain "Save refused")
             Assert.That(statusRoot, Is.EqualTo recordedRootId))
