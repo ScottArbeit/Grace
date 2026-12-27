@@ -4549,6 +4549,48 @@ module Services =
         branchEvents
         |> Seq.fold (fun branchDto branchEvent -> branchDto |> BranchDto.UpdateDto branchEvent) BranchDto.Default
 
+    /// Only stored References can prevent init. An interrupted upload can leave DirectoryVersions without a Save.
+    let internal repositoryHasContent (repositoryId: RepositoryId) (initialPromotionId: ReferenceId) correlationId =
+        task {
+            match actorStateStorageProvider with
+            | AzureCosmosDb ->
+                // Branch creation copies the Promotion's message into its Rebase. An explicit Rebase records BasedOn
+                // in metadata, and a Reveal copy has empty text. Both are additional References.
+                let query =
+                    QueryDefinition(
+                        """
+                        SELECT TOP 1 VALUE 1
+                        FROM c
+                        WHERE c.PartitionKey = @partitionKey
+                            AND c.PartitionKey2 = @grainType
+                            AND NOT STRINGEQUALS(c.State[0].Event.created.ReferenceId, @initialPromotionId, true)
+                            AND NOT (
+                                STRINGEQUALS(c.State[0].Event.created.ReferenceType, @rebase, true)
+                                AND NOT IS_DEFINED(c.State[0].Metadata.Properties.BasedOn)
+                                AND LENGTH(c.State[0].Event.created.ReferenceText) > 0
+                            )
+                        """
+                    )
+                        .WithParameter("@partitionKey", repositoryId)
+                        .WithParameter("@grainType", StateName.Reference)
+                        .WithParameter("@initialPromotionId", initialPromotionId)
+                        .WithParameter("@rebase", getDiscriminatedUnionCaseName ReferenceType.Rebase)
+
+                use iterator = cosmosContainer.GetItemQueryIterator<int>(query, requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId)
+
+                /// Propagate read failures so init cannot proceed on an incomplete answer.
+                let readPage token =
+                    task {
+                        addTiming TimingFlag.BeforeStorageQuery "repositoryHasContent" correlationId
+                        let! page = readCosmosPageAsync iterator token
+                        addTiming TimingFlag.AfterStorageQuery "repositoryHasContent" correlationId
+                        return page
+                    }
+
+                return! readPagesUntilAsync (fun () -> iterator.HasMoreResults) readPage (fun page -> Task.FromResult(page.Count > 0)) CancellationToken.None
+            | storageProvider -> return invalidOp $"Can't check repository {repositoryId} for content with actor state storage provider {storageProvider}."
+        }
+
     /// Reports whether a repository has a branch that isn't deleted, reading at most one document from the repository's
     /// partition. Unlike getBranches, a failed read raises instead of answering "none", so a caller that permits something
     /// only when there's no live branch fails closed (#1220).
