@@ -186,7 +186,10 @@ exit 0
     } elseif ($Scenario -eq 'interrupt') { 'scripts/dotnet-test.ps1', 'example.fsproj' }
     else { 'validate-windows-hosted.ps1', '-Sha', ('a' * 40) }
     if (-not $HelpCheck -and -not $interrupt -and $Scenario -ne 'success') { $command += '-KeepWorktree' }
-    foreach ($arg in @('-NoProfile', '-NonInteractive', '-File') + $command) { $info.ArgumentList.Add($arg) }
+    $options = @('-NoProfile', '-NonInteractive')
+    # A pwsh option with a value must not hide -File when Ctrl+C interrupts either launcher.
+    if ($interrupt) { $options += '-ExecutionPolicy', (Get-ExecutionPolicy).ToString() }
+    foreach ($arg in $options + '-File' + $command) { $info.ArgumentList.Add($arg) }
     $info.Environment['PATH'] = $bin
     $info.Environment['CASE_ROOT'] = $root
     $info.Environment['SCENARIO'] = $Scenario
