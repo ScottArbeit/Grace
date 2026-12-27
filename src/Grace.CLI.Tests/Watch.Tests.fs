@@ -21122,6 +21122,80 @@ module WatchTests =
             finally
                 Watch.resetWatchJournalClientsForWatchTests ())
 
+    /// A resync can discover an Add before the writer releases it. Use the real DirectoryVersion build on both passes.
+    [<Test>]
+    let ``resync queues a locked Add and saves it after the writer closes`` () =
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "busy.txt")
+            File.WriteAllText(path, "ready after close")
+            let effects = List<string>()
+            let clients: Watch.WatchSaveClients =
+                {
+                    BuildUpdatedGraceStatus = fun status changes -> Services.getNewGraceStatusAndDirectoryVersions status changes
+                    Recovery =
+                        {
+                            SaveDirectoryVersions =
+                                fun _ ->
+                                    effects.Add("directories")
+                                    Task.FromResult(Ok())
+                            EnsureLocalFileContent = fun _ -> failwith "Unexpected recovery."
+                            UploadFileVersions = fun _ -> failwith "Unexpected recovery upload."
+                            NewDirectoryVersionId = Guid.NewGuid
+                            GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read."
+                        }
+                    ReadSavedTree = fun _ -> Task.FromResult(Ok Array.empty)
+                    CreateSaveReference =
+                        fun _ _ ->
+                            effects.Add("save")
+                            Task.FromResult(Ok(GraceReturnValue.Create "saved" "resync"))
+                    UpdateObjectCache = fun _ -> Task.FromResult(())
+                    ApplyGraceStatusIncremental =
+                        fun status _ _ ->
+                            let file = (Services.getRootDirectoryVersion status).Files |> Seq.exactlyOne
+                            effects.Add(string file.RelativePath)
+                            Task.FromResult(())
+                }
+
+            /// Each attempt starts from the persisted empty root.
+            let read () = Task.FromResult(graceStatusTracking [||] [||])
+
+            /// Record the actual bytes Watch can open on retry.
+            let upload _ filePath =
+                recordUploadedFileVersion filePath
+                effects.Add("upload")
+                Task.FromResult(())
+
+            /// Watch lists additions without opening them.
+            let scan _ = Task.FromResult(List([ FileSystemDifference.Create Add FileSystemEntryType.File "busy.txt" ]))
+
+            /// Run one resync pass with the production status update and local substitutes for publication.
+            let pass () =
+                (Watch.processChangedFilesWithClients
+                    read
+                    read
+                    upload
+                    (fun status _ -> Task.FromResult(Some status))
+                    scan
+                    (Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests (fun () -> true) clients)
+                    (fun _ _ _ -> Task.FromResult(()))
+                    (fun _ _ -> Task.FromResult(())))
+                    .GetAwaiter()
+                    .GetResult()
+
+            Watch.requestGraceWatchExplicitResyncForWatchTests "locked Add"
+
+            do
+                use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                pass ()
+
+            Watch.currentGraceWatchRuntimeModeForWatchTests () |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess |> should equal [| path |]
+            Assert.That(effects, Is.Empty)
+            pass ()
+            Watch.currentGraceWatchRuntimeModeForWatchTests () |> should equal Services.GraceWatchRuntimeMode.HealthyIncremental
+            Assert.That(Watch.pendingWatchWorkSnapshotForTests().FilesToProcess, Is.Empty)
+            effects.ToArray() |> should equal [| "upload"; "directories"; "save"; "busy.txt" |])
+
     /// Verifies that scan-derived file uploads keep resync retryable instead of suspending Watch.
     [<Test>]
     let ``resync retries after queued file uploads complete`` () =

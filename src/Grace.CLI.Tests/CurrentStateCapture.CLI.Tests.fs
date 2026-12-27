@@ -1339,13 +1339,34 @@ module CurrentStateCaptureCliTests =
             use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
             let error =
-                Assert.Throws<IOException>(fun () ->
+                Assert.Catch<IOException>(fun () ->
                     (getNewGraceStatusAndDirectoryVersions status differences)
                         .GetAwaiter()
                         .GetResult()
                     |> ignore)
 
             Assert.That(error.Message, Does.Contain("late.txt")))
+
+    /// A copy failure must include the underlying filesystem reason even when the command collects diagnostics.
+    [<Test>]
+    let ``capture copy retains the operating system error`` () =
+        withTempRepo (fun root _ ->
+            let path = Path.Combine(root, "edit.txt")
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+            File.WriteAllText(path, "changed")
+            let changes = (scanForDifferences status).GetAwaiter().GetResult()
+            File.Delete(path)
+            let errors = System.Collections.Concurrent.ConcurrentQueue<string>()
+            use _collect = collectFileErrors errors
+
+            let failure =
+                Assert.Catch<IOException>(fun () ->
+                    (copyUpdatedFilesToObjectCacheWithoutProgress changes).GetAwaiter().GetResult()
+                    |> ignore)
+
+            Assert.That(failure.Message, Does.Contain("edit.txt"))
+            Assert.That(failure.InnerException, Is.Not.Null)
+            Assert.That(failure.Message, Does.Contain(failure.InnerException.Message)))
 
     /// A directory removed after the parent listed it cannot contribute an empty subtree.
     [<Test>]
