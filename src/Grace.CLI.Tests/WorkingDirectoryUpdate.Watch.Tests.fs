@@ -182,6 +182,71 @@ module WorkingDirectoryUpdateWatchTests =
 
             if Directory.Exists(root) then Directory.Delete(root, true)
 
+    /// Rebase must leave Watch status absent when no Watch owns the working directory, even if Watch just stopped.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``Rebase refresh leaves no status without a running Watch`` (stopDuringRefresh: bool) =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let merged, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("promoted"))
+            let mutable stopped = false
+
+            // The synthetic lock reports Held while the status file exists and Free after it is removed.
+            let stopWatch () =
+                File.Delete(ipc)
+                stopped <- true
+
+            Assert.That(File.Exists(ipc), Is.False)
+
+            try
+                if stopDuringRefresh then
+                    let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
+                    (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
+                    Assert.That(Services.inspectGraceWatchStatus().Result.WatchIsRunning, Is.True)
+
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkStateAfterInspectionForWatchTests stopWatch merged None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    Assert.That(stopped, Is.True)
+                else
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
+
+                Assert.That(File.Exists(ipc), Is.False, "Rebase published a Watch status without a running Watch.")
+            finally
+                File.Delete(ipc)
+                let directory = Path.GetDirectoryName(ipc)
+                if Directory.Exists(directory) then Directory.Delete(directory))
+
+    /// A fresh status left by a killed Watch is not evidence that Watch still owns the working directory.
+    [<Test>]
+    let ``Rebase leaves an existing status untouched when the Watch lock is free or unknown`` () =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
+            let merged, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("promoted"))
+            Assert.That(File.Exists(ipc), Is.False)
+
+            try
+                (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
+                let original = File.ReadAllBytes(ipc)
+                Assert.That(Services.inspectGraceWatchStatus().Result.IsLiveProcess, Is.True)
+
+                for observation in [ WatchSession.Free; WatchSession.Unknown ] do
+                    Services.setWatchLockOperationsForTests
+                        {
+                            Observe = fun _ -> observation
+                            TryTake = fun _ -> None
+                        }
+
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
+                    Assert.That(File.ReadAllBytes(ipc), Is.EqualTo(original), string observation)
+            finally
+                SyntheticWatchLock.install ()
+                File.Delete(ipc)
+                let directory = Path.GetDirectoryName(ipc)
+                if Directory.Exists(directory) then Directory.Delete(directory))
+
     /// Proves restart consumes only pending Watch completion facts and cannot rewrite already-verified working bytes.
     [<Test>]
     let ``Watch restart terminalizes pending local completion without rewriting working files`` () =
