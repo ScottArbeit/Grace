@@ -363,25 +363,30 @@ module History =
             AnsiConsole.WriteLine()
             0
 
-    /// Executes the history on command by binding ParseResult values to the SDK request and CLI output contract.
+    /// Never save the defaults returned after a failed read over the user's existing settings.
+    let internal setHistoryEnabled enabled =
+        let loadResult = UserConfiguration.loadUserConfiguration ()
+
+        if loadResult.WasCorrupt then
+            let reason =
+                loadResult.ErrorMessage
+                |> Option.defaultValue "Could not read user configuration."
+
+            Error $"{UserConfiguration.getUserConfigurationPath ()}: {reason}"
+        else
+            loadResult.Configuration.History.Enabled <- enabled
+
+            UserConfiguration.saveUserConfiguration loadResult.Configuration
+            |> Result.mapError (fun reason -> $"{UserConfiguration.getUserConfigurationPath ()}: {reason}")
+
+    /// Enables command history and reports the result.
     type HistoryOn() =
         inherit AsynchronousCommandLineAction()
 
         /// Runs the asynchronous history on action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: Threading.CancellationToken) : Task<int> =
             task {
-                let loadResult = UserConfiguration.loadUserConfiguration ()
-                warnOnCorruptConfig parseResult loadResult
-
-                let configuration =
-                    if loadResult.WasCorrupt then
-                        UserConfiguration.UserConfiguration()
-                    else
-                        loadResult.Configuration
-
-                configuration.History.Enabled <- true
-
-                match UserConfiguration.saveUserConfiguration configuration with
+                match setHistoryEnabled true with
                 | Ok _ ->
                     if parseResult |> json then
                         let dto: LocalOutputDto.HistoryRecordingDto = { Enabled = true }
@@ -402,25 +407,14 @@ module History =
                         |> renderOutput parseResult
             }
 
-    /// Executes the history off command by binding ParseResult values to the SDK request and CLI output contract.
+    /// Disables command history and reports the result.
     type HistoryOff() =
         inherit AsynchronousCommandLineAction()
 
         /// Runs the asynchronous history off action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: Threading.CancellationToken) : Task<int> =
             task {
-                let loadResult = UserConfiguration.loadUserConfiguration ()
-                warnOnCorruptConfig parseResult loadResult
-
-                let configuration =
-                    if loadResult.WasCorrupt then
-                        UserConfiguration.UserConfiguration()
-                    else
-                        loadResult.Configuration
-
-                configuration.History.Enabled <- false
-
-                match UserConfiguration.saveUserConfiguration configuration with
+                match setHistoryEnabled false with
                 | Ok _ ->
                     if parseResult |> json then
                         let dto: LocalOutputDto.HistoryRecordingDto = { Enabled = false }

@@ -1,11 +1,12 @@
 namespace Grace.CLI.Tests
 
+open Grace.CLI.Command
 open Grace.Shared.Client.UserConfiguration
 open NUnit.Framework
 open System
 open System.IO
 
-/// Checks the shared readers without dispatching a command. The user directory override is process-wide.
+/// Checks user configuration reads and history changes without dispatching a command. The directory override is process-wide.
 [<NonParallelizable>]
 module UserConfigurationParsingTests =
 
@@ -83,3 +84,79 @@ module UserConfigurationParsingTests =
             Assert.That(next.CreatedNew, Is.False)
             Assert.That(next.WasCorrupt, Is.False)
             Assert.That(next.Configuration.History.Enabled, Is.False))
+
+    /// A failed change must leave the original bytes intact and tell the user which file needs attention.
+    let private assertRefused (path: string) (original: byte array) (result: Result<unit, string>) =
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(original))
+
+        match result with
+        | Error message -> Assert.That(message, Does.Contain(path))
+        | Ok () -> Assert.Fail("Changing history succeeded despite a failed read.")
+
+    /// A typo or a null document must never be replaced with a fresh configuration.
+    [<TestCase(true, """{"History":{"RetentionDays":9o}}""")>]
+    [<TestCase(false, """{"History":{"Enabled":"ture"}}""")>]
+    [<TestCase(true, "null")>]
+    [<TestCase(false, "")>]
+    let ``changing history refuses invalid configuration`` (enabled: bool, contents: string) =
+        withUserFile (fun path ->
+            File.WriteAllText(path, contents)
+            let original = File.ReadAllBytes(path)
+
+            History.setHistoryEnabled enabled
+            |> assertRefused path original)
+
+    /// On Windows allow writes while denying reads, so a mistaken save could actually replace the file.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``changing history refuses unreadable configuration`` (enabled: bool) =
+        withUserFile (fun path ->
+            File.WriteAllText(path, """{"History":{"MaxEntries":37}}""")
+            let original = File.ReadAllBytes(path)
+
+            let result =
+                let share = if OperatingSystem.IsWindows() then FileShare.Write else FileShare.None
+                use _lock = new FileStream(path, FileMode.Open, FileAccess.Read, share)
+                History.setHistoryEnabled enabled
+
+            assertRefused path original result)
+
+    /// Read back the saved file so a missing or invalid save cannot pass as the default disabled state.
+    let private savedConfiguration enabled =
+        match History.setHistoryEnabled enabled with
+        | Error message -> failwith message
+        | Ok () ->
+            let inspection = tryInspectUserConfiguration ()
+
+            let saved =
+                inspection.Configuration
+                |> Option.defaultWith (fun () -> failwith "Expected a readable user configuration.")
+
+            Assert.That(saved.History.Enabled, Is.EqualTo(enabled))
+            saved
+
+    /// Both choices create the file on first use, including an explicit choice to leave history off.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``changing history creates missing configuration`` (enabled: bool) =
+        withUserFile (fun path ->
+            Assert.That(File.Exists(path), Is.False)
+            let saved = savedConfiguration enabled
+            Assert.That(saved.History.MaxEntries, Is.EqualTo(5000)))
+
+    /// Both saves must keep unlimited history limits and the user's other settings.
+    [<Test>]
+    let ``turning history on and off preserves existing settings`` () =
+        withUserFile (fun path ->
+            File.WriteAllText(
+                path,
+                """{"History":{"RetentionDays":0,"MaxEntries":0,"MaxFileBytes":0,"RecordHistoryCommands":true,"RedactOptionNames":["custom"]},"Auth":{"ActiveUsername":"dummy"}}"""
+            )
+
+            for enabled in [ true; false ] do
+                let saved = savedConfiguration enabled
+                let history = saved.History
+                Assert.That((history.RetentionDays, history.MaxEntries, history.MaxFileBytes), Is.EqualTo((0, 0, 0L)))
+                Assert.That(history.RecordHistoryCommands, Is.True)
+                Assert.That(history.RedactOptionNames, Is.EqualTo([| "custom" |]))
+                Assert.That(saved.Auth.ActiveUsername, Is.EqualTo("dummy")))
