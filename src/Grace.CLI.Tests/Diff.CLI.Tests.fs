@@ -37,26 +37,7 @@ type DiffCommandTests() =
             task {
                 use! client = listener.AcceptTcpClientAsync()
                 use stream = client.GetStream()
-                let received = StringBuilder()
-                let buffer = Array.zeroCreate<byte> 65536
-                let! firstRead = stream.ReadAsync buffer
-                let mutable read = firstRead
-
-                // Read the whole request before answering. The body is JSON, so it ends with a closing brace.
-                while read > 0 do
-                    received.Append(Encoding.UTF8.GetString(buffer, 0, read))
-                    |> ignore
-
-                    let request = received.ToString().TrimEnd('\r', '\n', '0')
-
-                    if
-                        request.Contains("\r\n\r\n")
-                        && request.EndsWith('}')
-                    then
-                        read <- 0
-                    else
-                        let! nextRead = stream.ReadAsync buffer
-                        read <- nextRead
+                do! AuthTests.readFullRequestAsync stream
 
                 let content = Encoding.UTF8.GetBytes(serialize (GraceReturnValue.Create diff "diff-command-test"))
 

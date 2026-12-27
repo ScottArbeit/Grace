@@ -97,9 +97,8 @@ module AuthTests =
     /// Runs the scenario with authentication environment variables removed from the process context.
     let private withoutAuthEnv (action: unit -> unit) = clearOidcEnv (fun () -> withEnv Constants.EnvironmentVariables.GraceToken None action)
 
-    /// Consumes one HTTP/1.1 request, including any Content-Length body, so the loopback server never closes the socket with
-    /// unread request bytes, which the client would observe as a connection reset instead of the scripted response.
-    let private readFullRequestAsync (stream: NetworkStream) =
+    /// Reads the SDK's chunked or fixed-length request before replying. Closing the socket with unread bytes can reset the connection.
+    let internal readFullRequestAsync (stream: NetworkStream) =
         task {
             let headerTerminator = Encoding.ASCII.GetBytes("\r\n\r\n")
             use received = new MemoryStream()
