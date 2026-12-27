@@ -156,11 +156,22 @@ module ReviewCommandTests =
             AnsiConsole.Console <- AnsiConsole.Create settings
             AnsiConsole.Console.Profile.Width <- 200
             let result = ReviewCommand.checkpointHandler send parseResult
-            let exitCode = result.GetAwaiter().GetResult() |> Common.renderOutput parseResult
+
+            let exitCode =
+                result.GetAwaiter().GetResult()
+                |> Common.renderOutput parseResult
+
             requests.Count |> should equal 1
-            requests[0].PromotionSetId |> should equal (checkpointPromotionSetId.ToString())
-            requests[0].ReviewedUpToReferenceId |> should equal (checkpointReferenceId.ToString())
-            requests[0].PolicySnapshotId |> should equal "snapshot-explicit"
+
+            requests[0].PromotionSetId
+            |> should equal (checkpointPromotionSetId.ToString())
+
+            requests[0].ReviewedUpToReferenceId
+            |> should equal (checkpointReferenceId.ToString())
+
+            requests[0].PolicySnapshotId
+            |> should equal "snapshot-explicit"
+
             exitCode, output.ToString()
         finally
             Console.SetOut originalOut
@@ -178,7 +189,9 @@ module ReviewCommandTests =
 
         let rejectedExitCode, error = runCheckpoint arguments checkpointRejected
         rejectedExitCode |> should equal -1
-        error.TrimEnd() |> should equal "Checkpoint rejected."
+
+        error.TrimEnd()
+        |> should equal "Checkpoint rejected."
 
     /// Checks that a checkpoint never adds human text to Silent or JSON output, including a failed field selection.
     [<Test>]
@@ -196,14 +209,30 @@ module ReviewCommandTests =
         let jsonExitCode, jsonOutput = runCheckpoint [| "--output"; "Json" |] reply
         jsonExitCode |> should equal expectedExitCode
         use json = JsonDocument.Parse(jsonOutput)
-        json.RootElement.GetProperty(field).GetString() |> should equal message
+
+        json.RootElement.GetProperty(field).GetString()
+        |> should equal message
 
         // The checkpoint reply is a string, so selecting a field returns a JSON error even after a successful request.
         for format in [ "Normal"; "Verbose" ] do
-            let selectExitCode, selectOutput = runCheckpoint [| "--output"; format; "--select"; "Status" |] reply
+            let selectExitCode, selectOutput =
+                runCheckpoint
+                    [|
+                        "--output"
+                        format
+                        "--select"
+                        "Status"
+                    |]
+                    reply
+
             selectExitCode |> should equal -1
             use selected = JsonDocument.Parse(selectOutput)
-            let error = selected.RootElement.GetProperty("Error").GetString()
+
+            let error =
+                selected
+                    .RootElement
+                    .GetProperty("Error")
+                    .GetString()
 
             if accepted then
                 error |> should contain "Status"
