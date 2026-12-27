@@ -488,11 +488,7 @@ module Webhooks =
 
     /// Represents external webhook event definition.
     [<CLIMutable; GenerateSerializer>]
-    type ExternalWebhookEventDefinition =
-        {
-            Name: ExternalWebhookEventName
-            Version: ExternalWebhookEventVersion
-        }
+    type ExternalWebhookEventDefinition = { Name: ExternalWebhookEventName; Version: ExternalWebhookEventVersion }
 
 /// Contains external webhook event registry helpers.
 module ExternalWebhookEventRegistry =
@@ -502,11 +498,7 @@ module ExternalWebhookEventRegistry =
     [<Literal>]
     let PromotionSetAppliedName = "promotion-set.applied"
 
-    let promotionSetApplied =
-        {
-            Name = PromotionSetAppliedName
-            Version = 1
-        }
+    let promotionSetApplied = { Name = PromotionSetAppliedName; Version = 1 }
 
     let All = [ promotionSetApplied ]
 
