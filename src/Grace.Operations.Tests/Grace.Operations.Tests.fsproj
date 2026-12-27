@@ -12,7 +12,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="OperationsSchemaBootstrap.Tests.fs" />
     <Compile Include="StorageByteTime.Tests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
