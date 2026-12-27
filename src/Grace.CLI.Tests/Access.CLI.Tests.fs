@@ -21,6 +21,7 @@ module PermissionOutputTests =
     let private correlationId = "permission-output-test"
     let private reason = "Rule [read]"
     let private missing = "Branch not found"
+    let private progressText = "synthetic progress"
 
     /// Captures both output writers while the handler checks a single Branch permission.
     let private run (command: string) (format: string) (extraArgs: string array) (reply: GraceResult<PermissionCheckResult>) =
@@ -66,18 +67,9 @@ module PermissionOutputTests =
             calls.Add(parameters)
             Task.FromResult reply
 
-        let handler: AsynchronousCommandLineAction =
-            match command with
-            | "check" -> Access.CheckPermission(check)
-            | "can" -> Access.Can(check)
-            | _ -> invalidArg "command" command
-
-        // The shared progress display keeps its original console. Capture its output too.
-        Common.progress |> ignore
         use writer = new StringWriter()
         let originalOut = Console.Out
         let originalConsole = AnsiConsole.Console
-        let originalProgressOut = originalConsole.Profile.Out
 
         let settings =
             AnsiConsoleSettings(
@@ -87,10 +79,25 @@ module PermissionOutputTests =
                 Enrichment = ProfileEnrichment(UseDefaultEnrichers = false)
             )
 
+        // Give progress its own interactive console so an immediate reply still writes to the capture in CI.
+        let progressConsole =
+            AnsiConsole.Create(
+                AnsiConsoleSettings(Ansi = AnsiSupport.Yes, Interactive = InteractionSupport.Yes, Out = settings.Out, Enrichment = settings.Enrichment)
+            )
+
+        let progress = progressConsole.Progress(AutoRefresh = false)
+        progress.RenderHook <- Func<_, _, _>(fun _ _ -> Text(progressText))
+
+        let handler: AsynchronousCommandLineAction =
+            match command with
+            | "check" -> Access.CheckPermission(check, progress)
+            | "can" -> Access.Can(check, progress)
+            | _ -> invalidArg "command" command
+
         try
             Console.SetOut(writer)
-            originalConsole.Profile.Out <- settings.Out
             AnsiConsole.Console <- AnsiConsole.Create(settings)
+            AnsiConsole.Console.Profile.Width <- 512
 
             let code =
                 handler
@@ -106,7 +113,6 @@ module PermissionOutputTests =
             code, writer.ToString()
         finally
             Console.SetOut(originalOut)
-            originalConsole.Profile.Out <- originalProgressOut
             AnsiConsole.Console <- originalConsole
 
     /// Builds a successful check. Denial is a decision, so it also exits successfully.
@@ -128,11 +134,17 @@ module PermissionOutputTests =
         if format = "Minimal" then
             Assert.That(output, Is.EqualTo(expected + Environment.NewLine))
         else
+            Assert.That(output, Does.Contain(progressText))
             Assert.That(output, Does.Contain($"{expected}: {reason}"))
 
-    /// Reads the entire response so that any extra text or second document fails the test.
+    /// Report leaked progress explicitly before checking for other text or a second document.
+    let private readJson (output: string) =
+        Assert.That(output, Does.Not.Contain(progressText))
+        JsonDocument.Parse(output)
+
+    /// Checks the server error and the request it belongs to.
     let private assertMissingBranch (output: string) =
-        use doc = JsonDocument.Parse(output)
+        use doc = readJson output
         let root = doc.RootElement
         Assert.That(root.GetProperty("Error").GetString(), Is.EqualTo(missing))
         Assert.That(root.GetProperty("CorrelationId").GetString(), Is.EqualTo(correlationId))
@@ -151,6 +163,21 @@ module PermissionOutputTests =
             Assert.That(output, Does.Not.Contain("Denied"))
             Assert.That(output, Does.Not.Contain("Allowed"))
 
+    /// Verbose prints one human-readable error followed by one detailed error document.
+    [<Test>]
+    let ``Verbose reports the missing Branch and its details`` ([<Values("check", "can")>] command: string) =
+        let code, output = run command "Verbose" [||] (Error(GraceError.Create missing correlationId))
+        Assert.That(code, Is.EqualTo(-1))
+        let details = output.IndexOf('{')
+        Assert.That(details, Is.Positive, output)
+        let summary = output.Substring(0, details)
+        Assert.That(summary, Does.Contain(progressText))
+        Assert.That(summary.Split(missing).Length - 1, Is.EqualTo(1), summary)
+
+        Assert.That(summary, Does.Not.Contain("Allowed"))
+        Assert.That(summary, Does.Not.Contain("Denied"))
+        assertMissingBranch (output.Substring(details))
+
     /// A failed request has no decision to project. Preserve the server error as one JSON document.
     [<Test>]
     let ``select preserves the server error`` ([<Values("check", "can")>] command: string) ([<Values("Normal", "Verbose", "Minimal")>] format: string) =
@@ -163,7 +190,7 @@ module PermissionOutputTests =
     let ``Json keeps the decision and correlation ID`` ([<Values("check", "can")>] command: string) ([<Values>] allowed: bool) =
         let code, output = run command "Json" [||] (decision allowed)
         Assert.That(code, Is.Zero)
-        use doc = JsonDocument.Parse(output)
+        use doc = readJson output
         let caseName = if allowed then "allowed" else "denied"
         let root = doc.RootElement
         let result = root.GetProperty("ReturnValue")
@@ -183,15 +210,15 @@ module PermissionOutputTests =
     let ``select prints only the selected reason`` ([<Values("check", "can")>] command: string) ([<Values("Normal", "Verbose", "Minimal")>] format: string) =
         let code, output = run command format [| "--select"; "denied" |] (decision false)
         Assert.That(code, Is.Zero)
-        use doc = JsonDocument.Parse(output)
+        use doc = readJson output
         Assert.That(doc.RootElement.GetString(), Is.EqualTo(reason))
 
     /// The allowed field is valid for this command but absent from a Denied reply.
     [<Test>]
-    let ``select preserves a missing field error`` ([<Values("check", "can")>] command: string) ([<Values("Normal", "Minimal")>] format: string) =
+    let ``select preserves a missing field error`` ([<Values("check", "can")>] command: string) ([<Values("Normal", "Verbose", "Minimal")>] format: string) =
         let code, output = run command format [| "--select"; "allowed" |] (decision false)
         Assert.That(code, Is.EqualTo(-1))
-        use doc = JsonDocument.Parse(output)
+        use doc = readJson output
         let root = doc.RootElement
         let error = root.GetProperty("Error").GetString()
         Assert.That(error, Does.Contain("'allowed' was not found in ReturnValue"))

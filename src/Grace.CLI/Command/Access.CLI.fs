@@ -963,11 +963,11 @@ module Access =
             }
 
     /// Executes the check permission command by binding ParseResult values to the SDK request and CLI output contract.
-    type CheckPermission internal (checkPermission: CheckPermissionParameters -> Task<GraceResult<PermissionCheckResult>>) =
+    type CheckPermission internal (checkPermission: CheckPermissionParameters -> Task<GraceResult<PermissionCheckResult>>, progress: Spectre.Console.Progress) =
         inherit AsynchronousCommandLineAction()
 
-        /// Uses the SDK for the registered command.
-        new() = CheckPermission(Access.CheckPermission)
+        /// Uses the SDK and the shared progress display for the registered command.
+        new() = CheckPermission(Access.CheckPermission, Grace.CLI.Common.progress)
 
         /// Runs the asynchronous check permission action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
@@ -1045,11 +1045,11 @@ module Access =
             }
 
     /// Executes the can command by binding ParseResult values to the SDK request and CLI output contract.
-    type Can internal (checkPermission: CheckPermissionParameters -> Task<GraceResult<PermissionCheckResult>>) =
+    type Can internal (checkPermission: CheckPermissionParameters -> Task<GraceResult<PermissionCheckResult>>, progress: Spectre.Console.Progress) =
         inherit AsynchronousCommandLineAction()
 
-        /// Uses the same SDK operation as authorize check.
-        new() = Can(Access.CheckPermission)
+        /// Uses the same SDK operation and progress display as authorize check.
+        new() = Can(Access.CheckPermission, Grace.CLI.Common.progress)
 
         /// Runs the asynchronous can action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
