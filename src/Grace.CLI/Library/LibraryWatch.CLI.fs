@@ -28,6 +28,29 @@ module internal LibraryWatch =
 
             TimeSpan.FromSeconds(min seconds 300.0)
 
+    /// The timer registers for Library hints. A replacement SignalR connection needs its own registration.
+    type Registration(connected: unit -> bool, register: unit -> Task, wake: unit -> unit) =
+        let mutable registered = 0
+
+        /// Wake the existing timer even if the next retry of a locked file is minutes away.
+        member _.Reconnected() =
+            Interlocked.Exchange(&registered, 0) |> ignore
+            wake ()
+
+        /// Only the timer calls this. Mark the attempt before awaiting it so a late reply cannot undo a reconnect.
+        member _.EnsureRegistered() : Task =
+            task {
+                if Volatile.Read(&registered) = 0 && connected () then
+                    Interlocked.Exchange(&registered, 1) |> ignore
+
+                    try
+                        do! register ()
+                    with
+                    | ex ->
+                        Interlocked.Exchange(&registered, 0) |> ignore
+                        return raise ex
+            }
+
     /// The effects one tick needs, supplied by Watch and replaced by tests.
     type Ports =
         {

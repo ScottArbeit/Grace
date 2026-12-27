@@ -16,18 +16,29 @@ open System.Threading.Tasks
 /// Exercise the Watch timer with an in-memory queue and clock. No working copy or server is needed.
 module LibraryLockRetryTests =
 
-    /// Keep one file locked until second 16, then release it without delivering another observation.
-    let private simulate observed otherEdit incompletePull =
+    /// Release the file without another observation, or keep it locked through a reconnect at the maximum delay.
+    let private simulate observed otherEdit incompletePull reconnect =
         task {
             let start = DateTime.UnixEpoch
             let catalog = LibraryCatalogDto.CreateInitial(Guid.Empty, NodaTime.Instant.FromUnixTimeTicks(0L), "watch")
             let pending = Collections.Concurrent.ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
             let calls = List<int>()
+            let registrations = List<int>()
             let mutable second = 0
+            let mutable wake = 0
             let mutable locked = true
             let mutable catchingUp = true
 
             if observed then pending["Library/HELD.txt"] <- ()
+
+            let registration =
+                LibraryWatch.Registration(
+                    (fun () -> true),
+                    (fun () ->
+                        registrations.Add second
+                        Task.CompletedTask),
+                    (fun () -> Interlocked.Exchange(&wake, 1) |> ignore)
+                )
 
             let ports: LibraryWatch.Ports =
                 {
@@ -50,7 +61,7 @@ module LibraryLockRetryTests =
                                     LastSuccessfulSyncAt = None
                                 }
                             )
-                    EnsureRegistered = fun () -> Task.CompletedTask
+                    EnsureRegistered = registration.EnsureRegistered
                     Classify =
                         fun () ->
                             if not locked then pending.TryRemove("Library/held.txt") |> ignore
@@ -75,22 +86,28 @@ module LibraryLockRetryTests =
 
             let mutable state = LibraryWatch.initialState start catalog
 
-            for tick in 0..40 do
+            for tick in 0 .. (if reconnect then 617 else 40) do
                 second <- tick
-                if second = 16 then locked <- false
+                if second = 16 && not reconnect then locked <- false
                 if second = 7 && otherEdit then pending["Library/other.txt"] <- ()
-                let! next = LibraryWatch.tick ports CancellationToken.None (LibraryWatch.hasNewObservation pending state) false state
+
+                if reconnect && second = 316 then
+                    registration.Reconnected()
+                    registration.Reconnected()
+
+                let woke = Interlocked.Exchange(&wake, 0) = 1
+                let! next = LibraryWatch.tick ports CancellationToken.None (LibraryWatch.hasNewObservation pending state) woke state
                 state <- next
 
-            Assert.That(pending, Is.Empty)
-            return calls
+            if not reconnect then Assert.That(pending, Is.Empty)
+            return calls, registrations
         }
 
     /// A requeued observation and catchingUp must both respect the delay. Success restores ordinary pulls.
     [<TestCase(false); TestCase(true)>]
     let ``a persistent lock spaces syncs until the file becomes readable`` observed =
         task {
-            let! calls = simulate observed false false
+            let! calls, _ = simulate observed false false false
             Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35; 40 ]))
         }
 
@@ -98,8 +115,38 @@ module LibraryLockRetryTests =
     [<Test>]
     let ``a lock never delays a different edit or the next page`` () =
         task {
-            let! calls = simulate true true true
+            let! calls, _ = simulate true true true false
             Assert.That(calls |> Seq.take 4, Is.EqualTo([ 0; 1; 6; 7 ]))
+        }
+
+    /// Reconnect must restore hints on the next tick, then the same persistent lock still waits five minutes.
+    [<Test>]
+    let ``reconnect wakes registration once during a five minute lock delay`` () =
+        task {
+            let! calls, registrations = simulate true false false true
+            Assert.That(registrations, Is.EqualTo([ 0; 316 ]))
+            Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35; 75; 155; 315; 316; 616 ]))
+        }
+
+    /// A late reply from the previous connection cannot register the replacement connection.
+    [<Test>]
+    let ``reconnect during registration still registers the new connection`` () =
+        task {
+            let reply = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable calls = 0
+
+            let register () =
+                calls <- calls + 1
+                reply.Task :> Task
+
+            let registration = LibraryWatch.Registration((fun () -> true), register, ignore)
+            let first = registration.EnsureRegistered()
+            registration.Reconnected()
+            reply.SetResult()
+            do! first
+            do! registration.EnsureRegistered()
+            do! registration.EnsureRegistered()
+            Assert.That(calls, Is.EqualTo(2))
         }
 
 /// Proves a Library failure never stops Grace Watch: each tick records the failure for status, retries on a backoff
