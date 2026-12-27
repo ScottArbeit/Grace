@@ -129,6 +129,7 @@ module sql 'modules/sql.bicep' = {
   params: {
     administratorLogin: developerPrincipalName
     administratorObjectId: developerPrincipalId
+    allowAzureServices: true
     location: location
     autoPauseDelayMinutes: 15
     freeLimitExhaustionBehavior: 'BillOverUsage'
@@ -200,7 +201,7 @@ module graceServer 'modules/container-app.bicep' = {
     serviceBusEventSubscription: serviceBus.outputs.eventSubscriptionName
     serviceBusEventTopic: serviceBus.outputs.eventTopicName
     serviceBusNamespace: '${serviceBus.outputs.namespaceName}.servicebus.windows.net'
-    sqlConnectionString: sql.outputs.entraConnectionString
+    sqlConnectionString: '${sql.outputs.connectionPrefix}Authentication=Active Directory Managed Identity;User Id=${identity.outputs.clientId};'
     storageAccountName: storage.outputs.accountName
     tags: tags
   }

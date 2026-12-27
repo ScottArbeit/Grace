@@ -46,6 +46,15 @@ secret store and reuse it on every deployment so existing Library cursors remain
 command arguments and deployment outputs. The Container App setting `grace__libraries__token_secret` references
 the `library-token-secret` secret.
 
+Run the deployment from an Azure network as the configured Microsoft Entra SQL administrator with the
+PowerShell `SqlServer` module available. The production firewall lets any Azure network reach SQL sign-in.
+SQL accepts only Entra identities. The lab still allows the specified client IP.
+
+The SQL step after the template deployment creates the `ops` schema and storage history table if missing.
+It uses the managed identity's principal ID for the database user and grants only `SELECT` and `INSERT` on
+`ops.RepositoryStorageChange`. Grace Server uses the client ID to sign in. If setup fails, correct the failure
+and rerun the step before accepting traffic. The storage meter retries pending changes when SQL becomes available.
+
 PowerShell:
 
 ```powershell
@@ -94,9 +103,11 @@ $digest = az acr repository show `
     --output tsv
 $image = "$registryName.azurecr.io/grace-server@$digest"
 
-az deployment group create `
+$deployment = az deployment group create `
     --resource-group $resourceGroupName `
     --name grace-production `
+    --query properties.outputs `
+    --output json `
     --template-file ./infra/main.production.bicep `
     --parameters `
         environmentName=$environmentName `
@@ -111,12 +122,16 @@ az deployment group create `
         oidcAudience=$oidcAudience `
         oidcCliClientId=$oidcCliClientId `
         bootstrapSystemAdminUsers=$bootstrapSystemAdminUsers
+if ($LASTEXITCODE -ne 0) { throw 'Production deployment failed.' }
 
-$fqdn = az deployment group show `
-    --resource-group $resourceGroupName `
-    --name grace-production `
-    --query properties.outputs.graceServerFqdn.value `
-    --output tsv
+$outputs = $deployment | ConvertFrom-Json
+$principal = [guid]::Parse($outputs.graceServerIdentityPrincipalId.value)
+$sid = [Convert]::ToHexString($principal.ToByteArray())
+Invoke-Sqlcmd -ConnectionString $outputs.sqlConnectionString.value `
+    -InputFile ./infra/Initialize-Operations.sql `
+    -Variable "PrincipalSid=0x$sid" -AbortOnError -ErrorAction Stop
+
+$fqdn = $outputs.graceServerFqdn.value
 
 Invoke-WebRequest -Uri "https://$fqdn/healthz"
 ```

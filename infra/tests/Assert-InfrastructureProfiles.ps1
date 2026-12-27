@@ -129,6 +129,21 @@ Assert-Pattern $redisModule 'Microsoft\.Cache/redisEnterprise/databases/accessPo
 Assert-Pattern $redisModule "accessPolicyName:\s*'default'" 'Azure Managed Redis must assign its stable default data-plane policy.'
 Assert-Pattern $redisModule 'objectId:\s*graceServerPrincipalId' 'Azure Managed Redis must assign the policy to the Grace Server identity.'
 
+Assert-Pattern $productionTemplate 'allowAzureServices:\s*true' 'Production SQL must allow Azure services.'
+Assert-PatternAbsent $labTemplate 'allowAzureServices' 'Keep the lab client firewall rule.'
+Assert-Pattern $sqlModule 'param allowAzureServices bool = false' 'Azure network access must be opt-in.'
+Assert-Pattern $sqlModule "firewallRules@[^']+' = if \(allowAzureServices\)[^}]+endIpAddress: '0\.0\.0\.0'\s*startIpAddress: '0\.0\.0\.0'" 'Use the Azure services firewall rule.'
+Assert-Pattern $sqlModule 'azureADOnlyAuthentication: true' 'SQL must require Entra authentication.'
+Assert-Pattern $productionTemplate 'Authentication=Active Directory Managed Identity;User Id=\$\{identity.outputs.clientId\};' 'Use the Grace Server identity for Operations SQL.'
+$setupSql = Get-Content -LiteralPath (Join-Path $infraRoot 'Initialize-Operations.sql') -Raw
+$operationsData = Get-Content -LiteralPath (Join-Path $infraRoot '../src/Grace.Operations.Data/OperationsData.fs') -Raw
+$table = [regex]::Match($operationsData, '(?s)CREATE TABLE ops\.RepositoryStorageChange .*?\);').Value
+if (!$table -or !$setupSql.Replace("`r", '').Contains($table.Replace("`r", ''))) {
+    throw 'Deployment must create the same storage change table as local setup.'
+}
+Assert-Pattern $setupSql 'CREATE USER \[GraceServer\] WITH SID = \$\(PrincipalSid\), TYPE = E' 'Bind the database user to the deployed principal.'
+Assert-Pattern $setupSql 'GRANT SELECT, INSERT ON OBJECT::ops.RepositoryStorageChange TO \[GraceServer\]' 'Permit only storage change reads and inserts.'
+Assert-PatternAbsent $setupSql '(?im)^\s*(ALTER ROLE|GRANT (?!SELECT, INSERT ON OBJECT::ops\.RepositoryStorageChange ))' 'Do not grant additional rights.'
 Assert-Pattern $sqlModule "Microsoft\.Sql/servers/databases@2025-01-01" 'The SQL module must use the API version that supports free-limit behavior.'
 Assert-Pattern $sqlModule 'autoPauseDelay:\s*autoPauseDelayMinutes' 'The SQL module must apply the selected auto-pause delay.'
 Assert-Pattern $sqlModule 'minCapacity:\s*json\(minimumCapacity\)' 'The SQL module must apply the selected serverless minimum capacity.'

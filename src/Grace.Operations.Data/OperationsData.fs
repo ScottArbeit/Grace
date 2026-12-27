@@ -178,7 +178,7 @@ type OperationsStorageChanges(connectionString: string) =
     let setup = new SemaphoreSlim(1, 1)
     let mutable ready = false
 
-    /// Prepare only the configured target database on first use, then submit one command per sweep batch.
+    /// Deployment prepares SQL for the managed identity. Local and lab writers still initialize on first use.
     member _.RecordAsync(repositoryId: Guid, changes: string, cancellationToken: CancellationToken) =
         task {
             if String.IsNullOrWhiteSpace connectionString then
@@ -188,9 +188,12 @@ type OperationsStorageChanges(connectionString: string) =
 
             try
                 if not ready then
-                    do!
-                        OperationsUsageSchema(connectionString)
-                            .EnsureCreatedAsync cancellationToken
+                    let authentication = SqlConnectionStringBuilder(connectionString).Authentication
+
+                    if authentication <> SqlAuthenticationMethod.ActiveDirectoryManagedIdentity then
+                        do!
+                            OperationsUsageSchema(connectionString)
+                                .EnsureCreatedAsync cancellationToken
 
                     ready <- true
             finally
