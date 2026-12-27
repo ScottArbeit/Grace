@@ -419,23 +419,26 @@ module HelpDoesNotReadConfigTests =
             elif File.Exists(path) then
                 File.Delete(path)
 
-    /// Captures stdout and stderr produced by the action.
+    /// Captures plain stdout and stderr even when GitHub Actions enables ANSI colors.
     let private captureStdoutAndStderr (action: unit -> unit) =
         use standardOutWriter = new StringWriter()
         use standardErrorWriter = new StringWriter()
         let originalOut = Console.Out
         let originalError = Console.Error
+        let originalConsole = AnsiConsole.Console
 
         try
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
-            setAnsiConsoleOutput standardOutWriter
+            let settings = AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput(standardOutWriter))
+            settings.Enrichment <- ProfileEnrichment(UseDefaultEnrichers = false)
+            AnsiConsole.Console <- AnsiConsole.Create(settings)
             action ()
             standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
             Console.SetOut(originalOut)
             Console.SetError(originalError)
-            setAnsiConsoleOutput originalOut
+            AnsiConsole.Console <- originalConsole
 
     /// Captures output produced by the action.
     let private captureOutput (action: unit -> unit) =
