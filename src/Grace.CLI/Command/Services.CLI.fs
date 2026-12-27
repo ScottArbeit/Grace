@@ -2065,7 +2065,7 @@ module Services =
     [<Literal>]
     let private MaximumConcurrentDownloads = 16
 
-    /// Downloads one file into the object cache. The file gets its final name only when it is complete.
+    /// Downloads one file into the object cache. The file gets its final name only when it is complete and its content hash is right.
     let private downloadFileToObjectCache
         (manifestDownload: ManifestDownload.ManifestDownloadRequest -> Task<GraceResult<ManifestDownload.ManifestDownloadResult>>)
         (wholeFileDownload: GetDownloadUriParameters -> FileVersion -> string -> Task<GraceResult<string>>)
@@ -2127,8 +2127,20 @@ module Services =
                         return Error error
                     | Ok returnValue when returnValue.ReturnValue.UsedManifestDownload ->
                         outputStream.Dispose()
-                        File.Move(temporaryPath, objectFilePath, overwrite = true)
-                        return Ok(GraceReturnValue.Create "Retrieved manifest-backed file from object storage." correlationId)
+
+                        // The manifest download has already checked the bytes it wrote against the manifest's hash. They are the right bytes
+                        // for this file when the FileVersion has the same hash, so the file isn't read again.
+                        let isExpectedContent =
+                            match returnValue.ReturnValue.Manifest with
+                            | Some manifest -> String.Equals(manifest.FileContentHash, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)
+                            | None -> false
+
+                        if isExpectedContent then
+                            File.Move(temporaryPath, objectFilePath, overwrite = true)
+                            return Ok(GraceReturnValue.Create "Retrieved manifest-backed file from object storage." correlationId)
+                        else
+                            deleteTemporaryFile ()
+                            return Error(GraceError.Create $"The downloaded content of {fileVersion.RelativePath} does not match its hash." correlationId)
                     | Ok _ ->
                         outputStream.Dispose()
                         deleteTemporaryFile ()
@@ -4081,6 +4093,14 @@ module Services =
     /// Reads Watch IPC status for diagnostics without logging file paths, stack traces, or raw JSON.
     let inspectGraceWatchStatus () = inspectGraceWatchStatusAtPath (IpcFileName())
 
+    /// Reports whether a command must leave local state alone because a status it already read may belong to a running Watch.
+    /// This looks at the lock again, because WatchIsRunning was read before the status and can miss a Watch that is starting.
+    let internal watchBlocksLocalStateChange rootDirectory statusReportsLiveWatch =
+        WatchSession.mustRefuse statusReportsLiveWatch (fun () ->
+            IpcFileNameForRootDirectory rootDirectory
+            |> watchLockFileName
+            |> watchLockOperations.Observe)
+
     /// Builds the persisted Grace Watch status snapshot used by check and startup coordination.
     let private createGraceWatchStatusWithPendingWork
         (pendingWorkOverride: bool option)
@@ -4185,8 +4205,9 @@ module Services =
                 graceWatchStatusWriteGate.Release() |> ignore
         }
 
-    /// Writes Grace Watch IPC content after converting the current Grace status snapshot.
-    let private writeGraceWatchInterprocessFileSnapshotUnderGate
+    /// Watch can create its status file. Rebase can only refresh an existing file.
+    let private writeWatchSnapshotUnderGate
+        fileMode
         persistedModeOverride
         pendingWorkOverride
         (graceStatus: GraceStatus)
@@ -4196,7 +4217,7 @@ module Services =
         //logToAnsiConsole Colors.Important $"In updateGraceWatchStatus. newGraceWatchStatus.UpdatedAt: {newGraceWatchStatus.UpdatedAt.ToString(InstantPattern.ExtendedIso.PatternText, CultureInfo.InvariantCulture)}."
         //logToAnsiConsole Colors.Highlighted $"{Markup.Escape(EnhancedStackTrace.Current().ToString())}"
 
-        writeGraceWatchStatusWithPersistedModeCore persistedModeOverride FileMode.Create newGraceWatchStatus
+        writeGraceWatchStatusWithPersistedModeCore persistedModeOverride fileMode newGraceWatchStatus
 
     /// Writes Grace Watch IPC content after converting the current Grace status snapshot.
     let private updateGraceWatchInterprocessFileCore persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride =
@@ -4205,7 +4226,7 @@ module Services =
                 do! graceWatchStatusWriteGate.WaitAsync()
 
                 try
-                    do! writeGraceWatchInterprocessFileSnapshotUnderGate persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
+                    do! writeWatchSnapshotUnderGate FileMode.Create persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
                 finally
                     graceWatchStatusWriteGate.Release() |> ignore
 
@@ -4263,7 +4284,7 @@ module Services =
 
         persistedModeOverride, pendingWorkOverride
 
-    /// Updates Watch IPC identity fields without turning live Watch pending or recovery state into a clean shortcut.
+    /// Refreshes a running Watch's root only when its mode and pending work can be read.
     let private updateGraceWatchInterprocessFilePreservingLiveWorkStateCore beforeWriteBoundary graceStatus directoryIdsOverride =
         task {
             let! _ = inspectGraceWatchStatus ()
@@ -4275,13 +4296,16 @@ module Services =
                     beforeWriteBoundary ()
 
                     let! boundaryInspection = inspectGraceWatchStatus ()
-                    let persistedModeOverride, pendingWorkOverride = liveWorkPreservationFromInspection boundaryInspection
 
-                    do! writeGraceWatchInterprocessFileSnapshotUnderGate persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
+                    if boundaryInspection.WatchIsRunning
+                       && boundaryInspection.Status.IsSome then
+                        let persistedModeOverride, pendingWorkOverride = liveWorkPreservationFromInspection boundaryInspection
+
+                        // Watch can delete its status after the lock check. Never recreate it on Watch's behalf.
+                        do! writeWatchSnapshotUnderGate FileMode.Truncate persistedModeOverride pendingWorkOverride graceStatus directoryIdsOverride
+                        logToAnsiConsole Colors.Important $"Wrote inter-process communication file."
                 finally
                     graceWatchStatusWriteGate.Release() |> ignore
-
-                logToAnsiConsole Colors.Important $"Wrote inter-process communication file."
             with
             | ex ->
                 logToAnsiConsole Colors.Error $"Exception in updateGraceWatchInterprocessFile."
@@ -4289,7 +4313,7 @@ module Services =
                 logToAnsiConsole Colors.Error $"ex.Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"
         }
 
-    /// Updates Watch IPC identity fields without turning live Watch pending or recovery state into a clean shortcut.
+    /// Refreshes the running Watch's root after Rebase while preserving pending work and recovery mode.
     let updateGraceWatchInterprocessFilePreservingLiveWorkState (graceStatus: GraceStatus) (directoryIdsOverride: HashSet<DirectoryVersionId> option) =
         updateGraceWatchInterprocessFilePreservingLiveWorkStateCore ignore graceStatus directoryIdsOverride
 
@@ -4905,7 +4929,7 @@ module Services =
         else
             localRootBlake3
 
-    /// Reads sync grace status with uploaded directory versions data needed by the command workflow without changing remote state.
+    /// Updates Annotate's local index and root hashes after applying the uploaded file metadata.
     let private syncGraceStatusWithUploadedDirectoryVersions
         (updatedGraceStatus: GraceStatus)
         (newDirectoryVersions: List<LocalDirectoryVersion>)
@@ -4919,15 +4943,13 @@ module Services =
         let syncedDirectoryVersions =
             uploadedDirectoryVersions
             |> Seq.map (fun uploadedDirectoryVersion ->
-                let mutable localDirectoryVersion = Unchecked.defaultof<LocalDirectoryVersion>
-
-                let lastWriteTimeUtc =
-                    if localDirectoryVersionsById.TryGetValue(uploadedDirectoryVersion.DirectoryVersionId, &localDirectoryVersion) then
-                        localDirectoryVersion.LastWriteTimeUtc
-                    else
-                        DateTime.UtcNow
-
-                uploadedDirectoryVersion.ToLocalDirectoryVersion lastWriteTimeUtc)
+                match localDirectoryVersionsById.TryGetValue uploadedDirectoryVersion.DirectoryVersionId with
+                | true, localDirectoryVersion ->
+                    // The upload step already paired each uploaded file with the write time recorded before hashing it.
+                    let synced = uploadedDirectoryVersion.ToLocalDirectoryVersion localDirectoryVersion.LastWriteTimeUtc
+                    synced.Files <- List<LocalFileVersion>(localDirectoryVersion.Files)
+                    synced
+                | _ -> uploadedDirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
             |> Seq.toList
 
         let syncedIndex = GraceIndex()
@@ -5677,7 +5699,7 @@ module Services =
             if ids.BranchId <> Guid.Empty then
                 return ids
             elif not ids.HasBranch then
-                // update-index and diff sha operate on the configured working tree.
+                // update-index, diff sha and single-ID diff directoryid operate on the configured working tree.
                 let branchId = Current().BranchId
                 return { ids with BranchId = branchId; BranchIdString = string branchId; HasBranch = true }
             elif String.IsNullOrWhiteSpace ids.BranchName then

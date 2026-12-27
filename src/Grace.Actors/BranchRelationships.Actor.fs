@@ -244,7 +244,7 @@ module internal BranchRelationships =
         else
             let row = fold repository (grain.GetGuidKey()) null history
             require (row.Parent <> Guid.Empty)
-            doc["State"] <- JsonSerializer.SerializeToNode(history, Grace.Shared.Constants.JsonSerializerOptions)
+            doc["State"] <- JsonSerializer.SerializeToNode(history, BranchStorage.options)
             doc["liveParentBranchId"] <- if row.Deleted then null else JsonValue.Create(string row.Parent)
 
         doc
@@ -328,7 +328,7 @@ module internal BranchRelationships =
         else
             let events =
                 doc["State"]
-                    .Deserialize<BranchEvent array>(Grace.Shared.Constants.JsonSerializerOptions)
+                    .Deserialize<BranchEvent array>(BranchStorage.options)
 
             let row = fold repository id version events
 
@@ -596,6 +596,12 @@ module internal BranchRelationships =
                         | BranchCommand.Create (_, _, _, _, _, _, _, repo, _, _, _, _) when repository <> repo ->
                             raise (Refused(BranchError.getErrorMessage BranchError.InvalidRepositoryId))
                         | _ -> ()
+
+                        // A forced delete can dispatch children before the parent gets its own turn.
+                        try
+                            BranchStorage.validateInputs command metadata
+                        with
+                        | :? JsonException as error -> raise (Refused error.Message)
 
                         let counts = Dictionary<Guid, int>()
 

@@ -1716,12 +1716,3 @@ module Review =
                 context.Items[ "Command" ] <- nameof ResolveFinding
                 return! processCommand context validations command
             }
-
-    /// Requests deeper analysis (placeholder).
-    let Deepen: HttpHandler =
-        fun (_next: HttpFunc) (context: HttpContext) ->
-            task {
-                let correlationId = getCorrelationId context
-                let graceError = GraceError.Create "Deepen is not implemented yet." correlationId
-                return! context |> result400BadRequest graceError
-            }

@@ -334,13 +334,23 @@ module BranchRelationshipTests =
         let events = ResizeArray<BranchEvent>()
 
         let append event =
-            events.Add({ Event = event; Metadata = EventMetadata.New "index" "admin" })
+            let metadata = EventMetadata.New "index" "admin"
+
+            if events.Count = 0 then
+                metadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize Grace.Types.Reference.ReferenceDto.Default
+
+            events.Add({ Event = event; Metadata = metadata })
             envelope repo grain "document" events
 
         let created =
             Created(c, "child", a, Guid.Empty, Guid.NewGuid(), Guid.NewGuid(), repo, [], ResourceVisibility.Private, ResourceOwnership.RepositoryOwned, "")
 
         let first = append created
+        let row, saved = inspect repo c ("first", first)
+        Assert.That(row.Parent, Is.EqualTo a)
+        Assert.That(string first["State"].[0].["Revision"], Is.EqualTo "1")
+        events.Clear()
+        events.AddRange saved
         let moved = append (ParentBranchUpdated b)
         let setting = append (EnabledSave true)
         let deleted = append (LogicalDeleted(false, "delete", false, None))
@@ -357,6 +367,10 @@ module BranchRelationshipTests =
         for doc in [ moved; setting; restored ] do
             Assert.That(string doc["liveParentBranchId"], Is.EqualTo(string b))
             Assert.That(creation doc, Is.EqualTo(creation first))
+            let current, history = inspect repo c ("current", doc)
+            let replay = Array.fold (fun dto event -> BranchDto.UpdateDto event dto) BranchDto.Default history
+            Assert.That(current.Parent, Is.EqualTo replay.ParentBranchId)
+            Assert.That(current.Deleted, Is.EqualTo replay.DeletedAt.IsSome)
 
         Assert.That(
             deleted.ContainsKey("liveParentBranchId")

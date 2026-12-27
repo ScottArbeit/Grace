@@ -225,6 +225,8 @@ module Diff =
                     return! processQuery context parameters validations
                 with
                 | ex ->
+                    do! logRequestFailure context "/diff/getDiff" (ex.GetType().Name)
+
                     return!
                         context
                         |> result500ServerError (GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (getCorrelationId context))

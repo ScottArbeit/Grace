@@ -42,13 +42,16 @@ module WorkItemCommandTests =
         |> Array.append [| "--output"; "Silent" |]
         |> withIds
 
-    /// Clears the test process's server override so the SDK uses the temporary configuration's loopback listener.
+    /// Uses the configured loopback listener and a synthetic PAT so OIDC discovery cannot consume the expected request.
     let private withTemporaryGraceConfiguration (serverUri: string) (action: string -> unit) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-description-tests-{Guid.NewGuid():N}")
         let graceDirectory = Path.Combine(root, ".grace")
         let originalDirectory = Environment.CurrentDirectory
         let serverVariable = Grace.Shared.Constants.EnvironmentVariables.GraceServerUri
         let originalServerUri = Environment.GetEnvironmentVariable(serverVariable)
+        let tokenVariable = Grace.Shared.Constants.EnvironmentVariables.GraceToken
+        let originalToken = Environment.GetEnvironmentVariable(tokenVariable)
+        let token = Grace.Types.PersonalAccessToken.formatToken "workitem" (Guid.NewGuid()) (Array.zeroCreate 32)
 
         Directory.CreateDirectory(graceDirectory)
         |> ignore
@@ -62,10 +65,12 @@ module WorkItemCommandTests =
 
         try
             Environment.SetEnvironmentVariable(serverVariable, null)
+            Environment.SetEnvironmentVariable(tokenVariable, token)
             Environment.CurrentDirectory <- root
             resetConfiguration ()
             action root
         finally
+            Environment.SetEnvironmentVariable(tokenVariable, originalToken)
             Environment.SetEnvironmentVariable(serverVariable, originalServerUri)
             Environment.CurrentDirectory <- originalDirectory
             resetConfiguration ()

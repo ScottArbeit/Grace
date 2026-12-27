@@ -159,16 +159,7 @@ module GraceCommand =
                 else
                     StringComparison.InvariantCulture
 
-            /// Evaluates is option with value against parsed options and command state.
-            let isOptionWithValue (token: string) =
-                token.Equals(OptionName.Output, comparison)
-                || token.Equals("-o", comparison)
-                || token.Equals(OptionName.CorrelationId, comparison)
-                || token.Equals("-c", comparison)
-                || token.Equals(OptionName.Source, comparison)
-                || token.Equals(OptionName.Select, comparison)
-
-            /// Defines root parser rec behavior for Grace CLI startup and help output.
+            /// Skips leading options and their values to find the command to parse.
             let rec loop index =
                 if index >= args.Length then
                     None
@@ -178,7 +169,7 @@ module GraceCommand =
                     if token = "--" then
                         if index + 1 < args.Length then Some args[index + 1] else None
                     elif token.StartsWith("-", StringComparison.Ordinal) then
-                        let nextIndex = if isOptionWithValue token then index + 2 else index + 1
+                        let nextIndex = if ArgumentText.isOptionWithValue comparison token then index + 2 else index + 1
                         loop nextIndex
                     else
                         Some token
@@ -961,15 +952,6 @@ module GraceCommand =
             else
                 StringComparison.InvariantCulture
 
-        /// Checks if a token is a global option whose value is the next argument.
-        let isOptionWithValue (token: string) =
-            token.Equals(OptionName.Output, comparison)
-            || token.Equals("-o", comparison)
-            || token.Equals(OptionName.CorrelationId, comparison)
-            || token.Equals("-c", comparison)
-            || token.Equals(OptionName.Source, comparison)
-            || token.Equals(OptionName.Select, comparison)
-
         /// Skips options and their values until the first ordinary argument.
         let rec loop index =
             if index >= args.Length
@@ -977,7 +959,12 @@ module GraceCommand =
                 None
             elif args[index]
                      .StartsWith("-", StringComparison.Ordinal) then
-                loop (if isOptionWithValue args[index] then index + 2 else index + 1)
+                loop (
+                    if ArgumentText.isOptionWithValue comparison args[index] then
+                        index + 2
+                    else
+                        index + 1
+                )
             else
                 Some index
 
@@ -1339,6 +1326,7 @@ module GraceCommand =
 
         match identity.CommandId with
         | "watch" -> isGraceWatchForeground parseResult
+        | "diff.directoryid" -> Command.Diff.directoryIdUsesWorkingTree parseResult
         | "owner.create"
         | "organization.create"
         | "repository.create"

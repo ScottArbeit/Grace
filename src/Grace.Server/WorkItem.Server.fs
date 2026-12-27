@@ -2640,6 +2640,8 @@ module WorkItem =
                                             context
                                             |> result200Ok (GraceReturnValue.Create response correlationId)
                                     | _ ->
+                                        do! logRequestFailure context "/work/attachments/delete" "Attachment deletion state was not persisted"
+
                                         return!
                                             context
                                             |> result500ServerError (GraceError.Create "Attachment deletion state was not persisted." correlationId)

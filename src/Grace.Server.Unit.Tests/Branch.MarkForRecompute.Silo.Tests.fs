@@ -234,12 +234,18 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
         |> Seq.filter (fun entry -> entry.Status = SiloStatus.Active)
         |> Seq.length
 
-    /// Places the Branch and `otherSet` on this silo and `workflow` on `other`, after both silos see each other as active.
+    /// Places the Branch and `otherSet` on this silo and `workflow` on `other` once both can place grains on either silo.
     member this.Place(other: InProcessSilo, branch: IBranchActor, workflow: IPromotionSetActor, otherSet: IPromotionSetActor) =
         task {
             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 25.)
 
-            while not (this.ActiveSilos = 2 && other.ActiveSilos = 2) do
+            // Membership can report both silos active before the placement manifest includes the hinted silo.
+            let addresses = [| this.Address; other.Address |]
+
+            while this.ActiveSilos <> 2
+                  || other.ActiveSilos <> 2
+                  || not (this.KnownSilos.SetEquals addresses)
+                  || not (other.KnownSilos.SetEquals addresses) do
                 do! Task.Delay(50, timeout.Token)
 
             let key = Orleans.Runtime.Placement.IPlacementDirector.PlacementHintKey
@@ -250,7 +256,7 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
                 let! _ = otherSet.Exists "place-other"
                 RequestContext.Set(key, other.Address)
                 let! _ = workflow.Exists "place-set"
-                TestContext.Out.WriteLine($"PID={Environment.ProcessId} active=2 Branch={this.Address} PromotionSet={other.Address}")
+                ()
             finally
                 RequestContext.Remove key |> ignore
         }
@@ -269,7 +275,7 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
             .SiloAddress
 
     /// The silos this silo can place grains on.
-    member _.KnownSilos =
+    member _.KnownSilos: HashSet<SiloAddress> =
         host
             .Services
             .GetRequiredService<IClusterManifestProvider>()
@@ -1365,6 +1371,13 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                                         siloFactory.GetGrain<IPromotionSetActor>(appliedSetId),
                                         siloFactory.GetGrain<IPromotionSetActor>(otherSetId)
                                     )
+
+                                // Check the receiving activations before starting the concurrent calls.
+                                Assert.That(locations[branchGrainId], Is.EqualTo(silo.Address))
+                                Assert.That(locations[this.OtherGrainId], Is.EqualTo(silo.Address))
+                                Assert.That(locations[appliedSetGrainId], Is.EqualTo(other.Address))
+
+                                TestContext.Out.WriteLine($"PID={Environment.ProcessId} active=2 Branch={silo.Address} PromotionSet={other.Address}")
                             | Option.None -> ()
 
                             do! body this

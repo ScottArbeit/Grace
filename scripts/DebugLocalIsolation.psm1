@@ -1653,7 +1653,7 @@ function Invoke-IsolatedTestAuthProbe {
 
 # The one shape TestAuth's Auth.Me answers the probe's user-id-only request with. Auth.Me (Auth.Server.fs:92-112)
 # returns GraceReturnValue (Common.Types.fs:1098-1104) around AuthInfo (Auth.Server.fs:25), written with Grace's
-# serializer (Startup.Server.fs:2266-2267, Services.Server.fs:131; options at Constants.Shared.fs:45-63): PascalCase
+# serializer (Startup.Server.fs:2266-2267, Services.returnResult; options at Constants.Shared.fs:45-63): PascalCase
 # record properties, an Instant as an ISO-8601 UTC string, and each (type, value) claim tuple as a two-string array.
 # TestAuth adds only the grace_user_id claim for that request (TestAuth.Server.fs:39-44), and the claims
 # transformation adds no user id beside it (ClaimMapping.Server.fs:35-44), so Claims is empty and RawClaims holds that

@@ -289,6 +289,29 @@ module BranchCommandParsingTests =
                         blake3Hash |]
         |> ignore
 
+    /// Checks the request sent to the SDK, including the empty default when the caller omits the message.
+    [<TestCase("-m", "Release 5")>]
+    [<TestCase("--message", "Ready for review")>]
+    [<TestCase("", "")>]
+    let ``branch assign includes the optional message in the request`` (option: string) (message: string) =
+        let parseResult =
+            assertParses [| "branch"
+                            "assign"
+                            "--blake3-hash"
+                            blake3Hash
+                            "--reference-id"
+                            referenceId.ToString()
+                            if option <> "" then
+                                option
+                                message |]
+
+        match Branch.buildAssignParameters parseResult with
+        | Error error -> Assert.Fail(error.Error)
+        | Ok parameters ->
+            parameters.ReferenceId |> should equal referenceId
+            parameters.Blake3Hash |> should equal blake3Hash
+            parameters.Message |> should equal message
+
     /// Parses one Branch command with a message, without running the command.
     let private parseWithMessage commandName message =
         assertParses [| "branch"

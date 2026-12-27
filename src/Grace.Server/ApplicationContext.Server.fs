@@ -28,7 +28,6 @@ open System.Globalization
 open System.IO
 open System.Linq
 open System.Net.Http
-open System.Net.Sockets
 open System.Reflection
 open System.Security.Cryptography.X509Certificates
 open System.Text
@@ -45,14 +44,12 @@ module ApplicationContext =
 
     let mutable private configuration: IConfiguration = null
     let Configuration () : IConfiguration = configuration
-    let mutable private log: ILogger = null
 
     /// Global dictionary of timing information for each request.
     let timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
 
     /// Orleans client instance for the application.
     let mutable grainFactory: IGrainFactory = null
-    //let orleansClient = ServiceCollection().FirstOrDefault(fun service -> service.ServiceType = typeof<IGrainFactory>).ImplementationInstance :?> IGrainFactory
 
     let mutable serviceProvider: IServiceProvider = null
 
@@ -80,7 +77,6 @@ module ApplicationContext =
         logToConsole $"Grace Server build: {buildInfo.InformationalVersion}."
 
         configuration <- config
-    //configuration.AsEnumerable() |> Seq.iter (fun kvp -> logToConsole $"{kvp.Key}: {kvp.Value}")
 
     /// Whether this server creates contributor-owned Branches and private PromotionSets. Off until startup reads
     /// `grace__visibility__contributor_owned_work_enabled` as `true` (Issue #1248). Tests turn it on.
@@ -127,7 +123,6 @@ module ApplicationContext =
     /// Sets the ILoggerFactory for the application.
     let setLoggerFactory logFactory =
         loggerFactory <- logFactory
-        log <- loggerFactory.CreateLogger("ApplicationContext.Server")
         setLoggerFactory loggerFactory
 
     /// Writes pub sub settings onto the current response or server state.
@@ -135,11 +130,7 @@ module ApplicationContext =
         pubSubSettings <- settings
         setPubSubSettings settings
 
-    /// Holds information about each Azure Storage Account used by the application.
-    type StorageAccount = { StorageAccountName: string; StorageAccountConnectionString: string }
-
     let mutable sharedKeyCredential: StorageSharedKeyCredential = null
-    let mutable grpcPortListener: TcpListener = null
     let secondsToDelayReminderProcessing = 30.0
 
     let useManagedIdentity = AzureEnvironment.useManagedIdentity
@@ -150,10 +141,12 @@ module ApplicationContext =
         if not (String.IsNullOrWhiteSpace storageKey) then
             sharedKeyCredential <- StorageSharedKeyCredential(DefaultObjectStorageAccount, storageKey)
 
-    let defaultObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage
-
     let cosmosClientOptions =
-        CosmosClientOptions(ApplicationName = "Grace.Server", LimitToEndpoint = false, UseSystemTextJsonSerializerWithOptions = Constants.JsonSerializerOptions)
+        CosmosClientOptions(
+            ApplicationName = "Grace.Server",
+            LimitToEndpoint = false,
+            UseSystemTextJsonSerializerWithOptions = Grace.Actors.BranchStorage.options
+        )
 
     /// Gets try get config value data needed by the server flow.
     let private tryGetConfigValue (config: IConfiguration) (name: string) =
