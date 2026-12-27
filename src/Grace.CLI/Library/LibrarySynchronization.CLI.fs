@@ -496,7 +496,8 @@ module internal LibrarySynchronization =
 
         let mutable current = Path.GetDirectoryName(fullPath configuration library)
 
-        while current.Length > workingRoot.Length do
+        while not (isNull current)
+              && current.Length > workingRoot.Length do
             if File.Exists(current) then
                 invalidOp $"A file is in the way of the Library folder '{library}'."
 
@@ -696,7 +697,8 @@ module internal LibrarySynchronization =
                     .GetFullPath(configuration.RootDirectory)
                     .TrimEnd(Path.DirectorySeparatorChar)
 
-            while parent.Length >= root.Length do
+            while not (isNull parent)
+                  && parent.Length >= root.Length do
                 if
                     not (Directory.Exists(parent))
                     || File
@@ -2066,7 +2068,8 @@ module internal LibrarySynchronization =
                             .GetFullPath(configuration.RootDirectory)
                             .TrimEnd(Path.DirectorySeparatorChar)
 
-                    while parent.Length >= root.Length do
+                    while not (isNull parent)
+                          && parent.Length >= root.Length do
                         if
                             not (Directory.Exists(parent))
                             || File
