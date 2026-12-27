@@ -423,12 +423,26 @@ type DiffWithReferenceCommandTests() =
             (fun _ -> None)
             (fun root requests ->
                 requests.Clear()
-                Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+
+                Directory.CreateDirectory(Path.Combine(root, "library"))
+                |> ignore
+
                 File.WriteAllText(Path.Combine(root, "library", "private.txt"), "Library edit")
-                let exitCode, output, error = run [| "diff"; "save"; "--output"; "Json" |]
+
+                let exitCode, output, error =
+                    run [| "diff"
+                           "save"
+                           "--output"
+                           "Json" |]
+
                 Assert.That(exitCode, Is.Zero, output + error)
                 Assert.That(routes requests, Does.Contain "/diff/getdiff")
-                Assert.That(requests |> Seq.exists (fun (_, body) -> body.Contains("private.txt")), Is.False))
+
+                Assert.That(
+                    requests
+                    |> Seq.exists (fun (_, body) -> body.Contains("private.txt")),
+                    Is.False
+                ))
 
     /// Every command that compares with a Reference prints the server's diff between that Reference and the working directory.
     [<TestCase("save")>]

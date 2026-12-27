@@ -2417,22 +2417,52 @@ module DoctorCliTests =
                                 Task.FromResult(Ok(List<FileSystemDifference>())))
                             (fun () ->
                                 let selection =
-                                    if full then [| "--full" |]
-                                    else [| "--check"; "working-tree.scan"; "--check"; "config.file.discover" |]
+                                    if full then
+                                        [| "--full" |]
+                                    else
+                                        [|
+                                            "--check"
+                                            "working-tree.scan"
+                                            "--check"
+                                            "config.file.discover"
+                                        |]
 
-                                let args = Array.append [| "--output"; "Json"; "doctor"; "--offline" |] selection
+                                let args =
+                                    Array.append
+                                        [|
+                                            "--output"
+                                            "Json"
+                                            "doctor"
+                                            "--offline"
+                                        |]
+                                        selection
+
                                 let exitCode, output, error = runWithCapturedStdoutAndStderr args
                                 exitCode |> should equal 0
                                 error |> should equal String.Empty
                                 use document = JsonDocument.Parse output
                                 let report = document.RootElement.GetProperty("ReturnValue")
-                                report.GetProperty("Status").GetString() |> should equal "Warning"
+
+                                report.GetProperty("Status").GetString()
+                                |> should equal "Warning"
+
                                 let checks = report.GetProperty("Checks")
                                 let scan = findCheckById checks "working-tree.scan"
-                                scan.GetProperty("Status").GetString() |> should equal "Warning"
-                                scan.GetProperty("Summary").GetString() |> should contain "Library catalog"
-                                scan.GetProperty("Summary").GetString() |> should contain "--offline"
-                                (findCheckById checks "config.file.discover").GetProperty("Status").GetString() |> should equal "Ok"
+
+                                scan.GetProperty("Status").GetString()
+                                |> should equal "Warning"
+
+                                scan.GetProperty("Summary").GetString()
+                                |> should contain "Library catalog"
+
+                                scan.GetProperty("Summary").GetString()
+                                |> should contain "--offline"
+
+                                (findCheckById checks "config.file.discover")
+                                    .GetProperty("Status")
+                                    .GetString()
+                                |> should equal "Ok"
+
                                 scans |> should equal 0
                                 probes |> should equal 0
                                 snapshotFiles root |> should equal before))))
@@ -2445,7 +2475,11 @@ module DoctorCliTests =
                 seedWorkingTreeSnapshot root |> ignore
                 let directory = Directory.CreateDirectory(Path.Combine(root, "assets", "library"))
                 File.WriteAllText(Path.Combine(directory.FullName, "local.txt"), "local")
-                let inspection = Configuration.tryInspectCurrentDirectoryConfiguration () |> Result.defaultWith (fun error -> failwithf "%A" error)
+
+                let inspection =
+                    Configuration.tryInspectCurrentDirectoryConfiguration ()
+                    |> Result.defaultWith (fun error -> failwithf "%A" error)
+
                 let initial = Grace.Types.Library.LibraryCatalogDto.CreateInitial(inspection.Configuration.RepositoryId, NodaTime.Instant.MinValue, "loopback")
                 let catalog = { initial with Libraries = [| "assets/library" |] }
                 let bytes = Encoding.UTF8.GetBytes(Utilities.serialize (GraceReturnValue.Create catalog "loopback"))
@@ -2453,6 +2487,7 @@ module DoctorCliTests =
                 listener.Start()
                 let uri = $"http://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}"
                 use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+
                 let server =
                     task {
                         use! client = listener.AcceptTcpClientAsync stop.Token
@@ -2465,11 +2500,18 @@ module DoctorCliTests =
                     }
 
                 withEnv Constants.EnvironmentVariables.GraceServerUri (Some uri) (fun () ->
-                    let checks = Doctor.catalog |> Array.filter (fun check -> check.Id = "working-tree.scan")
+                    let checks =
+                        Doctor.catalog
+                        |> Array.filter (fun check -> check.Id = "working-tree.scan")
+
                     let token = PersonalAccessToken.formatToken "reader" (Guid.NewGuid()) (Array.zeroCreate 32)
+
                     withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
                         let report = Doctor.createReportForChecks true false false checks
-                        server.GetAwaiter().GetResult() |> should equal (Some "/libraries/catalog/get")
+
+                        server.GetAwaiter().GetResult()
+                        |> should equal (Some "/libraries/catalog/get")
+
                         let scan = report.Checks |> Array.exactlyOne
                         scan.Summary |> should contain "3 total"
                         scan.Summary |> should contain "1 added"))))
@@ -2480,16 +2522,27 @@ module DoctorCliTests =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
                 seedWorkingTreeSnapshot root |> ignore
+
                 withEnv Constants.EnvironmentVariables.GraceServerUri (Some "invalid-uri") (fun () ->
-                    let checks = Doctor.catalog |> Array.filter (fun check -> check.Id = "working-tree.scan" || check.Id = "config.file.discover")
+                    let checks =
+                        Doctor.catalog
+                        |> Array.filter (fun check ->
+                            check.Id = "working-tree.scan"
+                            || check.Id = "config.file.discover")
+
                     let mutable scans = 0
+
                     withWorkingTreeScanner
                         (fun _ _ ->
                             scans <- scans + 1
                             Task.FromResult(Ok(List<FileSystemDifference>())))
                         (fun () ->
                             let report = Doctor.createReportForChecks true false false checks
-                            let scan = report.Checks |> Array.find (fun check -> check.Id = "working-tree.scan")
+
+                            let scan =
+                                report.Checks
+                                |> Array.find (fun check -> check.Id = "working-tree.scan")
+
                             scan.Status |> should equal "Warning"
                             scan.Summary |> should contain "Library catalog"
                             scan.Summary |> should contain "GRACE_TOKEN"
@@ -2547,7 +2600,10 @@ module DoctorCliTests =
                 File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "ignored.txt")
                 seedWorkingTreeSnapshot root |> ignore
                 File.WriteAllText(Path.Combine(root, "ignored.txt"), "ignored content")
-                Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+
+                Directory.CreateDirectory(Path.Combine(root, "library"))
+                |> ignore
+
                 File.WriteAllText(Path.Combine(root, "library", "edit.txt"), "Library edit")
                 File.WriteAllText(Path.Combine(root, Constants.GraceConfigDirectory, "grace-local.db-wal.extra"), "sidecar-ish content")
                 let beforeRoot = snapshotFiles root

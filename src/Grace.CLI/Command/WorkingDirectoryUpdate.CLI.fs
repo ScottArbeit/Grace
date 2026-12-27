@@ -191,7 +191,9 @@ module internal WorkingDirectoryUpdate =
             let directories = Dictionary<string, LocalDirectoryVersion>(StringComparer.Ordinal)
             let mutable rejection = None
 
-            for directoryVersion in orderedTrackedDirectories status.Index.Values |> Seq.filter (fun directory -> not (owned directory.RelativePath)) do
+            for directoryVersion in
+                orderedTrackedDirectories status.Index.Values
+                |> Seq.filter (fun directory -> not (owned directory.RelativePath)) do
                 let directoryKey = pathKey directoryVersion.RelativePath
 
                 if
@@ -202,7 +204,9 @@ module internal WorkingDirectoryUpdate =
                 else
                     directories[directoryKey] <- directoryVersion
 
-                for fileVersion in orderedTrackedFiles directoryVersion.Files |> Seq.filter (fun file -> not (owned file.RelativePath)) do
+                for fileVersion in
+                    orderedTrackedFiles directoryVersion.Files
+                    |> Seq.filter (fun file -> not (owned file.RelativePath)) do
                     let fileKey = pathKey fileVersion.RelativePath
 
                     if
@@ -340,6 +344,7 @@ module internal WorkingDirectoryUpdate =
             rootDirectory
             =
             let owned = Services.libraryOwnsRelativePath classifierInput.PathComparison classifierInput.Libraries
+
             let rec visit fullPath =
                 let children =
                     DirectoryInfo(fullPath).GetFileSystemInfos()
@@ -364,7 +369,8 @@ module internal WorkingDirectoryUpdate =
                         value.Classification = Untracked
                         && childKind = Directory
                         && isNull child.LinkTarget
-                        && (classifierInput.Libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap childRelative))
+                        && (classifierInput.Libraries
+                            |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap childRelative))
                         ->
                         conflict <- visit child.FullName
                     | Error _ when leftovers.ContainsKey(pathKey childRelative) -> ()
@@ -471,7 +477,8 @@ module internal WorkingDirectoryUpdate =
                                 | Error value when
                                     value.Classification = Untracked
                                     && isNull (DirectoryInfo(fullPath).LinkTarget)
-                                    && (scanInput.Libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap targetDirectory))
+                                    && (scanInput.Libraries
+                                        |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap targetDirectory))
                                     ->
                                     rejection <- firstUnsafeDescendant fullPath
                                 | Error value when
@@ -491,7 +498,9 @@ module internal WorkingDirectoryUpdate =
                         | Error value -> rejection <- Some value
                         | Ok fullPath when
                             owned targetPath
-                            || (Directory.Exists(fullPath) && (scanInput.Libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap targetPath)))
+                            || (Directory.Exists(fullPath)
+                                && (scanInput.Libraries
+                                    |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap targetPath)))
                             ->
                             rejection <- Some { Path = targetPath; Classification = Ignored }
                         | Ok fullPath ->
@@ -580,7 +589,11 @@ module internal WorkingDirectoryUpdate =
                         && string directoryPath
                            <> Constants.RootDirectoryPath
                         && not (targetDirectories.ContainsKey(pathKey directoryPath))
-                        && not (scanInput.Libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap (string directoryPath)))
+                        && not
+                            (
+                                scanInput.Libraries
+                                |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap (string directoryPath))
+                            )
                     then
                         match fullPathUnderRoot scanInput.RootDirectory directoryPath with
                         | Error value -> rejection <- Some value
@@ -1281,6 +1294,7 @@ module internal WorkingDirectoryUpdate =
                 try
                     let! libraries = Services.workingTreeLibraries ()
                     use _policy = Services.beginLibraryPolicy libraries
+
                     match! publishObjects preparedContent objectMetadata failureInjection with
                     | Some publishError -> return! rejectAndClean scope attemptToken publishError
                     | None ->

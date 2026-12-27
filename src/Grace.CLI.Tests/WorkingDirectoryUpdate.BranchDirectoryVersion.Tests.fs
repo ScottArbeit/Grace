@@ -528,10 +528,12 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             let bytes = Encoding.UTF8.GetBytes("selected")
             let current, _ = status configuration (Guid.NewGuid()) None
             let selected, selectedRoot = status configuration (Guid.NewGuid()) (Some("library", bytes))
+
             LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile current
             |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
             let update, manifest, metadata = request configuration selected selectedRoot "library" bytes
+
             use _catalog =
                 Grace.CLI.Services.beginLibraryCatalog (fun _ ->
                     if unavailable then invalidOp "catalog unavailable"
@@ -552,9 +554,16 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | WorkingDirectoryUpdateContracts.Outcome.Rejected _ -> ()
                 | outcome -> Assert.Fail($"Expected rejection before writing Library content, got {outcome}.")
 
-            File.Exists(Path.Combine(root, "library")) |> should equal false
-            let saved = (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile).GetAwaiter().GetResult()
-            saved.RootDirectoryId |> should equal current.RootDirectoryId)
+            File.Exists(Path.Combine(root, "library"))
+            |> should equal false
+
+            let saved =
+                (LocalStateDb.readStatusSnapshot configuration.GraceStatusFile)
+                    .GetAwaiter()
+                    .GetResult()
+
+            saved.RootDirectoryId
+            |> should equal current.RootDirectoryId)
 
     /// Proves success commits exact bytes and replay returns Unchanged without changing Branch identity.
     [<Test>]
@@ -715,7 +724,11 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             File.WriteAllText(unrelated, "unrelated bytes")
             File.WriteAllText(selected, "conflicting bytes")
 
-            let current = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
+            let current =
+                (Services.readGraceStatusFile ())
+                    .GetAwaiter()
+                    .GetResult()
+
             let bytes = Encoding.UTF8.GetBytes("selected bytes")
             let status, parent, child = nestedDirectoryStatus configuration "nested" "nested/file.txt" bytes
             let request, _, _ = directoryRequest configuration status [| parent; child |] "nested" "nested/file.txt" bytes
@@ -736,10 +749,20 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
                 | outcome -> Assert.Fail($"Expected Connect to replace the selected file, got {outcome}.")
 
             File.ReadAllBytes(selected) |> should equal bytes
-            File.ReadAllText(local) |> should equal "Library bytes"
-            File.ReadAllText(unrelated) |> should equal "unrelated bytes"
-            let saved = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
-            WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches status saved |> should equal true)
+
+            File.ReadAllText(local)
+            |> should equal "Library bytes"
+
+            File.ReadAllText(unrelated)
+            |> should equal "unrelated bytes"
+
+            let saved =
+                (Services.readGraceStatusFile ())
+                    .GetAwaiter()
+                    .GetResult()
+
+            WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches status saved
+            |> should equal true)
 
     /// Proves exact-marker adoption resumes a nested target directory created before an interrupted application.
     [<Test>]

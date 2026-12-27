@@ -429,7 +429,10 @@ module Doctor =
             catalog
             |> Array.filter (fun check ->
                 (full || listOnly || check.DefaultEnabled)
-                && (listOnly || not offline || check.SupportsOffline || check.Id = WorkingTreeScanCheckId))
+                && (listOnly
+                    || not offline
+                    || check.SupportsOffline
+                    || check.Id = WorkingTreeScanCheckId))
 
         if Array.isEmpty requestedTokens then
             Ok(profileEntries)
@@ -552,7 +555,9 @@ module Doctor =
 
                 let httpMethod = if content.IsSome then HttpMethod.Post else HttpMethod.Get
                 use httpRequest = new HttpRequestMessage(httpMethod, requestUri)
-                content |> Option.iter (fun body -> httpRequest.Content <- body)
+
+                content
+                |> Option.iter (fun body -> httpRequest.Content <- body)
 
                 match request.BearerToken with
                 | Some token -> httpRequest.Headers.Authorization <- AuthenticationHeaderValue("Bearer", token)
@@ -823,6 +828,7 @@ module Doctor =
             | EffectiveServerUriResolved (uri, _) ->
                 parameters.CorrelationId <- Utilities.ensureNonEmptyCorrelationId parameters.CorrelationId
                 use body = Utilities.createJsonContent parameters
+
                 let request =
                     {
                         BaseUri = uri
@@ -835,7 +841,10 @@ module Doctor =
                 | ServerProbeSucceeded response when response.StatusCode = HttpStatusCode.OK ->
                     let result = Utilities.deserialize<GraceReturnValue<Grace.Types.Library.LibraryCatalogDto>> response.Body
                     let catalog = result.ReturnValue
-                    if catalog.RepositoryId <> Guid.Parse(parameters.RepositoryId) || isNull catalog.Libraries then
+
+                    if catalog.RepositoryId
+                       <> Guid.Parse(parameters.RepositoryId)
+                       || isNull catalog.Libraries then
                         invalidOp "The response did not contain this Repository's Library catalog."
 
                     return catalog.Libraries
@@ -886,9 +895,14 @@ module Doctor =
                         let libraries =
                             try
                                 use _catalog = Services.beginLibraryCatalog (readInspectedCatalog context)
-                                Some((Services.workingTreeLibrariesFor configuration).GetAwaiter().GetResult())
-                            with _ ->
-                                None
+
+                                Some(
+                                    (Services.workingTreeLibrariesFor configuration)
+                                        .GetAwaiter()
+                                        .GetResult()
+                                )
+                            with
+                            | _ -> None
 
                         match libraries with
                         | None -> LibraryCatalogUnavailable
@@ -1179,11 +1193,13 @@ module Doctor =
                     check
                     $"Skipped in the default profile because working-tree drift scanning can hash repository files. Re-run with --full or --check {WorkingTreeScanCheckId}. {workingTreeScanRemediation}"
             elif context.Offline then
-                warning "working-tree.scan unavailable with --offline. Doctor needs the Repository Library catalog before scanning files. Run online with --check working-tree.scan."
+                warning
+                    "working-tree.scan unavailable with --offline. Doctor needs the Repository Library catalog before scanning files. Run online with --check working-tree.scan."
             else
                 match workingTreeScanSummary context with
                 | LibraryCatalogUnavailable ->
-                    warning "working-tree.scan unavailable. Doctor could not read the Repository Library catalog. For authenticated access, set GRACE_TOKEN to a valid personal access token with Repository access. Check server connectivity and retry with --check working-tree.scan."
+                    warning
+                        "working-tree.scan unavailable. Doctor could not read the Repository Library catalog. For authenticated access, set GRACE_TOKEN to a valid personal access token with Repository access. Check server connectivity and retry with --check working-tree.scan."
                 | WorkingTreeScanPrerequisiteSkipped message -> skipped check message
                 | WorkingTreeScanFailed message -> failed message
                 | WorkingTreeScanSummary summary when summary.StartsWith("Working tree matches", StringComparison.Ordinal) -> ok summary

@@ -256,20 +256,39 @@ module WorkingDirectoryUpdateTopologyTests =
     let ``ordinary scans and switch leave stale Library paths alone`` () =
         withTempRepo (fun root _ ->
             let mutable reads = 0
+
             use _catalog =
                 Services.beginLibraryCatalog (fun _ ->
                     reads <- reads + 1
                     System.Threading.Tasks.Task.FromResult [| "library" |])
 
-            Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "library"))
+            |> ignore
+
             let path = Path.Combine(root, "library", "edited.txt")
             File.WriteAllText(path, "local edit")
             File.WriteAllText(Path.Combine(root, "library-other.txt"), "ordinary")
-            let stale = status [] [ trackedFile "library/edited.txt" [| 1uy |] ]
-            let changes = (Services.scanForDifferences stale).GetAwaiter().GetResult()
-            changes |> Seq.map (fun change -> string change.RelativePath) |> Seq.toList |> should equal [ "library-other.txt" ]
 
-            let rebuilt = (Services.createNewGraceStatusFile stale Services.parseResult).GetAwaiter().GetResult()
+            let stale =
+                status [] [
+                    trackedFile "library/edited.txt" [| 1uy |]
+                ]
+
+            let changes =
+                (Services.scanForDifferences stale)
+                    .GetAwaiter()
+                    .GetResult()
+
+            changes
+            |> Seq.map (fun change -> string change.RelativePath)
+            |> Seq.toList
+            |> should equal [ "library-other.txt" ]
+
+            let rebuilt =
+                (Services.createNewGraceStatusFile stale Services.parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
             rebuilt.Index.Values
             |> Seq.collect (fun directory -> directory.Files)
             |> Seq.map (fun file -> string file.RelativePath)
@@ -277,14 +296,29 @@ module WorkingDirectoryUpdateTopologyTests =
             |> should equal [ "library-other.txt" ]
 
             let empty = status [] []
-            let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = empty.Index[empty.RootDirectoryId].ToDirectoryVersion }
-            (Services.updateWorkingDirectory stale empty [| dto |] ReferenceId.Empty "library-switch").GetAwaiter().GetResult()
-            File.ReadAllText(path) |> should equal "local edit"
+
+            let dto =
+                { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
+                    DirectoryVersion =
+                        empty.Index[empty.RootDirectoryId]
+                            .ToDirectoryVersion
+                }
+
+            (Services.updateWorkingDirectory stale empty [| dto |] ReferenceId.Empty "library-switch")
+                .GetAwaiter()
+                .GetResult()
+
+            File.ReadAllText(path)
+            |> should equal "local edit"
+
             reads |> should equal 1
 
             use _policy = Services.beginLibraryPolicy [| "library" |]
+
             match plan stale (manifest []) with
-            | WorkingDirectoryUpdate.Topology.Planned result -> WorkingDirectoryUpdate.Topology.Plan.actions result |> should be Empty
+            | WorkingDirectoryUpdate.Topology.Planned result ->
+                WorkingDirectoryUpdate.Topology.Plan.actions result
+                |> should be Empty
             | WorkingDirectoryUpdate.Topology.Rejected _ -> Assert.Fail("Stale Library entries must not block switching."))
 
     /// A retained ancestor protects only its Library subtree when a Branch drops the other files.
@@ -297,10 +331,25 @@ module WorkingDirectoryUpdateTopologyTests =
             File.WriteAllText(path, "unchanged")
             let old = Path.Combine(root, "a", "b", "old.txt")
             File.WriteAllBytes(old, [| 1uy |])
-            let previous = status [] [ trackedFile "a/b/old.txt" [| 1uy |] ]
+
+            let previous =
+                status [] [
+                    trackedFile "a/b/old.txt" [| 1uy |]
+                ]
+
             let empty = status [] []
-            let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = empty.Index[empty.RootDirectoryId].ToDirectoryVersion }
-            (Services.updateWorkingDirectory previous empty [| dto |] ReferenceId.Empty "switch").GetAwaiter().GetResult()
+
+            let dto =
+                { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with
+                    DirectoryVersion =
+                        empty.Index[empty.RootDirectoryId]
+                            .ToDirectoryVersion
+                }
+
+            (Services.updateWorkingDirectory previous empty [| dto |] ReferenceId.Empty "switch")
+                .GetAwaiter()
+                .GetResult()
+
             File.Exists(old) |> should equal false
             File.ReadAllText(path) |> should equal "unchanged")
 
@@ -310,6 +359,7 @@ module WorkingDirectoryUpdateTopologyTests =
         withTempRepo (fun root _ ->
             use _policy = Services.beginLibraryPolicy [| "library" |]
             let before = snapshotTree root
+
             plan (status [] []) (manifest [ targetFile "library/new.txt" [| 1uy |] ])
             |> shouldRejectWithoutTreeChange root before)
 
@@ -319,13 +369,29 @@ module WorkingDirectoryUpdateTopologyTests =
         withTempRepo (fun _ _ ->
             use _catalog = Services.beginLibraryCatalog (fun _ -> invalidOp "catalog unavailable")
             let empty = status [] []
+
             let fails action =
                 let error = Assert.Throws<InvalidOperationException>(fun () -> action ())
-                error.Message |> should equal "catalog unavailable"
 
-            fails (fun () -> (Services.scanForDifferences empty).GetAwaiter().GetResult() |> ignore)
-            fails (fun () -> (Services.createNewGraceStatusFile empty Services.parseResult).GetAwaiter().GetResult() |> ignore)
-            fails (fun () -> (Services.updateWorkingDirectory empty empty Array.empty ReferenceId.Empty "failure").GetAwaiter().GetResult()))
+                error.Message
+                |> should equal "catalog unavailable"
+
+            fails (fun () ->
+                (Services.scanForDifferences empty)
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+            fails (fun () ->
+                (Services.createNewGraceStatusFile empty Services.parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
+
+            fails (fun () ->
+                (Services.updateWorkingDirectory empty empty Array.empty ReferenceId.Empty "failure")
+                    .GetAwaiter()
+                    .GetResult()))
 
     /// An empty catalog leaves ordinary files eligible.
     [<Test>]
@@ -333,8 +399,16 @@ module WorkingDirectoryUpdateTopologyTests =
         withTempRepo (fun root _ ->
             use _catalog = Services.beginLibraryCatalog (fun _ -> System.Threading.Tasks.Task.FromResult Array.empty)
             File.WriteAllText(Path.Combine(root, "ordinary.txt"), "edit")
-            let changes = (Services.scanForDifferences (status [] [])).GetAwaiter().GetResult()
-            changes |> Seq.map (fun change -> string change.RelativePath) |> Seq.toList |> should equal [ "ordinary.txt" ])
+
+            let changes =
+                (Services.scanForDifferences (status [] []))
+                    .GetAwaiter()
+                    .GetResult()
+
+            changes
+            |> Seq.map (fun change -> string change.RelativePath)
+            |> Seq.toList
+            |> should equal [ "ordinary.txt" ])
 
     /// Proves ignored user bytes at a target file can never be planned for replacement.
     [<Test>]

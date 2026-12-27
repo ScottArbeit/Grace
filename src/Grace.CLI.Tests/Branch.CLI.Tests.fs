@@ -965,7 +965,8 @@ module BranchCommandTests =
             server.Wait(TimeSpan.FromSeconds(5.0)) |> ignore
 
     /// Save-enabled switches read the current Branch twice before resolving the selected Branch.
-    let private withSaveSwitchLoopback currentBranch selectedBranch = withSwitchLoopback Array.empty (fun read -> if read < 3 then currentBranch else selectedBranch)
+    let private withSaveSwitchLoopback currentBranch selectedBranch =
+        withSwitchLoopback Array.empty (fun read -> if read < 3 then currentBranch else selectedBranch)
 
     /// Identifies the platform-specific OIDC discovery request that precedes SDK route calls on Linux.
     let private oidcDiscoveryRequest = "GET /authenticate/oidc/config HTTP/1.1"
@@ -2018,14 +2019,14 @@ module BranchCommandTests =
             let original = [| 1uy |]
             let edit = [| 2uy; 3uy |]
             let incoming = [| 4uy |]
-            let directory path children file =
-                switchFixtureDirectoryVersion configuration (Guid.NewGuid()) path children file original
+            let directory path children file = switchFixtureDirectoryVersion configuration (Guid.NewGuid()) path children file original
 
             let library = directory "library" Array.empty "library/local.txt"
             let root = directory Constants.RootDirectoryPath [| library |] "tracked.bin"
             let index = GraceIndex()
             index[root.DirectoryVersionId] <- root
             index[library.DirectoryVersionId] <- library
+
             let previous =
                 { GraceStatus.Default with
                     Index = index
@@ -2035,6 +2036,7 @@ module BranchCommandTests =
                 }
 
             let _, selected = switchFixtureStatus configuration (Guid.NewGuid()) "selected.bin" incoming
+
             let reference =
                 { ReferenceDto.Default with
                     OwnerId = configuration.OwnerId
@@ -2044,6 +2046,7 @@ module BranchCommandTests =
                     ReferenceId = targetReferenceId
                     DirectoryId = selected.DirectoryVersionId
                 }
+
             let destination =
                 { BranchDto.Default with
                     OwnerId = configuration.OwnerId
@@ -2053,41 +2056,95 @@ module BranchCommandTests =
                     BranchName = "selected"
                     LatestReference = reference
                 }
-            let source = { destination with BranchId = configuration.BranchId; BranchName = configuration.BranchName; SaveEnabled = true; LatestReference = ReferenceDto.Default }
+
+            let source =
+                { destination with
+                    BranchId = configuration.BranchId
+                    BranchName = configuration.BranchName
+                    SaveEnabled = true
+                    LatestReference = ReferenceDto.Default
+                }
+
             let local = Path.Combine(configuration.RootDirectory, "library", "local.txt")
             let watch = Services.IpcFileName()
+
             try
-                Directory.CreateDirectory(Path.GetDirectoryName local) |> ignore
+                Directory.CreateDirectory(Path.GetDirectoryName local)
+                |> ignore
+
                 File.WriteAllText(local, "Library edit")
                 File.WriteAllBytes(Path.Combine(configuration.RootDirectory, "tracked.bin"), edit)
                 let _, edited = switchFixtureStatus configuration (Guid.NewGuid()) "tracked.bin" edit
                 let cache = Services.getLocalObjectCachePathForFileVersion edited.Files[0].ToFileVersion
-                Directory.CreateDirectory(Path.GetDirectoryName cache) |> ignore
+
+                Directory.CreateDirectory(Path.GetDirectoryName cache)
+                |> ignore
+
                 File.WriteAllBytes(cache, edit)
-                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile previous |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile previous
+                |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
                 writeSwitchWatchSnapshot previous
+
                 withSwitchLoopback
                     [| "library" |]
                     (fun read -> if read = 2 || read = 3 then source else destination)
-                    reference [| selected |] Array.empty edit incoming ignore
+                    reference
+                    [| selected |]
+                    Array.empty
+                    edit
+                    incoming
+                    ignore
                     (fun uri requests _ bodies ->
                         use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
                         configuration.ServerUri <- uri
                         configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, uri)
-                        let args = parse [| "branch"; "switch"; "--to-branch-name"; "selected" |]
-                        let code, output = captureOutput (fun () -> (new Branch.Switch()).InvokeAsync(args, CancellationToken.None).GetAwaiter().GetResult())
+
+                        let args =
+                            parse [| "branch"
+                                     "switch"
+                                     "--to-branch-name"
+                                     "selected" |]
+
+                        let code, output =
+                            captureOutput (fun () ->
+                                (new Branch.Switch())
+                                    .InvokeAsync(args, CancellationToken.None)
+                                    .GetAwaiter()
+                                    .GetResult())
+
                         Assert.That(code, Is.Zero, output)
+
                         let body route =
-                            let i = requests |> Seq.findIndex (fun request -> request = $"POST /{route} HTTP/1.1")
+                            let i =
+                                requests
+                                |> Seq.findIndex (fun request -> request = $"POST /{route} HTTP/1.1")
+
                             Encoding.UTF8.GetString(bodies[i])
+
                         let save = deserialize<Grace.Shared.Parameters.Branch.CreateReferenceParameters> (body "branch/Save")
-                        let batch = deserialize<Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters> (body "directory/SaveDirectoryVersions")
-                        let saved = batch.DirectoryVersions |> Seq.find (fun version -> version.DirectoryVersionId = save.DirectoryVersionId)
+
+                        let batch =
+                            deserialize<Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters> (body "directory/SaveDirectoryVersions")
+
+                        let saved =
+                            batch.DirectoryVersions
+                            |> Seq.find (fun version -> version.DirectoryVersionId = save.DirectoryVersionId)
+
                         saved.Directories |> should be Empty
-                        saved.Files |> Seq.map (fun file -> file.RelativePath) |> Seq.toList |> should equal [ "tracked.bin" ]
-                        File.ReadAllText(local) |> should equal "Library edit"
-                        File.ReadAllBytes(Path.Combine(configuration.RootDirectory, "selected.bin")) |> should equal incoming)
+
+                        saved.Files
+                        |> Seq.map (fun file -> file.RelativePath)
+                        |> Seq.toList
+                        |> should equal [ "tracked.bin" ]
+
+                        File.ReadAllText(local)
+                        |> should equal "Library edit"
+
+                        File.ReadAllBytes(Path.Combine(configuration.RootDirectory, "selected.bin"))
+                        |> should equal incoming)
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalUri)
                 File.Delete(watch))
@@ -2152,7 +2209,10 @@ module BranchCommandTests =
             let onDisk relativePath = Path.Combine(configuration.RootDirectory, relativePath)
 
             let libraries = [| "kept/library"; "a/b/library" |]
-            let libraryFiles = libraries |> Array.map (fun path -> onDisk (path + "/private.txt"))
+
+            let libraryFiles =
+                libraries
+                |> Array.map (fun path -> onDisk (path + "/private.txt"))
 
             /// Switches to one tree with the selector under test, then checks the saved status and the shared file.
             let switchTo destinationId destinationName (tree: LocalDirectoryVersion array) =
@@ -2302,25 +2362,37 @@ module BranchCommandTests =
 
                 let edit = [| 9uy; 8uy; 7uy |]
                 if edited then File.WriteAllBytes(onDisk "a/b/c/file.bin", edit)
+
                 for file in libraryFiles do
-                    Directory.CreateDirectory(Path.GetDirectoryName(file)) |> ignore
+                    Directory.CreateDirectory(Path.GetDirectoryName(file))
+                    |> ignore
+
                     File.WriteAllText(file, "Library content")
 
                 let smallerStatus = switchTo otherId otherName smallerTree
+
                 for file in libraryFiles do
-                    File.ReadAllText(file) |> should equal "Library content"
+                    File.ReadAllText(file)
+                    |> should equal "Library content"
 
                 if not edited then
-                    File.Exists(onDisk "a/file.bin") |> should equal false
-                    File.Exists(onDisk "a/b/file.bin") |> should equal false
-                    Directory.Exists(onDisk "a/b/c") |> should equal false
+                    File.Exists(onDisk "a/file.bin")
+                    |> should equal false
+
+                    File.Exists(onDisk "a/b/file.bin")
+                    |> should equal false
+
+                    Directory.Exists(onDisk "a/b/c")
+                    |> should equal false
+
                     if disableSave then writeSwitchWatchSnapshot smallerStatus
 
                     switchTo originalId originalName nestedTree
                     |> ignore
 
                     for file in libraryFiles do
-                        File.ReadAllText(file) |> should equal "Library content"
+                        File.ReadAllText(file)
+                        |> should equal "Library content"
 
                 for path in
                     [

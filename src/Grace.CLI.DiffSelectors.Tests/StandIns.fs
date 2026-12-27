@@ -181,7 +181,7 @@ module Services =
         }
 
     /// Supply the current root only when the synthetic Watch is running.
-    let getGraceWatchStatus () =
+    let watchStatusForPublication () =
         recordWorkingTreeAccess ()
 
         Task.FromResult(
@@ -201,7 +201,7 @@ module Services =
         Task.FromResult { GraceStatus.Default with RootDirectoryId = statusRoot }
 
     /// Report one pending edit until Grace Status records the new root.
-    let scanForDifferences _ =
+    let scanForStatusUpdate _ =
         if watchRunning then unexpected ()
 
         if rejectRead then

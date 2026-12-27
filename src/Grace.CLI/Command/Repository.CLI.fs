@@ -468,6 +468,7 @@ module Repository =
                         | Ok isEmpty ->
                             if isEmpty.ReturnValue = true then
                                 let repositoryId = RepositoryId.Parse(parameters.RepositoryId)
+
                                 let! libraries =
                                     getCurrentLibraries
                                         parameters.OwnerId

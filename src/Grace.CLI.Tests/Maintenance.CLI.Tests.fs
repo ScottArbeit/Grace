@@ -665,48 +665,113 @@ module MaintenanceCliTests =
         let mutable libraries = Array.empty<string>
         let requests = ConcurrentQueue<string * string>()
         let endpoint = if verb = "commit" then "/branch/commit" else "/branch/save"
-        let refuse (route: string) = if route.ToLowerInvariant() = endpoint then Some(400, "publication inspected") else None
 
-        withCatalogServer (fun () -> libraries) (fun route body -> requests.Enqueue((route, body))) refuse (fun root run ->
-            let library = Directory.CreateDirectory(Path.Combine(root, "library"))
-            let file = Path.Combine(library.FullName, "private.txt")
-            File.WriteAllText(file, "original")
-            if verb <> "init" then
-                let code, output, _ = run [ "maintenance"; "update-index" ]
-                Assert.That(code, Is.Zero, output)
-                let previous = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
-                Assert.That(previous.Index.Values |> Seq.exists (fun directory -> directory.RelativePath = "library"), Is.True)
+        let refuse (route: string) =
+            if route.ToLowerInvariant() = endpoint then
+                Some(400, "publication inspected")
+            else
+                None
 
-            libraries <- [| "library" |]
-            File.WriteAllText(file, "local Library edit")
-            if verb <> "init" then
-                let code, output, _ = run [ "maintenance"; "scan"; "--output"; "Json" ]
-                Assert.That(code, Is.Zero, output)
-                use json = JsonDocument.Parse output
-                Assert.That(json.RootElement.GetProperty("ReturnValue").GetProperty("DifferenceCount").GetInt32(), Is.Zero)
+        withCatalogServer
+            (fun () -> libraries)
+            (fun route body -> requests.Enqueue((route, body)))
+            refuse
+            (fun root run ->
+                let library = Directory.CreateDirectory(Path.Combine(root, "library"))
+                let file = Path.Combine(library.FullName, "private.txt")
+                File.WriteAllText(file, "original")
 
-            if edit then File.WriteAllText(Path.Combine(root, "second.txt"), "ordinary edit")
-            requests.Clear()
-            let args = if verb = "init" then [ "repository"; "init" ] else [ "branch"; verb; "--message"; "catalog" ]
-            let code, output, error = run (args @ [ "--output"; "Json" ])
-            Assert.That(code, Is.Not.Zero)
-            Assert.That(output + error, Does.Contain "publication inspected")
-            let submitted =
-                requests
-                |> Seq.filter (fun (route, _) -> route = endpoint)
-                |> Seq.exactlyOne
-                |> snd
-                |> deserialize<Grace.Shared.Parameters.Branch.CreateReferenceParameters>
-            let versions =
-                requests
-                |> Seq.filter (fun (route, _) -> route = "/directory/savedirectoryversions")
-                |> Seq.collect (fun (_, body) -> (deserialize<Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters> body).DirectoryVersions)
-                |> Seq.toArray
-            let published = versions |> Array.find (fun version -> version.DirectoryVersionId = submitted.DirectoryVersionId)
-            Assert.That(published.Directories, Is.Empty)
-            Assert.That(published.Files |> Seq.map (fun item -> item.RelativePath), Does.Contain "second.txt")
-            Assert.That(requests |> Seq.exists (fun (_, body) -> body.Contains("private.txt")), Is.False)
-            Assert.That(File.ReadAllText(file), Is.EqualTo "local Library edit"))
+                if verb <> "init" then
+                    let code, output, _ = run [ "maintenance"; "update-index" ]
+                    Assert.That(code, Is.Zero, output)
+
+                    let previous =
+                        (Services.readGraceStatusFile ())
+                            .GetAwaiter()
+                            .GetResult()
+
+                    Assert.That(
+                        previous.Index.Values
+                        |> Seq.exists (fun directory -> directory.RelativePath = "library"),
+                        Is.True
+                    )
+
+                libraries <- [| "library" |]
+                File.WriteAllText(file, "local Library edit")
+
+                if verb <> "init" then
+                    let code, output, _ =
+                        run [ "maintenance"
+                              "scan"
+                              "--output"
+                              "Json" ]
+
+                    Assert.That(code, Is.Zero, output)
+                    use json = JsonDocument.Parse output
+
+                    Assert.That(
+                        json
+                            .RootElement
+                            .GetProperty("ReturnValue")
+                            .GetProperty("DifferenceCount")
+                            .GetInt32(),
+                        Is.Zero
+                    )
+
+                if edit then
+                    File.WriteAllText(Path.Combine(root, "second.txt"), "ordinary edit")
+
+                requests.Clear()
+
+                let args =
+                    if verb = "init" then
+                        [ "repository"; "init" ]
+                    else
+                        [
+                            "branch"
+                            verb
+                            "--message"
+                            "catalog"
+                        ]
+
+                let code, output, error = run (args @ [ "--output"; "Json" ])
+                Assert.That(code, Is.Not.Zero)
+                Assert.That(output + error, Does.Contain "publication inspected")
+
+                let submitted =
+                    requests
+                    |> Seq.filter (fun (route, _) -> route = endpoint)
+                    |> Seq.exactlyOne
+                    |> snd
+                    |> deserialize<Grace.Shared.Parameters.Branch.CreateReferenceParameters>
+
+                let versions =
+                    requests
+                    |> Seq.filter (fun (route, _) -> route = "/directory/savedirectoryversions")
+                    |> Seq.collect (fun (_, body) ->
+                        (deserialize<Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters> body)
+                            .DirectoryVersions)
+                    |> Seq.toArray
+
+                let published =
+                    versions
+                    |> Array.find (fun version -> version.DirectoryVersionId = submitted.DirectoryVersionId)
+
+                Assert.That(published.Directories, Is.Empty)
+
+                Assert.That(
+                    published.Files
+                    |> Seq.map (fun item -> item.RelativePath),
+                    Does.Contain "second.txt"
+                )
+
+                Assert.That(
+                    requests
+                    |> Seq.exists (fun (_, body) -> body.Contains("private.txt")),
+                    Is.False
+                )
+
+                Assert.That(File.ReadAllText(file), Is.EqualTo "local Library edit"))
 
     /// Runs the real CLI's update-index against the loopback server and returns its exit code and everything it printed.
     let private runUpdateIndexAgainstLoopback outputMode refuse =
