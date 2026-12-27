@@ -8,7 +8,6 @@ open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
-open Grace.Actors.Timing
 open Grace.Actors.Types
 open Grace.Shared
 open Grace.Shared.Constants

@@ -28,7 +28,6 @@
         <Compile Include="ApprovalPolicySnapshotResolver.Actor.fs" />
         <Compile Include="Context.Actor.fs" />
         <Compile Include="PersonalAccessToken.Actor.fs" />
-        <Compile Include="Timing.Actor.fs" />
         <Compile Include="ActorProxy.Extensions.Actor.fs" />
         <Compile Include="Services.Actor.fs" />
         <Compile Include="GrainRepository.Actor.fs" />

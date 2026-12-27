@@ -14,7 +14,6 @@ open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
-open Grace.Actors.Timing
 open Grace.Actors.Types
 open Grace.Shared
 open Grace.Shared.AzureEnvironment
@@ -3310,7 +3309,6 @@ module Services =
                 try
                     let readPage (iterator: FeedIterator<ReferenceEventValue>) =
                         task {
-                            addTiming TimingFlag.BeforeStorageQuery "getReferences" correlationId
                             let! results = iterator.ReadNextAsync()
 
                             indexMetrics.Append($"{results.IndexMetrics}, ")
@@ -3516,9 +3514,7 @@ module Services =
                 try
                     let readPage (iterator: FeedIterator<ReferenceEventValue>) =
                         task {
-                            addTiming TimingFlag.BeforeStorageQuery "getReferencesByType" correlationId
                             let! results = iterator.ReadNextAsync()
-                            addTiming TimingFlag.AfterStorageQuery "getReferencesByType" correlationId
 
                             indexMetrics.Append($"{results.IndexMetrics}, ")
                             |> ignore
@@ -4045,7 +4041,6 @@ module Services =
         (repositoryId: RepositoryId)
         (project: ReferenceEvent array -> Task<'T>)
         (queryDefinition: QueryDefinition)
-        (timingName: string)
         (correlationId: CorrelationId)
         =
         task {
@@ -4066,9 +4061,7 @@ module Services =
                         )
 
                     while iterator.HasMoreResults do
-                        addTiming TimingFlag.BeforeStorageQuery timingName correlationId
                         let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
-                        addTiming TimingFlag.AfterStorageQuery timingName correlationId
 
                         indexMetrics.Append($"{results.IndexMetrics}, ")
                         |> ignore
@@ -4101,8 +4094,8 @@ module Services =
 
     /// Runs one Repository-scoped Reference query and projects every matching Reference, deleted ones included, so the
     /// caller decides what a deletion means.
-    let private queryReferenceDtos (repositoryId: RepositoryId) (queryDefinition: QueryDefinition) (timingName: string) (correlationId: CorrelationId) =
-        queryReferences repositoryId projectReferenceEvents queryDefinition timingName correlationId
+    let private queryReferenceDtos (repositoryId: RepositoryId) (queryDefinition: QueryDefinition) (correlationId: CorrelationId) =
+        queryReferences repositoryId projectReferenceEvents queryDefinition correlationId
 
     /// Projects one Reference's stored events together with the CorrelationId of the request that created it, read from
     /// its Created event's metadata.
@@ -4162,7 +4155,7 @@ module Services =
                     definition.WithParameter($"@referenceType{index}", getDiscriminatedUnionCaseName referenceType))
                 scopedDefinition
 
-        queryReferences repositoryId projectReferenceWithCreatedCorrelationId queryDefinition "getReferencesCreatedAtOrAfter" correlationId
+        queryReferences repositoryId projectReferenceWithCreatedCorrelationId queryDefinition correlationId
 
     /// Gets a branch's References whose root is the given DirectoryVersion, deleted ones included.
     let getReferencesByDirectoryVersionId
@@ -4187,7 +4180,7 @@ module Services =
                 .WithParameter("@grainType", StateName.Reference)
                 .WithParameter("@partitionKey", repositoryId)
 
-        queryReferenceDtos repositoryId queryDefinition "getReferencesByDirectoryVersionId" correlationId
+        queryReferenceDtos repositoryId queryDefinition correlationId
 
     /// Gets a branch's References whose root hashes start with every prefix given, deleted ones included. At least one
     /// prefix must be given; an empty one doesn't filter. A Reference records the hashes of its root DirectoryVersion, which
@@ -4234,7 +4227,7 @@ module Services =
             hashFilters
             |> Array.fold (fun (definition: QueryDefinition) (_, parameter, prefix) -> definition.WithParameter(parameter, prefix)) scopedDefinition
 
-        queryReferenceDtos repositoryId queryDefinition "getReferencesByRootHashPrefix" correlationId
+        queryReferenceDtos repositoryId queryDefinition correlationId
 
     /// Counts the storage work one request's DirectoryVersion visibility check does, so the request can log it. The
     /// storage helpers below add their queries, pages, rows and request charge; the server adds its actor reads.
@@ -4385,9 +4378,7 @@ module Services =
 
                 let readPage token =
                     task {
-                        addTiming TimingFlag.BeforeStorageQuery "readParentDirectoryVersionIds" correlationId
                         let! page = readCosmosPageAsync iterator token
-                        addTiming TimingFlag.AfterStorageQuery "readParentDirectoryVersionIds" correlationId
                         return page
                     }
 
@@ -4484,9 +4475,7 @@ module Services =
 
                 let readPage token =
                     task {
-                        addTiming TimingFlag.BeforeStorageQuery "scanReferencesOnDirectoryVersions" correlationId
                         let! page = readCosmosPageAsync iterator token
-                        addTiming TimingFlag.AfterStorageQuery "scanReferencesOnDirectoryVersions" correlationId
                         return page
                     }
 
@@ -4551,9 +4540,7 @@ module Services =
 
                 let readPage token =
                     task {
-                        addTiming TimingFlag.BeforeStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
                         let! page = readCosmosPageAsync iterator token
-                        addTiming TimingFlag.AfterStorageQuery "scanDirectoryVersionsByHashPrefix" correlationId
                         return page
                     }
 
@@ -4579,7 +4566,7 @@ module Services =
                 .WithParameter("@grainType", StateName.Reference)
                 .WithParameter("@partitionKey", repositoryId)
 
-        queryReferences repositoryId returnTask queryDefinition "getReferenceHistories" correlationId
+        queryReferences repositoryId returnTask queryDefinition correlationId
 
     /// Resolves persisted branch identities through BranchActor.Get so every public query uses the normalized projection contract.
     let private getPublicBranchDtos (repositoryId: RepositoryId) (branchIds: IEnumerable<BranchId>) correlationId =
@@ -4639,9 +4626,7 @@ module Services =
                 use iterator = cosmosContainer.GetItemQueryIterator<int>(queryDefinition, requestOptions = queryRequestOptions)
 
                 while not found && iterator.HasMoreResults do
-                    addTiming TimingFlag.BeforeStorageQuery "repositoryHasLiveBranch" correlationId
                     let! results = iterator.ReadNextAsync()
-                    addTiming TimingFlag.AfterStorageQuery "repositoryHasLiveBranch" correlationId
                     found <- results.Count > 0
 
                 return found
@@ -4685,9 +4670,7 @@ module Services =
                         let iterator = cosmosContainer.GetItemQueryIterator<BranchIdValue>(queryDefinition, requestOptions = queryRequestOptions)
 
                         while iterator.HasMoreResults do
-                            addTiming TimingFlag.BeforeStorageQuery "getBranches" correlationId
                             let! results = iterator.ReadNextAsync()
-                            addTiming TimingFlag.AfterStorageQuery "getBranches" correlationId
 
                             indexMetrics.Append($"{results.IndexMetrics}, ")
                             |> ignore
@@ -5339,9 +5322,7 @@ module Services =
 
                 let readPage (iterator: FeedIterator<ReferenceEventValue>) =
                     task {
-                        addTiming TimingFlag.BeforeStorageQuery "getLiveReferenceTargets" correlationId
                         let! results = iterator.ReadNextAsync()
-                        addTiming TimingFlag.AfterStorageQuery "getLiveReferenceTargets" correlationId
                         return results
                     }
 
@@ -5499,9 +5480,7 @@ module Services =
                         let queryResults = Dictionary<ReferenceId, ReferenceDto>()
 
                         while iterator.HasMoreResults do
-                            addTiming TimingFlag.BeforeStorageQuery "getReferencesByReferenceId" correlationId
                             let! results = iterator.ReadNextAsync()
-                            addTiming TimingFlag.AfterStorageQuery "getReferencesByReferenceId" correlationId
                             requestCharge <- requestCharge + results.RequestCharge
 
                             clientElapsedTime <-
@@ -5622,9 +5601,7 @@ module Services =
                     let iterator = cosmosContainer.GetItemQueryIterator<BranchIdValue>(queryDefinition, requestOptions = queryRequestOptions)
 
                     while iterator.HasMoreResults do
-                        addTiming TimingFlag.BeforeStorageQuery "getChildBranches" correlationId
                         let! results = iterator.ReadNextAsync()
-                        addTiming TimingFlag.AfterStorageQuery "getChildBranches" correlationId
                         requestCharge <- requestCharge + results.RequestCharge
 
                         results.Resource

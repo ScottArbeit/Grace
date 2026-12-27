@@ -15,32 +15,6 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for types keys, proxies, state, or workflow transitions.
 module Types =
 
-    /// Wraps timing flag records exchanged by actor queries or projections.
-    type TimingFlag =
-        | Initial
-        | BeforeRetrieveState
-        | AfterRetrieveState
-        | BeforeSaveState
-        | AfterSaveState
-        | BeforeStorageQuery
-        | AfterStorageQuery
-        | BeforeGettingCorrelationIdFromMemoryCache
-        | AfterGettingCorrelationIdFromMemoryCache
-        | BeforeSettingCorrelationIdInMemoryCache
-        | AfterSettingCorrelationIdInMemoryCache
-        | Final
-
-    /// Wraps timing records exchanged by actor queries or projections.
-    type Timing =
-        {
-            Time: Instant
-            ActorStateName: string
-            Flag: TimingFlag
-        }
-
-        /// Captures the timing flag, actor state name, and timestamp for a timing entry.
-        static member Create (flag: TimingFlag) actorStateName = { Time = getCurrentInstant (); ActorStateName = actorStateName; Flag = flag }
-
     /// Writes an event-sourced actor's state after it appended an event (#1162). If the write fails, the activation
     /// retires before the failure propagates, so the next message reloads durable history instead of deciding from an
     /// event that may never have been stored. Same approach as RepositoryStorageMeter's RetireActivation.

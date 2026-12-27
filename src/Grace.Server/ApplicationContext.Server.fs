@@ -47,9 +47,6 @@ module ApplicationContext =
     let Configuration () : IConfiguration = configuration
     let mutable private log: ILogger = null
 
-    /// Global dictionary of timing information for each request.
-    let timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
-
     /// Orleans client instance for the application.
     let mutable grainFactory: IGrainFactory = null
     //let orleansClient = ServiceCollection().FirstOrDefault(fun service -> service.ServiceType = typeof<IGrainFactory>).ImplementationInstance :?> IGrainFactory
@@ -468,7 +465,6 @@ module ApplicationContext =
                 // Inject things into Actor Services.
                 setCosmosClient cosmosClient
                 setCosmosContainer cosmosContainer
-                setTimings timings
 
                 configurePubSubSettings () |> setPubSubSettings
 
