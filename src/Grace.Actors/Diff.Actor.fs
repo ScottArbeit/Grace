@@ -259,6 +259,9 @@ module Diff =
                 this.correlationId <- correlationId
 
                 task {
+                    // A first read can fail before the computed Diff replaces DiffDto.Default.
+                    let mutable inputIds = None
+
                     try
                         if repositoryId = RepositoryId.Empty then
                             return None
@@ -269,7 +272,8 @@ module Diff =
                             else
                                 return None
                         else
-                            let directoryVersionId1, directoryVersionId2 = deconstructActorId (string (this.GetGrainId().Key))
+                            let (directoryVersionId1, directoryVersionId2) as ids = deconstructActorId (string (this.GetGrainId().Key))
+                            inputIds <- Some ids
                             let! first = this.buildGraceIndex directoryVersionId1 repositoryId correlationId
                             let! second = this.buildGraceIndex directoryVersionId2 repositoryId correlationId
 
@@ -394,22 +398,24 @@ module Diff =
                             | _ -> return None
                     with
                     | ex ->
-                        logToConsole $"Exception in DiffActor.Compute(): {ExceptionResponse.Create ex}"
-                        logToConsole $"directoryVersionId1: {diffDto.DirectoryVersionId1}; directoryVersionId2: {diffDto.DirectoryVersionId2}"
+                        // Storage exceptions can include signed URLs. Report only the exception type and parsed IDs.
+                        let failure = $"Exception in DiffActor.Compute(): {ex.GetType().Name}"
+                        let activity = Activity.Current
 
-                        if not <| isNull Activity.Current then
-                            Activity
-                                .Current
-                                .SetStatus(ActivityStatusCode.Error, "Exception while creating diff.")
-                                .AddTag("ex.Message", ex.Message)
-                                .AddTag("ex.StackTrace", ex.StackTrace)
-
-                                .AddTag(
-                                    "directoryVersionId1",
-                                    $"{diffDto.DirectoryVersionId1}"
-                                )
-                                .AddTag("directoryVersionId2", $"{diffDto.DirectoryVersionId2}")
+                        if not (isNull activity) then
+                            activity.SetStatus(ActivityStatusCode.Error, "Exception while creating diff.")
                             |> ignore
+
+                        match inputIds with
+                        | Some (id1, id2) ->
+                            logToConsole $"{failure}; directoryVersionId1: {id1}; directoryVersionId2: {id2}"
+
+                            if not (isNull activity) then
+                                activity
+                                    .SetTag("directoryVersionId1", string id1)
+                                    .SetTag("directoryVersionId2", string id2)
+                                |> ignore
+                        | None -> logToConsole failure
 
                         return Some(Error(GraceError.Create "Exception while creating diff." correlationId))
                 }

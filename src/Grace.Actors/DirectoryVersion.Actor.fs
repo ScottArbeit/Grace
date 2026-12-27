@@ -1723,12 +1723,6 @@ module DirectoryVersion =
                 | ex -> return Error(DirectoryVersionWrite.error directoryVersionDto.DirectoryVersion directoryVersionEvent ex)
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this DirectoryVersion actor state.
-            member this.GetRepositoryId correlationId =
-                directoryVersionDto.DirectoryVersion.RepositoryId
-                |> returnTask
-
         interface IDirectoryVersionActor with
             /// Reports whether this DirectoryVersion actor has persisted state.
             member this.Exists correlationId =
@@ -1764,31 +1758,6 @@ module DirectoryVersion =
                         && directoryVersionDto.DirectoryVersion.RepositoryId = repositoryId
                         && directoryVersionDto.DeletedAt.IsNone
                 }
-
-            /// Returns the creation timestamp recorded for this directory version.
-            member this.GetCreatedAt correlationId =
-                directoryVersionDto.DirectoryVersion.CreatedAt
-                |> returnTask
-
-            /// Returns child directory-version references recorded by this directory version.
-            member this.GetDirectories correlationId =
-                directoryVersionDto.DirectoryVersion.Directories
-                |> returnTask
-
-            /// Returns file-version entries recorded by this directory version.
-            member this.GetFiles correlationId =
-                directoryVersionDto.DirectoryVersion.Files
-                |> returnTask
-
-            /// Returns the SHA-256 directory hash recorded by this directory version.
-            member this.GetSha256Hash correlationId =
-                directoryVersionDto.DirectoryVersion.Sha256Hash
-                |> returnTask
-
-            /// Returns the aggregate byte size recorded for this directory version.
-            member this.GetSize correlationId =
-                directoryVersionDto.DirectoryVersion.Size
-                |> returnTask
 
             /// Returns this DirectoryVersion and every one below it, and raises when any of them can't be read. A child that
             /// doesn't exist isn't a failed read: the list leaves it out, and its parent still names it. Callers that need

@@ -2028,7 +2028,15 @@ type BranchMarkForRecomputeSiloTests() =
 
                         Assert.That(count, Is.EqualTo(if direct && id = bob then 0 else 1))
 
-                    Assert.That(fixture.Locations[fixture.OtherGrainId], Is.Not.EqualTo(fixture.Locations[fixture.AppliedGrainId]))
+                    let applied = fixture.Locations[fixture.AppliedGrainId]
+                    let other = fixture.Locations[fixture.OtherGrainId]
+                    Assert.That(other, Is.Not.EqualTo(applied))
+
+                    let identity (silo: SiloAddress) =
+                        Assert.That(silo.Endpoint.Address.Equals(IPAddress.Loopback), Is.True)
+                        $"127.0.0.1:{silo.Endpoint.Port}@{silo.Generation}"
+
+                    TestContext.Out.WriteLine($"Grace placement {identity applied} {identity other}")
                     TestContext.Out.WriteLine($"direct={direct} bobWins={bobWins} final={final.LatestPromotion.ReferenceId} files={serialize files}")
                 }),
             twoSilos = true
