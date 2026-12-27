@@ -29,14 +29,6 @@ open System.Threading.Tasks
 /// Groups the config command parser, handlers, and output helpers.
 module Config =
 
-    /// Executes the common parameters command by binding ParseResult values to the SDK request and CLI output contract.
-    type CommonParameters() =
-        inherit ParameterBase()
-        /// Stores a parsed command value for handler execution.
-        member val public Directory: string = "." with get, set
-        /// Stores a parsed command value for handler execution.
-        member val public Overwrite: bool = false with get, set
-
     /// Defines the options parsed by the config command handlers.
     module private Options =
         let directory =
@@ -52,7 +44,8 @@ module Config =
             new Option<bool>(
                 OptionName.Overwrite,
                 Required = false,
-                Description = "Allows Grace to overwrite an existing graceconfig.json file with default values",
+                Description =
+                    "Allows Grace to overwrite an existing graceconfig.json file with default values. Keeps every other file in .grace. Grace refuses if the working directory is connected to a Repository, or if the file can't be read.",
                 Arity = ArgumentArity.ZeroOrOne,
                 DefaultValueFactory = (fun _ -> false)
             )
@@ -91,66 +84,89 @@ module Config =
         else
             Markup($"[{Colors.Important}] {diffLine.Text}[/]")
 
-    /// Executes the write parameters command by binding ParseResult values to the SDK request and CLI output contract.
-    type WriteParameters() =
-        inherit CommonParameters()
-
-    /// Writes handler data through the CLI output contract.
-    let writeHandler (parseResult: ParseResult) (parameters: WriteParameters) =
+    /// Explains why `grace config write` must not write the configuration file at this path, or returns None when it may.
+    /// A filtered working directory is read-only, including its subdirectories, with or without `--overwrite`.
+    /// A file that names a Repository belongs to a connected working directory. A file that can't be read might.
+    /// The caller holds the root's Connect lease, so no Connect can change the answer before the file is written.
+    let private describeWriteRefusal (root: string) graceConfigPath replacesExisting =
         task {
-            if parseResult |> verbose then printParseResult parseResult
+            match tryInspectDirectoryConfiguration root with
+            | Error (ConfigurationFileMalformed (_, message)) when replacesExisting ->
+                return
+                    Some
+                        $"Grace did not overwrite '{graceConfigPath}' because it can't read the file, so it can't tell whether this working directory is connected to a Repository. Nothing was changed. Repair the file, or use a new directory. {message}"
+            | Error _ -> return None
+            | Ok saved ->
+                match! WorkingDirectoryUpdate.Connect.describeFilteredRefusal saved.Configuration with
+                | Some reason -> return Some reason
+                | None when
+                    replacesExisting
+                    && (saved.Configuration.RepositoryId <> Guid.Empty
+                        || not (String.IsNullOrWhiteSpace saved.Configuration.RepositoryName))
+                    ->
+                    return
+                        Some
+                            $"Grace did not overwrite '{graceConfigPath}' because this working directory is connected to a Repository. Nothing was changed. Use a new directory for a default configuration."
+                | None -> return None
+        }
 
-            let validateIncomingParameters = parseResult |> CommonValidations
+    /// Writes the default configuration to a temporary file beside graceConfigPath, then renames it into place.
+    /// If either step fails, an existing file keeps its contents, the temporary file is deleted, and the exception is raised.
+    let private saveDefaultConfiguration (graceConfigPath: string) replaceExisting =
+        Directory.CreateDirectory(Path.GetDirectoryName(graceConfigPath))
+        |> ignore
 
-            match validateIncomingParameters with
-            | Ok _ ->
-                // Search for existing .grace directory and existing graceconfig.json
-                // If I find them, and parameters.Overwrite is true, then I can empty out the .grace directory and write a default graceconfig.json.
-                // If I don't find them, I should create the .grace directory and write a default graceconfig.json.
-                // We should use `GraceConfiguration() |> saveConfigFile parameters.Directory` to write the default config
-                let graceDirPath = Path.Combine(parameters.Directory, ".grace")
-                let graceConfigPath = Path.Combine(graceDirPath, "graceconfig.json")
+        let temporaryPath = $"{graceConfigPath}.{Guid.NewGuid():N}.tmp"
 
-                let overwriteExisting =
-                    parameters.Overwrite
-                    && Directory.Exists(graceDirPath)
-                    && File.Exists(graceConfigPath)
+        try
+            GraceConfiguration()
+            |> saveConfigFile temporaryPath
 
-                if overwriteExisting then
-                    // Clear out everything in the .grace directory.
+            File.Move(temporaryPath, graceConfigPath, replaceExisting)
+        with
+        | _ ->
+            // Report the write failure, not a failure to delete the temporary file.
+            try
+                File.Delete(temporaryPath)
+            with
+            | _ -> ()
+
+            reraise ()
+
+    /// Creates a default graceconfig.json under the directory. An existing file is left alone unless overwrite is set.
+    /// Holds the Connect lease for that directory from before it reads the configuration until the new file is in place.
+    /// Tests use beforeSave to run code after the checks pass and before the file is written.
+    let internal writeDefaultConfiguration
+        (beforeSave: unit -> unit)
+        (parseResult: ParseResult)
+        (directory: string)
+        overwrite
+        (cancellationToken: Threading.CancellationToken)
+        =
+        task {
+            try
+                let root = Path.GetFullPath(directory)
+                let graceConfigPath = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
+                use! _lease = WorkingDirectoryUpdateCoordination.Lease.acquireConnect root cancellationToken
+                let configurationExists = File.Exists(graceConfigPath)
+
+                match! describeWriteRefusal root graceConfigPath (configurationExists && overwrite) with
+                | Some reason -> return Error(GraceError.Create reason (getCorrelationId parseResult))
+                | None when configurationExists && not overwrite ->
                     if parseResult |> hasOutput then
-                        printfn "Deleting contents of existing .grace directory."
+                        printfn
+                            $"Found existing Grace configuration file at {graceConfigPath}. Specify {OptionName.Overwrite} if you'd like to overwrite it.{Environment.NewLine}"
 
-                    Directory.Delete(graceDirPath, recursive = true)
+                    return Ok()
+                | None ->
+                    if parseResult |> hasOutput then
+                        printfn $"Writing new Grace configuration file at {graceConfigPath}.{Environment.NewLine}"
 
-                let writeResult =
-                    if
-                        File.Exists(graceConfigPath)
-                        && not parameters.Overwrite
-                    then
-                        if parseResult |> hasOutput then
-                            printfn
-                                $"Found existing Grace configuration file at {graceConfigPath}. Specify {OptionName.Overwrite} if you'd like to overwrite it.{Environment.NewLine}"
-
-                        Ok()
-                    else
-                        let directoryInfo = Directory.CreateDirectory(graceDirPath)
-
-                        if parseResult |> hasOutput then
-                            printfn $"Writing new Grace configuration file at {graceConfigPath}.{Environment.NewLine}"
-
-                        try
-                            GraceConfiguration()
-                            |> saveConfigFile graceConfigPath
-
-                            Ok()
-                        with
-                        | ex -> Error(GraceError.Create ex.Message parameters.CorrelationId)
-
-                match writeResult with
-                | Ok () -> return Ok(GraceReturnValue.Create () parameters.CorrelationId)
-                | Error error -> return Error error
-            | Error error -> return (Error error)
+                    beforeSave ()
+                    saveDefaultConfiguration graceConfigPath configurationExists
+                    return Ok()
+            with
+            | ex -> return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
         }
 
     /// Executes the write command by binding ParseResult values to the SDK request and CLI output contract.
@@ -162,61 +178,18 @@ module Config =
             task {
                 if parseResult |> verbose then printParseResult parseResult
 
-                let validateIncomingParameters = parseResult |> CommonValidations
-                let directory = parseResult.GetValue(Options.directory)
-                let overwrite = parseResult.GetValue(Options.overwrite)
-
-                match validateIncomingParameters with
+                match parseResult |> CommonValidations with
                 | Ok _ ->
-                    // Search for existing .grace directory and existing graceconfig.json
-                    // If I find them, and parameters.Overwrite is true, then I can empty out the .grace directory and write a default graceconfig.json.
-                    // If I don't find them, I should create the .grace directory and write a default graceconfig.json.
-                    // We should use `GraceConfiguration() |> saveConfigFile parameters.Directory` to write the default config
-                    let graceDirPath = Path.Combine(directory, ".grace")
-                    let graceConfigPath = Path.Combine(graceDirPath, "graceconfig.json")
+                    let directory = parseResult.GetValue(Options.directory)
+                    let overwrite = parseResult.GetValue(Options.overwrite)
 
-                    let overwriteExisting =
-                        overwrite
-                        && Directory.Exists(graceDirPath)
-                        && File.Exists(graceConfigPath)
+                    let! result = writeDefaultConfiguration ignore parseResult directory overwrite cancellationToken
 
-                    if overwriteExisting then
-                        // Clear out everything in the .grace directory.
-                        if parseResult |> hasOutput then
-                            printfn "Deleting contents of existing .grace directory."
-
-                        Directory.Delete(graceDirPath, recursive = true)
-
-                    let writeResult =
-                        if File.Exists(graceConfigPath) && not overwrite then
-                            if parseResult |> hasOutput then
-                                printfn
-                                    $"Found existing Grace configuration file at {graceConfigPath}. Specify {OptionName.Overwrite} if you'd like to overwrite it.{Environment.NewLine}"
-
-                            Ok()
-                        else
-                            let directoryInfo = Directory.CreateDirectory(graceDirPath)
-
-                            if parseResult |> hasOutput then
-                                printfn $"Writing new Grace configuration file at {graceConfigPath}.{Environment.NewLine}"
-
-                            try
-                                GraceConfiguration()
-                                |> saveConfigFile graceConfigPath
-
-                                Ok()
-                            with
-                            | ex -> Error(GraceError.Create ex.Message (getCorrelationId parseResult))
-
-                    match writeResult with
-                    | Ok () ->
-                        return
-                            Ok(GraceReturnValue.Create () (getCorrelationId parseResult))
-                            |> renderOutput parseResult
-                    | Error error -> return Error error |> renderOutput parseResult
+                    return
+                        result
+                        |> Result.map (fun () -> GraceReturnValue.Create () (getCorrelationId parseResult))
+                        |> renderOutput parseResult
                 | Error error -> return (Error error) |> renderOutput parseResult
-            //let! writeResult = writeHandler parseResult
-            //return writeResult |> renderOutput parseResult
             }
 
     let Build =
