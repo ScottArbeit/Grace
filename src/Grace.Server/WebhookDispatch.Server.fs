@@ -6,7 +6,6 @@ open Grace.Server.Security
 open Grace.Shared.Utilities
 open Grace.Types
 open Grace.Types.Events
-open Grace.Types.PromotionSet
 open Grace.Types.Reference
 open Grace.Types.Common
 open Grace.Types.Visibility
@@ -177,7 +176,7 @@ module WebhookDispatch =
     /// revealed still qualifies, because reveal publishes only the terminal Reference.
     let internal promotionSetAppliedSourceAllowsDelivery
         (source: PromotionSetAppliedDeliverySource)
-        (promotionSet: PromotionSetDto option)
+        (promotionSet: PromotionSet.PromotionSetDto option)
         (terminalReference: ReferenceDto)
         =
         match promotionSet with
@@ -202,7 +201,7 @@ module WebhookDispatch =
     type CurrentSourceReads =
         {
             /// Reads a PromotionSet. A missing PromotionSet comes back with an empty PromotionSetId.
-            ReadPromotionSet: RepositoryId -> PromotionSetId -> CorrelationId -> Task<PromotionSetDto>
+            ReadPromotionSet: RepositoryId -> PromotionSetId -> CorrelationId -> Task<PromotionSet.PromotionSetDto>
             /// Reads a Reference. A missing Reference comes back with an empty ReferenceId.
             ReadReference: RepositoryId -> ReferenceId -> CorrelationId -> Task<ReferenceDto>
         }
@@ -325,7 +324,7 @@ module WebhookDispatch =
         Option.Some(definition, scope, dedupeKey, serialize payload)
 
     /// Creates the external webhook dispatch payload and dedupe key for promotion-set-applied events.
-    let private tryCreatePromotionSetAppliedDispatchEvent (promotionSetEvent: PromotionSetEvent) =
+    let private tryCreatePromotionSetAppliedDispatchEvent (promotionSetEvent: PromotionSet.PromotionSetEvent) =
         /// Checks durable metadata before external webhook dispatch observes a PromotionSet apply event.
         let allowsPublicDispatch =
             match promotionSetEvent.Metadata.Properties.TryGetValue("Visibility"), promotionSetEvent.Metadata.Properties.TryGetValue("Ownership") with
@@ -343,7 +342,7 @@ module WebhookDispatch =
             | _ -> true
 
         match promotionSetEvent.Event with
-        | PromotionSetEventType.Applied terminalPromotionReferenceId when allowsPublicDispatch ->
+        | PromotionSet.PromotionSetEventType.Applied terminalPromotionReferenceId when allowsPublicDispatch ->
             createPromotionSetAppliedDispatchEvent promotionSetEvent.Metadata terminalPromotionReferenceId
         | _ -> Option.None
 
@@ -430,6 +429,7 @@ module WebhookDispatch =
     /// Compress the whole message, including JSON escaping and delivery metadata.
     let encodeRetry (retry: WaitingRetry) =
         use output = new IO.MemoryStream()
+
         do
             use compressor = new IO.Compression.BrotliStream(output, IO.Compression.CompressionLevel.Fastest, true)
             let bytes = Encoding.UTF8.GetBytes(serialize retry)
@@ -454,16 +454,20 @@ module WebhookDispatch =
         $"webhook-retries/{reference.Scope.RepositoryId:N}/{reference.Delivery.WebhookDeliveryId:N}/{reference.Digest}"
 
     /// Keep references distinct from the existing compressed inline encoding.
-    let internal encodeReference (reference: RetryReference) =
-        Array.append referenceMarker (Encoding.UTF8.GetBytes(serialize reference))
+    let internal encodeReference (reference: RetryReference) = Array.append referenceMarker (Encoding.UTF8.GetBytes(serialize reference))
 
     /// Validate the only non-Guid path component before constructing a Blob client.
     let internal readReference (body: byte array) =
-        if body.Length >= referenceMarker.Length && body[0 .. referenceMarker.Length - 1] = referenceMarker then
+        if body.Length >= referenceMarker.Length
+           && body[0 .. referenceMarker.Length - 1] = referenceMarker then
             let reference = deserialize<RetryReference> (Encoding.UTF8.GetString(body, referenceMarker.Length, body.Length - referenceMarker.Length))
-            if String.IsNullOrEmpty reference.Digest || reference.Digest.Length <> 64
-               || not (Seq.forall Char.IsAsciiHexDigitUpper reference.Digest) || reference.Length <= 0 then
+
+            if String.IsNullOrEmpty reference.Digest
+               || reference.Digest.Length <> 64
+               || not (Seq.forall Char.IsAsciiHexDigitUpper reference.Digest)
+               || reference.Length <= 0 then
                 invalidOp "Invalid webhook Blob reference."
+
             Some reference
         else
             None
@@ -472,6 +476,7 @@ module WebhookDispatch =
     let offloadRetry (blobs: RetryBlobs) (body: byte array) token =
         task {
             let retry = decodeRetry body
+
             let reference =
                 {
                     Delivery = retry.Delivery
@@ -491,18 +496,31 @@ module WebhookDispatch =
             lazy
                 let key = getConfigKey Grace.Shared.Constants.EnvironmentVariables.ZipFileContainerName
                 let name = configuration[key]
-                if String.IsNullOrWhiteSpace name then invalidOp "Missing webhook retry Blob container."
+
+                if String.IsNullOrWhiteSpace name then
+                    invalidOp "Missing webhook retry Blob container."
+
                 Grace.Actors.Context.blobServiceClient.GetBlobContainerClient(name)
 
         /// A previous upload may have committed before the sender lost its response.
         let write name (body: byte array) (token: CancellationToken) =
             task {
                 let options = BlobUploadOptions(Conditions = BlobRequestConditions(IfNoneMatch = Azure.ETag.All))
+
                 try
-                    let! _ = container.Value.GetBlobClient(name).UploadAsync(BinaryData(body), options, token)
+                    let! _ =
+                        container
+                            .Value
+                            .GetBlobClient(name)
+                            .UploadAsync(BinaryData(body), options, token)
+
                     ()
                 with
-                | :? Azure.RequestFailedException as error when error.ErrorCode = "BlobAlreadyExists" || error.ErrorCode = "ConditionNotMet" -> ()
+                | :? Azure.RequestFailedException as error when
+                    error.ErrorCode = "BlobAlreadyExists"
+                    || error.ErrorCode = "ConditionNotMet"
+                    ->
+                    ()
             }
             :> Task
 
@@ -510,7 +528,12 @@ module WebhookDispatch =
         let read name (token: CancellationToken) =
             task {
                 try
-                    let! response = container.Value.GetBlobClient(name).DownloadContentAsync(token)
+                    let! response =
+                        container
+                            .Value
+                            .GetBlobClient(name)
+                            .DownloadContentAsync(token)
+
                     let details = response.Value.Details
                     return Some(response.Value.Content.ToArray(), details.ETag.ToString(), details.CreatedOn)
                 with
@@ -521,7 +544,13 @@ module WebhookDispatch =
         let delete name (etag: string) (token: CancellationToken) =
             task {
                 let conditions = BlobRequestConditions(IfMatch = Azure.ETag(etag))
-                let! _ = container.Value.GetBlobClient(name).DeleteIfExistsAsync(conditions = conditions, cancellationToken = token)
+
+                let! _ =
+                    container
+                        .Value
+                        .GetBlobClient(name)
+                        .DeleteIfExistsAsync(conditions = conditions, cancellationToken = token)
+
                 ()
             }
             :> Task
@@ -558,10 +587,14 @@ module WebhookDispatch =
                 use! batch = sender.Value.CreateMessageBatchAsync(token)
 
                 if not (batch.TryAddMessage message) then
-                    if (readReference body).IsSome then invalidOp "Webhook reference exceeds the Service Bus message limit."
+                    if (readReference body).IsSome then
+                        invalidOp "Webhook reference exceeds the Service Bus message limit."
+
                     let! compact = offloadRetry blobs body token
                     let pointer = ServiceBusMessage(BinaryData(compact), ScheduledEnqueueTime = due.ToDateTimeOffset())
-                    if not (batch.TryAddMessage pointer) then invalidOp "Webhook reference exceeds the Service Bus message limit."
+
+                    if not (batch.TryAddMessage pointer) then
+                        invalidOp "Webhook reference exceeds the Service Bus message limit."
 
                 do! sender.Value.SendMessagesAsync(batch, token)
             }
@@ -594,22 +627,26 @@ module WebhookDispatch =
                         }
                         :> Task
 
-                    return Some {
-                        Body = message.Body.ToArray()
-                        LockedUntil = fun () -> message.LockedUntil
-                        WaitForRenewal = fun delay token -> Task.Delay(delay, token)
-                        Renew = fun renewalToken -> receiver.Value.RenewMessageLockAsync(message, renewalToken)
-                        Settle = settle
-                    }
+                    return
+                        Some
+                            {
+                                Body = message.Body.ToArray()
+                                LockedUntil = fun () -> message.LockedUntil
+                                WaitForRenewal = fun delay token -> Task.Delay(delay, token)
+                                Renew = fun renewalToken -> receiver.Value.RenewMessageLockAsync(message, renewalToken)
+                                Settle = settle
+                            }
             }
 
         /// Unconfigured servers keep their existing local retry loop.
         member _.Queue =
-            if String.IsNullOrWhiteSpace name then None else Some { Blobs = blobs; Schedule = schedule; Receive = receive }
+            if String.IsNullOrWhiteSpace name then
+                None
+            else
+                Some { Blobs = blobs; Schedule = schedule; Receive = receive }
 
         interface IAsyncDisposable with
-            member _.DisposeAsync() =
-                if client.IsValueCreated then client.Value.DisposeAsync() else ValueTask()
+            member _.DisposeAsync() = if client.IsValueCreated then client.Value.DisposeAsync() else ValueTask()
 
     /// Broker messages can contain caller data. Keep only the SDK reason or the exception type.
     let rec internal queueFailureReason (error: exn) =
@@ -638,7 +675,8 @@ module WebhookDispatch =
                     do! queue.Schedule body due token
                     WebhookStore.forgetLocalDelivery delivery
                 | None -> invalidOp "Expected a waiting webhook delivery."
-            with error ->
+            with
+            | error ->
                 WebhookStore.upsertDelivery delivery |> ignore
                 token.ThrowIfCancellationRequested()
                 return raise (RetryScheduleFailed(delivery.WebhookDeliveryId, delivery.WebhookRuleId, queueFailureReason error))
@@ -747,6 +785,7 @@ module WebhookDispatch =
                 LastAttemptAt = Option.Some(getCurrentInstant ())
                 LastError = Option.Some(trimError $"Outbound URL rejected: {failure}")
             }
+
         logAbandoned logger rejected "Destination rejected"
         WebhookStore.upsertDelivery rejected |> ignore
 
@@ -866,7 +905,10 @@ module WebhookDispatch =
                     match WebhookStore.tryClaimScheduledRetry waiting.WebhookDeliveryId Instant.MaxValue with
                     | Some claimed ->
                         try
-                            let original = WebhookStore.tryGetDeliveryPayload claimed.WebhookDeliveryId |> Option.get
+                            let original =
+                                WebhookStore.tryGetDeliveryPayload claimed.WebhookDeliveryId
+                                |> Option.get
+
                             do! enqueueWaiting broker rule.Scope original claimed cancellationToken
                         finally
                             WebhookStore.releaseScheduledRetryClaim claimed.WebhookDeliveryId
@@ -928,8 +970,10 @@ module WebhookDispatch =
                         | WebhookDeliveryStatus.RetryScheduled -> return AttemptFailed
                         | _ ->
                             let reason =
-                                if currentDelivery.Status = WebhookDeliveryStatus.Failed then "Permanent failure"
-                                else "Attempts exhausted"
+                                if currentDelivery.Status = WebhookDeliveryStatus.Failed then
+                                    "Permanent failure"
+                                else
+                                    "Attempts exhausted"
 
                             logAbandoned logger currentDelivery reason
 
@@ -969,12 +1013,14 @@ module WebhookDispatch =
             let delivery = retry.Delivery
 
             /// Stop without saving an outbound error or a destination in the queue.
-            let stop reason =
-                { delivery with Status = WebhookDeliveryStatus.DeadLettered; NextAttemptAt = None; LastError = Some reason }
+            let stop reason = { delivery with Status = WebhookDeliveryStatus.DeadLettered; NextAttemptAt = None; LastError = Some reason }
 
             /// Move unavailable work behind the rest of the current batch.
             let defer (seconds: int) (reason: string) =
-                let delayed = (getCurrentInstant ()).Plus(Duration.FromSeconds(float seconds))
+                let delayed =
+                    (getCurrentInstant ())
+                        .Plus(Duration.FromSeconds(float seconds))
+
                 let next = if delayed > dueAt then delayed else dueAt.Plus(Duration.Epsilon)
                 logger.LogWarning("Deferring webhook delivery {WebhookDeliveryId} until {NextAttemptAt}. {Reason}", delivery.WebhookDeliveryId, next, reason)
                 { delivery with NextAttemptAt = Some next; LastError = Some reason }
@@ -983,9 +1029,9 @@ module WebhookDispatch =
                 task {
                     try
                         let! rules = readRules retry.Scope.RepositoryId (generateCorrelationId ())
-                        return Ok(Array.tryFind (fun rule -> rule.WebhookRuleId = delivery.WebhookRuleId) rules)
-                    with _ ->
-                        return Error ()
+                        return Ok(Array.tryFind (fun (rule: WebhookRule) -> rule.WebhookRuleId = delivery.WebhookRuleId) rules)
+                    with
+                    | _ -> return Error()
                 }
 
             token.ThrowIfCancellationRequested()
@@ -998,7 +1044,9 @@ module WebhookDispatch =
                 || rule.Scope <> retry.Scope
                 || rule.EventName <> delivery.EventName
                 || rule.EventVersion <> delivery.EventVersion
-                || delivery.AttemptCount >= rule.RetryPolicy.MaxAttempts ->
+                || delivery.AttemptCount
+                   >= rule.RetryPolicy.MaxAttempts
+                ->
                 return stop "The current webhook rule no longer allows this attempt."
             | Ok (Some rule) ->
                 let! visible =
@@ -1006,8 +1054,8 @@ module WebhookDispatch =
                         try
                             let! allowed = recheckSource delivery.EventName retry.PayloadJson
                             return Some allowed
-                        with _ ->
-                            return None
+                        with
+                        | _ -> return None
                     }
 
                 token.ThrowIfCancellationRequested()
@@ -1029,8 +1077,7 @@ module WebhookDispatch =
 
         match after.Status with
         | WebhookDeliveryStatus.Succeeded -> { result with ProcessedCount = processed; DeliveredCount = result.DeliveredCount + 1 }
-        | WebhookDeliveryStatus.RetryScheduled when before.AttemptCount = after.AttemptCount ->
-            { result with SkippedCount = result.SkippedCount + 1 }
+        | WebhookDeliveryStatus.RetryScheduled when before.AttemptCount = after.AttemptCount -> { result with SkippedCount = result.SkippedCount + 1 }
         | WebhookDeliveryStatus.RetryScheduled -> { result with ProcessedCount = processed; RescheduledCount = result.RescheduledCount + 1 }
         | _ ->
             let reason =
@@ -1045,8 +1092,10 @@ module WebhookDispatch =
                     | Some "Webhook payload identity mismatch" -> "Webhook payload identity mismatch"
                     | Some "Webhook payload expired" -> "Webhook payload expired"
                     | _ -> "Destination rejected"
-                elif after.Status = WebhookDeliveryStatus.Failed then "Permanent failure"
-                else "Attempts exhausted"
+                elif after.Status = WebhookDeliveryStatus.Failed then
+                    "Permanent failure"
+                else
+                    "Attempts exhausted"
 
             logAbandoned logger after reason
             { result with ProcessedCount = processed; FailedCount = result.FailedCount + 1 }
@@ -1055,6 +1104,7 @@ module WebhookDispatch =
     let private matchesReference (reference: RetryReference) (original: WaitingRetry) =
         let before = original.Delivery
         let current = reference.Delivery
+
         original.Scope = reference.Scope
         && before.WebhookDeliveryId = current.WebhookDeliveryId
         && before.WebhookRuleId = current.WebhookRuleId
@@ -1069,12 +1119,17 @@ module WebhookDispatch =
     let rec private transientDownloadFailure (error: exn) =
         match error with
         | :? Azure.RequestFailedException as failure ->
-            failure.Status = 0 || failure.Status = 408 || failure.Status = 429 || failure.Status >= 500
+            failure.Status = 0
+            || failure.Status = 408
+            || failure.Status = 429
+            || failure.Status >= 500
         | :? TimeoutException
         | :? OperationCanceledException
         | :? HttpRequestException
         | :? IO.IOException -> true
-        | :? AggregateException as failures -> failures.InnerExceptions |> Seq.forall transientDownloadFailure
+        | :? AggregateException as failures ->
+            failures.InnerExceptions
+            |> Seq.forall transientDownloadFailure
         | _ -> false
 
     /// Only an unavailable payload can be retried. A rejected payload must never be sent.
@@ -1090,6 +1145,7 @@ module WebhookDispatch =
             | Some pointer ->
                 let path = blobName pointer
                 let empty = { Delivery = pointer.Delivery; Scope = pointer.Scope; PayloadJson = "" }
+
                 let! stored =
                     task {
                         if pointer.ExpiresAt <= getCurrentInstant () then
@@ -1098,23 +1154,29 @@ module WebhookDispatch =
                             try
                                 let! content = blobs.Read path token
                                 return Ok content
-                            with error when transientDownloadFailure error ->
+                            with
+                            | error when transientDownloadFailure error ->
                                 token.ThrowIfCancellationRequested()
                                 return Error PayloadUnavailable
                     }
 
                 token.ThrowIfCancellationRequested()
+
                 match stored with
                 | Error reason -> return empty, None, Some reason
                 | Ok None -> return empty, None, Some(PayloadRejected "Missing webhook payload")
                 | Ok (Some (content, etag, created)) ->
-                    if content.Length <> pointer.Length || Convert.ToHexString(SHA256.HashData content) <> pointer.Digest then
+                    if content.Length <> pointer.Length
+                       || Convert.ToHexString(SHA256.HashData content)
+                          <> pointer.Digest then
                         return empty, None, Some(PayloadRejected "Webhook payload integrity failure")
                     else
                         let original = decodeRetry content
+
                         if not (matchesReference pointer original) then
                             return empty, None, Some(PayloadRejected "Webhook payload identity mismatch")
-                        elif created.AddDays(7.0) <= DateTimeOffset.UtcNow || pointer.ExpiresAt <= getCurrentInstant () then
+                        elif created.AddDays(7.0) <= DateTimeOffset.UtcNow
+                             || pointer.ExpiresAt <= getCurrentInstant () then
                             return empty, Some(path, etag), Some(PayloadRejected "Webhook payload expired")
                         else
                             return { original with Delivery = pointer.Delivery }, Some(path, etag), None
@@ -1130,8 +1192,7 @@ module WebhookDispatch =
             let remaining () = message.LockedUntil() - DateTimeOffset.UtcNow
             let margin = TimeSpan.FromSeconds(5.0)
 
-            if remaining () <= margin then
-                do! message.Renew token
+            if remaining () <= margin then do! message.Renew token
 
             let running = attempt work.Token
 
@@ -1142,19 +1203,20 @@ module WebhookDispatch =
                     let delay = max (lifetime / 2.0) (lifetime - margin)
                     let! _ = Task.WhenAny(running :> Task, message.WaitForRenewal delay timer.Token)
 
-                    if not running.IsCompleted then
-                        do! message.Renew work.Token
+                    if not running.IsCompleted then do! message.Renew work.Token
 
                 timer.Cancel()
                 return! running
-            with ex ->
+            with
+            | ex ->
                 timer.Cancel()
                 work.Cancel()
                 // Observe a canceled POST before releasing the receiver to the next pass.
                 try
                     let! _ = running
                     ()
-                with _ -> ()
+                with
+                | _ -> ()
 
                 return raise ex
         }
@@ -1165,7 +1227,17 @@ module WebhookDispatch =
         TimeSpan.FromSeconds(float seconds)
 
     /// Once HTTP returns, finish settlement independently of host shutdown. Only replacements require a transaction.
-    let drainQueueOnceAsync (queue: RetryQueue) readRules logger configuration hostEnvironment transport recheckSource maxDeliveries (token: CancellationToken) =
+    let drainQueueOnceAsync
+        (queue: RetryQueue)
+        readRules
+        (logger: ILogger)
+        configuration
+        hostEnvironment
+        transport
+        recheckSource
+        maxDeliveries
+        (token: CancellationToken)
+        =
         task {
             let mutable result = ScheduledRetryResult.Empty
             let mutable remaining = maxDeliveries
@@ -1187,26 +1259,29 @@ module WebhookDispatch =
                     let processLocked workToken =
                         task {
                             let! retry, cleanup, failure = resolveRetry queue.Blobs locked.Body reference workToken
+
                             match failure with
                             | Some PayloadUnavailable ->
-                                let due = (getCurrentInstant ()).Plus(Duration.FromSeconds(float WebhookRetryPolicy.Default.InitialDelaySeconds))
+                                let due =
+                                    (getCurrentInstant ())
+                                        .Plus(Duration.FromSeconds(float WebhookRetryPolicy.Default.InitialDelaySeconds))
+
                                 let waiting = { retry.Delivery with NextAttemptAt = Some due }
+
                                 logger.LogWarning(
                                     "Deferring webhook delivery {WebhookDeliveryId} for rule {WebhookRuleId} because Blob storage is unavailable.",
                                     waiting.WebhookDeliveryId,
                                     waiting.WebhookRuleId
                                 )
+
                                 return retry, waiting, None, true
                             | Some (PayloadRejected reason) ->
-                                let stopped =
-                                    { retry.Delivery with
-                                        Status = WebhookDeliveryStatus.DeadLettered
-                                        NextAttemptAt = None
-                                        LastError = Some reason
-                                    }
+                                let stopped = { retry.Delivery with Status = WebhookDeliveryStatus.DeadLettered; NextAttemptAt = None; LastError = Some reason }
                                 return retry, stopped, cleanup, true
                             | None when attempted.Add retry.Delivery.WebhookDeliveryId ->
-                                let! outcome = retryOne readRules logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) retry workToken
+                                let! outcome =
+                                    retryOne readRules logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) retry workToken
+
                                 return retry, outcome, cleanup, true
                             | None -> return retry, retry.Delivery, cleanup, false
                         }
@@ -1214,6 +1289,7 @@ module WebhookDispatch =
                     let! retry, outcome, cleanup, first = underLock locked token processLocked
 
                     let now = getCurrentInstant ()
+
                     let updated =
                         match outcome.NextAttemptAt with
                         | Some due when due <= now || not first ->
@@ -1244,7 +1320,8 @@ module WebhookDispatch =
                         try
                             use deletion = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
                             do! queue.Blobs.Delete path etag deletion.Token
-                        with error ->
+                        with
+                        | error ->
                             logger.LogWarning(
                                 "Webhook payload cleanup deferred to lifecycle for delivery {WebhookDeliveryId} ({Reason}).",
                                 updated.WebhookDeliveryId,
@@ -1405,7 +1482,16 @@ module WebhookDispatch =
         maxDeliveries
         (cancellationToken: CancellationToken)
         =
-        processScheduledRetriesAsync readRules logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) maxDeliveries cancellationToken
+        processScheduledRetriesAsync
+            readRules
+            logger
+            configuration
+            hostEnvironment
+            transport
+            recheckSource
+            (getCurrentInstant ())
+            maxDeliveries
+            cancellationToken
 
 /// Represents webhook retry hosted service used by Grace Server APIs and background services.
 type WebhookRetryHostedService
