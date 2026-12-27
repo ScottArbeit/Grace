@@ -8,7 +8,7 @@ module Program =
     /// Runs nothing for the test host. A child process started by PhysicalDeletionFailedWriteTests runs one #1162
     /// actor case here, one started by LibraryActorTests runs one #1144 story, and one started by
     /// BranchReferenceListHandlerTests runs one #1237 Reference list route, one started by OrganizationRecordedOwnerTests runs
-    /// one #1254 recorded-owner case, and one started by ValidationSetActorTests runs one #1697 case, each in a process of
+    /// one #1254 recorded-owner case, and one started by ValidationSetActorTests runs one ValidationSet case, each in a process of
     /// its own.
     [<EntryPoint>]
     let main argv =
