@@ -1641,63 +1641,6 @@ module Repository =
                             (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
             }
 
-    // Enable promotion type subcommands
-    /// Models enable promotion type command values passed between the parser and repository handlers.
-    type EnablePromotionTypeCommand = EnablePromotionTypeParameters -> Task<GraceResult<string>>
-
-    /// Executes the enable promotion parameters command by binding ParseResult values to the SDK request and CLI output contract.
-    type EnablePromotionParameters() =
-        /// Stores a parsed command value for handler execution.
-        member val public Enabled = false with get, set
-
-    /// Routes the enable promotion type command from parsed options through validation, the SDK call, and result rendering.
-    let private enablePromotionTypeHandler
-        (parseResult: ParseResult)
-        (parameters: EnablePromotionParameters)
-        (command: EnablePromotionTypeCommand)
-        (promotionType: PromotionType)
-        =
-        task {
-            try
-                if parseResult |> verbose then printParseResult parseResult
-
-                let validateIncomingParameters = CommonValidations parseResult
-
-                match validateIncomingParameters with
-                | Ok _ ->
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    let enablePromotionTypeParameters =
-                        EnablePromotionTypeParameters(
-                            OwnerId = graceIds.OwnerIdString,
-                            OwnerName = graceIds.OwnerName,
-                            OrganizationId = graceIds.OrganizationIdString,
-                            OrganizationName = graceIds.OrganizationName,
-                            RepositoryId = graceIds.RepositoryIdString,
-                            RepositoryName = graceIds.RepositoryName,
-                            CorrelationId = graceIds.CorrelationId,
-                            Enabled = parameters.Enabled
-                        )
-
-                    if parseResult |> hasOutput then
-                        return!
-                            progress
-                                .Columns(progressColumns)
-                                .StartAsync(fun progressContext ->
-                                    task {
-                                        let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-
-                                        let! result = command enablePromotionTypeParameters
-                                        t0.Increment(100.0)
-                                        return result
-                                    })
-                    else
-                        return! command enablePromotionTypeParameters
-                | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
-        }
-
     // Set-DefaultServerApiVersion subcommand
     /// Repository.SetDefaultServerApiVersion subcommand definition
     type SetDefaultServerApiVersion() =
