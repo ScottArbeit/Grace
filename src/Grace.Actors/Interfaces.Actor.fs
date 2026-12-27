@@ -137,6 +137,11 @@ module Interfaces =
         /// Retrieves the most recent promotion from this branch.
         abstract member GetLatestPromotion: correlationId: CorrelationId -> Task<ReferenceDto>
 
+        /// Compare and commit a prepared terminal in one ordinary receiving Branch turn.
+        abstract member PublishPromotionSet:
+            setId: PromotionSetId * attempt: Guid * expected: ReferenceId * root: DirectoryVersionId * terminal: ReferenceDto * correlationId: CorrelationId ->
+                Task<bool>
+
         /// Retrieves the parent branch when this branch records one, without resolving the root-parent sentinel as an actor.
         abstract member GetParentBranch: correlationId: CorrelationId -> Task<BranchDto option>
 
@@ -404,6 +409,9 @@ module Interfaces =
         /// Sends the reminder to the source actor.
         abstract member Remind: correlationId: CorrelationId -> Task<Result<unit, GraceError>>
 
+    /// Keep these fields together so Orleans uses Grace's JSON serializer for the F# status union.
+    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option; CommitPending: bool }
+
     /// Defines the operations for the PromotionSet actor.
     [<Interface>]
     type IPromotionSetActor =
@@ -417,6 +425,14 @@ module Interfaces =
 
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
+
+        /// Only the live Apply waiting for this Branch turn may supply the matching callback.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member CommitApplied: attempt: Guid * terminal: ReferenceId -> Task<bool>
+
+        /// Read the last committed projection without waiting for a command. None means a write's outcome is unknown.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member GetOutcome: correlationId: CorrelationId -> Task<PromotionSetOutcome option>
 
         /// Returns None only when the actor loaded no record and has no events.
         abstract member GetStored: correlationId: CorrelationId -> Task<PromotionSetDto option>
@@ -616,6 +632,20 @@ module Interfaces =
 
         /// Validates incoming commands and converts them to persisted events.
         abstract member Handle: command: ApprovalRequestCommand -> eventMetadata: EventMetadata -> Task<GraceResult<ApprovalRequestDecisionResult>>
+
+    /// Holds every webhook rule of one Repository. The grain key is the RepositoryId.
+    [<Interface>]
+    type IWebhookRulesActor =
+        inherit IGrainWithGuidKey
+
+        /// Returns every rule, including disabled and deleted rules. Raises when the saved rules can't be read, so a
+        /// caller can't mistake a failed read for a Repository with no rules.
+        abstract member GetAll: correlationId: CorrelationId -> Task<WebhookRule array>
+
+        /// Saves one change and returns the rule as saved, or None when the Repository has no rule with that ID. Raises
+        /// when the change may not have been saved. The last write wins: an Update or SetStatus that a caller sends again
+        /// is applied again, even over a later change.
+        abstract member Handle: command: WebhookRuleCommand -> correlationId: CorrelationId -> Task<WebhookRule option>
 
     /// Defines the operations for the approval request scope index actor.
     [<Interface>]

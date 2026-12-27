@@ -230,6 +230,9 @@ module Constants =
         let User = "User"
 
         [<Literal>]
+        let WebhookRules = "WebhookRules"
+
+        [<Literal>]
         let WorkItem = "WorkItem"
 
         [<Literal>]

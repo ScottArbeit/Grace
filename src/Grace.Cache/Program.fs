@@ -220,6 +220,8 @@ module Host =
                             return problem StatusCodes.Status409Conflict "CacheRecoveryRequired" "Local Cache state requires an explicit reset."
                         | Error RedemptionFailed ->
                             return problem StatusCodes.Status403Forbidden "CachePermitRedemptionFailed" "Grace Server rejected the fill permit."
+                        | Error SourceUnavailable ->
+                            return problem StatusCodes.Status503ServiceUnavailable "CacheSourceUnavailable" "The approved source is temporarily unavailable."
                         | Error SourceFailed -> return problem StatusCodes.Status502BadGateway "CacheSourceFailed" "The approved source could not be read."
                         | Error IntegrityFailed ->
                             return problem StatusCodes.Status422UnprocessableEntity "CacheIntegrityFailed" "The approved source did not match its artifact."

@@ -15,6 +15,7 @@
     <ItemGroup>
         <Compile Include="Extensions\MemoryCache.Extensions.Actor.fs" />
         <Compile Include="Constants.Actor.fs" />
+        <Compile Include="RetireOnFailedSave.Actor.fs" />
         <Compile Include="Types.Actor.fs" />
         <Compile Include="..\Grace.Shared\LibraryIdentity.Shared.fs" Link="LibraryIdentity.Shared.fs" />
         <Compile Include="LibraryDecision.Actor.fs" />
@@ -59,6 +60,7 @@
         <Compile Include="ValidationResult.Actor.fs" />
         <Compile Include="Artifact.Actor.fs" />
         <Compile Include="ApprovalRequest.Actor.fs" />
+        <Compile Include="WebhookRules.Actor.fs" />
         <Compile Include="ContentBlockMetadata.Actor.fs" />
         <Compile Include="UploadSession.Actor.fs" />
         <Compile Include="RepositoryContentCounter.Actor.fs" />

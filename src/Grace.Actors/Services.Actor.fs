@@ -1795,27 +1795,27 @@ module Services =
                         | MongoDB -> return None
         }
 
-    /// Creates a CosmosDB SQL WHERE clause that includes or excludes deleted entities.
-    let includeDeletedEntitiesClause includeDeletedEntities =
+    /// Exclude children with more logical deletes than undeletes before Cosmos applies TOP.
+    let private childVisibilityClause (undeletedCondition: string) includeDeletedEntities =
         if includeDeletedEntities then
-            // If includeDeletedEntities is true, we don't need to filter out deleted entities.
             String.Empty
         else
-            // We're checking to see if:
-            //  (count of logicalDeletes) = (count of undeletes)
-            //
-            //  Usually, of course, both counts are 0, but it's not as simple as checking if there's a delete event.
-            //  We can tell if an entity is deleted by checking those counts.
-            """
+            $"""
             AND (
             (SELECT VALUE COUNT(1)
                 FROM c JOIN e in c.State
                 WHERE IS_DEFINED(e.Event.logicalDeleted)) <=
             (SELECT VALUE COUNT(1)
                 FROM c JOIN e in c.State
-                WHERE IS_DEFINED(e.Event.undeleted))
+                WHERE {undeletedCondition})
             )
             """
+
+    /// Preserve the existing Branch queries, including child discovery during Branch deletion.
+    let includeDeletedEntitiesClause includeDeletedEntities = childVisibilityClause "IS_DEFINED(e.Event.undeleted)" includeDeletedEntities
+
+    /// Organization and Repository store the fieldless Undeleted case as the string "undeleted".
+    let private organizationOrRepositoryClause includeDeletedEntities = childVisibilityClause "e.Event = 'undeleted'" includeDeletedEntities
 
     /// Gets a list of organizations for the specified owner.
     let getOrganizations (ownerId: OwnerId) (maxCount: int) includeDeleted =
@@ -1838,7 +1838,7 @@ module Services =
                                 WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
-                                    {includeDeletedEntitiesClause includeDeleted}
+                                    {organizationOrRepositoryClause includeDeleted}
                                 """
                             )
                                 .WithParameter("@maxCount", maxCount)
@@ -1894,62 +1894,52 @@ module Services =
                     .ToArray()
         }
 
-    /// Checks if the specified organization name is unique for the specified owner.
+    /// Checks the current name of each Organization under this Owner, including logically deleted Organizations.
     let organizationNameIsUnique<'T> (ownerId: string) (organizationName: string) (correlationId: CorrelationId) =
         task {
             match actorStateStorageProvider with
             | Unknown -> return Ok false
             | AzureCosmosDb ->
                 try
-                    let organizations = List<OrganizationDto>()
-
+                    // The first event identifies the Owner, but later NameSet events can replace the created name.
                     let queryDefinition =
                         QueryDefinition(
                             """
                             SELECT c.State
                             FROM c
-                            WHERE (STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
-                                OR STRINGEQUALS(c.State[0].Event.setName.organizationName, @organizationName, true))
-                                AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                            WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                 AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             """
                         )
-                            .WithParameter("@organizationName", organizationName)
                             .WithParameter("@ownerId", ownerId)
                             .WithParameter("@grainType", StateName.Organization)
                             .WithParameter("@partitionKey", StateName.Organization)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<OrganizationEventValue>(queryDefinition, requestOptions = queryRequestOptions)
+                    let options = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
 
-                    while iterator.HasMoreResults do
-                        let! result = iterator.ReadNextAsync()
-                        let eventsForAllOrganizations = result.Resource
+                    options.PartitionKey <-
+                        PartitionKeyBuilder()
+                            .Add(StateName.Organization)
+                            .Add(StateName.Organization)
+                            .Build()
 
-                        eventsForAllOrganizations
-                        |> Seq.iter (fun eventsForOneOrganization ->
-                            let organizationDto =
-                                eventsForOneOrganization.State
-                                |> Seq.fold
-                                    (fun organizationDto organizationEvent ->
-                                        organizationDto
-                                        |> OrganizationDto.UpdateDto organizationEvent)
-                                    OrganizationDto.Default
+                    use iterator = cosmosContainer.GetItemQueryIterator<OrganizationEventValue>(queryDefinition, requestOptions = options)
+                    let mutable held = false
 
-                            organizations.Add(organizationDto))
+                    while not held && iterator.HasMoreResults do
+                        let! page = iterator.ReadNextAsync()
 
-                    let organizationWithName =
-                        organizations.FirstOrDefault(
-                            (fun o -> String.Equals(o.OrganizationName, organizationName, StringComparison.OrdinalIgnoreCase)),
-                            OrganizationDto.Default
-                        )
+                        held <-
+                            page.Resource
+                            |> Seq.exists (fun history ->
+                                let current =
+                                    history.State
+                                    |> Array.fold (fun dto event -> OrganizationDto.UpdateDto event dto) OrganizationDto.Default
 
-                    if String.IsNullOrEmpty(organizationWithName.OrganizationName) then
-                        // The organization name is unique.
-                        return Ok true
-                    else
-                        // The organization name is not unique.
-                        return Ok false
+                                String.Equals(current.OrganizationName, organizationName, StringComparison.OrdinalIgnoreCase))
+
+                    return Ok(not held)
                 with
                 | ex -> return Error $"{ExceptionResponse.Create ex}"
             | MongoDB -> return Ok false
@@ -2058,7 +2048,7 @@ module Services =
                                 FROM c
                                 WHERE STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                    {includeDeletedEntitiesClause includeDeleted}
+                                    {organizationOrRepositoryClause includeDeleted}
                                     AND c.PartitionKey2 = @grainType
                                 """
                             )
@@ -2162,16 +2152,16 @@ module Services =
         && (referenceDto.Visibility = ResourceVisibility.Public
             || referenceDto.Ownership = ResourceOwnership.RepositoryOwned)
 
-    /// Checks whether a terminal promotion reference can publish public branch/base authority for the supplied workflow.
+    /// Checks whether a PromotionSet may build on a Promotion. Every set builds on what its receiving Branch publishes, so
+    /// the Branch and the set agree on the current Promotion. A private contributor-owned set can also build on its own
+    /// creator's private Promotions.
     let internal terminalPromotionVisibleToPromotionSet (promotionSetDto: Grace.Types.PromotionSet.PromotionSetDto) (referenceDto: ReferenceDto) =
-        isEffectivePromotionBaseCandidate referenceDto
-        && (match referenceDto.Visibility, referenceDto.Ownership, promotionSetDto.Visibility, promotionSetDto.Ownership with
-            | ResourceVisibility.Public, _, _, _ -> true
-            | ResourceVisibility.Private, ResourceOwnership.ContributorOwned, ResourceVisibility.Private, ResourceOwnership.ContributorOwned ->
-                match referenceDto.CreatorUserId, promotionSetDto.CreatorUserId with
-                | Some referenceCreator, Some promotionSetCreator -> referenceCreator = promotionSetCreator
-                | _ -> false
-            | _ -> false)
+        terminalPromotionCanPublishBranchAuthority referenceDto
+        || (isEffectivePromotionBaseCandidate referenceDto
+            && promotionSetDto.Visibility = ResourceVisibility.Private
+            && promotionSetDto.Ownership = ResourceOwnership.ContributorOwned
+            && promotionSetDto.CreatorUserId.IsSome
+            && referenceDto.CreatorUserId = promotionSetDto.CreatorUserId)
 
     /// Attempts to load latest effective promotion reference visible to the supplied PromotionSet workflow.
     let internal tryGetLatestEffectivePromotionReferenceForPromotionSet
@@ -3596,63 +3586,6 @@ module Services =
     let getExternals = getReferencesByType ReferenceType.External
     let getRebases = getReferencesByType ReferenceType.Rebase
 
-    /// Returns latest reference data from Services storage or actor state.
-    let getLatestReference repositoryId branchId =
-        task {
-            match actorStateStorageProvider with
-            | Unknown -> return None
-            | AzureCosmosDb ->
-                let indexMetrics = stringBuilderPool.Get()
-                let requestCharge = stringBuilderPool.Get()
-
-                try
-                    let readPage (iterator: FeedIterator<ReferenceEventValue>) =
-                        task {
-                            let! results = iterator.ReadNextAsync()
-
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
-
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
-
-                            return results
-                        }
-
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT c.State
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Metadata.Timestamp DESC
-                            """
-                        )
-                            .WithParameter("@branchId", branchId)
-                            .WithParameter("@grainType", StateName.Reference)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let! latestReference =
-                        findNewestQualifyingReferenceAsync isNotDeletedReference (openLatestReferenceQuery repositoryId readPage queryDefinition)
-
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
-                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                        |> ignore
-
-                    return latestReference
-                finally
-                    stringBuilderPool.Return(indexMetrics)
-                    stringBuilderPool.Return(requestCharge)
-            | MongoDB -> return None
-        }
-
     /// Gets the latest reference for a given ReferenceType in a branch.
     let getLatestReferenceByReferenceTypes (referenceTypes: ReferenceType array) (repositoryId: RepositoryId) (branchId: BranchId) =
         task {
@@ -3948,10 +3881,6 @@ module Services =
     /// Gets the latest terminal promotion that can publish branch/base authority.
     let getLatestPromotion (repositoryId: RepositoryId) (branchId: BranchId) =
         getLatestPromotionByPredicate repositoryId branchId terminalPromotionCanPublishBranchAuthority
-
-    /// Gets the latest terminal promotion visible to the supplied PromotionSet workflow.
-    let getLatestPromotionForPromotionSet (promotionSetDto: Grace.Types.PromotionSet.PromotionSetDto) =
-        getLatestPromotionByPredicate promotionSetDto.RepositoryId promotionSetDto.TargetBranchId (terminalPromotionVisibleToPromotionSet promotionSetDto)
 
     /// The most Promotion References findLatestPromotion reads in one page.
     let internal promotionPageSize = 100

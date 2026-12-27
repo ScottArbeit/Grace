@@ -564,6 +564,8 @@ module internal WorkingDirectoryUpdateContracts =
                                         if blake3Hash <> expectedBlake3Hash then
                                             byteError <- Some $"Prepared-content bytes do not match declared BLAKE3 for '{path}'."
                                         else
+                                            // The last copy can succeed after cancellation, with no next file to check the token.
+                                            cancellationToken.ThrowIfCancellationRequested()
                                             bytesByPath[windowsPathKey path] <- bytes
                                 with
                                 // The caller cancelled. A timeout inside the reader leaves this token alone, so it stays a read failure.

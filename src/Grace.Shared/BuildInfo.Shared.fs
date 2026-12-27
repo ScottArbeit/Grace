@@ -8,8 +8,8 @@ open System.Reflection
 /// Contains build info helpers.
 module BuildInfo =
 
-    /// Represents the build identity contract.
-    type BuildIdentity = { ProductVersion: string; FileVersion: string; InformationalVersion: string; AssemblyVersion: string; SourceRevisionId: string option }
+    /// Holds the version displayed by Grace.
+    type BuildIdentity = { InformationalVersion: string }
 
     let private unknownVersion = "unknown"
 
@@ -24,19 +24,7 @@ module BuildInfo =
         |> List.tryPick clean
         |> Option.defaultValue unknownVersion
 
-    /// Attempts to source revision id.
-    let private trySourceRevisionId informationalVersion =
-        informationalVersion
-        |> clean
-        |> Option.bind (fun value ->
-            let plusIndex = value.IndexOf('+')
-
-            if plusIndex < 0 || plusIndex = value.Length - 1 then
-                None
-            else
-                Some(value.Substring(plusIndex + 1)))
-
-    /// Reads build metadata values from assembly attributes and normalized environment overrides.
+    /// Selects the first non-blank version in informational, product, file, then assembly order.
     let createFromValues informationalVersion productVersion fileVersion assemblyVersion =
         let displayVersion =
             firstNonEmpty [ informationalVersion
@@ -44,25 +32,7 @@ module BuildInfo =
                             fileVersion
                             assemblyVersion ]
 
-        {
-            ProductVersion =
-                firstNonEmpty [ productVersion
-                                informationalVersion
-                                fileVersion
-                                assemblyVersion ]
-            FileVersion =
-                firstNonEmpty [ fileVersion
-                                productVersion
-                                informationalVersion
-                                assemblyVersion ]
-            InformationalVersion = displayVersion
-            AssemblyVersion =
-                firstNonEmpty [ assemblyVersion
-                                fileVersion
-                                productVersion
-                                informationalVersion ]
-            SourceRevisionId = trySourceRevisionId informationalVersion
-        }
+        { InformationalVersion = displayVersion }
 
     /// Attempts to file version info.
     let private tryFileVersionInfo (assembly: Assembly) =

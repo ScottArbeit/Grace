@@ -85,7 +85,7 @@ module Organization =
                 try
                     state.State.Add(organizationEvent)
 
-                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                    do! state.WriteStateAsync()
 
                     if Option.isSome (PhysicalDeletionGuard.organizationDeletionEvent organizationEvent) then
                         this.ForgetCachedDeletedState()

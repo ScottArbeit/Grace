@@ -4562,6 +4562,8 @@ components:
       allOf:
         - $ref: '#/components/schemas/CommonParameters'
         - type: object
+          required:
+            - RepositoryId
           properties:
             OwnerId:
               type: string
