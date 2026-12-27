@@ -465,6 +465,9 @@ module Repository =
                         let! repositoryIsEmpty = Repository.IsEmpty isEmptyParameters
 
                         match repositoryIsEmpty with
+                        | Ok isEmpty when isEmpty.ReturnValue && Current().ObjectStorageProvider <> AzureBlobStorage ->
+                            let message = unsupportedStorageMessage (Current().ObjectStorageProvider)
+                            return Error(GraceError.Create message (getCorrelationId parseResult))
                         | Ok isEmpty ->
                             if isEmpty.ReturnValue = true then
                                 let repositoryId = RepositoryId.Parse(parameters.RepositoryId)
@@ -571,7 +574,6 @@ module Repository =
                                                     let mutable fileUploadFailed = false
 
                                                     match Current().ObjectStorageProvider with
-                                                    | ObjectStorageProvider.Unknown -> ()
                                                     | AzureBlobStorage ->
                                                         // Breaking the uploads into chunks allows us to interleave checking to see if files are already uploaded with actually uploading them when they don't.
                                                         let chunkSize = 32
@@ -673,8 +675,7 @@ module Repository =
                                                                         AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
 
                                                             ()
-                                                    | AWSS3 -> ()
-                                                    | GoogleCloudStorage -> ()
+                                                    | provider -> invalidOp (unsupportedStorageMessage provider)
 
                                                     t5.Value <- 100.0
 

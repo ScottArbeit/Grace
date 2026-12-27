@@ -6669,7 +6669,10 @@ module Watch =
         |> WorkingDirectoryUpdateContracts.PreparedManifest.create
 
     /// Resolves and applies one exact cursor-backed current-Reference through the shared WDU transaction.
-    let private applyCurrentBranchReferenceThroughWorkingDirectoryUpdate
+    let internal applyCurrentBranchReferenceWithClients
+        (getDirectories: GetParameters -> Task<GraceResult<IEnumerable<Grace.Types.DirectoryVersion.DirectoryVersionDto>>>)
+        manifestDownload
+        wholeFileDownload
         (payload: CurrentBranchReferenceNotification)
         acceptedStatus
         eventCursor
@@ -6707,9 +6710,9 @@ module Watch =
                 && acceptedLocalStatus.RootDirectorySha256Hash = payload.Sha256Hash
                 && acceptedLocalStatus.RootDirectoryBlake3Hash = payload.Blake3Hash
 
-            let! targetStatus, objectMetadata =
+            let! targetStatus, remoteDirectories =
                 if sameRoot then
-                    Task.FromResult(acceptedLocalStatus, acceptedLocalStatus.Index.Values |> Seq.toArray)
+                    Task.FromResult(acceptedLocalStatus, Array.empty<DirectoryVersion>)
                 else
                     task {
                         let parameters =
@@ -6724,7 +6727,7 @@ module Watch =
                                 CorrelationId = payload.CorrelationId
                             )
 
-                        match! DirectoryVersion.GetDirectoryVersionsRecursive parameters with
+                        match! getDirectories parameters with
                         | Error error ->
                             requestGraceWatchExplicitResync $"Watch WDU metadata fetch failed before preparation: {error.Error}"
                             return raise (InvalidOperationException(error.Error))
@@ -6740,7 +6743,7 @@ module Watch =
                                 validateCurrentBranchMaterializationPathRepresentability remoteDirectoryVersions
                                 validateCurrentBranchMaterializationRootIdentity payload remoteDirectoryVersions
                                 let targetStatus = createRemoteGraceStatus acceptedLocalStatus remoteDirectoryVersions
-                                return targetStatus, targetStatus.Index.Values |> Seq.toArray
+                                return targetStatus, remoteDirectoryVersions
                             with
                             | ex ->
                                 requestGraceWatchExplicitResync $"Watch WDU target metadata was invalid before preparation: {ex.Message}"
@@ -6752,6 +6755,36 @@ module Watch =
             try
                 do! verifyCurrentBranchMaterializationTargetsUnchanged acceptedLocalStatus plan
                 do! verifyCurrentBranchMaterializationRetainedFiles plan
+
+                if plan.FileWrites.Length > 0 then
+                    cancellationToken.ThrowIfCancellationRequested()
+
+                    // LocalFileVersion drops the manifest. Select the original FileVersions from the validated response.
+                    let writes = HashSet<RelativePath>(plan.FileWrites |> Seq.map (fun file -> file.RelativePath))
+
+                    let downloads =
+                        remoteDirectories
+                        |> Seq.collect (fun directory -> directory.Files)
+                        |> Seq.filter (fun file -> writes.Contains file.RelativePath)
+                        |> Seq.map objectStorageDownloadFileFromFileVersion
+
+                    let parameters =
+                        GetDownloadUriParameters(
+                            OwnerId = string current.OwnerId,
+                            OwnerName = current.OwnerName,
+                            OrganizationId = string current.OrganizationId,
+                            OrganizationName = current.OrganizationName,
+                            RepositoryId = string current.RepositoryId,
+                            RepositoryName = current.RepositoryName,
+                            ReferenceId = payload.ReferenceId,
+                            CorrelationId = payload.CorrelationId
+                        )
+
+                    match! downloadFilesFromObjectStorageWithClients manifestDownload wholeFileDownload parameters downloads payload.CorrelationId with
+                    | Error error -> invalidOp error
+                    | Ok () -> cancellationToken.ThrowIfCancellationRequested()
+
+                // Watch independently verifies both hashes before preparing any working file.
                 do! verifyCurrentBranchMaterializationObjectCache plan
                 do! verifyCurrentBranchMaterializationBinaryClassifications plan
             with
@@ -6777,7 +6810,7 @@ module Watch =
                 WorkingDirectoryUpdate.Watch.runAtRevision
                     acceptedLocalStatus
                     targetStatus
-                    objectMetadata
+                    (targetStatus.Index.Values |> Seq.toArray)
                     preparedContent
                     eventCursor
                     (string payload.CorrelationId)
@@ -6798,6 +6831,17 @@ module Watch =
                 requestGraceWatchExplicitResync $"Watch WDU did not reach terminal local completion: {reason}"
                 invalidOp reason
         }
+
+    /// Fetch metadata and file content before starting the working directory update.
+    let private applyCurrentBranchReferenceThroughWorkingDirectoryUpdate payload acceptedStatus eventCursor cancellationToken =
+        applyCurrentBranchReferenceWithClients
+            DirectoryVersion.GetDirectoryVersionsRecursive
+            ManifestDownload.downloadFile
+            Storage.GetFileFromObjectStorage
+            payload
+            acceptedStatus
+            eventCursor
+            cancellationToken
 
     /// Exercises the production Watch-to-WDU adapter without server replay orchestration.
     let internal applyCurrentBranchReferenceThroughWorkingDirectoryUpdateForWatchTests payload acceptedStatus eventCursor cancellationToken =
