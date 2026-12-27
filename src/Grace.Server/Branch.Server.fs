@@ -1094,11 +1094,6 @@ module Branch =
 
             { References = window; SyntheticBasedOnByReferenceId = syntheticBasedOnByReferenceId }
 
-    /// Implements ordered history window for the server request pipeline.
-    let internal orderedHistoryWindow targetReferenceId maxReferences (references: Reference.ReferenceDto array) =
-        (orderedHistoryWindowWithSyntheticBoundaries targetReferenceId maxReferences references)
-            .References
-
     /// Implements include stored based on references for the server request pipeline.
     let private includeStoredBasedOnReferences
         (context: HttpContext)
