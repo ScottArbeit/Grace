@@ -56,6 +56,7 @@ module Selectors =
     let private runWithOutput json reject (arguments: string array) =
         jsonOutput <- json
         requests.Clear()
+        tagRequests.Clear()
         workingTreeAccesses <- 0
         rejectDiff <- reject
         let parsed = Diff.Build.Parse arguments
@@ -222,6 +223,7 @@ module Selectors =
     [<Test>]
     let ``JSON selects the newest exact match and returns the server diff`` () =
         let code, output = runWithOutput true false [| "tag"; "--tag"; "v1" |]
+        Assert.That(tagRequests.ToArray(), Is.EqualTo [| ("v1", 1) |])
         Assert.That(requests.ToArray(), Is.EqualTo [| ById(v1.DirectoryId, rootId) |])
         Assert.That(code, Is.Zero, output)
         use document = System.Text.Json.JsonDocument.Parse output
@@ -238,6 +240,7 @@ module Selectors =
     [<Test>]
     let ``JSON reports a missing case-sensitive Tag`` () =
         let code, output = runWithOutput true false [| "tag"; "--tag"; "V1" |]
+        Assert.That(tagRequests.ToArray(), Is.EqualTo [| ("V1", 1) |])
         Assert.That(requests, Is.Empty)
         Assert.That(code, Is.EqualTo(-1), output)
         use document = System.Text.Json.JsonDocument.Parse output
