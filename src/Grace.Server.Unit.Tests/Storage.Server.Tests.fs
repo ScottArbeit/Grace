@@ -888,7 +888,7 @@ type StorageContentBlockSdkContract() =
         let servicesPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "Services.Actor.fs"))
         let servicesSource = File.ReadAllText(servicesPath)
         let cleanupStart = servicesSource.IndexOf("let deleteUploadSessionStagingPayloads", StringComparison.Ordinal)
-        let cleanupEnd = servicesSource.IndexOf("let getAzureBlobClientForFileVersion", cleanupStart, StringComparison.Ordinal)
+        let cleanupEnd = servicesSource.IndexOf("let private getReadableWholeFileContentObjectKey", cleanupStart, StringComparison.Ordinal)
 
         Assert.That(cleanupStart, Is.GreaterThanOrEqualTo(0))
         Assert.That(cleanupEnd, Is.GreaterThan(cleanupStart))
