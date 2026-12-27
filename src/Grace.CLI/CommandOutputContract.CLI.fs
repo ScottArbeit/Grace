@@ -812,7 +812,7 @@ module CommandOutputContract =
             Notes =
                 [
                     "Schema is derived from CommandOutputContract registry metadata."
-                    "This path is inert and does not execute the command action."
+                    "Grace describes the command without running it."
                     yield! entry.ReturnValueContract.Notes
                 ]
         }

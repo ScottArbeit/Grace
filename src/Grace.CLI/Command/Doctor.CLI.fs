@@ -119,7 +119,7 @@ module Doctor =
             new Option<bool>(
                 OptionName.Full,
                 Required = false,
-                Description = "Include checks reserved for the full doctor profile.",
+                Description = "Also compare the working tree with the local snapshot. Include server checks unless --offline is set.",
                 Arity = ArgumentArity.Zero,
                 DefaultValueFactory = (fun _ -> false)
             )
@@ -128,7 +128,7 @@ module Doctor =
             new Option<bool>(
                 OptionName.Offline,
                 Required = false,
-                Description = "Limit the scaffolded report to checks that can run without network access.",
+                Description = "Run only checks that work without network access.",
                 Arity = ArgumentArity.Zero,
                 DefaultValueFactory = (fun _ -> false)
             )
@@ -137,7 +137,7 @@ module Doctor =
             new Option<bool>(
                 OptionName.ListChecks,
                 Required = false,
-                Description = "List the inert doctor check catalog without running diagnostics.",
+                Description = "List available checks without running them.",
                 Arity = ArgumentArity.Zero,
                 DefaultValueFactory = (fun _ -> false)
             )
@@ -146,7 +146,7 @@ module Doctor =
             new Option<string []>(
                 OptionName.Check,
                 Required = false,
-                Description = "Filter the scaffolded doctor report by check ID or category. Repeat or separate values with commas.",
+                Description = "Select checks by ID or category. Repeat --check or separate values with commas.",
                 Arity = ArgumentArity.OneOrMore
             )
 
@@ -1731,7 +1731,7 @@ module Doctor =
 
     let Build =
         let doctorCommand =
-            new Command("doctor", Description = "Inspect the local Grace environment with inert scaffolded diagnostics.")
+            new Command("doctor", Description = "Check your Grace configuration, authentication settings, local database, and object cache index.")
             |> addOption Options.full
             |> addOption Options.offline
             |> addOption Options.listChecks
