@@ -596,6 +596,7 @@ module RebaseTests =
                   "retry-reparented-refused",
                   "retry-reparented-new-base",
                   "retry-create",
+                  "retry-abandon",
                   "saved",
                   "late-edit",
                   "partial-tree")>] scenario: string)
@@ -643,6 +644,7 @@ module RebaseTests =
 
             let recordFailure =
                 scenario = "retry-record"
+                || scenario = "retry-abandon"
                 || scenario = "retry-advanced-record"
                 || scenario = "retry-lost-record"
 
@@ -1048,7 +1050,10 @@ module RebaseTests =
                         (timer ()).GetAwaiter().GetResult()
                         Assert.That(processed, Is.True, "Watch should resume after the merged Save")
 
-                    if scenario.StartsWith("retry-advanced", StringComparison.Ordinal) then
+                    if
+                        scenario.StartsWith("retry-advanced", StringComparison.Ordinal)
+                        || (scenario = "retry-abandon" && automatic)
+                    then
                         let later =
                             createRoot
                                 cfg
@@ -1128,6 +1133,24 @@ module RebaseTests =
                 Assert.That(recovery.Accepted.RootDirectoryId, Is.EqualTo saves[0].DirectoryVersionId)
                 Assert.That(recovery.Merged.RootDirectoryId, Is.EqualTo retryRoot)
                 Assert.That(recovery.ReferenceId, Is.EqualTo requestId)
+
+                if scenario = "retry-save" then
+                    let mutable reads = 0
+
+                    let unexpected _ =
+                        reads <- reads + 1
+                        failwith "An unacknowledged Save must refuse before server reads."
+
+                    let refused = Branch.abandonRebaseWith unexpected unexpected
+                    Assert.That(Result.isError refused.Result, Is.True)
+                    Assert.That(reads, Is.Zero)
+
+                    Assert.That(
+                        (LocalStateDb.readRebaseRecovery cfg.GraceStatusFile)
+                            .IsSome,
+                        Is.True
+                    )
+
                 SqliteConnection.ClearAllPools()
                 restarting <- true
                 calls.Clear()
@@ -1195,7 +1218,59 @@ module RebaseTests =
                     result <- Some outcome
                 }
 
-            if automatic then
+            if scenario = "retry-abandon" then
+                let pending =
+                    LocalStateDb.readRebaseRecovery cfg.GraceStatusFile
+                    |> Option.get
+
+                let merged = Services.getRootDirectoryVersion pending.Merged
+
+                let save =
+                    { reference merged with
+                        ReferenceId = pending.SaveId
+                        ReferenceType = ReferenceType.Save
+                        RepositoryId = cfg.RepositoryId
+                        OwnerId = cfg.OwnerId
+                        OrganizationId = cfg.OrganizationId
+                    }
+
+                /// Only an explicit request may retire the saved operation, even after a later edit.
+                let abandon current saved promotion recordedReference =
+                    let readReference id =
+                        if id = pending.SaveId then Task.FromResult(Ok saved)
+                        elif id = pending.PromotionId then Task.FromResult promotion
+                        elif id = pending.ReferenceId then Task.FromResult(Ok recordedReference)
+                        else failwith "Unexpected Reference lookup"
+
+                    (Branch.abandonRebaseWith (fun () -> Task.FromResult(Ok current)) readReference)
+                        .Result
+
+                let missing = ReferenceDto.Default
+                let unavailable = Ok missing
+                let changed = { branch with BasedOn = parentBranch.LatestPromotion }
+
+                for attempt in
+                    [
+                        (fun () -> abandon branch save (Ok parentBranch.LatestPromotion) missing)
+                        (fun () -> abandon branch save (Error(fail "timeout")) missing)
+                        (fun () -> abandon branch missing unavailable missing)
+                        (fun () -> abandon branch { save with Blake3Hash = Blake3Hash String.Empty } unavailable missing)
+                        (fun () -> abandon branch { save with ReferenceType = ReferenceType.Commit } unavailable missing)
+                        (fun () -> abandon changed save unavailable missing)
+                        (fun () -> abandon { branch with BranchId = Guid.NewGuid() } save unavailable missing)
+                        (fun () -> abandon branch save unavailable { save with ReferenceId = pending.ReferenceId })
+                    ] do
+                    Assert.That(Result.isError (attempt ()), Is.True)
+
+                    Assert.That(
+                        (LocalStateDb.readRebaseRecovery cfg.GraceStatusFile)
+                            .IsSome,
+                        Is.True
+                    )
+
+                result <- Some(abandon branch save unavailable missing)
+                Assert.That(Result.isError (abandon branch save unavailable missing), Is.True)
+            elif automatic then
                 let json =
                     System.Text.Json.JsonSerializer.Serialize(
                         {| targetBranchId = string parentBranch.BranchId; terminalPromotionReferenceId = string parentBranch.LatestPromotion.ReferenceId |}
@@ -1276,6 +1351,12 @@ module RebaseTests =
                 )
 
             match scenario with
+            | "retry-abandon" ->
+                Assert.That(outcome, Is.EqualTo(Ok(): Result<unit, string>))
+                Assert.That((disk = beforeRetry), Is.True)
+                Assert.That(final.RootDirectoryId, Is.EqualTo restart.RootDirectoryId)
+                Assert.That(calls, Is.Empty)
+                Assert.That(recorded.Count, Is.EqualTo 1)
             | "retry-order"
             | "retry-advanced-watch"
             | "retry-advanced-save"
