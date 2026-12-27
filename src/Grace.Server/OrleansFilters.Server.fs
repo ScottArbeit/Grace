@@ -88,6 +88,8 @@ module Orleans =
                             | StateName.Review -> repositoryId ()
                             | StateName.User -> StateName.User
                             | StateName.UploadSession -> repositoryId ()
+                            // Keyed by the grain's own RepositoryId, so no request can choose which Repository's rules are read.
+                            | StateName.WebhookRules -> $"{grainId.GetGuidKey()}"
                             | StateName.WorkItem -> parentKey ()
                             | StateName.WorkItemNumberCounter -> repositoryId ()
                             | _ ->

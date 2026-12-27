@@ -255,6 +255,22 @@ module private WebhookDispatchTestHelpers =
             CreatedAt = Instant.FromUtc(2026, 6, 2, 11, 0)
         }
 
+    /// The rules dispatch is given, standing in for the Repository's saved rules.
+    let private savedRules = ConcurrentDictionary<WebhookRuleId, WebhookRule>()
+
+    /// Saves or replaces one rule.
+    let saveRule (rule: WebhookRule) =
+        savedRules[rule.WebhookRuleId] <- rule
+        rule
+
+    /// Returns the rules as saved now.
+    let currentRules () = savedRules.Values |> Seq.toArray
+
+    /// Forgets every rule and delivery.
+    let clear () =
+        savedRules.Clear()
+        WebhookStore.clearForTests ()
+
     /// A source recheck that finds every delivery's source established and visible, for tests of ordinary delivery.
     let sourceVisible: DeliverySourceRecheck = fun _ _ -> Task.FromResult true
 
@@ -270,6 +286,7 @@ module private WebhookDispatchTestHelpers =
             transport
             sourceVisible
             (Some true)
+            (currentRules ())
             graceEvent
             CancellationToken.None
 
@@ -282,6 +299,7 @@ module private WebhookDispatchTestHelpers =
             transport
             sourceVisible
             currentSourceAllowsProjection
+            (currentRules ())
             graceEvent
             CancellationToken.None
 
@@ -291,7 +309,68 @@ type WebhookDispatchUnitTests() =
 
     /// Verifies that set Up.
     [<SetUp>]
-    member _.SetUp() = WebhookStore.clearForTests ()
+    member _.SetUp() = WebhookDispatchTestHelpers.clear ()
+
+    /// A failed rule read must reach the event consumer, which retries the event. An empty list would drop its webhooks.
+    [<Test>]
+    member _.``a failed rule read is an error and only webhook events read rules``() =
+        task {
+            let repositoryId = Guid.NewGuid()
+
+            let applied =
+                WebhookDispatchTestHelpers.appliedEvent (Guid.NewGuid()) (Guid.NewGuid()) repositoryId (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid())
+
+            let read = List<RepositoryId>()
+
+            let failingRead repositoryId _ =
+                read.Add repositoryId
+                Task.FromException<WebhookRule array>(TimeoutException "rules unavailable")
+
+            let operation = Func<Task>(fun () -> WebhookDispatch.readRulesForEvent failingRead (Some true) "corr-rules" applied :> Task)
+            let! _ = Assert.ThrowsAsync<TimeoutException>(operation)
+            Assert.That(read, Is.EqualTo [| repositoryId |])
+
+            let! hidden = WebhookDispatch.readRulesForEvent failingRead (Some false) "corr-rules" applied
+            Assert.That(hidden, Is.Empty)
+            Assert.That(read.Count, Is.EqualTo 1, "An event that sends no webhook must not read rules.")
+        }
+
+    /// Rule routes look only in the Repository the caller names, and a failed read isn't reported as a missing rule.
+    [<Test>]
+    member _.``finding a saved rule requires RepositoryId and reports a failed read``() =
+        task {
+            let repositoryId = Guid.NewGuid()
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) repositoryId Option.None
+
+            let parameters repositoryId (webhookRuleId: Guid) =
+                Grace.Shared.Parameters.Webhook.ShowWebhookRuleParameters(RepositoryId = repositoryId, WebhookRuleId = $"{webhookRuleId}")
+
+            let readRules requested _ = Task.FromResult(if requested = repositoryId then [| rule |] else Array.empty)
+
+            for missing in
+                [
+                    String.Empty
+                    "not-a-guid"
+                    $"{Guid.Empty}"
+                ] do
+                let! result = WebhookRule.findSavedRuleWith readRules "corr-rules" (parameters missing rule.WebhookRuleId)
+                Assert.That(Result.isError result, Is.True, $"RepositoryId '{missing}' must be refused.")
+
+            let! found = WebhookRule.findSavedRuleWith readRules "corr-rules" (parameters $"{repositoryId}" rule.WebhookRuleId)
+            let! unknown = WebhookRule.findSavedRuleWith readRules "corr-rules" (parameters $"{repositoryId}" (Guid.NewGuid()))
+            let! elsewhere = WebhookRule.findSavedRuleWith readRules "corr-rules" (parameters $"{Guid.NewGuid()}" rule.WebhookRuleId)
+            Assert.That((found = Ok(Some rule)), Is.True)
+            Assert.That((unknown = Ok Option.None), Is.True)
+            Assert.That((elsewhere = Ok Option.None), Is.True)
+
+            let failingRead _ _ = Task.FromException<WebhookRule array>(TimeoutException "rules unavailable")
+
+            let operation =
+                Func<Task>(fun () -> WebhookRule.findSavedRuleWith failingRead "corr-rules" (parameters $"{repositoryId}" rule.WebhookRuleId) :> Task)
+
+            let! _ = Assert.ThrowsAsync<TimeoutException>(operation)
+            ()
+        }
 
     /// Verifies that committed Promotion Set Applied Creates Signed Versioned Delivery For Matching Rule.
     [<Test>]
@@ -304,7 +383,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport([ OutboundWebhookResult.Succeeded 202 ])
 
@@ -380,7 +459,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport([ OutboundWebhookResult.Succeeded 202 ])
 
@@ -408,7 +487,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport([ OutboundWebhookResult.Succeeded 202 ])
 
@@ -438,7 +517,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport([ OutboundWebhookResult.Succeeded 202 ])
 
@@ -466,7 +545,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport([ OutboundWebhookResult.Succeeded 202 ])
 
@@ -495,7 +574,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -540,7 +619,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let referenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport([ OutboundWebhookResult.Succeeded 202 ])
 
@@ -572,7 +651,7 @@ type WebhookDispatchUnitTests() =
                     repositoryId
                     (Option.Some targetBranchId)
 
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport([ OutboundWebhookResult.Succeeded 202 ])
 
@@ -628,7 +707,7 @@ type WebhookDispatchUnitTests() =
             let otherBranchId = Guid.NewGuid()
             let promotionSetId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some otherBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport([])
 
@@ -678,7 +757,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId Option.None
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -711,7 +790,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId Option.None
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.BlockingSuccessTransport()
             let graceEvent = WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId terminalReferenceId
@@ -766,7 +845,8 @@ type WebhookDispatchUnitTests() =
                     RetryPolicy = { MaxAttempts = 3; InitialDelaySeconds = 1; MaxDelaySeconds = 8 }
                 }
 
-            WebhookStore.upsertRule transientRule |> ignore
+            WebhookDispatchTestHelpers.saveRule transientRule
+            |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -826,8 +906,11 @@ type WebhookDispatchUnitTests() =
 
             let successRule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
 
-            WebhookStore.upsertRule timeoutRule |> ignore
-            WebhookStore.upsertRule successRule |> ignore
+            WebhookDispatchTestHelpers.saveRule timeoutRule
+            |> ignore
+
+            WebhookDispatchTestHelpers.saveRule successRule
+            |> ignore
 
             let timeoutStep _ _ = task { return raise (TaskCanceledException("simulated request timeout")) }
 
@@ -879,8 +962,11 @@ type WebhookDispatchUnitTests() =
             let firstRule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
             let secondRule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
 
-            WebhookStore.upsertRule firstRule |> ignore
-            WebhookStore.upsertRule secondRule |> ignore
+            WebhookDispatchTestHelpers.saveRule firstRule
+            |> ignore
+
+            WebhookDispatchTestHelpers.saveRule secondRule
+            |> ignore
 
             use cancellationTokenSource = new CancellationTokenSource()
             let transport = WebhookDispatchTestHelpers.CancelAfterSuccessTransport(cancellationTokenSource)
@@ -896,6 +982,7 @@ type WebhookDispatchUnitTests() =
                                 transport
                                 WebhookDispatchTestHelpers.sourceVisible
                                 (Some true)
+                                (WebhookDispatchTestHelpers.currentRules ())
                                 (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId (Guid.NewGuid()))
                                 cancellationTokenSource.Token
 
@@ -933,7 +1020,8 @@ type WebhookDispatchUnitTests() =
                     RetryPolicy = { MaxAttempts = 3; InitialDelaySeconds = 1; MaxDelaySeconds = 8 }
                 }
 
-            WebhookStore.upsertRule originalRule |> ignore
+            WebhookDispatchTestHelpers.saveRule originalRule
+            |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -957,7 +1045,8 @@ type WebhookDispatchUnitTests() =
                     SigningSecretVersion = "updated-secret-version"
                 }
 
-            WebhookStore.upsertRule updatedRule |> ignore
+            WebhookDispatchTestHelpers.saveRule updatedRule
+            |> ignore
 
             let! retryResult =
                 WebhookDispatch.processScheduledRetriesAsync
@@ -991,7 +1080,8 @@ type WebhookDispatchUnitTests() =
                     RetryPolicy = { MaxAttempts = 4; InitialDelaySeconds = 1; MaxDelaySeconds = 8 }
                 }
 
-            WebhookStore.upsertRule originalRule |> ignore
+            WebhookDispatchTestHelpers.saveRule originalRule
+            |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -1010,7 +1100,7 @@ type WebhookDispatchUnitTests() =
             Assert.That(result.FailedCount, Is.EqualTo(1))
             let firstDelivery = (WebhookStore.listDeliveries originalRule.Scope originalRule.WebhookRuleId true)[0]
 
-            WebhookStore.upsertRule { originalRule with Status = WebhookRuleStatus.Disabled }
+            WebhookDispatchTestHelpers.saveRule { originalRule with Status = WebhookRuleStatus.Disabled }
             |> ignore
 
             let! disabledRetryResult =
@@ -1029,7 +1119,7 @@ type WebhookDispatchUnitTests() =
             Assert.That(secondDelivery.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled))
             Assert.That(secondDelivery.AttemptCount, Is.EqualTo(2))
 
-            WebhookStore.upsertRule { originalRule with Status = WebhookRuleStatus.Deleted }
+            WebhookDispatchTestHelpers.saveRule { originalRule with Status = WebhookRuleStatus.Deleted }
             |> ignore
 
             let! deletedRetryResult =
@@ -1060,7 +1150,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
 
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -1119,7 +1209,8 @@ type WebhookDispatchUnitTests() =
 
             let exhaustedRule = { transientRule with WebhookRuleId = Guid.NewGuid() }
 
-            WebhookStore.upsertRule exhaustedRule |> ignore
+            WebhookDispatchTestHelpers.saveRule exhaustedRule
+            |> ignore
 
             let exhaustedTransport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -1175,7 +1266,7 @@ type WebhookDispatchUnitTests() =
                     RetryPolicy = { MaxAttempts = 3; InitialDelaySeconds = 1; MaxDelaySeconds = 8 }
                 }
 
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let! dispatchResult =
                 WebhookDispatchTestHelpers.dispatch
@@ -1253,8 +1344,11 @@ type WebhookDispatchUnitTests() =
 
             let secondRule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some secondTargetBranchId)
 
-            WebhookStore.upsertRule firstRule |> ignore
-            WebhookStore.upsertRule secondRule |> ignore
+            WebhookDispatchTestHelpers.saveRule firstRule
+            |> ignore
+
+            WebhookDispatchTestHelpers.saveRule secondRule
+            |> ignore
 
             let! firstDispatchResult =
                 WebhookDispatchTestHelpers.dispatch
@@ -1354,7 +1448,7 @@ type WebhookDispatchUnitTests() =
                     RetryPolicy = { MaxAttempts = 2; InitialDelaySeconds = 1; MaxDelaySeconds = 8 }
                 }
 
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let! dispatchResult =
                 WebhookDispatchTestHelpers.dispatch
@@ -1416,7 +1510,7 @@ type WebhookDispatchUnitTests() =
                     Url = { Url = "https://127.0.0.1/hook?token=secret"; Safety = OutboundUrlSafety.PublicHttps }
                 }
 
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport([])
 
@@ -1446,7 +1540,7 @@ type WebhookDispatchUnitTests() =
 
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
 
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let! result =
                 WebhookDispatchTestHelpers.dispatch
@@ -1476,7 +1570,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
 
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -1517,7 +1611,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
 
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let! dispatchResult =
                 WebhookDispatchTestHelpers.dispatch
@@ -1672,7 +1766,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let rechecked = ConcurrentQueue<string * string>()
 
@@ -1691,6 +1785,7 @@ type WebhookDispatchUnitTests() =
                     transport
                     recordingHidden
                     (Some true)
+                    (WebhookDispatchTestHelpers.currentRules ())
                     (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId terminalReferenceId)
                     CancellationToken.None
 
@@ -1719,7 +1814,7 @@ type WebhookDispatchUnitTests() =
             let repositoryId = Guid.NewGuid()
             let targetBranchId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -1787,8 +1882,12 @@ type WebhookDispatchUnitTests() =
             let targetBranchId = Guid.NewGuid()
             let firstRule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
             let secondRule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule firstRule |> ignore
-            WebhookStore.upsertRule secondRule |> ignore
+
+            WebhookDispatchTestHelpers.saveRule firstRule
+            |> ignore
+
+            WebhookDispatchTestHelpers.saveRule secondRule
+            |> ignore
 
             let mutable recheckCount = 0
 
@@ -1811,6 +1910,7 @@ type WebhookDispatchUnitTests() =
                     transport
                     unavailableOnce
                     (Some true)
+                    (WebhookDispatchTestHelpers.currentRules ())
                     (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId (Guid.NewGuid()) (Guid.NewGuid()))
                     CancellationToken.None
 
@@ -1875,7 +1975,7 @@ type WebhookDispatchUnitTests() =
             let repositoryId = Guid.NewGuid()
             let targetBranchId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -1951,7 +2051,7 @@ type WebhookDispatchUnitTests() =
             let repositoryId = Guid.NewGuid()
             let targetBranchId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let transport =
                 WebhookDispatchTestHelpers.RecordingTransport(
@@ -2053,8 +2153,12 @@ type WebhookDispatchUnitTests() =
                 }
 
             let eligibleRule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule unavailableRule |> ignore
-            WebhookStore.upsertRule eligibleRule |> ignore
+
+            WebhookDispatchTestHelpers.saveRule unavailableRule
+            |> ignore
+
+            WebhookDispatchTestHelpers.saveRule eligibleRule
+            |> ignore
 
             let start = getCurrentInstant ()
             let previousAttemptAt = start.Minus(Duration.FromMinutes(10.0))
@@ -2219,7 +2323,7 @@ type WebhookDispatchUnitTests() =
             let promotionSetId = Guid.NewGuid()
             let terminalReferenceId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let promotionSet =
                 { PromotionSetDto.Default with
@@ -2274,6 +2378,7 @@ type WebhookDispatchUnitTests() =
                     transport
                     recheck
                     (Option.Some true)
+                    (WebhookDispatchTestHelpers.currentRules ())
                     graceEvent
                     CancellationToken.None
 
@@ -2321,6 +2426,7 @@ type WebhookDispatchUnitTests() =
                     transport
                     (WebhookDispatch.recheckDeliverySourceWith failingReads)
                     (Option.Some true)
+                    (WebhookDispatchTestHelpers.currentRules ())
                     (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId failedReadPromotionSetId terminalReferenceId)
                     CancellationToken.None
 
@@ -2376,7 +2482,7 @@ type WebhookDispatchUnitTests() =
             let repositoryId = Guid.NewGuid()
             let targetBranchId = Guid.NewGuid()
             let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) ownerId organizationId repositoryId (Option.Some targetBranchId)
-            WebhookStore.upsertRule rule |> ignore
+            WebhookDispatchTestHelpers.saveRule rule |> ignore
 
             let promotionSets = Dictionary<PromotionSetId, PromotionSetDto>()
             let references = Dictionary<ReferenceId, ReferenceDto>()
@@ -2437,6 +2543,7 @@ type WebhookDispatchUnitTests() =
                         transport
                         recheck
                         (Option.Some true)
+                        (WebhookDispatchTestHelpers.currentRules ())
                         (WebhookDispatchTestHelpers.appliedEvent ownerId organizationId repositoryId targetBranchId promotionSetId terminalReferenceId)
                         CancellationToken.None
 

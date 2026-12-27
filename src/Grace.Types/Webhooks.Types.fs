@@ -198,8 +198,9 @@ module Webhooks =
         /// Represents the deterministic default instance used when callers need an initialized contract value.
         static member Default = { MaxAttempts = 8; InitialDelaySeconds = 30; MaxDelaySeconds = 3600 }
 
+    // WebhookRule and WebhookRuleCommand use Grace's Orleans JSON fallback, for the reason given at ApprovalRequestDecision.
     /// Represents webhook rule.
-    [<CLIMutable; GenerateSerializer>]
+    [<CLIMutable>]
     type WebhookRule =
         {
             Class: string
@@ -234,6 +235,19 @@ module Webhooks =
                 CreatedAt = Constants.DefaultTimestamp
                 UpdatedAt = None
             }
+
+    /// A change to one of a Repository's saved webhook rules.
+    [<KnownType("GetKnownTypes")>]
+    type WebhookRuleCommand =
+        /// Saves a new rule. Repeating it returns the saved rule unchanged.
+        | Create of rule: WebhookRule
+        /// Replaces a rule's settings. Its saved Status, Scope, CreatedBy and CreatedAt are kept.
+        | Update of rule: WebhookRule
+        /// Enables, disables or deletes a rule. A deleted rule stays saved with status Deleted.
+        | SetStatus of webhookRuleId: WebhookRuleId * status: WebhookRuleStatus * updatedAt: Instant
+
+        /// Returns known nested union types for serializers.
+        static member GetKnownTypes() = GetKnownTypes<WebhookRuleCommand>()
 
     /// Represents webhook delivery.
     [<CLIMutable; GenerateSerializer>]
