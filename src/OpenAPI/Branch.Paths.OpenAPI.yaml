@@ -935,7 +935,7 @@
       tags:
         - Branches
       summary: List branch tags.
-      description: Gets the tag references for the specified branch.
+      description: Lists Tags on the Branch. With TagName, returns the newest visible, nondeleted exact match or an empty array.
       operationId: ListBranchTags
       requestBody:
         required: true

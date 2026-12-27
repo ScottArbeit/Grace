@@ -1785,7 +1785,7 @@ paths:
       tags:
         - Branches
       summary: List branch tags.
-      description: Gets the tag references for the specified branch.
+      description: Lists Tags on the Branch. With TagName, returns the newest visible, nondeleted exact match or an empty array.
       operationId: ListBranchTags
       requestBody:
         required: true
@@ -8674,6 +8674,9 @@ components:
               format: int32
               minimum: 1
               example: 50
+            TagName:
+              type: string
+              description: Only /branch/getTags uses this exact, case-sensitive name. Omit it to list Tags.
     ReferenceListReturnValue:
       description: Grace response envelope whose ReturnValue contains references.
       type: object
