@@ -290,12 +290,14 @@ module AuthorizationMiddleware =
         requiresEvaluation Operation.RepositoryRead resourceFromContext WholeRootRead.check
 
     /// Checks `operation` on the resource the request names, once `confirmRecordedScope` shows the request's IDs name
-    /// that resource where Grace recorded it. A request whose IDs don't is refused exactly as a role check refuses a
-    /// missing permission, so the answer reveals nothing about where the resource lives. A confirmation that cannot run
-    /// answers a retryable 503, as a permission check that cannot run does.
+    /// that resource where Grace recorded it. A request whose IDs don't is denied as `unconfirmedVisibility` says: `Hidden`
+    /// gets the answer a missing entity gets, and `Visible` gets 403. Pass the visibility this caller's own denial would
+    /// have, or the two answers differ and show that the resource exists (#1704). A confirmation that cannot run answers a
+    /// retryable 503, as a permission check that cannot run does.
     let requiresPermissionOnRecordedScope
         (operation: Operation)
         (resourceFromContext: HttpContext -> Task<Resource>)
+        (unconfirmedVisibility: EntityVisibility)
         (confirmRecordedScope: HttpContext -> Resource -> Task<bool>)
         : HttpHandler
         =
@@ -320,7 +322,7 @@ module AuthorizationMiddleware =
                     | Ok false ->
                         let principalSummary = formatPrincipals (PrincipalMapper.getPrincipals context.User)
                         logDenied context operation principalSummary (formatResource resource) "The request does not name the resource where Grace recorded it."
-                        return! forbidden (Grace.Shared.Authorization.missingPermissionReason operation) next context
+                        return! answerDenial unconfirmedVisibility (Grace.Shared.Authorization.missingPermissionReason operation) next context
                     | Error ex -> return! permissionUnavailable context operation resource ex next context
             }
 

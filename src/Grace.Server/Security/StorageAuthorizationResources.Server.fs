@@ -34,8 +34,11 @@ module internal StorageAuthorizationResources =
                     | true, branchId when branchId <> Guid.Empty ->
                         let branch _ = Task.FromResult(Resource.Branch(ids.OwnerId, ids.OrganizationId, ids.RepositoryId, branchId))
 
+                        // This caller can read the Repository, so a Branch they can't write to answers 403. A missing Branch
+                        // must answer the same.
                         let checkBranch =
-                            AuthorizationMiddleware.requiresPermissionOnRecordedScope Operation.BranchWrite branch (fun ctx _ -> branchExists ctx branchId)
+                            AuthorizationMiddleware.requiresPermissionOnRecordedScope Operation.BranchWrite branch EntityVisibility.Visible (fun ctx _ ->
+                                branchExists ctx branchId)
 
                         let verified (ctx: HttpContext) =
                             ctx.Items[ nameof GraceIds ] <- { ids with BranchId = branchId; BranchIdString = string branchId; HasBranch = true }
