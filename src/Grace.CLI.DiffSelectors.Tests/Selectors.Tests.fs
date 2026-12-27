@@ -19,25 +19,31 @@ module Selectors =
     let private newestTag = [| "tag"; "--tag"; "v2" |]
 
     let private twoHashes =
-        [| "sha"
-           "--sha256-hash-1"
-           firstHash
-           "--sha256-hash-2"
-           secondHash |]
+        [|
+            "sha"
+            "--sha256-hash-1"
+            firstHash
+            "--sha256-hash-2"
+            secondHash
+        |]
 
     let private twoBlake3Hashes =
-        [| "blake3"
-           "--blake3-hash-1"
-           firstHash
-           "--blake3-hash-2"
-           secondHash |]
+        [|
+            "blake3"
+            "--blake3-hash-1"
+            firstHash
+            "--blake3-hash-2"
+            secondHash
+        |]
 
     let private twoIds =
-        [| "directoryid"
-           "--directory-version-id-1"
-           string firstId
-           "--directory-version-id-2"
-           string secondId |]
+        [|
+            "directoryid"
+            "--directory-version-id-1"
+            string firstId
+            "--directory-version-id-2"
+            string secondId
+        |]
 
     /// Dispatches only the action compiled into this test assembly. No Grace entry point is loaded.
     let private runWithOutput json reject (arguments: string array) =
@@ -54,11 +60,7 @@ module Selectors =
         try
             AnsiConsole.Console <-
                 AnsiConsole.Create(
-                    AnsiConsoleSettings(
-                        Ansi = AnsiSupport.No,
-                        Out = AnsiConsoleOutput output,
-                        Enrichment = ProfileEnrichment(UseDefaultEnrichers = false)
-                    )
+                    AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
                 )
 
             let code =
@@ -120,8 +122,7 @@ module Selectors =
 
     /// The newest Tag is also a valid explicit choice.
     [<Test>]
-    let ``the newest Tag can be selected by name`` () =
-        expectDiff newestTag (ById(v2.DirectoryId, rootId))
+    let ``the newest Tag can be selected by name`` () = expectDiff newestTag (ById(v2.DirectoryId, rootId))
 
     /// An unknown name cannot silently select the newest Tag.
     [<Test>]
@@ -137,34 +138,35 @@ module Selectors =
     [<Test>]
     let ``one SHA-256 hash compares with the current root`` () =
         expectDiff
-            [| "sha"
-               "--sha256-hash-1"
-               firstHash |]
+            [|
+                "sha"
+                "--sha256-hash-1"
+                firstHash
+            |]
             (BySha(firstHash, rootHash))
 
     /// The hashes must stay in the order the caller supplied.
     [<Test>]
-    let ``two SHA-256 hashes compare the named versions`` () =
-        expectDiff twoHashes (BySha(firstHash, secondHash))
+    let ``two SHA-256 hashes compare the named versions`` () = expectDiff twoHashes (BySha(firstHash, secondHash))
 
     /// BLAKE3 has its own SDK operation.
     [<Test>]
-    let ``two BLAKE3 hashes compare the named versions`` () =
-        expectDiff twoBlake3Hashes (ByBlake3(firstHash, secondHash))
+    let ``two BLAKE3 hashes compare the named versions`` () = expectDiff twoBlake3Hashes (ByBlake3(firstHash, secondHash))
 
     /// With one ID, the second ID comes from Watch.
     [<Test>]
     let ``one DirectoryVersion compares with the current root`` () =
         expectDiff
-            [| "directoryid"
-               "--directory-version-id-1"
-               string firstId |]
+            [|
+                "directoryid"
+                "--directory-version-id-1"
+                string firstId
+            |]
             (ById(firstId, rootId))
 
     /// Supplying both IDs must bypass the default for the second ID.
     [<Test>]
-    let ``two DirectoryVersions compare the named versions`` () =
-        expectDiff twoIds (ById(firstId, secondId))
+    let ``two DirectoryVersions compare the named versions`` () = expectDiff twoIds (ById(firstId, secondId))
 
     /// Without Watch, the recorded Branch root is available without uploading or saving.
     [<Test>]
@@ -173,9 +175,11 @@ module Selectors =
 
         try
             expectDiff
-                [| "directoryid"
-                   "--directory-version-id-1"
-                   string firstId |]
+                [|
+                    "directoryid"
+                    "--directory-version-id-1"
+                    string firstId
+                |]
                 (ById(firstId, recordedRootId))
         finally
             watchRunning <- true

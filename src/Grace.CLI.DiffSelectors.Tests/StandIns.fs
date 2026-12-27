@@ -22,7 +22,8 @@ module Synthetic =
             ReferenceText = name
             CreatedAt = NodaTime.Instant.FromUnixTimeSeconds seconds
             DirectoryId = Guid.NewGuid()
-            ReferenceId = Guid.NewGuid() }
+            ReferenceId = Guid.NewGuid()
+        }
 
     let v1 = tag "v1" 1L
     let v2 = tag "v2" 2L
@@ -50,11 +51,8 @@ module Synthetic =
             let diff =
                 { DiffDto.Default with
                     HasDifferences = true
-                    Differences =
-                        List [ FileSystemDifference.Create
-                                   DifferenceType.Change
-                                   FileSystemEntryType.File
-                                   "from-diff.txt" ] }
+                    Differences = List [ FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File "from-diff.txt" ]
+                }
 
             Task.FromResult(Ok(GraceReturnValue.Create diff "selectors"))
 
@@ -63,16 +61,13 @@ open Synthetic
 /// Receives the request objects constructed by the linked handlers.
 module Diff =
     /// Records a comparison of DirectoryVersions.
-    let GetDiff (p: GetDiffParameters) =
-        compareVersions (ById(p.DirectoryVersionId1, p.DirectoryVersionId2))
+    let GetDiff (p: GetDiffParameters) = compareVersions (ById(p.DirectoryVersionId1, p.DirectoryVersionId2))
 
     /// Records a SHA-256 comparison.
-    let GetDiffBySha256Hash (p: GetDiffBySha256HashParameters) =
-        compareVersions (BySha(p.Sha256Hash1, p.Sha256Hash2))
+    let GetDiffBySha256Hash (p: GetDiffBySha256HashParameters) = compareVersions (BySha(p.Sha256Hash1, p.Sha256Hash2))
 
     /// Records a BLAKE3 comparison.
-    let GetDiffByBlake3Hash (p: GetDiffByBlake3HashParameters) =
-        compareVersions (ByBlake3(p.Blake3Hash1, p.Blake3Hash2))
+    let GetDiffByBlake3Hash (p: GetDiffByBlake3HashParameters) = compareVersions (ByBlake3(p.Blake3Hash1, p.Blake3Hash2))
 
 /// Only Tag reads are expected in these tests.
 module Branch =
@@ -86,8 +81,7 @@ module Branch =
         Task.FromResult(Ok(GraceReturnValue.Create tags "selectors"))
 
     /// Refuse reads of other Reference types.
-    let private unexpected (_: GetReferencesParameters) : Task<GraceResult<ReferenceDto array>> =
-        failwith "Expected a Tag lookup."
+    let private unexpected (_: GetReferencesParameters) : Task<GraceResult<ReferenceDto array>> = failwith "Expected a Tag lookup."
 
     let GetCommits = unexpected
     let GetCheckpoints = unexpected
@@ -125,12 +119,10 @@ open System.Threading.Tasks
 /// Provide a clean root without reading a working tree, Watch, or configuration.
 module Services =
     /// Use synthetic scope for all requests.
-    let getNormalizedIdsAndNames _ =
-        { GraceIds.Default with CorrelationId = "selectors" }
+    let getNormalizedIdsAndNames _ = { GraceIds.Default with CorrelationId = "selectors" }
 
     /// Supply the same scope for commands that normally prepare a Save.
-    let getDirectoryWriteIds parsed =
-        Task.FromResult(getNormalizedIdsAndNames parsed)
+    let getDirectoryWriteIds parsed = Task.FromResult(getNormalizedIdsAndNames parsed)
 
     /// Supply a stable request identifier.
     let getCorrelationId _ = "selectors"
@@ -138,23 +130,20 @@ module Services =
     /// No file reads occur while Watch supplies the current root.
     let collectFileErrors _ =
         { new System.IDisposable with
-            member _.Dispose() = () }
+            member _.Dispose() = ()
+        }
 
     /// Supply the current root only when the synthetic Watch is running.
     let getGraceWatchStatus () =
         Task.FromResult(
             if watchRunning then
-                Some
-                    {| RootDirectoryId = rootId
-                       RootDirectorySha256Hash = rootHash
-                       DirectoryIds = HashSet [ rootId ] |}
+                Some {| RootDirectoryId = rootId; RootDirectorySha256Hash = rootHash; DirectoryIds = HashSet [ rootId ] |}
             else
                 None
         )
 
     /// Fail if the handler takes the scan or upload path.
-    let private unexpected () =
-        failwith "A clean Watch root must not require file or storage operations."
+    let private unexpected () = failwith "A clean Watch root must not require file or storage operations."
 
     /// Supply an in-memory status only when Watch is stopped.
     let readGraceStatusFile () =
@@ -175,8 +164,7 @@ module Services =
     let getSavedDirectoryVersionsForRootDirectory _ _ : Task<GraceResult<unit>> = unexpected ()
 
     /// Forbid applying upload results.
-    let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ _ : List<DirectoryVersion> =
-        unexpected ()
+    let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ _ : List<DirectoryVersion> = unexpected ()
 
     /// The clean root already has both selectors.
     let syncGraceStatusRootDirectoryHash _ : GraceStatus = unexpected ()
@@ -235,8 +223,7 @@ module Common =
 
     /// Record the envelope handed to the JSON renderer without loading the CLI.
     let renderOutput _ (result: GraceResult<'T>) =
-        if not jsonOutput then
-            failwith "Unexpected structured output."
+        if not jsonOutput then failwith "Unexpected structured output."
 
         match result with
         | Ok value ->
@@ -245,3 +232,15 @@ module Common =
         | Error error ->
             AnsiConsole.WriteLine(Grace.Shared.Utilities.serialize error)
             -1
+
+namespace Grace.CLI.Command
+
+open Grace.Types.Common
+open System.Threading.Tasks
+
+/// Run guarded Diff comparisons against the synthetic root without opening a working tree.
+module internal WorkingDirectoryUpdateCoordination =
+    /// The selector tests have exclusive use of their in-memory state.
+    module Lease =
+        /// Model a successful capture without acquiring a file lease.
+        let withCapture (_: CorrelationId) (work: unit -> Task<Result<'T, GraceError>>) = work ()

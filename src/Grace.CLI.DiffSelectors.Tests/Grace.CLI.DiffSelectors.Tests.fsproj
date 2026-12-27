@@ -7,12 +7,12 @@
   <!-- Compile the handlers against in-memory services. Never reference the Grace CLI or SDK here. -->
   <ItemGroup>
     <Compile Include="StandIns.fs" />
-    <Compile Include="../../../src/Grace.CLI/Text.CLI.fs" Link="Text.CLI.fs" />
-    <Compile Include="../../../src/Grace.CLI/Command/Diff.CLI.fs" Link="Diff.CLI.fs" />
+    <Compile Include="../Grace.CLI/Text.CLI.fs" Link="Text.CLI.fs" />
+    <Compile Include="../Grace.CLI/Command/Diff.CLI.fs" Link="Diff.CLI.fs" />
     <Compile Include="Selectors.Tests.fs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../../../src/Grace.Shared/Grace.Shared.fsproj" />
+    <ProjectReference Include="../Grace.Shared/Grace.Shared.fsproj" />
     <PackageReference Update="FSharp.Core" Version="11.0.102" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageReference Include="NUnit" Version="5.0.0" />
