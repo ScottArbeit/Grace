@@ -4412,7 +4412,7 @@ module Services =
     /// Checks if a file already exists in the object cache.
     let isFileInObjectCache (fileVersion: LocalFileVersion) = task { return File.Exists(fileVersion.FullObjectPath) }
 
-    /// Updates the Grace Status index with new directory versions after getting them from the server.
+    /// Combines fetched and local DirectoryVersions, keeping only those reachable from the selected root.
     let updateGraceStatusWithNewDirectoryVersionsFromServer
         (graceStatus: GraceStatus)
         (newDirectoryVersionDtos: IEnumerable<Grace.Types.DirectoryVersion.DirectoryVersionDto>)
@@ -4464,21 +4464,25 @@ module Services =
             if parseResult |> isOutputFormat "Verbose" then
                 logToAnsiConsole Colors.Verbose $"Added new DirectoryVersion for path: {newDirectoryVersion.RelativePath}."
 
-        // Finally, delete any that don't exist anymore.
-        // Get the list of the all of the subdirectories referenced in the DirectoryVersions left after replacing existing ones and adding new ones.
-        let allSubdirectories =
-            HashSet<DirectoryVersionId>(
-                newGraceIndex.Values.Select(fun dv -> dv.Directories)
-                |> Seq.collect (fun dvs -> dvs)
-            )
+        // A removed parent still references its children. Only follow links from the selected root,
+        // which may already be local when Switch has nothing to fetch.
+        let rootDirectoryVersion = newGraceIndex[directoryVersionIdsByPath[Constants.RootDirectoryPath]]
+        let reachable = HashSet<DirectoryVersionId>()
+        let pending = Stack<DirectoryVersionId>()
+        pending.Push(rootDirectoryVersion.DirectoryVersionId)
 
-        // Now check every DirectoryVersion in newGraceIndex to see if it's in the list of subdirectories.
-        //   If it's no longer referenced by anyone, that means we can delete it.
+        while pending.Count > 0 do
+            let id = pending.Pop()
+
+            if reachable.Add(id) then
+                match newGraceIndex.TryGetValue(id) with
+                | false, _ -> invalidOp $"The selected tree is missing DirectoryVersion {id}."
+                | true, directory ->
+                    for childId in directory.Directories do
+                        pending.Push(childId)
+
         for directoryVersion in newGraceIndex.Values do
-            if not
-               <| (directoryVersion.RelativePath = Constants.RootDirectoryPath)
-               && not
-                  <| allSubdirectories.Contains(directoryVersion.DirectoryVersionId) then
+            if not (reachable.Contains(directoryVersion.DirectoryVersionId)) then
                 if parseResult |> isOutputFormat "Verbose" then
                     logToAnsiConsole
                         Colors.Verbose
@@ -4486,8 +4490,6 @@ module Services =
 
                 newGraceIndex.TryRemove(directoryVersion.DirectoryVersionId, &dvForDeletions)
                 |> ignore
-
-        let rootDirectoryVersion = newGraceIndex.Values.First(fun dv -> dv.RelativePath = Constants.RootDirectoryPath)
 
         let newGraceStatus =
             {

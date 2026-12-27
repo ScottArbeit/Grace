@@ -337,6 +337,113 @@ module BranchCommandTests =
             file.Size
             DateTime.UtcNow
 
+    /// Supplies only the output format needed by the merge, without running a Grace command.
+    let private mergeSwitchStatus status (fetched: LocalDirectoryVersion array) =
+        let previous = Services.parseResult
+
+        try
+            Services.parseResult <-
+                System
+                    .CommandLine
+                    .RootCommand()
+                    .Parse(Array.empty<string>)
+
+            fetched
+            |> Array.map (fun directory -> { DirectoryVersionDto.Default with DirectoryVersion = directory.ToDirectoryVersion })
+            |> updateGraceStatusWithNewDirectoryVersionsFromServer status
+        finally
+            Services.parseResult <- previous
+
+    /// Checks the exact index in both directions when Switch requests only the DirectoryVersions missing locally.
+    [<TestCase("nested", "shared")>]
+    [<TestCase("nested", "root")>]
+    [<TestCase("single", "shared")>]
+    [<TestCase("shared", "nested")>]
+    [<TestCase("nested", "nested")>]
+    [<TestCase("nested", "shorter")>]
+    let ``incremental switch keeps only the selected tree`` (fromVersion: string, toVersion: string) =
+        let configuration = GraceConfiguration(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId)
+
+        let directory path children =
+            let file = if path = Constants.RootDirectoryPath then "file.bin" else $"{path}/file.bin"
+            switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) path children file [| 1uy |]
+
+        let shared = directory "kept/shared" Array.empty
+        let kept = directory "kept" [| shared |]
+        let deepest = directory "a/b/c" Array.empty
+        let middle = directory "a/b" [| deepest |]
+        let top = directory "a" [| middle |]
+        let replacement = directory "a" Array.empty
+        let extra = directory "extra" Array.empty
+
+        let versions =
+            dict [ "nested",
+                   [|
+                       directory "." [| top; kept |]
+                       top
+                       middle
+                       deepest
+                       kept
+                       shared
+                   |]
+                   "shared",
+                   [|
+                       directory "." [| kept |]
+                       kept
+                       shared
+                   |]
+                   "root", [| directory "." Array.empty |]
+                   "single",
+                   [|
+                       directory "." [| extra; kept |]
+                       extra
+                       kept
+                       shared
+                   |]
+                   "shorter",
+                   [|
+                       directory "." [| replacement; kept |]
+                       replacement
+                       kept
+                       shared
+                   |] ]
+
+        let original = versions[fromVersion]
+
+        let initial =
+            Branch.selectedReferenceTargetStatus GraceStatus.Default original
+            |> Result.defaultWith invalidOp
+
+        let switch (current: GraceStatus) (selected: LocalDirectoryVersion array) =
+            let missing =
+                selected
+                |> Array.filter (fun directory -> not (current.Index.ContainsKey directory.DirectoryVersionId))
+
+            let actual = mergeSwitchStatus current missing
+
+            let expectedIds =
+                selected
+                |> Array.map (fun directory -> directory.DirectoryVersionId)
+
+            Assert.That(actual.Index.Keys, Is.EquivalentTo(expectedIds))
+
+            actual.RootDirectoryId
+            |> should equal selected[0].DirectoryVersionId
+
+            actual.LastSuccessfulDirectoryVersionUpload
+            |> should equal current.LastSuccessfulDirectoryVersionUpload
+
+            actual.LastSuccessfulFileUpload
+            |> should equal current.LastSuccessfulFileUpload
+
+            LocalStateDb.validateCompleteStatusTree actual
+            |> should equal (Ok(): Result<unit, string>)
+
+            actual
+
+        let selected = switch initial versions[toVersion]
+        switch selected original |> ignore
+
     /// Creates one complete root-only local status used before the Save switch updates its tracked file.
     let private switchFixtureStatus (configuration: GraceConfiguration) (directoryId: DirectoryVersionId) (relativePath: string) (bytes: byte array) =
         let root = switchFixtureDirectoryVersion configuration directoryId Constants.RootDirectoryPath Array.empty relativePath bytes
@@ -351,6 +458,17 @@ module BranchCommandTests =
             RootDirectoryBlake3Hash = root.Blake3Hash
         },
         root
+
+    /// A fetched root cannot stand in for a child missing from both the response and the local index.
+    [<Test>]
+    let ``incremental switch refuses a missing child`` () =
+        let configuration = GraceConfiguration(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId)
+        let directory = switchFixtureDirectoryVersion configuration
+        let child = directory (DirectoryVersionId.NewGuid()) "a" Array.empty "a/file.bin" [| 1uy |]
+        let root = directory (DirectoryVersionId.NewGuid()) "." [| child |] "file.bin" [| 2uy |]
+        let initial, _ = switchFixtureStatus configuration (DirectoryVersionId.NewGuid()) "old.bin" [| 3uy |]
+        let error = Assert.Throws<InvalidOperationException>(fun () -> mergeSwitchStatus initial [| root |] |> ignore)
+        Assert.That(error.Message, Does.Contain(string child.DirectoryVersionId))
 
     /// Serves the Save switch control-plane and direct binary Azure Blob exchanges through one loopback listener.
     /// GetVersion names the selected tree, whose first entry is its root, and `unreadableIds`; the recursive read leaves those out and still answers 200, as
