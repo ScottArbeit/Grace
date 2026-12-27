@@ -408,10 +408,23 @@ module internal TestUserDirectory =
             outsideReal, verifyInside (Some outsideReal) (read VariableName)
         | _ -> invalidOp "Refusing to run Grace from a test: the test run didn't say which profile it owns."
 
+    /// Checks the paths before NUnit starts a suite or a child enters Main. These getters open no files.
+    let checkPaths (profile: string) (directory: string) =
+        let check name actual expected =
+            if actual <> expected then
+                invalidOp $"Refusing to run Grace from a test: {name} differs from the selected path."
+
+        check "user directory" (UserConfiguration.getUserGraceDirectory ()) directory
+        check "user configuration" (UserConfiguration.getUserConfigurationPath ()) (Path.Combine(directory, "userconfig.json"))
+        check "history" (Grace.CLI.HistoryStorage.getHistoryFilePath ()) (Path.Combine(directory, "history.jsonl"))
+        check "history lock" (Grace.CLI.HistoryStorage.getHistoryLockPath ()) (Path.Combine(directory, "history.lock"))
+        check "repository search root" (AppContext.GetData RepositorySearch.RootSetting) (box (Path.Combine(profile, "t")))
+
     /// Redirects a grace.dll process that a test started.
     let redirectChild () =
-        acceptFromParent realProfile (Environment.GetEnvironmentVariable >> Option.ofObj)
-        ||> redirect
+        let profile, directory = acceptFromParent realProfile (Environment.GetEnvironmentVariable >> Option.ofObj)
+        redirect profile directory
+        checkPaths profile directory
 
     /// Creates a new profile, which makes this run its owner. One that already exists is refused, even when another process
     /// creates it at the same moment, because this run would later delete files it didn't create. If a directory in it
@@ -527,6 +540,10 @@ type UserDirectorySetUp() =
         claimed <- Some profile
         ProfileCleanup.record profile "created"
         restoreTemporaryDirectory <- TestUserDirectory.redirectRun profile
+        TestUserDirectory.checkPaths profile (Path.Combine(profile, ".grace"))
+
+        for name in [ "TMP"; "TEMP"; "TMPDIR" ] do
+            Assert.That(Environment.GetEnvironmentVariable name, Is.EqualTo(Path.Combine(profile, "t")))
 
     /// Removes this run's profile after the last test, unless it may still be needed. Profiles of interrupted runs stay until
     /// someone deletes them, because no test run can tell whether another run's child processes still use one. NUnit calls

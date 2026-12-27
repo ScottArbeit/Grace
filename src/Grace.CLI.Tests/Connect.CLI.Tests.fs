@@ -1520,7 +1520,8 @@ module ConnectTests =
             Thread.Sleep 1
 
         child.Kill()
-        child.WaitForExit()
+        Assert.That(child.WaitForExit(10000), Is.True, "The interrupted Connect process did not exit.")
+        TestUserDirectory.requireRedirect ()
         Assert.That(writtenFiles (), Is.InRange(3, fileCount - 1), "Connect was not killed between its first and last file.")
 
     /// Lists the user's files and the saved configuration. Reading local state can touch SQLite's own files.

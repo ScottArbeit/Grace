@@ -241,6 +241,69 @@ module UserDirectoryIsolationTests =
         finally
             Directory.Delete(root, true)
 
+    /// Checks child preparation without starting a process, then simulates a separate run with two sibling profiles.
+    [<Test>]
+    let ``the selected profile reaches child preparation and missing redirects stop operations`` () =
+        let previous = UserConfiguration.userGraceDirectoryOverride
+        let directory = TestUserDirectory.verifyOwned previous
+        let profile = Path.GetDirectoryName directory
+        let temporary = Path.Combine(profile, "t")
+        let child = ProcessStartInfo("not-started")
+        child.Environment.Clear()
+
+        try
+            UserConfiguration.userGraceDirectoryOverride <- None
+            assertRefused TestUserDirectory.requireRedirect
+            assertRefused (fun () -> TestUserDirectory.addTo child)
+            Assert.That(child.Environment, Is.Empty)
+        finally
+            UserConfiguration.userGraceDirectoryOverride <- previous
+
+        TestUserDirectory.requireRedirect ()
+        TestUserDirectory.addTo child
+        Assert.That(child.Environment[TestUserDirectory.OwnedProfileVariableName], Is.EqualTo(profile))
+        Assert.That(child.Environment[TestUserDirectory.VariableName], Is.EqualTo(directory))
+        Assert.That(child.Environment["DOTNET_STARTUP_HOOKS"], Is.EqualTo(typeof<UserDirectorySetUp>.Assembly.Location))
+        Assert.That(Path.TrimEndingDirectorySeparator(Path.GetTempPath()), Is.EqualTo(temporary))
+
+        withOwnedRoot (fun root ->
+            let home = Path.Combine(root, "developer")
+            let original = Path.Combine(home, ".grace")
+            Directory.CreateDirectory original |> ignore
+            let selected = Path.Combine(root, $"grace-tests-user-{Guid.NewGuid():N}", ".grace")
+            let owned = TestUserDirectory.selectProfile root (Some selected)
+            TestUserDirectory.claimProfile owned
+
+            child.Environment[
+                TestUserDirectory.RealProfileVariableName
+            ] <- home
+
+            child.Environment[
+                TestUserDirectory.OwnedProfileVariableName
+            ] <- owned
+
+            child.Environment[ TestUserDirectory.VariableName ] <- selected
+
+            /// Reads the simulated environment without falling back to the parent process.
+            let read name =
+                match child.Environment.TryGetValue name with
+                | true, value -> Some value
+                | _ -> None
+
+            Assert.That(TestUserDirectory.acceptFromParent home read, Is.EqualTo((owned, selected)))
+            child.Environment[ TestUserDirectory.VariableName ] <- original
+
+            assertRefused (fun () ->
+                TestUserDirectory.acceptFromParent home read
+                |> ignore)
+
+            child.Environment.Remove TestUserDirectory.VariableName
+            |> ignore
+
+            assertRefused (fun () ->
+                TestUserDirectory.acceptFromParent home read
+                |> ignore))
+
     /// Creates a link to a directory. Windows needs no special permission for a junction, unlike a symbolic link.
     let private createLink (path: string) (destination: string) =
         if OperatingSystem.IsWindows() then

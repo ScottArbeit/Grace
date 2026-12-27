@@ -5,6 +5,7 @@ open Grace.Shared.Client
 open NUnit.Framework
 open System
 open System.IO
+open System.Threading.Tasks
 
 /// Removes the state and log folders that building a run's AppHost model creates.
 module internal TestRunFolders =
@@ -32,6 +33,39 @@ module internal TestRunFolders =
 /// Grace.Server.Tests namespace, so the hosted suite's setup doesn't run for it.
 [<NonParallelizable>]
 module UserDirectoryIsolationDiagnosticsTests =
+
+    /// Calls the hosted suite's startup code with recording substitutes for Docker and Service Bus.
+    [<Test>]
+    let ``host startup refuses a missing redirect before any external operation`` () =
+        let previous = UserConfiguration.userGraceDirectoryOverride
+        let calls = ResizeArray<string>()
+
+        /// Stops the attempt at the first unexpected external operation.
+        let unexpected name =
+            calls.Add name
+            invalidOp $"Unexpected {name} during host startup."
+
+        let operations: Grace.Server.Tests.AspireTestHost.RunOperations =
+            {
+                CreateTopicAsync = fun _ _ _ _ -> unexpected "topic creation"
+                RunDockerAsync = fun _ -> unexpected "Docker command"
+                DeleteTopicAsync = fun _ _ -> unexpected "topic deletion"
+            }
+
+        task {
+            try
+                UserConfiguration.userGraceDirectoryOverride <- None
+
+                let! refusal =
+                    Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                        let attempt = Grace.Server.Tests.AspireTestHost.startNewHostWithOperationsAsync operations false ""
+                        attempt.WaitAsync(TimeSpan.FromSeconds 10.0) :> Task)
+
+                Assert.That(refusal.Message, Does.StartWith("Refusing to run Grace from a test"))
+                Assert.That(calls, Is.Empty)
+            finally
+                UserConfiguration.userGraceDirectoryOverride <- previous
+        }
 
     /// Verifies the CLI's user files and Aspire's run state both leave the real directory. It compares paths only, so it
     /// never opens the real directory.
@@ -69,6 +103,14 @@ module UserDirectoryIsolationDiagnosticsTests =
             | selected -> selected
 
         Assert.That(Program.LocalStateRoot, Is.EqualTo(Path.Combine(selected, "aspire")))
+
+        let state = Path.Combine(selected, "aspire", "test-runs")
+        let logs = Path.Combine(selected, "aspire", "logs", "test-runs")
+        Assert.That(Program.TestRunsRoot, Is.EqualTo(state))
+        Assert.That(Program.TestRunLogsRoot, Is.EqualTo(logs))
+        Assert.That(Program.GetTestRunStateRoot "synthetic", Is.EqualTo(Path.Combine(state, "synthetic")))
+        Assert.That(Program.GetTestRunLogDirectory "synthetic", Is.EqualTo(Path.Combine(logs, "synthetic")))
+        Assert.That(Program.GetGraceServerListenAddressFile "synthetic", Is.EqualTo(Path.Combine(state, "synthetic", "grace-server.address")))
 
         for path in
             [
