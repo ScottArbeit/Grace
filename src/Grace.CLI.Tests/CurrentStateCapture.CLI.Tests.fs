@@ -1300,6 +1300,68 @@ module CurrentStateCaptureCliTests =
             GetDirectoryVersion = fun _ -> Task.FromResult(Error(GraceError.Create "Not used by these tests." "current-state-tests"))
         }
 
+    /// A failed scan must stop implicit Save before it copies files or uses an older Reference.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``capture refuses unreadable edits and additions before copying`` (tracked: bool) =
+        withTempRepo (fun root _ ->
+            let path = Path.Combine(root, "locked.txt")
+            if tracked then File.WriteAllText(path, "original")
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+            File.WriteAllText(path, "changed and longer")
+            use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            let operations =
+                { defaultOperations (branch true ReferenceDto.Default) with
+                    ReadGraceStatus = fun () -> Task.FromResult(status)
+                    ScanForDifferences = scanForDifferences
+                    CopyUpdatedFilesToObjectCache = fun _ -> failwith "Copied after an incomplete scan."
+                    CreateSaveReference = fun _ _ -> failwith "Created a partial Save."
+                }
+
+            match (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
+                .GetAwaiter()
+                .GetResult()
+                with
+            | Error error -> Assert.That(error.Error, Does.Contain("locked.txt"))
+            | Ok _ -> Assert.Fail("Capture succeeded with an unreadable file."))
+
+    /// A file can become unreadable between the scan and the second read that builds DirectoryVersions.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``building DirectoryVersions refuses a file locked after scanning`` (tracked: bool) =
+        withTempRepo (fun root _ ->
+            let path = Path.Combine(root, "late.txt")
+            if tracked then File.WriteAllText(path, "original")
+            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+            File.WriteAllText(path, "changed and longer")
+            let differences = (scanForDifferences status).GetAwaiter().GetResult()
+            use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+            let error =
+                Assert.Throws<IOException>(fun () ->
+                    (getNewGraceStatusAndDirectoryVersions status differences)
+                        .GetAwaiter()
+                        .GetResult()
+                    |> ignore)
+
+            Assert.That(error.Message, Does.Contain("late.txt")))
+
+    /// A directory removed after the parent listed it cannot contribute an empty subtree.
+    [<Test>]
+    let ``rebuilding status refuses a directory that disappeared`` () =
+        withTempRepo (fun _ _ ->
+            let previous = Dictionary<RelativePath, LocalDirectoryVersion>()
+
+            let error =
+                Assert.Catch<IOException>(fun () ->
+                    (collectDirectoriesAndFiles (RelativePath "vanished") previous GraceStatus.Default parseResult)
+                        .GetAwaiter()
+                        .GetResult()
+                    |> ignore)
+
+            Assert.That(error.Message, Does.Contain("vanished")))
+
     /// Verifies that explicit reference bypasses local state capture.
     [<Test>]
     let ``explicit reference bypasses local state capture`` () =

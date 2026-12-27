@@ -522,6 +522,11 @@ module MaintenanceCliTests =
                                     response.Headers[ "ETag" ] <- "\"loopback\""
                                     response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
                                     String.Empty
+                                | None when route.EndsWith("/repository/isEmpty", StringComparison.OrdinalIgnoreCase) ->
+                                    serialize (GraceReturnValue.Create true "loopback")
+                                | None when route.EndsWith("/branch/get", StringComparison.OrdinalIgnoreCase) ->
+                                    let branch = { Grace.Types.Branch.BranchDto.Default with BranchId = configuration.BranchId; SaveEnabled = true }
+                                    serialize (GraceReturnValue.Create branch "loopback")
                                 | None when route.EndsWith("/getUploadMetadataForFiles", StringComparison.OrdinalIgnoreCase) ->
                                     let request =
                                         deserialize<Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters> (
@@ -718,6 +723,94 @@ module MaintenanceCliTests =
 
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Not.Contain("failed to upload"))
+
+    /// A changed file in a subdirectory must stop the command before any upload, Reference, status replacement or switch.
+    [<TestCase("branch commit --message test")>]
+    [<TestCase("branch save --message test")>]
+    [<TestCase("branch checkpoint --message test")>]
+    [<TestCase("branch tag --message test")>]
+    [<TestCase("branch create-external --message test")>]
+    [<TestCase("branch switch --reference-id 62ca3599-9e43-4467-a5df-53b1eac31184")>]
+    [<TestCase("diff commit")>]
+    [<TestCase("maintenance scan")>]
+    [<TestCase("maintenance scan --output Json")>]
+    [<TestCase("maintenance update-index")>]
+    [<TestCase("maintenance update-index --output Json")>]
+    [<TestCase("maintenance update-index --output Silent")>]
+    [<TestCase("repository init --directory .")>]
+    let ``incomplete scan stops before publishing or replacing local state`` (command: string) =
+        let requests = ConcurrentQueue<string>()
+
+        /// Records requests without refusing them.
+        let record route =
+            requests.Enqueue(route)
+            None
+
+        withLoopbackServer record (fun root run ->
+            let nested = Directory.CreateDirectory(Path.Combine(root, "src"))
+            let path = Path.Combine(nested.FullName, "edited.txt")
+            File.WriteAllText(path, "original")
+            let indexed, output, _ = run [ "maintenance"; "update-index" ]
+            Assert.That(indexed, Is.Zero, output)
+            /// Reads the committed revision without opening the database for writes.
+            let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly (Current().GraceStatusFile)).GetAwaiter().GetResult()
+            let before = revision ()
+            let config = Path.Combine(Current().GraceDirectory, Constants.GraceConfigFileName)
+            let originalConfig = File.ReadAllText(config)
+            File.WriteAllText(path, "a longer edit")
+            File.WriteAllText(Path.Combine(root, "second.txt"), "another edit")
+            requests.Clear()
+
+            let code, stdout, stderr =
+                use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                run (command.Split(' ') |> Array.toList)
+
+            Assert.That(code, Is.Not.Zero, stdout)
+
+            if not (command.EndsWith("Silent", StringComparison.Ordinal)) then
+                Assert.That(stdout + stderr, Does.Contain("edited.txt"))
+
+            if command.EndsWith("Json", StringComparison.Ordinal) then
+                use document = JsonDocument.Parse(stdout)
+                Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain("edited.txt"))
+
+            Assert.That(revision (), Is.EqualTo(before))
+            Assert.That(File.ReadAllText(config), Is.EqualTo(originalConfig))
+            Assert.That(File.ReadAllText(path), Is.EqualTo("a longer edit"))
+            Assert.That(File.ReadAllText(Path.Combine(root, "second.txt")), Is.EqualTo("another edit"))
+
+            for route in requests do
+                Assert.That(
+                    [ "/libraries/catalog/get"; "/branch/get"; "/repository/isempty" ]
+                    |> List.exists (fun suffix -> route.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)),
+                    Is.True,
+                    route
+                ))
+
+    /// A failed read must not affect the next scan, and an ignored file must never need to open.
+    [<TestCase("scan")>]
+    [<TestCase("update-index")>]
+    let ``maintenance retries a locked addition and skips an ignored lock`` (command: string) =
+        withLoopbackServer (fun _ -> None) (fun root run ->
+            File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "ignored.txt")
+            let ignored = Path.Combine(root, "ignored.txt")
+            use ignoredLock = new FileStream(ignored, FileMode.Create, FileAccess.Write, FileShare.None)
+            let indexed, output, _ = run [ "maintenance"; "update-index" ]
+            Assert.That(indexed, Is.Zero, output)
+            let args = [ "maintenance"; command; "--output"; "Json" ]
+
+            let failed, error, _ =
+                use held = new FileStream(Path.Combine(root, "added.txt"), FileMode.Create, FileAccess.Write, FileShare.None)
+                run args
+
+            Assert.That(failed, Is.Not.Zero, error)
+            Assert.That(error, Does.Contain("added.txt"))
+            let retried, result, _ = run args
+            Assert.That(retried, Is.Zero, result)
+            Assert.That(result, Does.Not.Contain("ignored.txt"))
+
+            if command = "scan" then
+                Assert.That(result, Does.Contain("added.txt")))
 
     /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
     /// one JSON document that names the problem, or nothing for Silent.
