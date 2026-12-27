@@ -145,6 +145,10 @@ module Branch =
         member val public FullSha = false with get, set
         member val public MaxCount = 50 with get, set
 
+        /// GetTags returns only the newest visible exact match when a name is supplied.
+        [<JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)>]
+        member val public TagName: string = null with get, set
+
     /// Represents get latest references by reference type parameters.
     type GetLatestReferencesByReferenceTypeParameters() =
         inherit BranchParameters()
