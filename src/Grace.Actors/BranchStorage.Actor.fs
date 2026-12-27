@@ -223,6 +223,14 @@ module internal BranchStorage =
             ]
         (fields values).GetRawText()
 
+    /// Check the parent's v1 values before the child can create a Rebase. Keep the checked snapshot
+    /// in the domain encoding expected by the Created reducer and the publisher.
+    let tryPrepareInitialReference dto =
+        try
+            dto |> writeInitialReference |> readInitialReference |> Grace.Shared.Utilities.serialize |> Some
+        with
+        | :? JsonException -> None
+
     /// Replace only the nested representation. Leave the caller's metadata and the original JSON untouched.
     let private mapInitialReference event convert (metadata: EventMetadata) =
         match event with

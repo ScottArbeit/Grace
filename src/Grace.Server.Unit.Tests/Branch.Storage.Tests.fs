@@ -1,6 +1,7 @@
 namespace Grace.Server.Tests
 
 open Grace.Actors
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
@@ -236,12 +237,14 @@ type BranchStorageTests() =
                     Assert.That(stored.ClearAttempts, Is.Zero)
                     Assert.That(state.State.Count, Is.EqualTo(if deleting then 1 else 0))
                     Assert.That(referenceWrites, Is.Zero)
+                    Assert.That((Grace.Shared.Utilities.memoryCache.GetBranchNameEntry(repository, "child")).IsNone, Is.True)
                     Assert.That(reminderCalls, Is.Zero)
                     Assert.That(unexpected, Is.Empty)
                     Assert.That(sends, Is.Zero)
                     Assert.That(sender.Accepted, Is.Empty)
                 finally
                     restore ()
+                    Grace.Shared.Utilities.memoryCache.RemoveBranchNameEntry(repository, "child")
             })
 
     [<Test>]

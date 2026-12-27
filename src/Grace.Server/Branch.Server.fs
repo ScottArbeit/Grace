@@ -1652,6 +1652,10 @@ module Branch =
     /// Validates the caller-supplied stable identity required by every Reference producer.
     let validateReferenceId referenceId = Guid.isNotEmpty referenceId BranchError.InvalidReferenceId
 
+    /// Assign permits an empty message and has no length limit. Use the optional Reference message null check.
+    let internal validateAssignMessage (parameters: AssignParameters) =
+        String.maxLength parameters.Message Int32.MaxValue BranchError.StringIsTooLong
+
     /// Preserves the focused Commit validation seam while using the Reference-wide identity rule.
     let validateCommitReferenceId (parameters: CommitReferenceParameters) = validateReferenceId parameters.ReferenceId
 
@@ -2256,6 +2260,7 @@ module Branch =
                 let validations (parameters: AssignParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
+                        validateAssignMessage parameters
                         String.isEmptyOrValidSha256HashPrefix parameters.Sha256Hash BranchError.InvalidSha256Hash
                         String.isEmptyOrValidBlake3HashPrefix parameters.Blake3Hash BranchError.InvalidBlake3Hash
                         Input.oneOfTheseValuesMustBeProvided
