@@ -1113,8 +1113,7 @@ module Diff =
         let directoryIdCommand =
             new Command(
                 "directoryid",
-                Description =
-                    "Compares two DirectoryVersions. With one ID, compares against the working copy and creates a Save if needed."
+                Description = "Compares two DirectoryVersions. With one ID, compares against the working copy and creates a Save if needed."
             )
             |> addCommonOptions
             |> addOption Options.directoryVersionId1
