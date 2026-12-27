@@ -12,7 +12,6 @@ open NodaTime
 open Polly
 open System
 open System.Diagnostics
-open System.IO
 open System.Net
 open System.Net.Http
 open System.Net.Http.Json
@@ -152,14 +151,6 @@ module Common =
     let ensureCorrelationIdIsSet<'T when 'T :> CommonParameters> (parameters: 'T) =
         parameters.CorrelationId <- (Utilities.ensureNonEmptyCorrelationId parameters.CorrelationId)
         parameters
-
-    /// Returns the object file name for a given file version, including the SHA-256 hash.
-    ///
-    /// Example: foo.txt with a SHA-256 hash of "8e798...980c" -> "foo_8e798...980c.txt".
-    let getObjectFileName (fileVersion: FileVersion) =
-        let file = FileInfo(Path.Combine(Current().RootDirectory, $"{fileVersion.RelativePath}"))
-
-        $"{file.Name.Replace(file.Extension, String.Empty)}_{fileVersion.Sha256Hash}{file.Extension}"
 
 /// Agent session lifecycle API methods.
 type AgentSession() =
