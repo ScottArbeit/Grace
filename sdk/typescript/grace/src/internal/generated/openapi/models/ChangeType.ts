@@ -18,11 +18,11 @@
  * @export
  */
 export const ChangeType = {
-    NUMBER_0: 0,
-    NUMBER_1: 1,
-    NUMBER_2: 2,
-    NUMBER_3: 3,
-    NUMBER_4: 4
+    Unchanged: 'unchanged',
+    Deleted: 'deleted',
+    Inserted: 'inserted',
+    Imaginary: 'imaginary',
+    Modified: 'modified'
 } as const;
 export type ChangeType = typeof ChangeType[keyof typeof ChangeType];
 

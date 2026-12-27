@@ -35,12 +35,6 @@ type CacheStoreOpenResult =
     | Opened of store: CacheStore
     | CacheDatabaseInUse
 
-    /// Returns the opened lease or fails when another process currently owns the database.
-    member this.Store =
-        match this with
-        | Opened store -> store
-        | CacheDatabaseInUse -> invalidOp "Cache database is already owned by another process."
-
 /// Owns the development-only SQLite database and process ownership behavior for the storage tracer.
 module CacheStore =
 

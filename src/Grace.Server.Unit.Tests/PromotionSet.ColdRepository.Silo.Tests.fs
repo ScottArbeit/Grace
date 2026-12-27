@@ -170,6 +170,8 @@ type PromotionSetColdRepositoryTests() =
                                 | BranchCommand.Promote (referenceId, directoryVersionId, _, _, _, _, _) ->
                                     accept $"Promote {directoryVersionId} on Branch {key}" metadata [ nameof ReferenceId, box referenceId ]
                                 | command -> failwith $"Unexpected Branch command {command}."
+                            elif methodInfo.Name = "GetLatestPromotion" then
+                                box (Task.FromResult ReferenceDto.Default)
                             else
                                 box (Task.FromResult { BranchDto.Default with BranchId = targetBranchId; RepositoryId = repositoryId; BasedOn = receiving }))
                         |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
