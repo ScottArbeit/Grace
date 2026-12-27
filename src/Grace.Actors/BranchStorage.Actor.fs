@@ -28,9 +28,11 @@ module internal BranchStorage =
         match value.ValueKind with
         | JsonValueKind.Object ->
             let names = HashSet<string>(StringComparer.Ordinal)
+
             for property in value.EnumerateObject() do
                 if not (names.Add property.Name) then
                     raise (JsonException("Duplicate Branch field."))
+
                 checkNames property.Value
         | JsonValueKind.Array ->
             for item in value.EnumerateArray() do
@@ -40,35 +42,52 @@ module internal BranchStorage =
     /// A null value still occupies a required field.
     let private requireFields (value: JsonElement) (names: string list) =
         if value.ValueKind <> JsonValueKind.Object
-           || (value.EnumerateObject() |> Seq.length) <> names.Length
-           || (names |> List.exists (fun name -> not (fst (value.TryGetProperty name)))) then
+           || (value.EnumerateObject() |> Seq.length)
+              <> names.Length
+           || (names
+               |> List.exists (fun name -> not (fst (value.TryGetProperty name)))) then
             raise (JsonException("Missing or unknown Branch field."))
 
     /// Simple values use Grace's existing encodings. Case and metadata layouts are defined here.
     let private read<'T> (value: JsonElement) =
         if value.ValueKind = JsonValueKind.Null then
             raise (JsonException("Unexpected null Branch field."))
+
         JsonSerializer.Deserialize<'T>(value, Grace.Shared.Constants.JsonSerializerOptions)
 
     /// Only explicitly nullable fields can be absent in the domain.
-    let private optional<'T> (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.Null then None else Some(read<'T> value)
+    let private optional<'T> (value: JsonElement) = if value.ValueKind = JsonValueKind.Null then None else Some(read<'T> value)
 
     /// A Reveal either uses its metadata cutoff or copies one particular private Reference.
     let private validateReveal operationId all source =
         match all, source with
         | true, None when not (String.IsNullOrWhiteSpace operationId) -> ()
-        | false, Some id when id <> Guid.Empty && not (String.IsNullOrWhiteSpace operationId) -> ()
+        | false, Some id when
+            id <> Guid.Empty
+            && not (String.IsNullOrWhiteSpace operationId)
+            ->
+            ()
         | _ -> raise (JsonException("Invalid Revealed v1 selection."))
 
     /// Read the metadata shared by v1 cases. Property names inside Properties belong to the caller.
     let private readMetadata (value: JsonElement) : EventMetadata =
-        requireFields value [ "Timestamp"; "CorrelationId"; "Principal"; "ClientType"; "Properties" ]
+        requireFields
+            value
+            [
+                "Timestamp"
+                "CorrelationId"
+                "Principal"
+                "ClientType"
+                "Properties"
+            ]
+
         {
             Timestamp = read (value.GetProperty "Timestamp")
             CorrelationId = read (value.GetProperty "CorrelationId")
             Principal = read (value.GetProperty "Principal")
-            ClientType = optional<string> (value.GetProperty "ClientType") |> Option.map ClientType.CLI
+            ClientType =
+                optional<string> (value.GetProperty "ClientType")
+                |> Option.map ClientType.CLI
             Properties = read (value.GetProperty "Properties")
         }
 
@@ -88,24 +107,59 @@ module internal BranchStorage =
 
             match tag.Name with
             | "created" ->
-                requireFields body [
-                    "branchId"; "branchName"; "parentBranchId"; "basedOn"; "ownerId"; "organizationId"
-                    "repositoryId"; "initialPermissions"; "visibility"; "ownership"; "creatorUserId"
-                ]
+                requireFields
+                    body
+                    [
+                        "branchId"
+                        "branchName"
+                        "parentBranchId"
+                        "basedOn"
+                        "ownerId"
+                        "organizationId"
+                        "repositoryId"
+                        "initialPermissions"
+                        "visibility"
+                        "ownership"
+                        "creatorUserId"
+                    ]
+
                 Created(
-                    field "branchId", field "branchName", field "parentBranchId", field "basedOn", field "ownerId",
-                    field "organizationId", field "repositoryId", field "initialPermissions", field "visibility",
-                    field "ownership", field "creatorUserId"
+                    field "branchId",
+                    field "branchName",
+                    field "parentBranchId",
+                    field "basedOn",
+                    field "ownerId",
+                    field "organizationId",
+                    field "repositoryId",
+                    field "initialPermissions",
+                    field "visibility",
+                    field "ownership",
+                    field "creatorUserId"
                 )
             | "revealed" ->
-                requireFields body [ "operationId"; "revealAllReferences"; "sourceReferenceId" ]
+                requireFields
+                    body
+                    [
+                        "operationId"
+                        "revealAllReferences"
+                        "sourceReferenceId"
+                    ]
+
                 let operation = field "operationId"
                 let all = field "revealAllReferences"
                 let source = optional (body.GetProperty "sourceReferenceId")
                 validateReveal operation all source
                 Revealed(operation, all, source)
             | "logicalDeleted" ->
-                requireFields body [ "force"; "DeleteReason"; "reassignedChildBranches"; "childrenReassignedTo" ]
+                requireFields
+                    body
+                    [
+                        "force"
+                        "DeleteReason"
+                        "reassignedChildBranches"
+                        "childrenReassignedTo"
+                    ]
+
                 LogicalDeleted(field "force", field "DeleteReason", field "reassignedChildBranches", optional (body.GetProperty "childrenReassignedTo"))
             | "rebased" -> Rebased(read body)
             | "nameSet" -> NameSet(read body)
@@ -133,7 +187,16 @@ module internal BranchStorage =
                     | "externalCreated" -> ExternalCreated
                     | _ -> raise (JsonException("Unknown Branch case."))
 
-                requireFields body [ "referenceDto"; "directoryVersionId"; "sha256Hash"; "blake3Hash"; "referenceText" ]
+                requireFields
+                    body
+                    [
+                        "referenceDto"
+                        "directoryVersionId"
+                        "sha256Hash"
+                        "blake3Hash"
+                        "referenceText"
+                    ]
+
                 construct (field "referenceDto", field "directoryVersionId", field "sha256Hash", field "blake3Hash", field "referenceText")
         | _ -> raise (JsonException("Expected one Branch event case."))
 
@@ -149,17 +212,25 @@ module internal BranchStorage =
         if isNull json then raise (JsonException("Missing initial Reference."))
         let value = JsonElement.Parse json
         checkNames value
-        if value.ValueKind <> JsonValueKind.Object then raise (JsonException("Expected an initial Reference."))
-        let remaining = HashSet<string>(value.EnumerateObject() |> Seq.map (fun property -> property.Name))
+
+        if value.ValueKind <> JsonValueKind.Object then
+            raise (JsonException("Expected an initial Reference."))
+
+        let remaining =
+            HashSet<string>(
+                value.EnumerateObject()
+                |> Seq.map (fun property -> property.Name)
+            )
 
         /// Read one required v1 value without relying on domain record defaults.
         let field (name: string) =
-            if not (remaining.Remove name) then raise (JsonException($"Missing initial Reference field {name}."))
+            if not (remaining.Remove name) then
+                raise (JsonException($"Missing initial Reference field {name}."))
+
             read (value.GetProperty name)
 
         /// Absent optional values and explicit null both represent None.
-        let opt (name: string) =
-            if remaining.Remove name then optional (value.GetProperty name) else None
+        let opt (name: string) = if remaining.Remove name then optional (value.GetProperty name) else None
 
         let dto: Grace.Types.Reference.ReferenceDto =
             {
@@ -188,12 +259,16 @@ module internal BranchStorage =
                 UpdatedAt = opt "UpdatedAt"
                 DeletedAt = opt "DeletedAt"
             }
-        if remaining.Count > 0 then raise (JsonException("Unknown initial Reference field."))
+
+        if remaining.Count > 0 then
+            raise (JsonException("Unknown initial Reference field."))
+
         dto
 
     /// Emit only present optional values, retaining the existing string-valued property.
     let private writeInitialReference (dto: Grace.Types.Reference.ReferenceDto) =
         if isNull (box dto) then raise (JsonException("Null initial Reference."))
+
         let values =
             [
                 yield "Class", scalar dto.Class
@@ -213,7 +288,8 @@ module internal BranchStorage =
                 yield "CreatedAt", scalar dto.CreatedAt
                 yield "DeleteReason", scalar dto.DeleteReason
                 if dto.CreatorUserId.IsSome then yield "CreatorUserId", scalar dto.CreatorUserId
-                if dto.LastRevealOperationId.IsSome then yield "LastRevealOperationId", scalar dto.LastRevealOperationId
+                if dto.LastRevealOperationId.IsSome then
+                    yield "LastRevealOperationId", scalar dto.LastRevealOperationId
                 if dto.RevealedBy.IsSome then yield "RevealedBy", scalar dto.RevealedBy
                 if dto.RevealedAt.IsSome then yield "RevealedAt", scalar dto.RevealedAt
                 if dto.RevealReason.IsSome then yield "RevealReason", scalar dto.RevealReason
@@ -221,13 +297,18 @@ module internal BranchStorage =
                 if dto.UpdatedAt.IsSome then yield "UpdatedAt", scalar dto.UpdatedAt
                 if dto.DeletedAt.IsSome then yield "DeletedAt", scalar dto.DeletedAt
             ]
+
         (fields values).GetRawText()
 
     /// Check the parent's v1 values before the child can create a Rebase. Keep the checked snapshot
     /// in the domain encoding expected by the Created reducer and the publisher.
     let tryPrepareInitialReference dto =
         try
-            dto |> writeInitialReference |> readInitialReference |> Grace.Shared.Utilities.serialize |> Some
+            dto
+            |> writeInitialReference
+            |> readInitialReference
+            |> Grace.Shared.Utilities.serialize
+            |> Some
         with
         | :? JsonException -> None
 
@@ -250,51 +331,40 @@ module internal BranchStorage =
 
         /// Reference-bearing cases share their argument layout.
         let reference name dto directory sha blake text =
-            fields [
-                name, fields [
-                    "referenceDto", scalar dto
-                    "directoryVersionId", scalar directory
-                    "sha256Hash", scalar sha
-                    "blake3Hash", scalar blake
-                    "referenceText", scalar text
-                ]
-            ]
+            fields [ name,
+                     fields [ "referenceDto", scalar dto
+                              "directoryVersionId", scalar directory
+                              "sha256Hash", scalar sha
+                              "blake3Hash", scalar blake
+                              "referenceText", scalar text ] ]
 
         match event with
         | Created (id, name, parent, basedOn, owner, organization, repository, permissions, visibility, ownership, creator) ->
-            fields [
-                "created", fields [
-                    "branchId", scalar id
-                    "branchName", scalar name
-                    "parentBranchId", scalar parent
-                    "basedOn", scalar basedOn
-                    "ownerId", scalar owner
-                    "organizationId", scalar organization
-                    "repositoryId", scalar repository
-                    "initialPermissions", scalar permissions
-                    "visibility", scalar visibility
-                    "ownership", scalar ownership
-                    "creatorUserId", scalar creator
-                ]
-            ]
+            fields [ "created",
+                     fields [ "branchId", scalar id
+                              "branchName", scalar name
+                              "parentBranchId", scalar parent
+                              "basedOn", scalar basedOn
+                              "ownerId", scalar owner
+                              "organizationId", scalar organization
+                              "repositoryId", scalar repository
+                              "initialPermissions", scalar permissions
+                              "visibility", scalar visibility
+                              "ownership", scalar ownership
+                              "creatorUserId", scalar creator ] ]
         | Revealed (operation, all, source) ->
             validateReveal operation all source
-            fields [
-                "revealed", fields [
-                    "operationId", scalar operation
-                    "revealAllReferences", scalar all
-                    "sourceReferenceId", scalar source
-                ]
-            ]
+
+            fields [ "revealed",
+                     fields [ "operationId", scalar operation
+                              "revealAllReferences", scalar all
+                              "sourceReferenceId", scalar source ] ]
         | LogicalDeleted (force, reason, reassign, parent) ->
-            fields [
-                "logicalDeleted", fields [
-                    "force", scalar force
-                    "DeleteReason", scalar reason
-                    "reassignedChildBranches", scalar reassign
-                    "childrenReassignedTo", scalar parent
-                ]
-            ]
+            fields [ "logicalDeleted",
+                     fields [ "force", scalar force
+                              "DeleteReason", scalar reason
+                              "reassignedChildBranches", scalar reassign
+                              "childrenReassignedTo", scalar parent ] ]
         | Rebased id -> single "rebased" id
         | NameSet name -> single "nameSet" name
         | VisibilitySet visibility -> single "visibilitySet" visibility
@@ -324,17 +394,23 @@ module internal BranchStorage =
         checkNames json
         requireFields json [ "Revision"; "Event"; "Metadata" ]
         let number = json.GetProperty "Revision"
+
         if number.ValueKind <> JsonValueKind.Number then
             raise (JsonException("Expected numeric Branch revision."))
 
         let revision = read<int> number
+
         if revision <> 1 then
             raise (JsonException($"Unsupported Branch revision {revision}."))
 
         let event = readCase (json.GetProperty "Event")
+
         let metadata =
             readMetadata (json.GetProperty "Metadata")
-            |> mapInitialReference event (readInitialReference >> Grace.Shared.Utilities.serialize)
+            |> mapInitialReference
+                event
+                (readInitialReference
+                 >> Grace.Shared.Utilities.serialize)
 
         { Event = event; Metadata = metadata }
 
@@ -342,7 +418,9 @@ module internal BranchStorage =
 
     /// Reject missing inputs before Create writes a Reference or deletion changes children, reminders or storage.
     let validateInputs command (metadata: EventMetadata) =
-        if isNull metadata.CorrelationId || isNull metadata.Principal || isNull metadata.Properties then
+        if isNull metadata.CorrelationId
+           || isNull metadata.Principal
+           || isNull metadata.Properties then
             raise (JsonException("Incomplete Branch metadata."))
 
         match metadata.ClientType with
@@ -351,7 +429,10 @@ module internal BranchStorage =
 
         match command with
         | BranchCommand.Create (_, name, _, _, _, _, _, _, permissions, _, _, creator) when
-            isNull name || isNull creator || isNull permissions ->
+            isNull name
+            || isNull creator
+            || isNull permissions
+            ->
             raise (JsonException("Incomplete Branch creation."))
         | BranchCommand.DeleteLogical (_, null, _, _)
         | BranchCommand.SetName null -> raise (JsonException("Null Branch command field."))
@@ -360,15 +441,23 @@ module internal BranchStorage =
     /// Validate the complete entry before mutating actor state. The Cosmos writer reuses this exact JSON.
     let private originalFor (saved: BranchEvent) =
         if isNull (box saved) then raise (JsonException("Null Branch event."))
+
         originals.GetValue(
             saved,
             fun entry ->
-                if isNull (box entry.Metadata) || isNull entry.Metadata.Properties || isNull (box entry.Event) then
+                if
+                    isNull (box entry.Metadata)
+                    || isNull entry.Metadata.Properties
+                    || isNull (box entry.Event)
+                then
                     raise (JsonException("Incomplete Branch event."))
 
                 let metadata =
                     entry.Metadata
-                    |> mapInitialReference entry.Event (Grace.Shared.Utilities.deserialize<Grace.Types.Reference.ReferenceDto> >> writeInitialReference)
+                    |> mapInitialReference
+                        entry.Event
+                        (Grace.Shared.Utilities.deserialize<Grace.Types.Reference.ReferenceDto>
+                         >> writeInitialReference)
 
                 let client =
                     match metadata.ClientType with
@@ -377,17 +466,14 @@ module internal BranchStorage =
                     | None -> scalar (null: string)
 
                 let json =
-                    fields [
-                        "Revision", scalar 1
-                        "Event", writeCase entry.Event
-                        "Metadata", fields [
-                            "Timestamp", scalar metadata.Timestamp
-                            "CorrelationId", scalar metadata.CorrelationId
-                            "Principal", scalar metadata.Principal
-                            "ClientType", client
-                            "Properties", scalar metadata.Properties
-                        ]
-                    ]
+                    fields [ "Revision", scalar 1
+                             "Event", writeCase entry.Event
+                             "Metadata",
+                             fields [ "Timestamp", scalar metadata.Timestamp
+                                      "CorrelationId", scalar metadata.CorrelationId
+                                      "Principal", scalar metadata.Principal
+                                      "ClientType", client
+                                      "Properties", scalar metadata.Properties ] ]
 
                 decode json |> ignore
                 Original(json)

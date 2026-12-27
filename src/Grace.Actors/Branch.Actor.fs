@@ -1889,6 +1889,7 @@ module Branch =
                                             metadata.Properties[ "InheritedVisibility" ] <- $"{visibility}"
                                             metadata.Properties[ "InheritedOwnership" ] <- $"{ownership}"
                                             metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}"
+
                                             match!
                                                 addReferenceWithId
                                                     referenceId
