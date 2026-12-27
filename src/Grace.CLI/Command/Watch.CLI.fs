@@ -320,7 +320,7 @@ module Watch =
     /// Coalesces advisory Library callbacks until the existing timer can classify their terminal echoes.
     let private libraryObservedPaths = ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
 
-    /// Requeues locked paths for the next tick. Other failures keep the whole batch for the existing retry.
+    /// Requeues locked paths for the next attempt. Other failures keep the whole batch for the existing retry.
     let internal classifyLibraryObservations configuration (pending: ConcurrentDictionary<string, unit>) cancellationToken =
         task {
             let observations = pending.Keys |> Seq.toArray
@@ -342,12 +342,16 @@ module Watch =
     /// Coalesces content-free Library hints without accepting their advertised cursor as local progress.
     let mutable private libraryWakePending = 0
 
+    /// Both content hints and reconnects request one pass on the next Watch tick.
+    let private requestLibraryWake () =
+        Interlocked.Exchange(&libraryWakePending, 1)
+        |> ignore
+
     /// Accepts only the named advisory event for this repository; ordering still comes from an authenticated pull.
     let internal recordLibraryWake repositoryId (payload: Grace.Types.Library.LibraryContentAvailable) =
         if payload.EventName = "LibraryContentAvailable.v1"
            && payload.RepositoryId = repositoryId then
-            Interlocked.Exchange(&libraryWakePending, 1)
-            |> ignore
+            requestLibraryWake ()
 
     /// Consumes coalesced hints once at the existing Watch timer boundary.
     let internal takeLibraryWake () = Interlocked.Exchange(&libraryWakePending, 0) = 1
@@ -10454,33 +10458,22 @@ module Watch =
                     | Ok _ -> ()
 
                     use signalRConnection = createSignalRConnection signalRUrl
-                    let mutable libraryRegistered = 0
+
+                    let libraryRegistration =
+                        LibraryWatch.Registration(
+                            (fun () -> signalRConnection.State = HubConnectionState.Connected),
+                            (fun () -> signalRConnection.InvokeAsync("RegisterLibraryContent", operationalConfiguration.RepositoryId, cancellationToken)),
+                            requestLibraryWake
+                        )
 
                     // Library work for each timer tick. A failure here is recorded and retried; it never stops Watch.
                     let libraryWatchPorts: LibraryWatch.Ports =
                         {
                             Now = fun () -> DateTime.UtcNow
                             ReadStatus = fun () -> LibrarySynchronization.status cachedOperationalConfiguration
-                            EnsureRegistered =
-                                fun () ->
-                                    task {
-                                        if Volatile.Read(&libraryRegistered) = 0
-                                           && signalRConnection.State = HubConnectionState.Connected then
-                                            do!
-                                                signalRConnection.InvokeAsync(
-                                                    "RegisterLibraryContent",
-                                                    operationalConfiguration.RepositoryId,
-                                                    cancellationToken
-                                                )
-
-                                            Interlocked.Exchange(&libraryRegistered, 1)
-                                            |> ignore
-                                    }
-                                    :> Task
+                            EnsureRegistered = libraryRegistration.EnsureRegistered
                             Classify = fun () -> classifyLibraryObservations cachedOperationalConfiguration libraryObservedPaths cancellationToken :> Task
-                            Run =
-                                fun () ->
-                                    LibrarySynchronization.runFromWatch cachedOperationalConfiguration (getCorrelationId parseResult) cancellationToken :> Task
+                            Run = fun () -> LibrarySynchronization.runFromWatch cachedOperationalConfiguration (getCorrelationId parseResult) cancellationToken
                             ReadCatalog = fun () -> LibrarySynchronization.catalog cachedOperationalConfiguration (getCorrelationId parseResult)
                             ReadHealth =
                                 fun () ->
@@ -10605,8 +10598,7 @@ module Watch =
 
                     signalRConnection.add_Reconnected (fun connectionId ->
                         task {
-                            Interlocked.Exchange(&libraryRegistered, 0)
-                            |> ignore
+                            libraryRegistration.Reconnected()
 
                             logToAnsiConsole Colors.Important $"SignalR connection reconnected: {connectionId}."
 
@@ -10697,7 +10689,7 @@ module Watch =
 
                     while ticked
                           && not (cancellationToken.IsCancellationRequested) do
-                        let observedLibraryPaths = not libraryObservedPaths.IsEmpty
+                        let observedLibraryPaths = LibraryWatch.hasNewObservation libraryObservedPaths libraryWatchState
                         let libraryWoke = takeLibraryWake ()
                         let previousLibraryCatalog = libraryWatchState.Catalog
 

@@ -997,7 +997,24 @@ module internal LibrarySynchronization =
         | :? DirectoryNotFoundException -> None
 
     /// A late decomposed name (#1133) or a locked file leaves work for the next scan, so this copy isn't current yet.
-    type internal CaptureOutcome = { Captured: bool; LeftForNextCapture: bool; LockedPaths: string list }
+    type internal CaptureOutcome =
+        {
+            Captured: bool
+            DeferredName: bool
+            LockedPaths: string list
+        }
+
+        /// Both reasons keep the copy catching up, but only a lock can wait for a later retry.
+        member this.LeftForNextCapture = this.DeferredName || not this.LockedPaths.IsEmpty
+
+    /// A pull can still have more pages even before it spends its budget, for example after an empty HasMore page.
+    let internal watchRetryPaths caughtUp pendingCount (capture: CaptureOutcome) =
+        if caughtUp
+           && pendingCount = 0
+           && not capture.DeferredName then
+            capture.LockedPaths
+        else
+            []
 
     /// With the root lease held, captures observable saved files before incoming metadata can replace their base; paused copies are skipped.
     /// Zero-byte input is excluded before creating pending operations or preparing uploads. Empty files remain present
@@ -1011,7 +1028,7 @@ module internal LibrarySynchronization =
         let items = readItems configuration.GraceStatusFile configuration.RepositoryId
         let mutable operations = readOperations configuration.GraceStatusFile configuration.RepositoryId
         let mutable captured = false
-        let mutable leftForNextCapture = false
+        let mutable deferredName = false
         let mutable lockedPaths = []
 
         // A directory move can reach the filesystem before its SQLite completion. Resolve observations
@@ -1193,7 +1210,7 @@ module internal LibrarySynchronization =
                             || (file.Exists
                                 && (file.Length > 0L || besideOtherSpelling ()))
                         then
-                            leftForNextCapture <- true
+                            deferredName <- true
 
                         None
                     elif pathsEqual parentRelative libraryRoot then
@@ -1367,7 +1384,7 @@ module internal LibrarySynchronization =
                     with
                     | LibraryFilesystem.CaptureSourceLocked -> lockedPaths <- relative :: lockedPaths
 
-        { Captured = captured; LeftForNextCapture = leftForNextCapture || not lockedPaths.IsEmpty; LockedPaths = List.rev lockedPaths }
+        { Captured = captured; DeferredName = deferredName; LockedPaths = List.rev lockedPaths }
 
     /// Captures saved changes after giving decomposed names their composed spelling (#1133), and says whether it left
     /// anything for the next capture.
@@ -2386,8 +2403,8 @@ module internal LibrarySynchronization =
                 return None
         }
 
-    /// Runs finite pending submissions and ordered pulls while the caller holds the shared root lease. Returns the status
-    /// and whether the run stopped because it used up its page budget.
+    /// Runs submissions and pulls under the shared root lease. Rename needs the page budget result and Watch needs
+    /// the locked paths from the last scan when nothing else remains.
     let private runCountedHeld (configuration: GraceConfiguration) correlationId cancellationToken (original: RepositoryState) =
         task {
             if original.Baseline.IsNone then
@@ -2404,7 +2421,7 @@ module internal LibrarySynchronization =
 
                 let mutable again = true
                 let mutable caughtUp = false
-                let mutable lastCapture = { Captured = false; LeftForNextCapture = false; LockedPaths = [] }
+                let mutable lastCapture = { Captured = false; DeferredName = false; LockedPaths = [] }
                 let pagesLeft = ref MaximumPagesPerRun
                 let mutable catalogSwitches = 0
 
@@ -2506,7 +2523,7 @@ module internal LibrarySynchronization =
                         }
 
                 let! current = status configuration
-                return current, pagesLeft.Value = 0 && not caughtUp
+                return current, pagesLeft.Value = 0 && not caughtUp, watchRetryPaths caughtUp pendingCount lastCapture
             with
             | ex ->
                 finishFailedRun configuration submitting.Value cancellationToken ex
@@ -2517,8 +2534,7 @@ module internal LibrarySynchronization =
     let private runCountedWhen proceed (configuration: GraceConfiguration) correlationId cancellationToken =
         underLeaseWhen proceed (runCountedHeld configuration correlationId cancellationToken) configuration cancellationToken
 
-    /// Runs finite pending submissions and ordered pulls under the existing shared root lease. Returns the status and
-    /// whether the run stopped because it used up its page budget.
+    /// Runs an unconditional sync and retains the scheduling results for its caller.
     let private runCounted (configuration: GraceConfiguration) correlationId cancellationToken =
         task {
             let! result = runCountedWhen (fun _ -> true) configuration correlationId cancellationToken
@@ -2528,18 +2544,21 @@ module internal LibrarySynchronization =
     /// Runs finite pending submissions and ordered pulls under the existing shared root lease.
     let run configuration correlationId cancellationToken =
         task {
-            let! current, _ = runCounted configuration correlationId cancellationToken
+            let! current, _, _ = runCounted configuration correlationId cancellationToken
             return current
         }
 
-    /// Lets a racing pause skip a Watch tick without terminating Watch or hiding unrelated synchronization failures.
+    /// Match Watch's full observation paths. A racing pause skips the tick and leaves nothing to retry.
     let runFromWatch configuration correlationId cancellationToken =
         task {
             try
-                let! _ = run configuration correlationId cancellationToken
-                return ()
+                let! _, _, locked = runCounted configuration correlationId cancellationToken
+
+                return
+                    locked
+                    |> List.map (fun path -> Path.GetFullPath(path, configuration.RootDirectory))
             with
-            | :? LibraryPausedException -> return ()
+            | :? LibraryPausedException -> return []
         }
 
     /// Enables or resumes populated-Library onboarding, then catches up through genuine accepted changes.
@@ -2686,7 +2705,10 @@ module internal LibrarySynchronization =
             (fun proceed ->
                 task {
                     let! ran = runCountedWhen proceed configuration correlationId cancellationToken
-                    return ran |> Option.map snd
+
+                    return
+                        ran
+                        |> Option.map (fun (_, exhausted, _) -> exhausted)
                 })
             configuration
             sourcePath
