@@ -1359,19 +1359,19 @@ module DirectoryVersion =
 
     /// Combines the per-entry create results of one SaveDirectoryVersions request into the route's answer.
     ///
-    /// The answer lists every missing DirectoryVersion the entries reported, except ids in the request itself: an entry
-    /// that failed for its own reason is not missing on the server, and resending it would not help.
+    /// Results arrive child first. Omit a parent's error only when size rejections explain every missing child.
+    /// The caller can retry missing IDs outside this request. Keep those IDs even alongside a size rejection.
     let combineSaveDirectoryVersionsResults
         (correlationId: CorrelationId)
         (requestDirectoryVersionIds: DirectoryVersionId seq)
-        (results: GraceResult<string> seq)
+        (results: (DirectoryVersion option * GraceResult<string>) seq)
         : GraceResult<string>
         =
         let results = results |> Seq.toArray
 
         let hasError =
             results
-            |> Array.exists (fun result ->
+            |> Array.exists (fun (_, result) ->
                 match result with
                 | Ok _ -> false
                 | Error _ -> true)
@@ -1380,18 +1380,37 @@ module DirectoryVersion =
             Ok(GraceReturnValue.Create "Uploaded new directory versions." correlationId)
         else
             let requestIds = HashSet<DirectoryVersionId>(requestDirectoryVersionIds)
+            let blockedBySize = HashSet<DirectoryVersionId>()
             let missingIds = List<DirectoryVersionId>()
             let sb = stringBuilderPool.Get()
 
             try
-                for result in results do
+                for attempted, result in results do
                     match result with
                     | Ok _ -> ()
                     | Error error ->
-                        sb.Append($"{error.Error}; ") |> ignore
+                        let missing = MissingDirectoryVersions.get error
 
-                        for missingId in MissingDirectoryVersions.get error do
-                            if not (requestIds.Contains missingId) then missingIds.Add missingId
+                        let dependent =
+                            attempted.IsSome
+                            && missing.Length > 0
+                            && Array.forall blockedBySize.Contains missing
+
+                        // A grandparent may report this parent as its missing child.
+                        match attempted with
+                        | Some version when
+                            dependent
+                            || Grace.Actors.DirectoryVersionWrite.isSizeError version error
+                            ->
+                            blockedBySize.Add(version.DirectoryVersionId)
+                            |> ignore
+                        | _ -> ()
+
+                        if not dependent then
+                            sb.Append($"{error.Error}; ") |> ignore
+
+                            for missingId in missing do
+                                if not (requestIds.Contains missingId) then missingIds.Add missingId
 
                 GraceError.Create (sb.ToString()) correlationId
                 |> MissingDirectoryVersions.addTo missingIds
@@ -1449,7 +1468,7 @@ module DirectoryVersion =
                 let command (parameters: SaveDirectoryVersionsParameters) (context: HttpContext) =
                     task {
                         let correlationId = getCorrelationId context
-                        let results = ConcurrentQueue<GraceResult<string>>()
+                        let results = ConcurrentQueue<DirectoryVersion option * GraceResult<string>>()
 
                         let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
@@ -1476,6 +1495,7 @@ module DirectoryVersion =
                         match libraryPath with
                         | Some path ->
                             results.Enqueue(
+                                None,
                                 Error(
                                     GraceError.Create
                                         $"Path '{path}' belongs to the current Library policy and cannot be saved as version-controlled content."
@@ -1495,6 +1515,7 @@ module DirectoryVersion =
                                     if not <| exists then
                                         if String.IsNullOrWhiteSpace $"{directoryVersion.Blake3Hash}" then
                                             results.Enqueue(
+                                                None,
                                                 Error(
                                                     GraceError.Create
                                                         $"DirectoryVersion '{directoryVersion.RelativePath}' must include DirectoryVersion.Blake3Hash before Save."
@@ -1507,7 +1528,7 @@ module DirectoryVersion =
                                                     (DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
                                                     (createMetadata context)
 
-                                            results.Enqueue(createResult)
+                                            results.Enqueue(Some directoryVersion, createResult)
                                 with
                                 | ex ->
                                     let exceptionResponse = Utilities.ExceptionResponse.Create ex
@@ -1519,6 +1540,7 @@ module DirectoryVersion =
 
                                     // The entry wasn't confirmed saved, so the save must fail and the caller retry it.
                                     results.Enqueue(
+                                        None,
                                         Error(
                                             GraceError.Create
                                                 $"DirectoryVersion '{directoryVersion.RelativePath}' ({directoryVersion.DirectoryVersionId}) wasn't saved; retry the save."

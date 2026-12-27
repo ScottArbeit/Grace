@@ -1352,11 +1352,11 @@ type SaveBoundaryActorTests() =
             GraceError.Create "references missing child" "corr-merge"
             |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo ids
 
-        let results: GraceResult<string> seq =
+        let results: (DirectoryVersion option * GraceResult<string>) seq =
             [
-                Ok(GraceReturnValue.Create "created" "corr-merge")
-                Error(missingError [ missingA; requestEntry ])
-                Error(missingError [ missingB; missingA ])
+                None, Ok(GraceReturnValue.Create "created" "corr-merge")
+                None, Error(missingError [ missingA; requestEntry ])
+                None, Error(missingError [ missingB; missingA ])
             ]
 
         match Grace.Server.DirectoryVersion.combineSaveDirectoryVersionsResults "corr-merge" [ requestEntry ] results with
