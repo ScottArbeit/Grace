@@ -2349,7 +2349,9 @@ module Branch =
                                     else
                                         "No root DirectoryVersion matched the supplied ID or hash."
 
-                                return! context |> result400BadRequest (GraceError.Create message (getCorrelationId context))
+                                return!
+                                    context
+                                    |> result400BadRequest (GraceError.Create message (getCorrelationId context))
             }
 
     /// Records a pre-change rejection when the source Branch a Promote names doesn't prove the base it supplies.
