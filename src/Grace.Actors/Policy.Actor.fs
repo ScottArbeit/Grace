@@ -15,7 +15,6 @@ open Grace.Types.Events
 open Grace.Types.Policy
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
-open NodaTime
 open Orleans
 open Orleans.Runtime
 open System
