@@ -4751,7 +4751,14 @@ type BranchServer() =
                                 Assert.That(repeatExitCode, Is.EqualTo(-1), repeatOutput)
                                 use refusal = System.Text.Json.JsonDocument.Parse(repeatOutput)
                                 let expected = RepositoryError.getErrorMessage RepositoryError.RepositoryIsAlreadyInitialized
-                                Assert.That(refusal.RootElement.GetProperty("Error").GetString(), Does.Contain(expected))
+
+                                Assert.That(
+                                    refusal
+                                        .RootElement
+                                        .GetProperty("Error")
+                                        .GetString(),
+                                    Does.Contain(expected)
+                                )
 
                                 let! afterRefusal =
                                     BranchServerTestHelpers.getBranchReferencesAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
