@@ -1,0 +1,192 @@
+namespace Grace.Server.Tests
+
+open Grace.Actors
+open Grace.Types.Branch
+open Grace.Types.Common
+open Grace.Types.Reference
+open NodaTime
+open NUnit.Framework
+open Orleans.Runtime
+open System
+open System.Collections.Generic
+open System.Text.Json
+open System.Threading
+
+/// Mirrors only the Cosmos fields that participate in the append example.
+type BranchDocument() =
+    member val PartitionKey = "" with get, set
+    member val PartitionKey2 = "" with get, set
+    member val PartitionKey3 = "" with get, set
+    member val State = List<BranchEvent>() with get, set
+
+/// An alternative domain model used only by the v1 contract examples.
+type private Audience =
+    | EligibleBeforeCutoff
+    | CopyOnly of Guid
+
+/// These literals are independent of both Grace serializers and of the current domain field names.
+[<NonParallelizable>]
+type BranchStorageTests() =
+    let source = Guid.Parse "11111111-1111-4111-8111-111111111111"
+    let branch = Guid.Parse "22222222-2222-4222-8222-222222222222"
+    let metadata =
+        """{"Timestamp":"2026-01-02T03:04:05Z","CorrelationId":"test","Principal":"user:test","ClientType":null,"Properties":{"BranchId":"22222222-2222-4222-8222-222222222222","RepositoryId":"33333333-3333-4333-8333-333333333333"}}"""
+
+    /// Wraps an independently written case in the stored event envelope.
+    let entry payload = """{"Revision":1,"Event":""" + payload + ""","Metadata":""" + metadata + "}"
+
+    let all = entry """{"revealed":{"operationId":"op","revealAllReferences":true,"sourceReferenceId":null}}"""
+    let one = entry """{"revealed":{"operationId":"op","revealAllReferences":false,"sourceReferenceId":"11111111-1111-4111-8111-111111111111"}}"""
+    let disabled = entry """{"enabledSave":false}"""
+    let created =
+        entry """{"created":{"branchId":"22222222-2222-4222-8222-222222222222","branchName":"demo","parentBranchId":"00000000-0000-0000-0000-000000000000","basedOn":"00000000-0000-0000-0000-000000000000","ownerId":"44444444-4444-4444-8444-444444444444","organizationId":"55555555-5555-4555-8555-555555555555","repositoryId":"33333333-3333-4333-8333-333333333333","initialPermissions":["save"],"visibility":"private","ownership":"repositoryOwned","creatorUserId":"user:test"}}"""
+
+    /// Reads a single event through the same options used for a Cosmos document.
+    let read (json: string) = JsonSerializer.Deserialize<BranchEvent>(json, BranchStorage.options)
+
+    /// Maps the replacement union to v1 without exposing it to production code.
+    let encode audience =
+        let choice, id =
+            match audience with
+            | EligibleBeforeCutoff -> true, None
+            | CopyOnly id -> false, Some id
+
+        let saved: BranchEvent = { Event = BranchEventType.Revealed("op", choice, id); Metadata = (read all).Metadata }
+        JsonSerializer.SerializeToElement(saved, BranchStorage.options)
+
+    [<Test>]
+    member _.RevealKeepsItsMeaningAcrossDomainRefactoring() =
+        for audience, expected in [ EligibleBeforeCutoff, all; CopyOnly source, one ] do
+            let saved = read expected
+            let decoded =
+                match saved.Event with
+                | BranchEventType.Revealed ("op", true, None) -> EligibleBeforeCutoff
+                | BranchEventType.Revealed ("op", false, Some id) -> CopyOnly id
+                | _ -> failwith "Ambiguous Reveal."
+
+            Assert.That(decoded, Is.EqualTo audience)
+            Assert.That(JsonElement.DeepEquals(encode audience, JsonElement.Parse expected), Is.True)
+
+        let cutoff = (read all).Metadata.Timestamp
+        Assert.That(cutoff, Is.EqualTo(Instant.FromUtc(2026, 1, 2, 3, 4, 5)))
+
+        let eligible time =
+            let metadata = { (read all).Metadata with Timestamp = time }
+            metadata.Properties["InheritedVisibility"] <- "Private"
+            let event =
+                ReferenceEventType.Created(
+                    source, branch, branch, branch, branch, branch, Sha256Hash "sha", Blake3Hash "b3", ReferenceType.Save,
+                    ReferenceText "save", [], System.Text.Json.Serialization.Skippable.Skip
+                )
+
+            Grace.Actors.Types.BranchRevealHistory.tryGetEligibleReferenceId cutoff [| { Event = event; Metadata = metadata } |]
+
+        Assert.That(eligible (cutoff - Duration.Epsilon), Is.EqualTo(Some source))
+        Assert.That(eligible cutoff, Is.EqualTo(None: Guid option))
+        Assert.Throws<JsonException>(fun () -> encode (CopyOnly Guid.Empty) |> ignore) |> ignore
+
+        for choice, id in [ true, Some source; false, None ] do
+            let invalid: BranchEvent = { Event = BranchEventType.Revealed("op", choice, id); Metadata = (read all).Metadata }
+            Assert.Throws<JsonException>(fun () -> JsonSerializer.Serialize(invalid, BranchStorage.options) |> ignore) |> ignore
+
+    [<Test>]
+    member _.RejectAmbiguousOrIncompleteEvents() =
+        let invalid =
+            [
+                all.Replace("\"Revision\":1,", "")
+                all.Replace("\"Revision\":1", "\"Revision\":2")
+                all.Replace("\"Revision\":1", "\"Revision\":null")
+                all.Replace("\"Revision\":1", "\"Revision\":0")
+                all.Replace("\"Revision\":1", "\"Revision\":1,\"Revision\":1")
+                all.Replace("\"Revision\":1", "\"Revision\":\"1\"")
+                all.Replace("\"Event\":", "\"future\":1,\"Event\":")
+                all.Replace("\"Event\":", "\"Event\":{},\"Event\":")
+                all.Replace("revealed", "unknown")
+                all.Replace("\"revealed\":", "\"enabledSave\":false,\"revealed\":")
+                all.Replace("\"operationId\":\"op\",", "")
+                all.Replace("\"revealAllReferences\":true,", "")
+                all.Replace("true", "\"true\"")
+                all.Replace("true", "null")
+                all.Replace(",\"sourceReferenceId\":null", "")
+                all.Replace(",\"sourceReferenceId\":null", "").Replace("\"Revision\":1,", "")
+                all.Replace("\"sourceReferenceId\":null", "\"sourceReferenceId\":null,\"sourceReferenceId\":null")
+                all.Replace("\"operationId\"", "\"unknown\":0,\"operationId\"")
+                all.Replace("true", "false")
+                one.Replace("false", "true")
+                one.Replace(string source, string Guid.Empty)
+                one.Replace(string source, "invalid")
+                all.Replace("\"op\"", "\"\"")
+                all.Replace("\"Principal\":\"user:test\",", "")
+                all.Replace("\"ClientType\":null,", "")
+                all.Replace("\"Timestamp\":", "\"Timestamp\":null,\"Timestamp\":")
+                all.Replace("\"Principal\":", "\"Principal\":null,\"Principal\":")
+                all.Replace("\"Principal\":", "\"Other\":0,\"Principal\":")
+                all.Replace("\"BranchId\":", "\"BranchId\":\"x\",\"BranchId\":")
+                disabled.Replace("false", "null")
+                disabled.Replace("false", "\"false\"")
+                created.Replace("\"branchName\":\"demo\",", "")
+                "null"
+            ]
+
+        for json in invalid do
+            Assert.Throws<JsonException>((fun () -> read json |> ignore), json) |> ignore
+
+    [<Test>]
+    member _.AppendPreservesDocumentAndQueryPaths() =
+        use client = Grace.Shared.Utilities.getHttpClient "test"
+        Assert.That(client.DefaultRequestHeaders.GetValues("X-Api-Version") |> Seq.exactlyOne, Is.EqualTo "2023-10-01")
+
+        let prior = one.Replace("05Z", "05.000Z")
+        let json =
+            """{"PartitionKey":"33333333-3333-4333-8333-333333333333","PartitionKey2":"Branch","PartitionKey3":"22222222222242228222222222222222","State":["""
+            + created + "," + prior + "]}"
+
+        let before = JsonElement.Parse json
+        let document = JsonSerializer.Deserialize<BranchDocument>(json, BranchStorage.options)
+        document.State.Add { Event = BranchEventType.EnabledSave false; Metadata = (read all).Metadata }
+        let after = JsonSerializer.SerializeToElement(document, BranchStorage.options)
+
+        for key in [ "PartitionKey"; "PartitionKey2"; "PartitionKey3" ] do
+            Assert.That(after.GetProperty(key).GetString(), Is.EqualTo(before.GetProperty(key).GetString()))
+
+        let state = after.GetProperty "State"
+        Assert.That(state.GetArrayLength(), Is.EqualTo 3)
+
+        for index in 0..1 do
+            Assert.That(JsonElement.DeepEquals(state[index], (before.GetProperty "State")[index]), Is.True)
+
+        Assert.That(state[0].GetProperty("Event").GetProperty("created").GetProperty("branchId").GetGuid(), Is.EqualTo branch)
+        Assert.That(state[1].GetProperty("Event").GetProperty("revealed").GetProperty("sourceReferenceId").GetGuid(), Is.EqualTo source)
+        Assert.That(JsonElement.DeepEquals(state[2], JsonElement.Parse disabled), Is.True)
+        let events = JsonSerializer.Deserialize<BranchEvent array>(state, BranchStorage.options)
+        Assert.That((Services.foldPersistedBranchEvents events).SaveEnabled, Is.False)
+
+    [<Test>]
+    member _.FutureRevisionStopsActivationBeforeWriteOrPublication() =
+        let stored =
+            StoredGrainDocument<List<BranchEvent>>(
+                (fun events -> box (JsonSerializer.Serialize(events, BranchStorage.options))),
+                (fun value -> JsonSerializer.Deserialize<List<BranchEvent>>(unbox<string> value, BranchStorage.options)),
+                (fun () -> List<BranchEvent>())
+            )
+
+        stored.Document <- Some(box ("[" + created + "," + one + "," + disabled.Replace("\"Revision\":1", "\"Revision\":99") + "]"))
+        let sender = RecordingServiceBusSender(0)
+        let restore = ServiceBusPublishers.redirect sender
+
+        try
+            let activateAndSave () =
+                let grain = Grace.Actors.Branch.BranchActor(stored.Activate())
+                let factory = ActorTestHarness.grainFactory (fun _ _ -> failwith "Unexpected grain.")
+                let id = GrainId.Create(GrainType.Create "branch", GrainIdKeyExtensions.CreateGuidKey branch)
+                ActorTestHarness.attachGrain grain id factory ignore
+                grain.OnActivateAsync(CancellationToken.None).GetAwaiter().GetResult()
+                let handled = (grain :> Grace.Actors.Interfaces.IBranchActor).Handle (BranchCommand.EnableSave true) (EventMetadata.New "test" "user:test")
+                handled.GetAwaiter().GetResult() |> ignore
+
+            let error = Assert.Throws<JsonException>(fun () -> activateAndSave ())
+            Assert.That(error.Message, Does.Contain "99")
+            Assert.That(stored.Writes, Is.Zero)
+            Assert.That(sender.Accepted, Is.Empty)
+        finally
+            restore ()
