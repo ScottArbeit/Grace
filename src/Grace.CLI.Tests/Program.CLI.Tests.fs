@@ -55,18 +55,15 @@ module CommandParsingTests =
         parseResult.Errors[0].Message
         |> should contain "Verbose"
 
-    /// Verifies that case-sensitive policy still rejects non-canonical output casing.
+    /// Use a case-sensitive option even on Windows, where the shared root accepts mixed-case output values.
     [<Test>]
     let ``case-sensitive output policy retains exact-case parser behavior`` () =
+        let root = System.CommandLine.RootCommand()
+        root.Options.Add(Common.Options.createOutputOption false)
+
         let parseResult =
-            parseWithOutputPolicy
-                false
-                [|
-                    "branch"
-                    "get"
-                    "--output"
-                    "verbose"
-                |]
+            GraceCommand.normalizeOutputArguments [| "--output"; "verbose" |] false
+            |> root.Parse
 
         parseResult.Errors.Count |> should equal 1
 

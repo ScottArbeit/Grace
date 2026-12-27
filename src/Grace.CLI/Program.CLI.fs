@@ -317,7 +317,7 @@ module GraceCommand =
         elif isNull parseResult then
             false
         else
-            match parseResult.GetResult(OptionName.Output) with
+            match Services.getResultByName parseResult OptionName.Output with
             | null -> false
             | output ->
                 output.Tokens
