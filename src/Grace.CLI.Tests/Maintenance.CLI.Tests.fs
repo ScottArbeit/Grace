@@ -752,8 +752,13 @@ module MaintenanceCliTests =
             File.WriteAllText(path, "original")
             let indexed, output, _ = run [ "maintenance"; "update-index" ]
             Assert.That(indexed, Is.Zero, output)
+
             /// Reads the committed revision without opening the database for writes.
-            let revision () = (LocalStateDb.readLocalStatusRevisionReadOnly (Current().GraceStatusFile)).GetAwaiter().GetResult()
+            let revision () =
+                (LocalStateDb.readLocalStatusRevisionReadOnly (Current().GraceStatusFile))
+                    .GetAwaiter()
+                    .GetResult()
+
             let before = revision ()
             let config = Path.Combine(Current().GraceDirectory, Constants.GraceConfigFileName)
             let originalConfig = File.ReadAllText(config)
@@ -772,7 +777,14 @@ module MaintenanceCliTests =
 
             if command.EndsWith("Json", StringComparison.Ordinal) then
                 use document = JsonDocument.Parse(stdout)
-                Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain("edited.txt"))
+
+                Assert.That(
+                    document
+                        .RootElement
+                        .GetProperty("Error")
+                        .GetString(),
+                    Does.Contain("edited.txt")
+                )
 
             Assert.That(revision (), Is.EqualTo(before))
             Assert.That(File.ReadAllText(config), Is.EqualTo(originalConfig))
@@ -781,7 +793,11 @@ module MaintenanceCliTests =
 
             for route in requests do
                 Assert.That(
-                    [ "/libraries/catalog/get"; "/branch/get"; "/repository/isempty" ]
+                    [
+                        "/libraries/catalog/get"
+                        "/branch/get"
+                        "/repository/isempty"
+                    ]
                     |> List.exists (fun suffix -> route.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)),
                     Is.True,
                     route
@@ -791,26 +807,34 @@ module MaintenanceCliTests =
     [<TestCase("scan")>]
     [<TestCase("update-index")>]
     let ``maintenance retries a locked addition and skips an ignored lock`` (command: string) =
-        withLoopbackServer (fun _ -> None) (fun root run ->
-            File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "ignored.txt")
-            let ignored = Path.Combine(root, "ignored.txt")
-            use ignoredLock = new FileStream(ignored, FileMode.Create, FileAccess.Write, FileShare.None)
-            let indexed, output, _ = run [ "maintenance"; "update-index" ]
-            Assert.That(indexed, Is.Zero, output)
-            let args = [ "maintenance"; command; "--output"; "Json" ]
+        withLoopbackServer
+            (fun _ -> None)
+            (fun root run ->
+                File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "ignored.txt")
+                let ignored = Path.Combine(root, "ignored.txt")
+                use ignoredLock = new FileStream(ignored, FileMode.Create, FileAccess.Write, FileShare.None)
+                let indexed, output, _ = run [ "maintenance"; "update-index" ]
+                Assert.That(indexed, Is.Zero, output)
 
-            let failed, error, _ =
-                use held = new FileStream(Path.Combine(root, "added.txt"), FileMode.Create, FileAccess.Write, FileShare.None)
-                run args
+                let args =
+                    [
+                        "maintenance"
+                        command
+                        "--output"
+                        "Json"
+                    ]
 
-            Assert.That(failed, Is.Not.Zero, error)
-            Assert.That(error, Does.Contain("added.txt"))
-            let retried, result, _ = run args
-            Assert.That(retried, Is.Zero, result)
-            Assert.That(result, Does.Not.Contain("ignored.txt"))
+                let failed, error, _ =
+                    use held = new FileStream(Path.Combine(root, "added.txt"), FileMode.Create, FileAccess.Write, FileShare.None)
+                    run args
 
-            if command = "scan" then
-                Assert.That(result, Does.Contain("added.txt")))
+                Assert.That(failed, Is.Not.Zero, error)
+                Assert.That(error, Does.Contain("added.txt"))
+                let retried, result, _ = run args
+                Assert.That(retried, Is.Zero, result)
+                Assert.That(result, Does.Not.Contain("ignored.txt"))
+
+                if command = "scan" then Assert.That(result, Does.Contain("added.txt")))
 
     /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
     /// one JSON document that names the problem, or nothing for Silent.

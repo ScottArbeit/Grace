@@ -21130,7 +21130,11 @@ module WatchTests =
             File.WriteAllText(path, "ready after close")
             activateWatchIgnoreSnapshot ()
             let previous = graceStatusTracking [||] [||]
-            let savedRoot = (Services.getRootDirectoryVersion previous).ToDirectoryVersion
+
+            let savedRoot =
+                (Services.getRootDirectoryVersion previous)
+                    .ToDirectoryVersion
+
             let effects = List<string>()
 
             let clients: Watch.WatchSaveClients =
@@ -21155,7 +21159,10 @@ module WatchTests =
                     UpdateObjectCache = fun _ -> Task.FromResult(())
                     ApplyGraceStatusIncremental =
                         fun status _ _ ->
-                            let file = (Services.getRootDirectoryVersion status).Files |> Seq.exactlyOne
+                            let file =
+                                (Services.getRootDirectoryVersion status).Files
+                                |> Seq.exactlyOne
+
                             effects.Add(string file.RelativePath)
                             Task.FromResult(())
                 }
@@ -21189,13 +21196,36 @@ module WatchTests =
                 use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
                 pass ()
 
-            Watch.currentGraceWatchRuntimeModeForWatchTests () |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
-            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess |> should equal [| path |]
+            Watch.currentGraceWatchRuntimeModeForWatchTests ()
+            |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
+
+            Watch
+                .pendingWatchWorkSnapshotForTests()
+                .FilesToProcess
+            |> should equal [| path |]
+
             Assert.That(effects, Is.Empty)
             pass ()
-            Watch.currentGraceWatchRuntimeModeForWatchTests () |> should equal Services.GraceWatchRuntimeMode.HealthyIncremental
-            Assert.That(Watch.pendingWatchWorkSnapshotForTests().FilesToProcess, Is.Empty)
-            effects.ToArray() |> should equal [| "upload"; "directories"; "save"; "busy.txt" |])
+
+            Watch.currentGraceWatchRuntimeModeForWatchTests ()
+            |> should equal Services.GraceWatchRuntimeMode.HealthyIncremental
+
+            Assert.That(
+                Watch
+                    .pendingWatchWorkSnapshotForTests()
+                    .FilesToProcess,
+                Is.Empty
+            )
+
+            effects.ToArray()
+            |> should
+                equal
+                [|
+                    "upload"
+                    "directories"
+                    "save"
+                    "busy.txt"
+                |])
 
     /// Verifies that scan-derived file uploads keep resync retryable instead of suspending Watch.
     [<Test>]

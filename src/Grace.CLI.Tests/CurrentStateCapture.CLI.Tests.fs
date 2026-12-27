@@ -1308,7 +1308,12 @@ module CurrentStateCaptureCliTests =
         withTempRepo (fun root _ ->
             let path = Path.Combine(root, "locked.txt")
             if tracked then File.WriteAllText(path, "original")
-            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+
+            let status =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
             File.WriteAllText(path, "changed and longer")
             use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
@@ -1334,13 +1339,23 @@ module CurrentStateCaptureCliTests =
         withTempRepo (fun root _ ->
             let path = Path.Combine(root, "late.txt")
             if tracked then File.WriteAllText(path, "original")
-            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+
+            let status =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
             File.WriteAllText(path, "changed and longer")
-            let differences = (scanForDifferences status).GetAwaiter().GetResult()
+
+            let differences =
+                (scanForDifferences status)
+                    .GetAwaiter()
+                    .GetResult()
+
             use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
             let error =
-                Assert.Catch<IOException>(fun () ->
+                Assert.Catch<IOException> (fun () ->
                     (getNewGraceStatusAndDirectoryVersions status differences)
                         .GetAwaiter()
                         .GetResult()
@@ -1353,16 +1368,28 @@ module CurrentStateCaptureCliTests =
     let ``capture copy retains the operating system error`` () =
         withTempRepo (fun root _ ->
             let path = Path.Combine(root, "edit.txt")
-            let status = (createNewGraceStatusFile GraceStatus.Default parseResult).GetAwaiter().GetResult()
+
+            let status =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
             File.WriteAllText(path, "changed")
-            let changes = (scanForDifferences status).GetAwaiter().GetResult()
+
+            let changes =
+                (scanForDifferences status)
+                    .GetAwaiter()
+                    .GetResult()
+
             File.Delete(path)
             let errors = System.Collections.Concurrent.ConcurrentQueue<string>()
             use _collect = collectFileErrors errors
 
             let failure =
-                Assert.Catch<IOException>(fun () ->
-                    (copyUpdatedFilesToObjectCacheWithoutProgress changes).GetAwaiter().GetResult()
+                Assert.Catch<IOException> (fun () ->
+                    (copyUpdatedFilesToObjectCacheWithoutProgress changes)
+                        .GetAwaiter()
+                        .GetResult()
                     |> ignore)
 
             Assert.That(failure.Message, Does.Contain("edit.txt"))
@@ -1376,7 +1403,7 @@ module CurrentStateCaptureCliTests =
             let previous = Dictionary<RelativePath, LocalDirectoryVersion>()
 
             let error =
-                Assert.Catch<IOException>(fun () ->
+                Assert.Catch<IOException> (fun () ->
                     (collectDirectoriesAndFiles (RelativePath "vanished") previous GraceStatus.Default parseResult)
                         .GetAwaiter()
                         .GetResult()
