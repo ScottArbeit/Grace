@@ -153,7 +153,11 @@ module ApplicationContext =
     let defaultObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage
 
     let cosmosClientOptions =
-        CosmosClientOptions(ApplicationName = "Grace.Server", LimitToEndpoint = false, UseSystemTextJsonSerializerWithOptions = Constants.JsonSerializerOptions)
+        CosmosClientOptions(
+            ApplicationName = "Grace.Server",
+            LimitToEndpoint = false,
+            UseSystemTextJsonSerializerWithOptions = Grace.Actors.BranchStorage.options
+        )
 
     /// Gets try get config value data needed by the server flow.
     let private tryGetConfigValue (config: IConfiguration) (name: string) =

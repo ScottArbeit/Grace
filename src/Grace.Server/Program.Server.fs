@@ -62,6 +62,14 @@ module OrleansFsharpFix =
 
 /// Configures the shared actor store independently of the Library stores.
 module internal ActorStorage =
+    /// Build the actor store serializer without opening a connection.
+    let clientOptions () =
+        CosmosClientOptions(
+            ApplicationName = "Grace.Server",
+            LimitToEndpoint = false,
+            UseSystemTextJsonSerializerWithOptions = Grace.Actors.BranchStorage.options
+        )
+
     /// Observe both executor overloads before Orleans replaces the SDK exception with text.
     let configureSizeDiagnostics (options: CosmosGrainStorageOptions) =
         let inner = options.OperationExecutor
@@ -499,10 +507,7 @@ module Program =
                             options.IsResourceCreationEnabled <- false
 
                             options.ConfigureCosmosClient (fun (serviceProvider: IServiceProvider) ->
-                                let cosmosClientOptions = CosmosClientOptions()
-                                cosmosClientOptions.ApplicationName <- "Grace.Server"
-                                cosmosClientOptions.LimitToEndpoint <- false
-                                cosmosClientOptions.UseSystemTextJsonSerializerWithOptions <- Grace.Shared.Constants.JsonSerializerOptions
+                                let cosmosClientOptions = ActorStorage.clientOptions ()
 
                                 // If we're doing local debugging, and not using managed identity, we assume we're using the Cosmos DB emulator.
                                 // The emulator uses a self-signed certificate, so we need to bypass certificate validation.
