@@ -297,8 +297,11 @@ module Repository =
 
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
-    type Create() =
+    type Create internal (create: CreateRepositoryParameters -> Task<GraceResult<string>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Uses the SDK for the registered command.
+        new() = Create(Grace.SDK.Repository.Create)
 
         /// Runs the asynchronous create action when System.CommandLine dispatches the parsed command.
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -316,55 +319,31 @@ module Repository =
                     match validateIncomingParameters with
                     | Ok _ ->
                         let parameters = buildCreateParameters graceIds
+                        let! result = create parameters
 
-                        if parseResult |> hasOutput then
-                            let! result =
-                                progress
+                        match result with
+                        | Ok returnValue ->
+                            // Only a successful create should leave the completed progress row on the console.
+                            if parseResult |> hasOutput then
+                                AnsiConsole
+                                    .Progress(AutoRefresh = true, AutoClear = false, HideCompleted = false)
                                     .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
+                                    .Start(fun progressContext ->
+                                        let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
+                                        t0.Increment(100.0))
 
-                                            let! result = Repository.Create(parameters)
-                                            t0.Increment(100.0)
-                                            return result
-                                        })
+                            if not <| parseResult.GetValue(Options.doNotSwitch) then
+                                let newConfig = Current()
+                                newConfig.RepositoryId <- Guid.Parse($"{returnValue.Properties[nameof RepositoryId]}")
+                                newConfig.RepositoryName <- $"{returnValue.Properties[nameof RepositoryName]}"
+                                newConfig.BranchId <- Guid.Parse($"{returnValue.Properties[nameof BranchId]}")
+                                newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
+                                newConfig.DefaultBranchName <- "main"
+                                newConfig.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                                updateConfigurationForCommand newConfig
 
-                            match result with
-                            | Ok returnValue ->
-                                if not <| parseResult.GetValue(Options.doNotSwitch) then
-                                    let newConfig = Current()
-                                    newConfig.RepositoryId <- Guid.Parse($"{returnValue.Properties[nameof RepositoryId]}")
-                                    newConfig.RepositoryName <- $"{returnValue.Properties[nameof RepositoryName]}"
-                                    newConfig.BranchId <- Guid.Parse($"{returnValue.Properties[nameof BranchId]}")
-                                    newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
-                                    newConfig.DefaultBranchName <- "main"
-                                    newConfig.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
-                                    updateConfigurationForCommand newConfig
-
-                                return result |> renderOutput parseResult
-                            | Error error ->
-                                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                                return result |> renderOutput parseResult
-                        else
-                            let! result = Repository.Create(parameters)
-
-                            match result with
-                            | Ok returnValue ->
-                                if not <| parseResult.GetValue(Options.doNotSwitch) then
-                                    let newConfig = Current()
-                                    newConfig.RepositoryId <- Guid.Parse($"{returnValue.Properties[nameof RepositoryId]}")
-                                    newConfig.RepositoryName <- $"{returnValue.Properties[nameof RepositoryName]}"
-                                    newConfig.BranchId <- Guid.Parse($"{returnValue.Properties[nameof BranchId]}")
-                                    newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
-                                    newConfig.DefaultBranchName <- "main"
-                                    newConfig.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
-                                    updateConfigurationForCommand newConfig
-
-                                return result |> renderOutput parseResult
-                            | Error error ->
-                                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                                return result |> renderOutput parseResult
+                            return result |> renderOutput parseResult
+                        | Error _ -> return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
                 with
