@@ -17,30 +17,22 @@ open Microsoft.AspNetCore.Http.Connections
 open Microsoft.AspNetCore.SignalR
 open Microsoft.AspNetCore.SignalR.Client
 open NodaTime
-open Spectre.Console
 open System
-open System.Buffers
 open System.Collections.Generic
 open System.CommandLine
 open System.CommandLine.Invocation
 open System.CommandLine.Parsing
-open System.ComponentModel
 open System.Diagnostics
-open System.Globalization
 open System.IO
-open System.IO.Compression
-open System.IO.Enumeration
 open System.Linq
 open System.Net
 open System.Net.Http
 open System.Reactive.Linq
-open System.Security.Cryptography
 open System.Text.Json
 open System.Threading.Tasks
 open System.Threading
 open System.Collections.Concurrent
 open Spectre.Console
-open System.Text
 open Grace.Shared.Parameters.Storage
 open Grace.CLI.Text
 open Grace.Types.Automation
@@ -795,7 +787,6 @@ module Watch =
 
     let mutable private graceStatus = GraceStatus.Default
     let mutable private graceStatusDirectoryIds = HashSet<DirectoryVersionId>()
-    let mutable graceStatusMemoryStream: MemoryStream = null
     let mutable graceStatusHasChanged = false
     let mutable private graceStatusRefreshGeneration = 0L
     let mutable private localStatusRevisionCheckGeneration = 0L
@@ -2127,7 +2118,10 @@ module Watch =
                 | :? IOException -> false
                 | :? UnauthorizedAccessException -> false)
 
-    /// Coordinates set grace status for watch tests behavior for this CLI command path.
+    /// Simulates the transient status reset after processing without clearing the published observation scope.
+    let internal resetGraceStatusPreservingPublishedScopeForWatchTests () = graceStatus <- GraceStatus.Default
+
+    /// Sets the test status and clears the published scope if the status has no root identity.
     let internal setGraceStatusForWatchTests status =
         graceStatus <- status
 
@@ -6818,7 +6812,7 @@ module Watch =
         | NotCurrentBranch = 0
         /// The notification failed the concrete Reference and root-identity protocol checks.
         | ProtocolRejected = 1
-        /// The latest eligible Reference comparison or current Watch evidence rejected the notification without change.
+        /// Watch rejected the notification during revalidation without applying it.
         | LatestEligibleReferenceRejected = 2
         /// Local Watch status is clean and trusted, so the apply seam completed for this exact Reference.
         | Applied = 3
@@ -6840,7 +6834,7 @@ module Watch =
     /// Serializes current-branch Reference coordination inside this Watch process.
     let private currentBranchMaterializationCoordinatorLane = new SemaphoreSlim(1, 1)
 
-    /// Names the local status gate that decides whether a BranchDto-latest Reference may reach apply.
+    /// Describes whether local Watch status permits applying the replayed Reference.
     type internal CurrentBranchMaterializationStatusGate =
         | NotCurrentBranch
         | Clean of GraceWatchStatus
@@ -7268,13 +7262,9 @@ module Watch =
 
     /// Reports whether the coordinator outcome permits the matching eligible event cursor to advance.
     let private currentBranchReplayEventReachedTerminalAcknowledgement (outcome: CurrentBranchMaterializationCoordinatorOutcome) =
-        match outcome.Reason, outcome.Decision with
-        | CurrentBranchMaterializationCoordinatorOutcomeReason.Applied, _
-        | CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed, _ -> true
-        | CurrentBranchMaterializationCoordinatorOutcomeReason.LatestEligibleReferenceRejected, Some decision when
-            decision.Reason = LatestCurrentBranchReferenceDecisionReason.SameRoot
-            ->
-            true
+        match outcome.Reason with
+        | CurrentBranchMaterializationCoordinatorOutcomeReason.Applied
+        | CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed -> true
         | _ -> false
 
     /// Replays one immutable server interval sequentially and advances only terminally acknowledged opaque cursors. A
@@ -7394,13 +7384,6 @@ module Watch =
 
     /// Serializes current-branch replay wakes so each interval starts from the latest durable cursor.
     let private currentBranchReferenceReplayGate = new SemaphoreSlim(1, 1)
-
-    /// Rejects replay acknowledgement unless the current local root exactly matches the event root identity.
-    let internal ensureCurrentBranchReplayReferenceRootAcknowledged (status: GraceWatchStatus) (reference: CurrentBranchReferenceNotification option) =
-        match reference with
-        | Some payload when not (currentBranchReferenceMatchesLocalRoot status payload) ->
-            invalidOp "Watch local root does not acknowledge the replayed Reference."
-        | _ -> ()
 
     /// Captures every durable and configured identity that must remain stable across the Watch IPC startup claim.
     type private InitializedWatchLocalState =
@@ -8896,39 +8879,6 @@ module Watch =
             (uploadFilesToObjectStorageWhile stillAllowed)
             getUploadMetadataForFilesParameters
             fullPath
-
-
-    /// Decompresses the GraceStatus information from the memory stream.
-    let retrieveGraceStatusFromMemoryStream () =
-        task {
-            logToAnsiConsole Colors.Verbose $"Retrieving Grace Status from compressed memory stream."
-            graceStatusMemoryStream.Position <- 0
-            use gzStream = new GZipStream(graceStatusMemoryStream, CompressionMode.Decompress)
-
-            let! retrievedGraceStatus = JsonSerializer.DeserializeAsync<GraceStatus>(gzStream, Constants.JsonSerializerOptions)
-            graceStatus <- retrievedGraceStatus
-            logToAnsiConsole Colors.Verbose $"Retrieved Grace Status from compressed memory stream."
-
-            do! gzStream.DisposeAsync() // Dispose the GZipStream first, before disposing the MemoryStream.
-            do! graceStatusMemoryStream.DisposeAsync()
-            graceStatusMemoryStream <- null
-        }
-
-    /// Compresses the GraceStatus information into a gzipped memory stream.
-    let storeGraceStatusInMemoryStream () =
-        task {
-            logToAnsiConsole Colors.Verbose $"Storing Grace Status in compressed memory stream."
-            graceStatusMemoryStream <- new MemoryStream()
-
-            use gzStream = new GZipStream(graceStatusMemoryStream, CompressionLevel.SmallestSize, leaveOpen = true)
-
-            do! serializeAsync gzStream graceStatus
-            do! gzStream.FlushAsync()
-            do! graceStatusMemoryStream.FlushAsync()
-            logToAnsiConsole Colors.Verbose $"Stored Grace Status in compressed memory stream."
-            do! gzStream.DisposeAsync()
-            graceStatus <- GraceStatus.Default
-        }
 
     /// Publishes a trusted Watch IPC snapshot only when incremental mode is currently safe for other processes.
     let internal tryPublishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient context =

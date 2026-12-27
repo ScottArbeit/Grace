@@ -2907,9 +2907,7 @@ module WatchTests =
                 .GetResult()
             |> ignore
 
-            (Watch.storeGraceStatusInMemoryStream ())
-                .GetAwaiter()
-                .GetResult()
+            Watch.resetGraceStatusPreservingPublishedScopeForWatchTests ()
 
             Watch.graceStatusForWatchTests().RootDirectoryId
             |> should equal GraceStatus.Default.RootDirectoryId
@@ -2918,31 +2916,26 @@ module WatchTests =
             |> Option.isSome
             |> should equal true
 
-            try
-                (Watch.processChangedFilesWithClients
-                    (fun () -> Task.FromResult(status))
-                    (fun () -> Task.FromResult(status))
-                    (fun _ _ ->
-                        uploadCalls <- uploadCalls + 1
-                        Task.FromResult(()))
-                    (fun _ ->
-                        scanCalls <- scanCalls + 1
-                        Task.FromResult(List<FileSystemDifference>()))
-                    (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
-                    (fun _ _ _ -> Task.FromResult(()))
-                    (fun _ _ -> Task.FromResult(())))
-                    .GetAwaiter()
-                    .GetResult()
+            (Watch.processChangedFilesWithClients
+                (fun () -> Task.FromResult(status))
+                (fun () -> Task.FromResult(status))
+                (fun _ _ ->
+                    uploadCalls <- uploadCalls + 1
+                    Task.FromResult(()))
+                (fun _ ->
+                    scanCalls <- scanCalls + 1
+                    Task.FromResult(List<FileSystemDifference>()))
+                (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
+                (fun _ _ _ -> Task.FromResult(()))
+                (fun _ _ -> Task.FromResult(())))
+                .GetAwaiter()
+                .GetResult()
 
-                uploadCalls |> should equal 1
-                scanCalls |> should equal 0
+            uploadCalls |> should equal 1
+            scanCalls |> should equal 0
 
-                Watch.isGraceWatchResyncPendingForWatchTests ()
-                |> should equal false
-            finally
-                (Watch.retrieveGraceStatusFromMemoryStream ())
-                    .GetAwaiter()
-                    .GetResult())
+            Watch.isGraceWatchResyncPendingForWatchTests ()
+            |> should equal false)
 
     /// Verifies a clean resync recovery retains its verified scope through a transient status reset and rejects a later branch mismatch.
     [<Test; Category("CurrentBranchMaterializationPublication")>]
@@ -2993,10 +2986,6 @@ module WatchTests =
                     |> should equal status.RootDirectoryBlake3Hash
                 | None -> Assert.Fail("Verified resync recovery must retain the scope represented by its clean IPC status.")
 
-                (Watch.storeGraceStatusInMemoryStream ())
-                    .GetAwaiter()
-                    .GetResult()
-
                 File.WriteAllText(recoveredPath, "candidate admitted with recovered scope")
 
                 Watch.recordLocalObservationCandidateForWatchTests Watch.CreatedOrChanged recoveredPath DateTime.UtcNow
@@ -3021,11 +3010,7 @@ module WatchTests =
 
                 uploadCalls |> should equal 0
             finally
-                Current().BranchId <- originalBranchId
-
-                (Watch.retrieveGraceStatusFromMemoryStream ())
-                    .GetAwaiter()
-                    .GetResult())
+                Current().BranchId <- originalBranchId)
 
     /// Verifies an IPC publication whose configuration changes during its write cannot overwrite newer scope evidence.
     [<Test; Category("CurrentBranchMaterializationPublication")>]
@@ -22257,9 +22242,7 @@ module WatchTests =
 
             decision.Reference
             |> Option.map (fun reference -> reference.ReferenceId)
-            |> should equal (Some payload.ReferenceId)
-
-            Assert.DoesNotThrow(Action(fun () -> Watch.ensureCurrentBranchReplayReferenceRootAcknowledged status (Some payload))))
+            |> should equal (Some payload.ReferenceId))
 
     /// Verifies that the materialization coordinator processes one exact Reference at a time.
     [<Test; Category("CurrentBranchMaterializationCoordinator")>]
@@ -24938,14 +24921,6 @@ module WatchTests =
     let private appliedReplayOutcome referenceId : Watch.CurrentBranchMaterializationCoordinatorOutcome =
         ({ ReferenceId = referenceId; Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied; Decision = None }: Watch.CurrentBranchMaterializationCoordinatorOutcome)
 
-    /// Creates a same-root coordinator outcome that acknowledges an event without materializing twice.
-    let private sameRootReplayOutcome referenceId (payload: CurrentBranchReferenceNotification) : Watch.CurrentBranchMaterializationCoordinatorOutcome =
-        ({
-             ReferenceId = referenceId
-             Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.LatestEligibleReferenceRejected
-             Decision = Some { NeedsMaterialization = false; Reason = Services.LatestCurrentBranchReferenceDecisionReason.SameRoot; Reference = Some payload }
-         }: Watch.CurrentBranchMaterializationCoordinatorOutcome)
-
     /// Creates a non-terminal safe-point outcome that must keep the matching event cursor replayable.
     let private waitingReplayOutcome referenceId : Watch.CurrentBranchMaterializationCoordinatorOutcome =
         ({ ReferenceId = referenceId; Reason = Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint; Decision = None }: Watch.CurrentBranchMaterializationCoordinatorOutcome)
@@ -25275,12 +25250,9 @@ module WatchTests =
             Assert.That(processed, Does.Not.Contain((historicalEvent.Reference.ReferenceId, historicalEvent.EventCursor)))
         }
 
-    /// Proves a partial root match stays non-terminal at the production decision and replay acknowledgement boundary.
+    /// Verifies that a partial root match requires materialization and a waiting coordinator leaves the cursor unchanged.
     let private assertPartialRootMatchRemainsReplayable (status: Services.GraceWatchStatus) (payload: CurrentBranchReferenceNotification) =
         task {
-            Assert.Throws<InvalidOperationException>(Action(fun () -> Watch.ensureCurrentBranchReplayReferenceRootAcknowledged status (Some payload)))
-            |> ignore
-
             let boundary = { replayBoundary "opaque-before-partial-match" with RepositoryId = payload.RepositoryId; BranchId = payload.BranchId }
 
             let event = { replayEvent "opaque-partial-match" 6 with Reference = payload }
@@ -25538,12 +25510,12 @@ module WatchTests =
             Assert.That(acknowledgementCount, Is.EqualTo(0))
         }
 
-    /// Proves same-root replay acknowledges without apply and persistence failure leaves the event replayable.
+    /// Verifies that a failed cursor save leaves the applied event available for replay.
     [<Test; Category("CurrentBranchCursorReplay")>]
-    let ``same-root acknowledgement persists cursor while persistence failure replays idempotently`` () =
+    let ``replay retries an applied event after cursor persistence fails`` () =
         task {
             let mutable durableBoundary = replayBoundary "opaque-replayable"
-            let event = replayEvent "opaque-same-root" 4
+            let event = replayEvent "opaque-applied" 4
             let mutable processCount = 0
             let mutable failPersistence = true
             use replayGate = new SemaphoreSlim(1, 1)
@@ -25556,7 +25528,7 @@ module WatchTests =
                      ProcessReference =
                          fun payload _ ->
                              processCount <- processCount + 1
-                             Task.FromResult(sameRootReplayOutcome payload.ReferenceId payload)
+                             Task.FromResult(appliedReplayOutcome payload.ReferenceId)
                      AcknowledgeCursor =
                          fun expected reference cursor _ ->
                              if failPersistence then

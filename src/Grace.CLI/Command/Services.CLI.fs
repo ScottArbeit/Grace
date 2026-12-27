@@ -683,18 +683,18 @@ module Services =
     type LatestCurrentBranchReferenceDecisionReason =
         /// No supplied Reference notification applies to the requested repository, branch, and eligible Reference types.
         | NoApplicableReference = 0
-        /// The latest applicable Reference does not include the remote root identity required for safe materialization.
+        /// The supplied Reference does not include the remote root identity required for safe materialization.
         | ReferenceRootIdentityUnavailable = 1
         /// The local Watch status belongs to a different repository or branch than the chosen Reference.
         | LocalStatusIdentityMismatch = 3
         /// The remote Reference already matches the local root identity, so materialization would be a no-op.
         | SameRoot = 5
-        /// The remote Reference is the latest eligible current-branch Reference and differs from the local root.
+        /// Watch needs to materialize the Reference because it cannot confirm a matching local root.
         | RemoteMaterializationRequired = 6
         /// The supplied Reference notification did not include a concrete Reference id.
         | ReferenceIdUnavailable = 7
 
-    /// Carries the Watch decision for the latest applicable current-branch Reference notification.
+    /// Carries the Watch decision for a current-branch Reference notification.
     type LatestCurrentBranchReferenceDecision =
         {
             NeedsMaterialization: bool
@@ -702,7 +702,7 @@ module Services =
             Reference: CurrentBranchReferenceNotification option
         }
 
-        /// Defines the deterministic no-reference decision used when all candidates are stale or unsupported.
+        /// Indicates that the notification does not apply to this repository, Branch, or Reference type.
         static member NoApplicableReference =
             { NeedsMaterialization = false; Reason = LatestCurrentBranchReferenceDecisionReason.NoApplicableReference; Reference = None }
 
