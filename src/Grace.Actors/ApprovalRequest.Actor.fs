@@ -209,8 +209,7 @@ module ApprovalRequest =
 
         interface IHasRepositoryId with
             /// Returns the repository id recorded in this ApprovalRequest actor state.
-            member this.GetRepositoryId correlationId =
-                request.Scope.RepositoryId |> returnTask
+            member this.GetRepositoryId correlationId = request.Scope.RepositoryId |> returnTask
 
         interface IApprovalRequestActor with
             /// Reports whether this ApprovalRequest actor has persisted state.

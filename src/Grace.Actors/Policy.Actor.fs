@@ -132,8 +132,7 @@ module Policy =
 
         interface IPolicyActor with
             /// Returns current data from the Policy actor state or related storage.
-            member this.GetCurrent correlationId =
-                this.GetCurrentSnapshot() |> returnTask
+            member this.GetCurrent correlationId = this.GetCurrentSnapshot() |> returnTask
 
             /// Returns snapshots data from the Policy actor state or related storage.
             member this.GetSnapshots correlationId =
