@@ -28,6 +28,14 @@ open System.Text.Json
 /// Groups server unit test helpers for webhook Dispatch Test Helpers.
 module private WebhookDispatchTestHelpers =
 
+    /// Inline messages must never touch storage.
+    let noBlobs: RetryBlobs =
+        {
+            Write = fun _ _ _ -> failwith "Unexpected Blob write"
+            Read = fun _ _ -> failwith "Unexpected Blob read"
+            Delete = fun _ _ _ -> failwith "Unexpected Blob delete"
+        }
+
     /// Covers test Host Environment behavior in no-Aspire server unit tests.
     type TestHostEnvironment() =
         interface IHostEnvironment with
@@ -1145,6 +1153,7 @@ type WebhookDispatchUnitTests() =
             let pending = Queue<byte array>()
             let queue: RetryQueue =
                 {
+                    Blobs = WebhookDispatchTestHelpers.noBlobs
                     Schedule =
                         fun body _ _ ->
                             pending.Enqueue body
@@ -1226,6 +1235,7 @@ type WebhookDispatchUnitTests() =
             let ids = ResizeArray<Guid>()
             let queue: RetryQueue =
                 {
+                    Blobs = WebhookDispatchTestHelpers.noBlobs
                     Receive = fun _ -> failwith "Unexpected receive"
                     Schedule =
                         fun body _ _ ->
@@ -1321,6 +1331,7 @@ type WebhookDispatchUnitTests() =
 
             let queue: RetryQueue =
                 {
+                    Blobs = WebhookDispatchTestHelpers.noBlobs
                     Schedule = fun _ _ _ -> failwith "Replacement outside settlement"
                     Receive =
                         fun _ ->
@@ -1382,6 +1393,122 @@ type WebhookDispatchUnitTests() =
             Assert.That(settlements, Is.EqualTo(if scenario = "failed" then 0 else expected))
             Assert.That(posts, Is.EqualTo(if scenario = "missing" then 0 else expected))
             Assert.That(renewals, Is.EqualTo(if List.contains scenario [ "renew"; "during"; "failed" ] then 1 else 0))
+        }
+
+    /// A replacement carries the same reference. Only confirmed terminal settlement permits deletion.
+    [<TestCase("success")>]
+    [<TestCase("missing")>]
+    [<TestCase("expired")>]
+    [<TestCase("corrupt")>]
+    [<TestCase("truncated")>]
+    [<TestCase("settlement")>]
+    [<TestCase("disabled")>]
+    [<TestCase("read-failure")>]
+    member _.OversizedRetryOwnsOneBlob(scenario: string) =
+        task {
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) None
+            let bytes = Array.zeroCreate<byte> 350000
+            Random(1669).NextBytes(bytes)
+            let payload = Convert.ToBase64String(bytes)
+            let delivery =
+                { WebhookDelivery.Default with
+                    WebhookDeliveryId = Guid.NewGuid()
+                    WebhookRuleId = rule.WebhookRuleId
+                    EventName = rule.EventName
+                    EventVersion = rule.EventVersion
+                    Status = WebhookDeliveryStatus.RetryScheduled
+                    CreatedAt = getCurrentInstant ()
+                    NextAttemptAt = Some(getCurrentInstant ())
+                    AttemptCount = 1
+                }
+
+            let body = encodeRetry { Delivery = delivery; Scope = rule.Scope; PayloadJson = payload }
+            Assert.That(body.Length, Is.GreaterThan(256 * 1024))
+            let calls = ResizeArray<string>()
+            let mutable path = ""
+            let blobs: RetryBlobs =
+                {
+                    Write =
+                        fun name content _ ->
+                            calls.Add "write"
+                            path <- name
+                            Assert.That(name, Does.StartWith($"webhook-retries/{rule.Scope.RepositoryId:N}/{delivery.WebhookDeliveryId:N}/"))
+                            Assert.That(content, Is.EqualTo(body))
+                            Task.CompletedTask
+                    Read =
+                        fun name _ ->
+                            calls.Add "read"
+                            Assert.That(name, Is.EqualTo(path))
+                            let content = Array.copy body
+                            match scenario with
+                            | "missing" -> Task.FromResult None
+                            | "read-failure" -> raise (TimeoutException())
+                            | "expired" -> Task.FromResult(Some(content, "etag", DateTimeOffset.UtcNow.AddDays(-8.0)))
+                            | "truncated" -> Task.FromResult(Some(content[1..], "etag", DateTimeOffset.UtcNow))
+                            | _ ->
+                                if scenario = "corrupt" then content[0] <- content[0] ^^^ 1uy
+                                Task.FromResult(Some(content, "etag", DateTimeOffset.UtcNow))
+                    Delete =
+                        fun name etag _ ->
+                            Assert.That((name, etag), Is.EqualTo((path, "etag")))
+                            calls.Add "delete"
+                            Task.CompletedTask
+                }
+
+            let! reference = offloadRetry blobs body CancellationToken.None
+            Assert.That(reference.Length, Is.LessThan(256 * 1024))
+            let mutable pending = Some reference
+            let queue: RetryQueue =
+                {
+                    Blobs = blobs
+                    Schedule = fun _ _ _ -> failwith "Replacement must use settlement"
+                    Receive =
+                        fun _ ->
+                            pending
+                            |> Option.map (fun message ->
+                                {
+                                    Body = message
+                                    LockedUntil = fun () -> DateTimeOffset.UtcNow.AddMinutes(1.0)
+                                    WaitForRenewal = fun delay token -> Task.Delay(delay, token)
+                                    Renew = fun _ -> failwith "Unexpected lock renewal"
+                                    Settle =
+                                        fun replacement _ ->
+                                            calls.Add "settle"
+                                            if scenario = "settlement" then raise (TimeoutException())
+                                            pending <- Option.map fst replacement
+                                            Task.CompletedTask
+                                })
+                            |> Task.FromResult
+                }
+
+            let transport = WebhookDispatchTestHelpers.RecordingTransport([ TransientFailure(Some 503, "busy"); Succeeded 200 ])
+            let current = if scenario = "disabled" then { rule with Status = WebhookRuleStatus.Disabled } else rule
+
+            /// One queue pass per simulated server.
+            let drain () =
+                drainQueueOnceAsync queue (fun _ _ -> Task.FromResult [| current |]) WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration WebhookDispatchTestHelpers.hostEnvironment transport
+                    WebhookDispatchTestHelpers.sourceVisible 1 CancellationToken.None
+
+            if scenario = "settlement" || scenario = "read-failure" then
+                let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> drain () :> Task))
+                Assert.That(pending.Value, Is.EqualTo(reference))
+                Assert.That(calls, Does.Not.Contain("delete"))
+            else
+                let! first = drain ()
+                if scenario = "success" then
+                    Assert.That(first.RescheduledCount, Is.EqualTo(1))
+                    Assert.That(pending.Value.Length, Is.LessThan(256 * 1024))
+                    let! last = drain ()
+                    Assert.That(last.DeliveredCount, Is.EqualTo(1))
+                    Assert.That(transport.Requests[1].DeliveryId, Is.EqualTo(delivery.WebhookDeliveryId))
+                    Assert.That(transport.Requests[1].PayloadJson, Is.EqualTo(payload))
+                    Assert.That(calls.ToArray(), Is.EqualTo([| "write"; "read"; "settle"; "read"; "settle"; "delete" |]))
+                else
+                    Assert.That(first.FailedCount, Is.EqualTo(1))
+                    Assert.That(transport.Requests, Is.Empty)
+                    Assert.That(calls.Contains "delete", Is.EqualTo(scenario = "disabled" || scenario = "expired"))
+                Assert.That(pending.IsNone, Is.True)
         }
 
     /// A large body must survive compression byte for byte.
