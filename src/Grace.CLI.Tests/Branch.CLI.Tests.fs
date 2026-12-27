@@ -1598,6 +1598,165 @@ module BranchCommandTests =
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
+    /// Checks that switching to a version without a nested directory removes the whole directory from disk and local status,
+    /// keeps a DirectoryVersion both versions share, and that switching back restores every file. Save is off for each selector.
+    [<TestCase("--blake3-hash")>]
+    [<TestCase("--reference-id")>]
+    [<TestCase("--to-branch-name")>]
+    let ``Branch switch removes and restores nested directories the selected version does not have`` (selector: string) =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+            let bytes = [| 1uy; 2uy; 3uy |]
+
+            let directory path children =
+                let file = if path = Constants.RootDirectoryPath then "file.bin" else $"{path}/file.bin"
+                switchFixtureDirectoryVersion configuration (DirectoryVersionId.NewGuid()) path children file bytes
+
+            let kept = directory "kept" Array.empty
+            let deepest = directory "a/b/c" Array.empty
+            let middle = directory "a/b" [| deepest |]
+            let top = directory "a" [| middle |]
+
+            let nestedTree =
+                [|
+                    directory Constants.RootDirectoryPath [| top; kept |]
+                    top
+                    middle
+                    deepest
+                    kept
+                |]
+
+            let smallerTree =
+                [|
+                    directory Constants.RootDirectoryPath [| kept |]
+                    kept
+                |]
+
+            let initialIndex = GraceIndex()
+
+            for directoryVersion in nestedTree do
+                initialIndex[directoryVersion.DirectoryVersionId] <- directoryVersion
+
+            let initialStatus =
+                { GraceStatus.Default with
+                    Index = initialIndex
+                    RootDirectoryId = nestedTree[0].DirectoryVersionId
+                    RootDirectorySha256Hash = nestedTree[0].Sha256Hash
+                    RootDirectoryBlake3Hash = nestedTree[0].Blake3Hash
+                }
+
+            let onDisk relativePath = Path.Combine(configuration.RootDirectory, relativePath)
+
+            /// Switches to one tree with the selector under test, then checks the saved status and the shared file.
+            let switchTo (tree: LocalDirectoryVersion array) =
+                let reference =
+                    { ReferenceDto.Default with
+                        ReferenceId = ReferenceId.NewGuid()
+                        OwnerId = configuration.OwnerId
+                        OrganizationId = configuration.OrganizationId
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = tree[0].DirectoryVersionId
+                    }
+
+                let branch =
+                    { BranchDto.Default with
+                        OwnerId = configuration.OwnerId
+                        OrganizationId = configuration.OrganizationId
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        BranchName = BranchName configuration.BranchName
+                        LatestReference = reference
+                    }
+
+                let selectorValue =
+                    match selector with
+                    | "--blake3-hash" -> $"{tree[0].Blake3Hash}"
+                    | "--reference-id" -> $"{reference.ReferenceId}"
+                    | _ -> $"{branch.BranchName}"
+
+                withSaveSwitchLoopback
+                    branch
+                    branch
+                    reference
+                    tree
+                    Array.empty
+                    Array.empty<byte>
+                    bytes
+                    (fun () -> ())
+                    (fun serverUri requests _ _ ->
+                        Current().ServerUri <- serverUri
+                        Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
+
+                        let exitCode, output =
+                            captureOutput (fun () ->
+                                (new Branch.Switch())
+                                    .InvokeAsync(
+                                        parse [| "branch"
+                                                 "switch"
+                                                 selector
+                                                 selectorValue |],
+                                        CancellationToken.None
+                                    )
+                                    .GetAwaiter()
+                                    .GetResult())
+
+                        if exitCode <> 0 then
+                            Assert.Fail($"{output}{Environment.NewLine}{String.Join(Environment.NewLine, requests)}"))
+
+                let savedStatus =
+                    LocalStateDb.readStatusSnapshot configuration.GraceStatusFile
+                    |> fun task -> task.GetAwaiter().GetResult()
+
+                savedStatus.RootDirectoryId
+                |> should equal tree[0].DirectoryVersionId
+
+                savedStatus.Index.Keys
+                |> Set.ofSeq
+                |> should
+                    equal
+                    (tree
+                     |> Seq.map (fun directoryVersion -> directoryVersion.DirectoryVersionId)
+                     |> Set.ofSeq)
+
+                File.ReadAllBytes(onDisk "kept/file.bin")
+                |> should equal bytes
+
+            try
+                for file in
+                    nestedTree
+                    |> Seq.collect (fun directoryVersion -> directoryVersion.Files) do
+                    for path in
+                        [
+                            onDisk file.RelativePath
+                            Services.getLocalObjectCachePathForFileVersion file.ToFileVersion
+                        ] do
+                        Directory.CreateDirectory(Path.GetDirectoryName(path))
+                        |> ignore
+
+                        File.WriteAllBytes(path, bytes)
+
+                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
+                |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+                switchTo smallerTree
+                Directory.Exists(onDisk "a") |> should equal false
+
+                switchTo nestedTree
+
+                for path in
+                    [
+                        "a/file.bin"
+                        "a/b/file.bin"
+                        "a/b/c/file.bin"
+                    ] do
+                    File.ReadAllBytes(onDisk path)
+                    |> should equal bytes
+            finally
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
+
     /// Proves a post-Save local-status drift aborts the public Reference command before it mutates the selected target.
     [<Test>]
     let ``Save Reference switch command rejects drift before target mutation`` () =

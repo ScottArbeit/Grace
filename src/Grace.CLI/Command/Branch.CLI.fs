@@ -730,7 +730,7 @@ module Branch =
             | ex -> return Error(GraceError.Create $"Save admission failed before target preparation: {ex.Message}" correlationId)
         }
 
-    /// Builds a Reference target status only from the complete server-selected graph, without retaining Save predecessor descendants.
+    /// Builds local status from only the DirectoryVersions the server returned for the selected version, so no entry from the previous status can remain.
     let internal selectedReferenceTargetStatus (savePredecessorStatus: GraceStatus) (selectedDirectories: IEnumerable<LocalDirectoryVersion>) =
         let selectedIndex = GraceIndex()
 
@@ -752,6 +752,15 @@ module Branch =
                     LastSuccessfulDirectoryVersionUpload = savePredecessorStatus.LastSuccessfulDirectoryVersionUpload
                     LastSuccessfulFileUpload = savePredecessorStatus.LastSuccessfulFileUpload
                 }
+
+    /// Builds local status from a whole-tree server response, and returns it only when it is one complete tree with matching hashes.
+    let internal validatedSelectedTreeStatus (currentStatus: GraceStatus) (directoryVersionDtos: IEnumerable<DirectoryVersionDto>) =
+        directoryVersionDtos
+        |> Seq.map (fun dto -> dto.DirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
+        |> selectedReferenceTargetStatus currentStatus
+        |> Result.bind (fun selectedStatus ->
+            Grace.CLI.LocalStateDb.validateCompleteStatusTree selectedStatus
+            |> Result.map (fun () -> selectedStatus))
 
     /// Projects one WDU outcome into the public outcome name, message, and process exit status shared by human and JSON output.
     let internal projectHashSwitchOutcome outcome =
@@ -3718,10 +3727,7 @@ module Branch =
 
                                     return renderOutput parseResult (GraceResult.Error error)
                                 else
-                                    let targetStatus = updateGraceStatusWithNewDirectoryVersionsFromServer currentStatus directoryDtos
-                                    let targetDirectories = targetStatus.Index.Values |> Seq.toArray
-
-                                    match Grace.CLI.LocalStateDb.validateCompleteStatusTree targetStatus with
+                                    match validatedSelectedTreeStatus currentStatus directoryDtos with
                                     | Error validationError ->
                                         let error =
                                             GraceError.Create
@@ -3729,7 +3735,9 @@ module Branch =
                                                 (getCorrelationId parseResult)
 
                                         return renderOutput parseResult (GraceResult.Error error)
-                                    | Ok () ->
+                                    | Ok targetStatus ->
+                                        let targetDirectories = targetStatus.Index.Values |> Seq.toArray
+
                                         let getReferencesParameters =
                                             GetReferencesParameters(
                                                 OwnerId = graceIds.OwnerIdString,
@@ -3988,10 +3996,7 @@ module Branch =
                                                     (getCorrelationId parseResult)
                                             ))
                                 else
-                                    let targetStatus = updateGraceStatusWithNewDirectoryVersionsFromServer currentStatus directoryDtos
-                                    let targetDirectories = targetStatus.Index.Values |> Seq.toArray
-
-                                    match Grace.CLI.LocalStateDb.validateCompleteStatusTree targetStatus with
+                                    match validatedSelectedTreeStatus currentStatus directoryDtos with
                                     | Error validationError ->
                                         return
                                             renderOutput
@@ -4001,7 +4006,9 @@ module Branch =
                                                         $"The selected DirectoryVersion graph is incomplete: {validationError}"
                                                         (getCorrelationId parseResult)
                                                 ))
-                                    | Ok () ->
+                                    | Ok targetStatus ->
+                                        let targetDirectories = targetStatus.Index.Values |> Seq.toArray
+
                                         let getDownloadUriParameters =
                                             Storage.GetDownloadUriParameters(
                                                 OwnerId = graceIds.OwnerIdString,
