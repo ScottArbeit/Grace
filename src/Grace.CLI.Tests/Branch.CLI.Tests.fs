@@ -3474,6 +3474,84 @@ module BranchCommandTests =
 
         System.Text.RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
 
+    /// A recursive size failure prints the full error before the usual command summary.
+    [<Test>]
+    let ``recursive size prints literal formatting tags in the full error`` () =
+        let parseResult =
+            parse [| "branch"
+                     "get-recursive-size" |]
+
+        let error = GraceError.Create "Cannot read [red]file[/]." correlationId
+
+        let output =
+            captureWideText (fun () ->
+                Branch.renderRecursiveSizeResult parseResult (Error error)
+                |> should equal -1)
+
+        output
+        |> should contain "Error: Cannot read [red]file[/]."
+
+        output
+        |> should contain $"CorrelationId: {correlationId}"
+
+    /// Rebase and status log the complete GraceError, including its properties.
+    [<Test>]
+    let ``branch error log prints brackets once in the message and properties`` () =
+        let error = GraceError.Create "Cannot read app/[id].tsx." correlationId
+
+        error.enhance ("Path", "app/[[copy]]/my%20file")
+        |> ignore
+
+        let output = captureWideText (fun () -> Branch.logBranchError error)
+
+        output
+        |> should contain "Error: Cannot read app/[id].tsx."
+
+        output
+        |> should contain "Path: app/[[copy]]/my%20file"
+
+        output
+        |> should contain $"CorrelationId: {correlationId}"
+
+    /// Switch and status log the exception message even when it contains a closing markup tag.
+    [<Test>]
+    let ``branch exception log prints literal brackets in switch failures`` () =
+        let response = ExceptionResponse.Create(InvalidOperationException("Switch failed [id] [/]"))
+        let output = captureWideText (fun () -> Branch.logBranchError response)
+
+        output
+        |> should contain "Message: Switch failed [id] [/]"
+
+    /// Both switch failure paths show the original message and include details only in Verbose mode.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``switch prints bracketed errors without changing the exit code`` (mode: string) =
+        let parseResult =
+            parse [| "--output"
+                     mode
+                     "branch"
+                     "switch"
+                     "--to-branch-name"
+                     "main" |]
+
+        let error = GraceError.Create "Cannot switch to [id] [/] my%20file." correlationId
+
+        let output =
+            captureWideText (fun () ->
+                Branch.renderSwitchError parseResult error
+                |> should equal -1)
+
+        if mode = "Verbose" then
+            output
+            |> should contain "Error: Cannot switch to [id] [/] my%20file."
+
+            output
+            |> should contain $"CorrelationId: {correlationId}"
+        else
+            output.TrimEnd()
+            |> should equal "Cannot switch to [id] [/] my%20file."
+
     /// Verifies that list-contents prints brackets in a RelativePath and a file name as typed.
     [<Test>]
     let ``list contents prints square brackets in paths and file names`` () =

@@ -937,6 +937,14 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
+    /// Prints the recursive size or the full error, then renders the command result.
+    let internal renderRecursiveSizeResult (parseResult: ParseResult) (result: GraceResult<int64>) =
+        match result with
+        | Ok returnValue -> AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Total file size: {returnValue.ReturnValue:N0}[/]"
+        | Error error -> AnsiConsole.MarkupLine $"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]"
+
+        result |> renderOutput parseResult
+
     /// Reads recursive size impl from ParseResult, local configuration, or Grace ids.
     let private getRecursiveSizeImpl (parseResult: ParseResult) : Tasks.Task<int> =
         if parseResult |> verbose then printParseResult parseResult
@@ -1000,11 +1008,7 @@ module Branch =
                     else
                         Branch.GetRecursiveSize(sdkParameters)
 
-                match result with
-                | Ok returnValue -> AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Total file size: {returnValue.ReturnValue:N0}[/]"
-                | Error error -> AnsiConsole.MarkupLine $"[{Colors.Error}]{error}[/]"
-
-                return result |> renderOutput parseResult
+                return renderRecursiveSizeResult parseResult result
             }
 
     /// Executes the get recursive size command by binding ParseResult values to the SDK request and CLI output contract.
@@ -3617,6 +3621,15 @@ module Branch =
             RunLegacy: ParseResult -> CancellationToken -> Task<int>
         }
 
+    /// Passes the full GraceError or ExceptionResponse to the logger, which escapes markup once.
+    let internal logBranchError error = logToAnsiConsole Colors.Error $"{error}"
+
+    /// Prints failures from switch preparation and execution with details in Verbose mode.
+    let internal renderSwitchError (parseResult: ParseResult) (error: GraceError) =
+        let message = if parseResult |> verbose then error.ToString() else error.Error
+        AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(message)}[/]")
+        -1
+
     /// Executes the switch command by binding ParseResult values to the SDK request and CLI output contract.
     type Switch private (testOperations: SwitchTestOperations option) =
         inherit AsynchronousCommandLineAction()
@@ -5228,13 +5241,7 @@ module Branch =
 
                             match result with
                             | Ok _ -> return 0
-                            | Error error ->
-                                if parseResult |> verbose then
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
-                                else
-                                    AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
-
-                                return -1
+                            | Error error -> return renderSwitchError parseResult error
                         }
 
                     if showOutput then
@@ -5306,7 +5313,7 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
                 | ex ->
                     logToConsole $"{ExceptionResponse.Create ex}"
-                    logToAnsiConsole Colors.Error (Markup.Escape($"{ExceptionResponse.Create ex}"))
+                    logBranchError (ExceptionResponse.Create ex)
                     logToAnsiConsole Colors.Important $"CorrelationId: {(parseResult |> getCorrelationId)}"
                     return -1
             }
@@ -5544,13 +5551,7 @@ module Branch =
                                                     })
 
                                         match switchResult with
-                                        | Error error ->
-                                            if parseResult |> verbose then
-                                                AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
-                                            else
-                                                AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
-
-                                            return -1
+                                        | Error error -> return renderSwitchError parseResult error
                                         | Ok result -> return result
                                     }
             }
@@ -5900,7 +5901,7 @@ module Branch =
                                                 do! updateGraceWatchInterprocessFilePreservingLiveWorkState updatedGraceStatus None
                                                 newGraceStatus <- updatedGraceStatus
 
-                                            | Error error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                                            | Error error -> logBranchError error
 
                                             // Create a save reference to mark the state of the branch after rebase.
                                             let rootDirectoryVersion = getRootDirectoryVersion newGraceStatus
@@ -5937,10 +5938,10 @@ module Branch =
                                                     AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")
                                                     return 0
                                                 | Error error ->
-                                                    logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                                                    logBranchError error
                                                     return -1
                                             | Error error ->
-                                                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                                                logBranchError error
                                                 return -1
                                         else
                                             AnsiConsole.MarkupLine(
@@ -5949,19 +5950,19 @@ module Branch =
 
                                             return -1
                                 else
-                                    logToAnsiConsole Colors.Error (Markup.Escape($"{errors.First()}"))
+                                    logBranchError (errors.First())
                                     return -1
                             else
-                                logToAnsiConsole Colors.Error (Markup.Escape($"{errors.First()}"))
+                                logBranchError (errors.First())
                                 return -1
                         | Error error ->
-                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                            logBranchError error
                             return -1
                 | Error error ->
-                    logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                    logBranchError error
                     return -1
             | Error error ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                logBranchError error
                 return -1
         }
 
@@ -6175,7 +6176,7 @@ module Branch =
             parentBranchPanel.Header <- PanelHeader(parentBranchHeader, Justify.Left)
             parentBranchPanel.Border <- BoxBorder.Double
             outerTable.AddRow(parentBranchPanel) |> ignore
-        | FetchError error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+        | FetchError error -> logBranchError error
         | NoParentBranch ->
             outerTable.AddRow($"[{Colors.Important}]Parent branch[/]: None")
             |> ignore
@@ -6243,7 +6244,7 @@ module Branch =
                 return renderBranchStatus parseResult branchDto parentBranchDto mostRecentReferences parentBranchReferencesState
             | Error error, _
             | _, Error error ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                logBranchError error
                 return -1
         }
 
@@ -6280,7 +6281,7 @@ module Branch =
             with
             | :? OperationCanceledException -> return 1
             | ex ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{ExceptionResponse.Create ex}"))
+                logBranchError (ExceptionResponse.Create ex)
                 return -1
         }
 
