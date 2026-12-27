@@ -191,9 +191,19 @@ type ValidationSetRouteIntegrationTests() =
                             }
 
                         let! listed = scan (Grace.Actors.Services.collectValidationSets (fun _ -> true))
-                        Assert.That(listed |> List.map (fun dto -> dto.ValidationSetId), Is.EqualTo([ setId ]))
+
+                        Assert.That(
+                            listed
+                            |> List.map (fun dto -> dto.ValidationSetId),
+                            Is.EqualTo([ setId ])
+                        )
+
                         let! required = scan (Grace.Actors.Services.collectRequirements branch)
-                        let actual = required |> List.map (fun (_, id, validation) -> id, validation)
+
+                        let actual =
+                            required
+                            |> List.map (fun (_, id, validation) -> id, validation)
+
                         Assert.That(actual, Is.EqualTo([ setId, create.Validations.Head ]))
                     }
                     :> Task)
