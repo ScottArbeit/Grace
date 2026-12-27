@@ -130,15 +130,6 @@ type SaveBoundaryActorTests() =
     let fileWithHashes (relativePath: string) (sha256Hash: string) (blake3Hash: string) size =
         FileVersion.CreateWithHashes (RelativePath relativePath) (Sha256Hash sha256Hash) (Blake3Hash blake3Hash) String.Empty false size
 
-    /// Builds reference Dto test data for the server unit save Boundary Actor scenarios in this file.
-    let referenceDto referenceType =
-        { Grace.Types.Reference.ReferenceDto.Default with
-            ReferenceId = referenceId
-            RepositoryId = repositoryId
-            DirectoryId = directoryVersionId
-            ReferenceType = referenceType
-        }
-
     /// Builds directory With test data for the server unit save Boundary Actor scenarios in this file.
     let directoryWith (files: FileVersion seq) =
         let fileList = List<FileVersion>(files)
