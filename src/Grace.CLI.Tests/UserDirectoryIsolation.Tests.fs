@@ -244,6 +244,7 @@ module UserDirectoryIsolationTests =
     /// Checks child preparation without starting a process, then simulates a separate run with two sibling profiles.
     [<Test>]
     let ``the selected profile reaches child preparation and missing redirects stop operations`` () =
+        TestContext.Out.WriteLine($"CLI test process architecture: {Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}")
         let previous = UserConfiguration.userGraceDirectoryOverride
         let directory = TestUserDirectory.verifyOwned previous
         let profile = Path.GetDirectoryName directory
@@ -274,6 +275,19 @@ module UserDirectoryIsolationTests =
             let home = Path.Combine(root, "developer")
             let original = Path.Combine(home, ".grace")
             Directory.CreateDirectory original |> ignore
+
+            // Exercise the same startup check used by NUnit and the child hook without starting Grace.
+            let limit = AppContext.GetData RepositorySearch.RootSetting
+
+            try
+                AppContext.SetData(RepositorySearch.RootSetting, original)
+                let refusal = Assert.Throws<InvalidOperationException>(fun () -> TestUserDirectory.checkStartupPaths profile directory temporary)
+                Assert.That(refusal.Message, Does.Contain("repository search root differs"))
+            finally
+                AppContext.SetData(RepositorySearch.RootSetting, limit)
+
+            TestUserDirectory.checkStartupPaths profile directory temporary
+
             let selected = Path.Combine(root, $"grace-tests-user-{Guid.NewGuid():N}", ".grace")
             let owned = TestUserDirectory.selectProfile root (Some selected)
             TestUserDirectory.claimProfile owned

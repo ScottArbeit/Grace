@@ -62,6 +62,9 @@ public partial class Program
     /// <summary>Returns the host directory mounted as Azurite data for one test run.</summary>
     internal static string GetTestRunAzuriteDirectory(string runId) => Path.Combine(GetTestRunStateRoot(runId), "azurite");
 
+    /// <summary>Holds the Cosmos emulator certificates under the selected Aspire profile.</summary>
+    internal static string CosmosCertificateDirectory => Path.Combine(LocalStateRoot, "cosmos-cert");
+
     /// <summary>Holds a folder of Grace.Server logs for each test run.</summary>
     internal static string TestRunLogsRoot => Path.Combine(LocalStateRoot, "logs", "test-runs");
 
@@ -643,7 +646,7 @@ public partial class Program
                     });
                     var azuriteDataPath =
                         testRunId is null ? Path.Combine(stateRoot, "azurite") : GetTestRunAzuriteDirectory(testRunId);
-                    var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
+                    var cosmosCertPath = CosmosCertificateDirectory;
 
                 Directory.CreateDirectory(azuriteDataPath);
                 Directory.CreateDirectory(cosmosCertPath);

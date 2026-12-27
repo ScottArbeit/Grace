@@ -8,9 +8,11 @@ stand-in named dotnet.exe. It records its settings and never loads an assembly. 
 stand-in test launcher that writes a synthetic TRX. The interruption cases use the real launcher and a recorder
 that sends Ctrl+C only on a private console shared with the test's own pwsh.
 Pass -ScriptsUnderTest to check another revision's launchers.
+Pass -IgnoreCtrlC to run only the interruption cases with a recorder that ignores Ctrl+C. A launcher may
+stop the recorder itself. If it survives ten seconds, the test stops it, verifies its exit and reports failure.
 #>
 [CmdletBinding()]
-param([string]$ScriptsUnderTest = (Split-Path $PSScriptRoot))
+param([string]$ScriptsUnderTest = (Split-Path $PSScriptRoot), [switch]$IgnoreCtrlC)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -84,6 +86,7 @@ using System.Runtime.InteropServices;
 public class Recorder {
     [DllImport("kernel32.dll")] static extern uint GetConsoleProcessList([Out] uint[] ids, uint size);
     [DllImport("kernel32.dll")] static extern bool GenerateConsoleCtrlEvent(uint signal, uint group);
+    [DllImport("kernel32.dll")] static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);
     static string Read(string name) { return Environment.GetEnvironmentVariable(name); }
     // Interrupt after selection, with and without a profile on disk. Never signal the caller's console.
     static int Interrupt(string root) {
@@ -98,13 +101,18 @@ public class Recorder {
             Directory.CreateDirectory(@"\\?\" + Path.Combine(temp, name));
             File.AppendAllText(@"\\?\" + record, "created\n");
         }
-        File.WriteAllText(Path.Combine(root, "record"), record);
         uint launcher = uint.Parse(File.ReadAllText(Path.Combine(root, "launcher")));
         uint self = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         uint[] ids = new uint[2];
         if (GetConsoleProcessList(ids, 2) != 2 || Array.IndexOf(ids, launcher) < 0 || Array.IndexOf(ids, self) < 0) return 21;
+        if (Read("IGNORE_CTRL_C") == "1") {
+            if (!SetConsoleCtrlHandler(IntPtr.Zero, true)) return 24;
+            File.WriteAllText(Path.Combine(root, "ignoring"), self.ToString());
+        }
+        File.WriteAllText(Path.Combine(root, "record"), record);
         if (!GenerateConsoleCtrlEvent(0, 0)) return 22;
-        System.Threading.Thread.Sleep(10000);
+        // Outlast both the launcher's 60-second timeout and the 10-second recorder grace period.
+        System.Threading.Thread.Sleep(120000);
         return 23;
     }
     public static int Main(string[] args) {
@@ -197,6 +205,7 @@ exit 0
     $info.Environment['PATH'] = $bin
     $info.Environment['CASE_ROOT'] = $root
     $info.Environment['SCENARIO'] = $Scenario
+    $info.Environment['IGNORE_CTRL_C'] = $IgnoreCtrlC ? '1' : '0'
     # Both interruption cases expect the local message with the cleanup records path.
     if ($interrupt) { [void]$info.Environment.Remove('GITHUB_ACTIONS') }
     $info.Environment['DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE'] = 'true'
@@ -208,16 +217,21 @@ exit 0
     if ($interrupt) { [IO.File]::WriteAllText("$root/launcher", "$($child.Id)") }
     $stderr = $child.StandardError.ReadToEndAsync()
     $stdout = $child.StandardOutput.ReadToEndAsync()
-    if (-not $child.WaitForExit(60000)) {
-        $child.Kill($true)
-        [void]$child.WaitForExit(10000)
-        throw "Launcher timed out in $Scenario."
-    }
     if ($interrupt) {
-        # A reused PID belongs to another process. Never signal a process found through a recorded PID.
+        # PowerShell can wait for the recorder even after Ctrl+C. Start checking at the signal, not at launcher exit.
+        $startup = [Diagnostics.Stopwatch]::StartNew()
+        while (-not [IO.File]::Exists("$root/record") -and -not $child.WaitForExit(50)) {
+            if ($startup.Elapsed.TotalSeconds -ge 60) {
+                $child.Kill($true)
+                if (-not $child.WaitForExit(10000)) { throw "Launcher cleanup failed in $Scenario." }
+                throw "Recorder did not reach Ctrl+C in $Scenario."
+            }
+        }
+        # Match creation time and our private executable before stopping a surviving recorder.
         $recorders = @(Get-Content -LiteralPath "$root/recorders")
         if (-not $recorders.Count) { throw 'No recorder reported its identity.' }
         $deadline = [Diagnostics.Stopwatch]::StartNew()
+        $survivors = [Collections.Generic.List[string]]::new()
         foreach ($entry in $recorders) {
             if ($entry -notmatch '^([0-9]+)\|([0-9]+)$') { throw 'Invalid recorder identity.' }
             try { $recorder = [Diagnostics.Process]::GetProcessById([int]$Matches[1]) }
@@ -226,11 +240,27 @@ exit 0
                 if ($recorder.HasExited) { continue }
                 if ($recorder.StartTime.ToUniversalTime().Ticks -ne [long]$Matches[2]) { continue }
                 if (-not $recorder.WaitForExit([Math]::Max(0, 10000 - [int]$deadline.ElapsedMilliseconds))) {
-                    throw "A recorder outlived the interrupted launcher in $Scenario."
+                    if ($recorder.MainModule.FileName -ne (Join-Path $bin 'dotnet.exe')) {
+                        throw "Recorder cleanup refused for unverified process $($recorder.Id)."
+                    }
+                    $recorder.Kill()
+                    if (-not $recorder.WaitForExit(10000)) { throw "Recorder cleanup failed for $($recorder.Id)." }
+                    $survivors.Add("$($recorder.Id) (forced exit confirmed)")
                 }
             } finally { $recorder.Dispose() }
         }
     }
+    if (-not $child.WaitForExit(60000)) {
+        $child.Kill($true)
+        if (-not $child.WaitForExit(10000)) { throw "Launcher cleanup failed in $Scenario." }
+        throw "Launcher timed out in $Scenario. Launcher exit confirmed."
+    }
+    if ($IgnoreCtrlC) {
+        $ignored = [IO.File]::ReadAllText("$root/ignoring")
+        if ($recorders[-1].Split('|')[0] -ne $ignored) { throw 'The test recorder did not register to ignore Ctrl+C.' }
+        Write-Host "$Scenario recorder $ignored ignored Ctrl+C. Exit confirmed."
+    }
+    if ($interrupt -and $survivors.Count) { throw "Recorder survived interruption in $Scenario. Cleanup $survivors" }
     $output = $stdout.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
     $log = $output + $stderr.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
     $calls = @(Get-Content -LiteralPath "$root/calls" -ErrorAction Ignore)
@@ -359,6 +389,7 @@ try {
 '@
     foreach ($case in 'unsafe', 'root', 'results', 'file', 'worktree', 'changed', 'profile', 'home', 'safe', 'success', 'linked-cache', 'replaced',
         'help', 'help-unsafe', 'missing', 'failed', 'interrupt', 'hosted-interrupt') {
+        if ($IgnoreCtrlC -and $case -notin 'interrupt', 'hosted-interrupt') { continue }
         try {
             Invoke-Case $case -HelpCheck:($case -in 'help', 'help-unsafe', 'missing', 'failed')
             Write-Host "PASS $case"

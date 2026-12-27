@@ -421,9 +421,6 @@ module internal TestUserDirectory =
         |> List.map (fun (name, _, actual) -> name, actual)
         |> Map.ofList
 
-    /// Checks the test host or CLI child before it starts work.
-    let checkPaths paths = comparePaths paths (readings paths)
-
     /// Compares each path with a fake developer location and with an absent result. Never opens the fake profile.
     let checkRefusals paths =
         let fake = Path.Combine(Path.GetTempPath(), $"developer-{Guid.NewGuid():N}", ".grace")
@@ -470,6 +467,11 @@ module internal TestUserDirectory =
                 name, temporary, Environment.GetEnvironmentVariable name
         ]
 
+    /// Checks the resolved paths before the test host starts a suite or the child enters Main.
+    let checkStartupPaths profile directory temporary =
+        let paths = cliPaths profile directory temporary
+        comparePaths paths (readings paths)
+
     /// Redirects a grace.dll process that a test started.
     let redirectChild () =
         let profile, directory = acceptFromParent realProfile (Environment.GetEnvironmentVariable >> Option.ofObj)
@@ -481,7 +483,7 @@ module internal TestUserDirectory =
             verifyInside (Some(temporaryDirectory profile)) (Some temporary)
             |> ignore
 
-        cliPaths profile directory temporary |> checkPaths
+        checkStartupPaths profile directory temporary
 
     /// Creates a new profile, which makes this run its owner. One that already exists is refused, even when another process
     /// creates it at the same moment, because this run would later delete files it didn't create. If a directory in it
@@ -598,8 +600,7 @@ type UserDirectorySetUp() =
         ProfileCleanup.record profile "created"
         restoreTemporaryDirectory <- TestUserDirectory.redirectRun profile
 
-        TestUserDirectory.cliPaths profile (Path.Combine(profile, ".grace")) (Path.Combine(profile, "t"))
-        |> TestUserDirectory.checkPaths
+        TestUserDirectory.checkStartupPaths profile (Path.Combine(profile, ".grace")) (Path.Combine(profile, "t"))
 
     /// Removes this run's profile after the last test, unless it may still be needed. Profiles of interrupted runs stay until
     /// someone deletes them, because no test run can tell whether another run's child processes still use one. NUnit calls

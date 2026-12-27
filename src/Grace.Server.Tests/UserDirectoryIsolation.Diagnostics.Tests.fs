@@ -97,6 +97,8 @@ module UserDirectoryIsolationDiagnosticsTests =
     /// Verifies the AppHost model's paths are inside the profile this run's launcher selected. It builds no AppHost.
     [<Test>]
     let ``AppHost paths are inside the selected user directory`` () =
+        TestContext.Out.WriteLine($"Server test process architecture: {Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}")
+
         let selected =
             match Environment.GetEnvironmentVariable Grace.CLI.Tests.TestUserDirectory.VariableName with
             | Grace.CLI.Tests.TestUserDirectory.SelectInTestProcess -> UserConfiguration.getUserGraceDirectory ()
@@ -115,6 +117,7 @@ module UserDirectoryIsolationDiagnosticsTests =
 
         [
             "Aspire root", Path.Combine(selected, "aspire"), Program.LocalStateRoot
+            "Cosmos certificates", Path.Combine(selected, "aspire", "cosmos-cert"), Program.CosmosCertificateDirectory
             "runs", state, Program.TestRunsRoot
             "logs", logs, Program.TestRunLogsRoot
             "run state", run, Program.GetTestRunStateRoot "synthetic"
