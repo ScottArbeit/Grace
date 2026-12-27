@@ -51,7 +51,6 @@
         <Compile Include="Parameters\Visibility.Parameters.fs" />
         <Compile Include="Parameters\Library.Parameters.fs" />
         <Compile Include="Parameters\Branch.Parameters.fs" />
-        <Compile Include="Parameters\Reference.Parameters.fs" />
         <Compile Include="Parameters\Directory.Parameters.fs" />
         <Compile Include="Parameters\Diff.Parameters.fs" />
         <Compile Include="Parameters\Storage.Parameters.fs" />
