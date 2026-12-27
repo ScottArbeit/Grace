@@ -840,7 +840,7 @@ module HostedGrainProbes =
 
                             match released with
                             | Ok () -> releaseFailure.Value <- None
-                            // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:49-60). That's harmless
+                            // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:47-58). That's harmless
                             // unless this holder's acquire confirmed and no earlier attempt may have released it.
                             | Error _ when acquired.Value && not faulted.Value -> releaseFailure.Value <- Some "Error"
                             | Error _ -> releaseFailure.Value <- None

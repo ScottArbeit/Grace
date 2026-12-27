@@ -28,8 +28,6 @@ module GlobalLock =
         /// Coordinates unlocked logic for the GlobalLock actor.
         static member Unlocked = { IsLocked = false; LockedBy = None; LockedAt = None }
 
-    let log = loggerFactory.CreateLogger("GlobalLock.Actor")
-
     /// Implements the Orleans grain for global lock actor.
     type GlobalLockActor() =
         inherit Grain()
