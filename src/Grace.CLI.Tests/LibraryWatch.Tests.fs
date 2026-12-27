@@ -13,6 +13,142 @@ open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
 
+/// Exercise the Watch timer with an in-memory queue and clock. No working copy or server is needed.
+module LibraryLockRetryTests =
+
+    /// Release the file without another observation, or keep it locked through a reconnect at the maximum delay.
+    let private simulate observed otherEdit incompletePull reconnect =
+        task {
+            let start = DateTime.UnixEpoch
+            let catalog = LibraryCatalogDto.CreateInitial(Guid.Empty, NodaTime.Instant.FromUnixTimeTicks(0L), "watch")
+            let pending = Collections.Concurrent.ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
+            let calls = List<int>()
+            let registrations = List<int>()
+            let mutable second = 0
+            let mutable wake = 0
+            let mutable locked = true
+            let mutable catchingUp = true
+
+            if observed then pending["Library/HELD.txt"] <- ()
+
+            let registration =
+                LibraryWatch.Registration(
+                    (fun () -> true),
+                    (fun () ->
+                        registrations.Add second
+                        Task.CompletedTask),
+                    (fun () -> Interlocked.Exchange(&wake, 1) |> ignore)
+                )
+
+            let ports: LibraryWatch.Ports =
+                {
+                    Now = fun () -> start.AddSeconds(float second)
+                    ReadStatus =
+                        fun () ->
+                            Task.FromResult<LibrarySynchronization.LibrarySynchronizationStatus>(
+                                {
+                                    Enabled = true
+                                    Paused = false
+                                    State = if catchingUp then "catchingUp" else "current"
+                                    LibraryCatalogVersion = None
+                                    AppliedCursor = None
+                                    PendingOperationCount = 0
+                                    LastError = None
+                                    LastErrorAt = None
+                                    LastErrorPath = None
+                                    LastErrorOperationId = None
+                                    NextStep = None
+                                    LastSuccessfulSyncAt = None
+                                }
+                            )
+                    EnsureRegistered = registration.EnsureRegistered
+                    Classify =
+                        fun () ->
+                            if not locked then pending.TryRemove("Library/held.txt") |> ignore
+                            pending.TryRemove("Library/other.txt") |> ignore
+                            Task.CompletedTask
+                    Run =
+                        fun () ->
+                            calls.Add second
+                            catchingUp <- locked
+
+                            let capture: LibrarySynchronization.CaptureOutcome =
+                                { Captured = false; DeferredName = false; LockedPaths = if locked then [ "Library/held.txt" ] else [] }
+
+                            LibrarySynchronization.watchRetryPaths (not incompletePull || second > 0) 0 capture
+                            |> Task.FromResult
+                    ReadCatalog = fun () -> Task.FromResult catalog
+                    ReadHealth = fun () -> { LastFailure = None; LastSuccessAtUnixTicks = None }
+                    ClearFailure = ignore
+                    RecordFailure = ignore
+                    Log = ignore
+                }
+
+            let mutable state = LibraryWatch.initialState start catalog
+
+            for tick in 0 .. (if reconnect then 617 else 40) do
+                second <- tick
+                if second = 16 && not reconnect then locked <- false
+                if second = 7 && otherEdit then pending["Library/other.txt"] <- ()
+
+                if reconnect && second = 316 then
+                    registration.Reconnected()
+                    registration.Reconnected()
+
+                let woke = Interlocked.Exchange(&wake, 0) = 1
+                let! next = LibraryWatch.tick ports CancellationToken.None (LibraryWatch.hasNewObservation pending state) woke state
+                state <- next
+
+            if not reconnect then Assert.That(pending, Is.Empty)
+            return calls, registrations
+        }
+
+    /// A requeued observation and catchingUp must both respect the delay. Success restores ordinary pulls.
+    [<TestCase(false); TestCase(true)>]
+    let ``a persistent lock spaces syncs until the file becomes readable`` observed =
+        task {
+            let! calls, _ = simulate observed false false false
+            Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35; 40 ]))
+        }
+
+    /// A second edit and a pull with more pages both need an immediate pass even with a locked path.
+    [<Test>]
+    let ``a lock never delays a different edit or the next page`` () =
+        task {
+            let! calls, _ = simulate true true true false
+            Assert.That(calls |> Seq.take 4, Is.EqualTo([ 0; 1; 6; 7 ]))
+        }
+
+    /// Reconnect must restore hints on the next tick, then the same persistent lock still waits five minutes.
+    [<Test>]
+    let ``reconnect wakes registration once during a five minute lock delay`` () =
+        task {
+            let! calls, registrations = simulate true false false true
+            Assert.That(registrations, Is.EqualTo([ 0; 316 ]))
+            Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35; 75; 155; 315; 316; 616 ]))
+        }
+
+    /// A late reply from the previous connection cannot register the replacement connection.
+    [<Test>]
+    let ``reconnect during registration still registers the new connection`` () =
+        task {
+            let reply = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable calls = 0
+
+            let register () =
+                calls <- calls + 1
+                reply.Task :> Task
+
+            let registration = LibraryWatch.Registration((fun () -> true), register, ignore)
+            let first = registration.EnsureRegistered()
+            registration.Reconnected()
+            reply.SetResult()
+            do! first
+            do! registration.EnsureRegistered()
+            do! registration.EnsureRegistered()
+            Assert.That(calls, Is.EqualTo(2))
+        }
+
 /// Proves a Library failure never stops Grace Watch: each tick records the failure for status, retries on a backoff
 /// and keeps using the last catalog it read. Status is read back through the real local database.
 [<NonParallelizable; OwnTempDirectory>]
@@ -79,8 +215,11 @@ module LibraryWatchTests =
             Classify = fun () -> Task.CompletedTask
             Run =
                 fun () ->
-                    calls.Runs <- calls.Runs + 1
-                    run ()
+                    task {
+                        calls.Runs <- calls.Runs + 1
+                        do! run ()
+                        return []
+                    }
             ReadCatalog =
                 fun () ->
                     calls.CatalogReads <- calls.CatalogReads + 1
@@ -89,6 +228,81 @@ module LibraryWatchTests =
             RecordFailure = recordFailure configuration.GraceStatusFile configuration.RepositoryId
             ClearFailure = clearFailure configuration.GraceStatusFile configuration.RepositoryId
             Log = calls.Logs.Add
+        }
+
+    /// Miss both Add and Remove notifications. Content pulls continue between catalog reads.
+    [<Test>]
+    let ``Watch polls empty and populated catalogs every minute and pulls content every five seconds`` () =
+        task {
+            let! configuration, populated = workingCopy "enabled"
+            let empty = catalog configuration.RepositoryId [||]
+            let calls = Calls()
+            let mutable now = DateTime.UnixEpoch
+            let mutable remote = populated
+            let timer = ports configuration (fun () -> now) calls (fun () -> Task.FromResult remote) (fun () -> Task.CompletedTask)
+            let mutable state = LibraryWatch.initialState now empty
+
+            for second in 0..125 do
+                now <- DateTime.UnixEpoch.AddSeconds(float second)
+                if second = 61 then remote <- empty
+                let! next = LibraryWatch.tick timer CancellationToken.None false false state
+                state <- next
+                Assert.That(calls.CatalogReads, Is.EqualTo(second / 60), $"second {second}")
+                Assert.That(calls.Runs, Is.EqualTo(1 + second / 5), $"second {second}")
+                Assert.That(state.Catalog, Is.EqualTo(if second >= 60 && second < 120 then populated else empty))
+        }
+
+    /// A Repository hint during a failed read must survive that read. Reconnect also bypasses the polling deadline.
+    [<TestCase("disabled"); TestCase("paused"); TestCase("enabled")>]
+    let ``catalog hints and reconnect refresh exclusions independently of sync`` participation =
+        task {
+            let! configuration, populated = workingCopy participation
+            let empty = catalog configuration.RepositoryId [||]
+            let refresh = LibraryWatch.CatalogRefresh(configuration.RepositoryId)
+            let calls = Calls()
+            let mutable registrations = 0
+            let mutable now = DateTime.UnixEpoch
+
+            let read () =
+                if calls.CatalogReads = 2 then
+                    refresh.Changed(configuration.RepositoryId)
+                    Task.FromException<LibraryCatalogDto>(HttpRequestException("offline"))
+                else
+                    Task.FromResult(if calls.CatalogReads = 1 then populated else empty)
+
+            let timer =
+                { ports configuration (fun () -> now) calls read (fun () -> Task.CompletedTask) with
+                    EnsureRegistered =
+                        fun () ->
+                            registrations <- registrations + 1
+                            Task.CompletedTask
+                }
+
+            let tick state =
+                now <- now.AddSeconds(1.0)
+                LibraryWatch.tick timer CancellationToken.None false false (refresh.BeforeTick state)
+
+            refresh.Changed(Guid.NewGuid())
+            let! unchanged = tick (LibraryWatch.initialState now empty)
+            Assert.That(calls.CatalogReads, Is.Zero)
+            refresh.Changed(configuration.RepositoryId)
+            refresh.Changed(configuration.RepositoryId)
+            let! added = tick unchanged
+            Assert.That(added.Catalog, Is.EqualTo(populated))
+            let! quiet = tick added
+            Assert.That(calls.CatalogReads, Is.EqualTo(1))
+            refresh.Reconnected()
+            let! failed = tick quiet
+            Assert.That(failed.CatalogFailures, Is.EqualTo(1))
+            Assert.That(failed.Catalog, Is.EqualTo(populated))
+            let! removed = tick failed
+            Assert.That(removed.Catalog, Is.EqualTo(empty))
+            Assert.That(removed.CatalogFailures, Is.Zero)
+            Assert.That(calls.CatalogReads, Is.EqualTo(3))
+
+            if participation <> "enabled" then
+                Assert.That(registrations, Is.Zero)
+                Assert.That(calls.Runs, Is.Zero)
         }
 
     /// Watch must reach capture on the same tick even when one observed file can't be read.
@@ -185,7 +399,7 @@ module LibraryWatchTests =
             let tickPorts = ports configuration (fun () -> now.Value) calls readCatalog (fun () -> Task.CompletedTask)
 
             let initial = LibraryWatch.initialState now.Value startup
-            now.Value <- now.Value + LibraryWatch.pullInterval
+            now.Value <- now.Value.AddSeconds(60.0)
             let! failed = LibraryWatch.tick tickPorts CancellationToken.None false false initial
 
             Assert.That(calls.CatalogReads, Is.EqualTo(1))
@@ -427,8 +641,7 @@ module LibraryWatchTests =
             let now = DateTime.UtcNow
             let changed = catalog configuration.RepositoryId [| "Library"; "Added" |]
 
-            let tickPorts =
-                ports configuration (fun () -> now + LibraryWatch.pullInterval) calls (fun () -> Task.FromResult changed) (fun () -> Task.CompletedTask)
+            let tickPorts = ports configuration (fun () -> now.AddSeconds(60.0)) calls (fun () -> Task.FromResult changed) (fun () -> Task.CompletedTask)
 
             let! next = LibraryWatch.tick tickPorts CancellationToken.None false false (LibraryWatch.initialState now startup)
             Assert.That(next.Catalog, Is.EqualTo(changed))

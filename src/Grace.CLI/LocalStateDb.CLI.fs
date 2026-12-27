@@ -3705,6 +3705,8 @@ module LocalStateDb =
         }
 
     /// Inserts a missing branch boundary only while the exact materialized status root and absent-row decision remain current.
+    /// The expected status needs only its root identity, because the insert itself checks the saved status metadata and root
+    /// DirectoryVersion row in one transaction.
     let private establishRemoteReferenceBoundaryIfAbsentCore
         (dbPath: string)
         (expectedStatus: GraceStatus)
@@ -3713,9 +3715,7 @@ module LocalStateDb =
         (beforeCommit: unit -> unit)
         =
         task {
-            let mutable expectedRoot = LocalDirectoryVersion.Default
-
-            let hasExactMaterializedRoot =
+            let boundaryMatchesExpectedRoot =
                 boundary.RepositoryId <> RepositoryId.Empty
                 && boundary.BranchId <> BranchId.Empty
                 && boundary.DirectoryId <> DirectoryVersionId.Empty
@@ -3725,14 +3725,9 @@ module LocalStateDb =
                 && not (String.IsNullOrWhiteSpace(string boundary.Sha256Hash))
                 && not (String.IsNullOrWhiteSpace(string boundary.Blake3Hash))
                 && not (String.IsNullOrWhiteSpace boundary.EventCursor)
-                && not (isNull expectedStatus.Index)
-                && expectedStatus.Index.TryGetValue(expectedStatus.RootDirectoryId, &expectedRoot)
-                && expectedRoot.RelativePath = Grace.Shared.Constants.RootDirectoryPath
-                && expectedRoot.Sha256Hash = expectedStatus.RootDirectorySha256Hash
-                && expectedRoot.Blake3Hash = boundary.Blake3Hash
 
-            if not hasExactMaterializedRoot then
-                invalidArg (nameof expectedStatus) "Missing-cursor recovery requires a complete materialized status root matching the boundary."
+            if not boundaryMatchesExpectedRoot then
+                invalidArg (nameof expectedStatus) "Missing-cursor recovery requires a status root matching the boundary."
 
             cancellationToken.ThrowIfCancellationRequested()
             do! ensureDbInitialized dbPath

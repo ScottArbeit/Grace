@@ -137,6 +137,11 @@ module Interfaces =
         /// Retrieves the most recent promotion from this branch.
         abstract member GetLatestPromotion: correlationId: CorrelationId -> Task<ReferenceDto>
 
+        /// Compare and commit a prepared terminal in one ordinary receiving Branch turn.
+        abstract member PublishPromotionSet:
+            setId: PromotionSetId * attempt: Guid * expected: ReferenceId * root: DirectoryVersionId * terminal: ReferenceDto * correlationId: CorrelationId ->
+                Task<bool>
+
         /// Retrieves the parent branch when this branch records one, without resolving the root-parent sentinel as an actor.
         abstract member GetParentBranch: correlationId: CorrelationId -> Task<BranchDto option>
 
@@ -209,6 +214,10 @@ module Interfaces =
         /// Returns the DirectoryVersion instance for this directory.
         abstract member Get: correlationId: CorrelationId -> Task<DirectoryVersionDto>
 
+        /// Returns true while this DirectoryVersion exists in the Repository and its physical deletion hasn't set its
+        /// DeletedAt. Get answers the same question, but copies every file and manifest to do it.
+        abstract member AcceptsOutgoingEdges: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<bool>
+
         /// Returns the list of subdirectories contained in this directory.
         abstract member GetCreatedAt: correlationId: CorrelationId -> Task<Instant>
 
@@ -224,7 +233,8 @@ module Interfaces =
         /// Returns the total size of files contained in this directory. This does not include files in subdirectories; for that, use GetSizeRecursive().
         abstract member GetSize: correlationId: CorrelationId -> Task<int64>
 
-        /// Returns this DirectoryVersion and all of its descendants.
+        /// Returns this DirectoryVersion and all of its descendants, and raises when any of them can't be read. A child
+        /// that doesn't exist is left out, while its parent still names it.
         ///
         /// Orleans doesn't copy an Immutable result, so the array can hold the objects other DirectoryVersion actors use
         /// as their state. Callers must not change the array, the DTOs, or any list inside them.
@@ -399,6 +409,9 @@ module Interfaces =
         /// Sends the reminder to the source actor.
         abstract member Remind: correlationId: CorrelationId -> Task<Result<unit, GraceError>>
 
+    /// Keep these fields together so Orleans uses Grace's JSON serializer for the F# status union.
+    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option; CommitPending: bool }
+
     /// Defines the operations for the PromotionSet actor.
     [<Interface>]
     type IPromotionSetActor =
@@ -412,6 +425,14 @@ module Interfaces =
 
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
+
+        /// Only the live Apply waiting for this Branch turn may supply the matching callback.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member CommitApplied: attempt: Guid * terminal: ReferenceId -> Task<bool>
+
+        /// Read the last committed projection without waiting for a command. None means a write's outcome is unknown.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member GetOutcome: correlationId: CorrelationId -> Task<PromotionSetOutcome option>
 
         /// Returns None only when the actor loaded no record and has no events.
         abstract member GetStored: correlationId: CorrelationId -> Task<PromotionSetDto option>
@@ -612,6 +633,20 @@ module Interfaces =
         /// Validates incoming commands and converts them to persisted events.
         abstract member Handle: command: ApprovalRequestCommand -> eventMetadata: EventMetadata -> Task<GraceResult<ApprovalRequestDecisionResult>>
 
+    /// Holds every webhook rule of one Repository. The grain key is the RepositoryId.
+    [<Interface>]
+    type IWebhookRulesActor =
+        inherit IGrainWithGuidKey
+
+        /// Returns every rule, including disabled and deleted rules. Raises when the saved rules can't be read, so a
+        /// caller can't mistake a failed read for a Repository with no rules.
+        abstract member GetAll: correlationId: CorrelationId -> Task<WebhookRule array>
+
+        /// Saves one change and returns the rule as saved, or None when the Repository has no rule with that ID. Raises
+        /// when the change may not have been saved. The last write wins: an Update or SetStatus that a caller sends again
+        /// is applied again, even over a later change.
+        abstract member Handle: command: WebhookRuleCommand -> correlationId: CorrelationId -> Task<WebhookRule option>
+
     /// Defines the operations for the approval request scope index actor.
     [<Interface>]
     type IApprovalRequestIndexActor =
@@ -788,10 +823,10 @@ module Interfaces =
         /// Allocates and persists the next WorkItemNumber for a repository.
         abstract member AllocateNext: correlationId: CorrelationId -> Task<WorkItemNumber>
 
-    /// Defines the operations for the WorkItem actor.
+    /// Defines the operations for the WorkItem actor. Its key is the WorkItemId plus the RepositoryId that owns the record.
     [<Interface>]
     type IWorkItemActor =
-        inherit IGrainWithGuidKey
+        inherit IGrainWithGuidCompoundKey
 
         /// Returns true if this work item already exists in the database.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>

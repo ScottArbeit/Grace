@@ -296,6 +296,8 @@ open System.IO
 open System.Net
 open System.Net.Http
 open System.Text.Json
+open System.Text.RegularExpressions
+open System.Threading
 
 /// Groups help does not read config coverage for the CLI test project.
 [<NonParallelizable>]
@@ -1414,6 +1416,130 @@ module HelpDoesNotReadConfigTests =
             Directory.Exists(Path.Combine(root, ".grace"))
             |> should equal false)
 
+    /// Matches the start of the refusal from `grace update` in a developer or CI build. Tests run in either kind of build.
+    /// Console output wraps, so human-readable tests match only this part.
+    let private updateRefusalPattern = @"Grace can't update a (developer|CI) build\."
+
+    /// Verifies that `grace update` and `grace update --check` name the kind of build and fail outside a Repository, inside
+    /// one, and beside a malformed graceconfig.json.
+    [<TestCase("Normal", "none", false)>]
+    [<TestCase("Minimal", "none", false)>]
+    [<TestCase("Verbose", "none", false)>]
+    [<TestCase("Normal", "valid", false)>]
+    [<TestCase("Normal", "malformed", false)>]
+    [<TestCase("Normal", "none", true)>]
+    [<TestCase("Minimal", "none", true)>]
+    [<TestCase("Verbose", "none", true)>]
+    [<TestCase("Normal", "valid", true)>]
+    [<TestCase("Normal", "malformed", true)>]
+    let ``update reports that it is unavailable and fails`` (outputFormat: string, configuration: string, check: bool) =
+        withTempDir (fun root ->
+            match configuration with
+            | "valid" -> writeValidConfigWithDeterministicIds root
+            | "malformed" -> writeInvalidConfig root
+            | _ -> ()
+
+            let exitCode, standardOut, _ =
+                runWithCapturedStdoutAndStderr [| "update"
+                                                  if check then "--check"
+                                                  "--output"
+                                                  outputFormat |]
+
+            exitCode |> should equal -1
+
+            Regex.IsMatch(standardOut, updateRefusalPattern)
+            |> should equal true
+
+            Directory.Exists(Path.Combine(root, ".grace"))
+            |> should equal (configuration <> "none"))
+
+    /// Verifies that a failed `grace update` or `grace update --check` writes one JSON error to stdout and nothing to stderr.
+    [<TestCase("none", false)>]
+    [<TestCase("valid", false)>]
+    [<TestCase("malformed", false)>]
+    [<TestCase("none", true)>]
+    [<TestCase("valid", true)>]
+    [<TestCase("malformed", true)>]
+    let ``update json failure is one error document on stdout`` (configuration: string, check: bool) =
+        withTempDir (fun root ->
+            match configuration with
+            | "valid" -> writeValidConfigWithDeterministicIds root
+            | "malformed" -> writeInvalidConfig root
+            | _ -> ()
+
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "Json"
+                                                  "update"
+                                                  if check then "--check" |]
+
+            exitCode |> should equal -1
+
+            let error = assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+
+            Regex.IsMatch(error, "^" + updateRefusalPattern)
+            |> should equal true
+
+            error
+            |> should endWith "Grace didn't check for updates, and this installation was not changed.")
+
+    /// Verifies that the refusal names the kind of build recorded in the version, using sample versions of each kind.
+    [<TestCase("0.2.0-dev.local", "Grace can't update a developer build. This copy of Grace (0.2.0-dev.local) is not a release.")>]
+    [<TestCase("0.2.0-dev.local+abcdef1", "Grace can't update a developer build. This copy of Grace (0.2.0-dev.local+abcdef1) is not a release.")>]
+    [<TestCase("0.2.0-ci.1234+abcdef1", "Grace can't update a CI build. This copy of Grace (0.2.0-ci.1234+abcdef1) is not a release.")>]
+    [<TestCase("0.2.0", "Grace can't update itself in this release.")>]
+    [<TestCase("0.2.0+abcdef1", "Grace can't update itself in this release.")>]
+    [<TestCase("unknown", "Grace can't update itself in this release.")>]
+    let ``update refusal names the kind of build`` (informationalVersion: string, expectedStart: string) =
+        GraceCommand.describeUpdateUnavailable informationalVersion
+        |> should startWith expectedStart
+
+    /// Verifies that asking about `grace update` or `grace update --check` succeeds without running it.
+    [<TestCase("--help", false)>]
+    [<TestCase("--schema", false)>]
+    [<TestCase("--examples", false)>]
+    [<TestCase("--help", true)>]
+    [<TestCase("--schema", true)>]
+    [<TestCase("--examples", true)>]
+    let ``update help and introspection do not run the command`` (option: string, check: bool) =
+        withTempDir (fun _ ->
+            let exitCode, standardOut, _ =
+                runWithCapturedStdoutAndStderr [| "update"
+                                                  if check then "--check"
+                                                  option |]
+
+            exitCode |> should equal 0
+
+            Regex.IsMatch(standardOut, updateRefusalPattern)
+            |> should equal false)
+
+    /// Verifies that only the top-level `update` runs without repository configuration, not other commands named update.
+    [<Test>]
+    let ``webhook update still requires graceconfig`` () =
+        withTempDir (fun _ ->
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "Json"
+                                                  "webhook"
+                                                  "update"
+                                                  "--webhook"
+                                                  "11111111-1111-1111-1111-111111111111"
+                                                  "--event"
+                                                  "promotion-set.applied"
+                                                  "--url"
+                                                  "https://example.test/webhook" |]
+
+            exitCode |> should equal -1
+            standardError |> should equal String.Empty
+
+            use document = parseJsonOutput standardOut
+
+            document
+                .RootElement
+                .GetProperty("Error")
+                .GetString()
+            |> should contain "graceconfig.json")
+
     /// Verifies that root output json is honored for nested commands before config errors.
     [<Test>]
     let ``root output json is honored for nested commands before config errors`` () =
@@ -2294,6 +2420,170 @@ module HelpDoesNotReadConfigTests =
             File.Exists(Path.Combine(root, ".grace", "graceconfig.json"))
             |> should equal false)
 
+    /// Gives the action a function that replaces the handler of every leaf command below a command. Every original handler is
+    /// put back when the action ends, even if it throws. Each module builds its commands once per process, so a handler left
+    /// in place would also run in later tests.
+    let private withReplacedHandlers (handler: CommandLine.ParseResult -> int) (action: (CommandLine.Command -> unit) -> 'T) =
+        let originals = Stack<_>()
+
+        /// Saves and replaces the handler of every leaf command below the given command.
+        let rec replaceHandlers (command: CommandLine.Command) =
+            if command.Subcommands.Count = 0 then
+                originals.Push(struct (command, command.Action))
+                command.SetAction(fun (parseResult: CommandLine.ParseResult) -> handler parseResult)
+            else
+                command.Subcommands |> Seq.iter replaceHandlers
+
+        try
+            action replaceHandlers
+        finally
+            // The newest entry goes first, so a command replaced twice ends with its original handler.
+            for struct (command, original) in originals do
+                command.Action <- original
+
+    /// Verifies that the original handlers come back after the action returns or throws. The commands exist only in this test.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``replaced handlers are restored`` (throws: bool) =
+        let root = CommandLine.RootCommand()
+        let group = CommandLine.Command("group")
+        let withHandler = CommandLine.Command("with-handler")
+        let withoutHandler = CommandLine.Command("without-handler")
+        withHandler.SetAction(fun (_: CommandLine.ParseResult) -> 11)
+        group.Subcommands.Add withHandler
+        group.Subcommands.Add withoutHandler
+        root.Subcommands.Add group
+        let original = withHandler.Action
+
+        /// Runs a command from this test's own tree and returns its exit code.
+        let invoke (name: string) = root.Parse([| "group"; name |]).Invoke()
+
+        /// Replaces the handlers twice, checks that the replacements run, and then throws if asked to.
+        let replaceAndInvoke () =
+            withReplacedHandlers
+                (fun _ -> 22)
+                (fun replaceHandlers ->
+                    replaceHandlers root
+                    replaceHandlers root
+                    invoke "with-handler" |> should equal 22
+                    invoke "without-handler" |> should equal 22
+                    if throws then invalidOp "made-up failure")
+
+        if throws then
+            Assert.Throws<InvalidOperationException>(fun () -> replaceAndInvoke ())
+            |> ignore
+        else
+            replaceAndInvoke ()
+
+        Assert.That(withHandler.Action, Is.SameAs original)
+        Assert.That(withoutHandler.Action, Is.Null)
+        invoke "with-handler" |> should equal 11
+
+    /// Runs the CLI with every command handler replaced by a fake that counts its calls and renders the given result. No
+    /// real handler runs, no request is sent, and no user configuration or history is read. Returns the exit code, stdout,
+    /// stderr, and the number of fake handler calls.
+    let private runWithFakeHandlers (result: GraceResult<'T>) (args: string array) =
+        let mutable handlerCalls = 0
+
+        /// Counts the call and renders the given result.
+        let fakeHandler parseResult =
+            handlerCalls <- handlerCalls + 1
+            Common.renderOutput parseResult result
+
+        /// Builds the real command tree for the requested top-level command, then replaces its handlers.
+        let buildCommands replaceHandlers topLevelToken =
+            // Each test names a top-level command, so only that command's handlers need replacing.
+            topLevelToken
+            |> Option.isSome
+            |> should equal true
+
+            let rootCommand = GraceCommand.buildRootCommand topLevelToken
+            replaceHandlers rootCommand
+            rootCommand
+
+        let history: GraceCommand.InvocationHistory = { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> ()) }
+        let mutable exitCode = 0
+
+        let standardOut, standardError =
+            withReplacedHandlers fakeHandler (fun replaceHandlers ->
+                captureStdoutAndStderr (fun () -> exitCode <- GraceCommand.runWithCommands (buildCommands replaceHandlers) history args))
+
+        exitCode, standardOut, standardError, handlerCalls
+
+    /// Verifies that a field missing from the command's declared result is refused before the command's handler runs.
+    [<TestCase("branch commit -m x", "NoSuchField")>]
+    [<TestCase("authenticate token create --name x", "NoSuchField")>]
+    [<TestCase("authenticate token create --name x", "Summary.NoSuchField")>]
+    [<TestCase("authenticate token create --name x", "summary")>]
+    [<TestCase("branch get", "BranchName.NoSuchField")>]
+    [<TestCase("branch get-commits", "BranchId")>]
+    [<TestCase("config write", "NoSuchField")>]
+    let ``unknown select field is refused before the command runs`` (command: string) (selector: string) =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let args =
+                [|
+                    yield! command.Split(' ')
+                    "--select"
+                    selector
+                |]
+
+            let exitCode, standardOut, standardError, handlerCalls = runWithFakeHandlers (Ok(GraceReturnValue.Create "done" "corr-fake-handler")) args
+
+            handlerCalls |> should equal 0
+            exitCode |> should equal -1
+
+            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+            |> should contain $"--select path '{selector}' was not found in ReturnValue.")
+
+    /// Verifies that a declared field still runs the command once and prints only that field.
+    [<TestCase("BranchName", "\"root\"")>]
+    [<TestCase("LatestPromotion.Class", "\"ReferenceDto\"")>]
+    let ``declared select field runs the command once and prints the field`` (selector: string) (expected: string) =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let exitCode, standardOut, standardError, handlerCalls =
+                runWithFakeHandlers
+                    (Ok(GraceReturnValue.Create Grace.Types.Branch.BranchDto.Default "corr-fake-handler"))
+                    [|
+                        "branch"
+                        "get"
+                        "--select"
+                        selector
+                    |]
+
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+            standardError |> should equal String.Empty
+            standardOut.Trim() |> should equal expected)
+
+    /// Verifies that JSON output without a selection still runs the command once and prints the whole envelope.
+    [<Test>]
+    let ``json output without select runs the command once`` () =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+
+            let exitCode, standardOut, _, handlerCalls =
+                runWithFakeHandlers
+                    (Ok(GraceReturnValue.Create Grace.Types.Branch.BranchDto.Default "corr-fake-handler"))
+                    [|
+                        "branch"
+                        "get"
+                        "--output"
+                        "Json"
+                    |]
+
+            handlerCalls |> should equal 1
+            exitCode |> should equal 0
+
+            (assertGraceEnvelope standardOut)
+                .GetProperty("ReturnValue")
+                .GetProperty("BranchName")
+                .GetString()
+            |> should equal "root")
+
     /// Verifies that render output json error writes grace error envelope with shared field names.
     [<Test>]
     let ``renderOutput json error writes GraceError envelope with shared field names`` () =
@@ -2669,6 +2959,351 @@ module HelpDoesNotReadConfigTests =
 
             standardOut |> should not' (contain "Exception:")
             standardOut |> should not' (contain "at Grace."))
+
+    /// Creates a working directory below root whose .grace holds this configuration text, a local state database, and a cached object.
+    let private createWorkingCopyForConfigWrite (root: string) (configurationText: string) =
+        let workingCopy = Path.Combine(root, "working-copy")
+        let graceDirectory = Path.Combine(workingCopy, Constants.GraceConfigDirectory)
+        let objectDirectory = Path.Combine(graceDirectory, Constants.GraceObjectsDirectory)
+
+        Directory.CreateDirectory(objectDirectory)
+        |> ignore
+
+        File.WriteAllText(Path.Combine(graceDirectory, Constants.GraceConfigFileName), configurationText)
+        // Neither file is valid UTF-8, so reading or rewriting one as text would change its bytes.
+        File.WriteAllBytes(Path.Combine(graceDirectory, Constants.GraceLocalStateDbFileName), [| 0uy; 255uy; 13uy; 10uy; 128uy |])
+        File.WriteAllBytes(Path.Combine(objectDirectory, "only-copy.bin"), [| 254uy; 0uy; 10uy; 192uy |])
+        workingCopy
+
+    /// Reads the bytes of every file below a directory as hexadecimal text, so a test can show that a command changed, added, and deleted nothing.
+    let private readAllFiles (directory: string) =
+        Directory.GetFiles(directory, "*", SearchOption.AllDirectories)
+        |> Array.map (fun path -> Path.GetRelativePath(directory, path), Convert.ToHexString(File.ReadAllBytes path))
+        |> Array.sortBy fst
+
+    /// Verifies that overwriting an unconnected configuration restores the defaults and keeps every other file in .grace.
+    [<Test>]
+    let ``config write overwrite replaces only an unconnected configuration file`` () =
+        withTempDir (fun root ->
+            let configuration = GraceConfiguration(ServerUri = "http://example.invalid:1234")
+            let workingCopy = createWorkingCopyForConfigWrite root (serialize configuration)
+            let configurationName = Path.Combine(Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
+            let before = readAllFiles workingCopy
+
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "Json"
+                                                  "config"
+                                                  "write"
+                                                  "--overwrite"
+                                                  "--directory"
+                                                  workingCopy |]
+
+            Assert.That(exitCode, Is.Zero, standardOut + standardError)
+
+            let after = readAllFiles workingCopy
+            let exceptConfiguration = Array.filter (fun (name, _) -> name <> configurationName)
+
+            after
+            |> Array.map fst
+            |> should equal (before |> Array.map fst)
+
+            exceptConfiguration after
+            |> should equal (exceptConfiguration before)
+
+            let written = deserialize<GraceConfiguration> (File.ReadAllText(Path.Combine(workingCopy, configurationName)))
+
+            written.ServerUri
+            |> should equal "http://127.0.0.1:5000")
+
+    /// Verifies that overwriting a connected configuration is refused, whether the file names the Repository by id or by name.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``config write overwrite refuses a connected working copy`` (identifiedById: bool) =
+        withTempDir (fun root ->
+            let configuration =
+                if identifiedById then
+                    GraceConfiguration(RepositoryId = Guid.Parse("33333333-3333-3333-3333-333333333333"))
+                else
+                    GraceConfiguration(RepositoryName = "connected-repository")
+
+            let workingCopy = createWorkingCopyForConfigWrite root (serialize configuration)
+            let before = readAllFiles workingCopy
+
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "Json"
+                                                  "config"
+                                                  "write"
+                                                  "--overwrite"
+                                                  "--directory"
+                                                  workingCopy |]
+
+            exitCode |> should equal -1
+
+            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+            |> should contain "is connected to a Repository"
+
+            readAllFiles workingCopy |> should equal before)
+
+    /// Verifies that overwriting an unreadable configuration is refused with a Grace error, from inside the directory and through --directory.
+    [<TestCase("not json", true)>]
+    [<TestCase("not json", false)>]
+    [<TestCase("null", true)>]
+    [<TestCase("null", false)>]
+    [<TestCase("", true)>]
+    [<TestCase("", false)>]
+    let ``config write overwrite refuses an unreadable configuration`` (configurationText: string) (runInside: bool) =
+        withTempDir (fun root ->
+            let workingCopy = createWorkingCopyForConfigWrite root configurationText
+            let before = readAllFiles workingCopy
+
+            let directoryArguments =
+                if runInside then
+                    Environment.CurrentDirectory <- workingCopy
+                    Array.empty
+                else
+                    [| "--directory"; workingCopy |]
+
+            let run outputFormat =
+                runWithCapturedStdoutAndStderr (
+                    Array.append
+                        [|
+                            "--output"
+                            outputFormat
+                            "config"
+                            "write"
+                            "--overwrite"
+                        |]
+                        directoryArguments
+                )
+
+            let jsonExitCode, jsonOutput, jsonError = run "Json"
+            jsonExitCode |> should equal -1
+
+            assertGraceErrorEnvelopeOnCleanStreams jsonOutput jsonError
+            |> should contain "can't read the file"
+
+            let humanExitCode, humanOutput, humanError = run "Normal"
+            humanExitCode |> should equal -1
+
+            humanOutput
+            |> should contain "Grace did not overwrite"
+
+            humanOutput + humanError
+            |> should not' (contain "InvalidOperationException")
+
+            readAllFiles workingCopy |> should equal before)
+
+    /// Verifies that a failed replacement keeps the old configuration and every other file, and leaves no temporary file.
+    [<Test>]
+    let ``config write overwrite failure keeps the old configuration`` () =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Only Windows refuses to replace a file that another process has open.")
+
+        withTempDir (fun root ->
+            let configuration = GraceConfiguration(ServerUri = "http://example.invalid:1234")
+            let workingCopy = createWorkingCopyForConfigWrite root (serialize configuration)
+            let before = readAllFiles workingCopy
+            let configurationPath = Path.Combine(workingCopy, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
+
+            let exitCode, standardOut, standardError =
+                // Grace can still read the file, so the command gets as far as replacing it.
+                use _ = new FileStream(configurationPath, FileMode.Open, FileAccess.Read, FileShare.Read)
+
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "Json"
+                                                  "config"
+                                                  "write"
+                                                  "--overwrite"
+                                                  "--directory"
+                                                  workingCopy |]
+
+            exitCode |> should equal -1
+
+            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+            |> should not' (contain "Grace did not overwrite")
+
+            standardOut |> should not' (contain "at Grace.")
+            readAllFiles workingCopy |> should equal before)
+
+    /// Verifies that an existing configuration is left alone when --overwrite is not given.
+    [<Test>]
+    let ``config write without overwrite leaves an existing configuration alone`` () =
+        withTempDir (fun root ->
+            let configuration = GraceConfiguration(ServerUri = "http://example.invalid:1234")
+            let workingCopy = createWorkingCopyForConfigWrite root (serialize configuration)
+            let before = readAllFiles workingCopy
+
+            let exitCode, standardOut, standardError =
+                runWithCapturedStdoutAndStderr [| "--output"
+                                                  "Json"
+                                                  "config"
+                                                  "write"
+                                                  "--directory"
+                                                  workingCopy |]
+
+            Assert.That(exitCode, Is.Zero, standardOut + standardError)
+            readAllFiles workingCopy |> should equal before)
+
+    /// Builds the JSON-mode arguments for `grace config write`.
+    let private configWriteArguments overwrite directoryArguments =
+        Array.concat [ [|
+                           "--output"
+                           "Json"
+                           "config"
+                           "write"
+                       |]
+                       (if overwrite then [| "--overwrite" |] else Array.empty)
+                       directoryArguments ]
+
+    /// Verifies that a filtered working directory is refused by the configuration in the requested directory, not the current one.
+    /// The configuration names no Repository, so only its FilteredReferenceId shows that the directory is filtered.
+    [<TestCase("inside", true)>]
+    [<TestCase("inside", false)>]
+    [<TestCase("outside", true)>]
+    [<TestCase("outside", false)>]
+    [<TestCase("subdirectory", true)>]
+    [<TestCase("subdirectory", false)>]
+    let ``config write refuses a filtered directory without a Repository`` (place: string) (overwrite: bool) =
+        withTempDir (fun root ->
+            let configuration = GraceConfiguration(FilteredReferenceId = Guid.Parse("66666666-6666-6666-6666-666666666666"))
+            let workingCopy = createWorkingCopyForConfigWrite root (serialize configuration)
+            let nested = Path.Combine(workingCopy, "nested")
+            Directory.CreateDirectory(nested) |> ignore
+            let before = readAllFiles workingCopy
+
+            let directoryArguments =
+                match place with
+                | "inside" ->
+                    Environment.CurrentDirectory <- workingCopy
+                    Array.empty
+                | "outside" -> [| "--directory"; workingCopy |]
+                | _ -> [| "--directory"; nested |]
+
+            let exitCode, standardOut, standardError =
+                configWriteArguments overwrite directoryArguments
+                |> runWithCapturedStdoutAndStderr
+
+            exitCode |> should equal -1
+
+            assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
+            |> should contain "filtered working directory is read-only"
+
+            readAllFiles workingCopy |> should equal before)
+
+    /// Verifies that running inside a filtered working directory does not stop a write to an unrelated directory.
+    [<Test>]
+    let ``config write from a filtered directory can write another directory`` () =
+        withTempDir (fun root ->
+            let configuration = GraceConfiguration(FilteredReferenceId = Guid.Parse("66666666-6666-6666-6666-666666666666"))
+            let filtered = createWorkingCopyForConfigWrite root (serialize configuration)
+            let other = Path.Combine(root, "other")
+            Directory.CreateDirectory(other) |> ignore
+            let before = readAllFiles filtered
+            Environment.CurrentDirectory <- filtered
+
+            let exitCode, standardOut, standardError =
+                configWriteArguments false [| "--directory"; other |]
+                |> runWithCapturedStdoutAndStderr
+
+            Assert.That(exitCode, Is.Zero, standardOut + standardError)
+
+            File.Exists(Path.Combine(other, Constants.GraceConfigDirectory, Constants.GraceConfigFileName))
+            |> should equal true
+
+            readAllFiles filtered |> should equal before)
+
+    /// Verifies that writing a missing configuration adds only that file beside existing local state and cached objects.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``config write keeps local state and objects when the configuration is missing`` (overwrite: bool) =
+        withTempDir (fun root ->
+            let workingCopy = createWorkingCopyForConfigWrite root "{}"
+            let configurationName = Path.Combine(Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
+            File.Delete(Path.Combine(workingCopy, configurationName))
+            let before = readAllFiles workingCopy
+
+            let exitCode, standardOut, standardError =
+                configWriteArguments overwrite [| "--directory"; workingCopy |]
+                |> runWithCapturedStdoutAndStderr
+
+            Assert.That(exitCode, Is.Zero, standardOut + standardError)
+
+            let written, others =
+                readAllFiles workingCopy
+                |> Array.partition (fun (name, _) -> name = configurationName)
+
+            written.Length |> should equal 1
+            others |> should equal before)
+
+    /// Verifies that an overwrite waits for a running Connect, then refuses the configuration that Connect saved.
+    /// The command runs on this thread until it first waits, so it has already tried the lease when its task is returned.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``config write overwrite waits for Connect and keeps what it saved`` (configurationExists: bool) =
+        withTempDir (fun root ->
+            let workingCopy = createWorkingCopyForConfigWrite root (serialize (GraceConfiguration()))
+            let configurationPath = Path.Combine(workingCopy, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
+            if not configurationExists then File.Delete(configurationPath)
+
+            let parseResult = GraceCommand.fullRootCommand.Value.Parse(configWriteArguments true [| "--directory"; workingCopy |])
+
+            let connectLease =
+                (WorkingDirectoryUpdateCoordination.Lease.acquireConnect workingCopy CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult()
+
+            let write, connected =
+                try
+                    let write = Config.writeDefaultConfiguration ignore parseResult workingCopy true CancellationToken.None
+                    write.IsCompleted |> should equal false
+
+                    GraceConfiguration(RepositoryId = Guid.Parse("33333333-3333-3333-3333-333333333333"))
+                    |> saveConfigFile configurationPath
+
+                    write, readAllFiles workingCopy
+                finally
+                    WorkingDirectoryUpdateCoordination.Lease.dispose connectLease
+
+            match write.GetAwaiter().GetResult() with
+            | Ok () -> Assert.Fail("The overwrite replaced a configuration that Connect had just saved.")
+            | Error error ->
+                error.Error
+                |> should contain "is connected to a Repository"
+
+            readAllFiles workingCopy |> should equal connected)
+
+    /// Verifies that a Connect that starts after the overwrite's checks waits until the new configuration is in place.
+    [<Test>]
+    let ``Connect waits until config write overwrite has replaced the configuration`` () =
+        withTempDir (fun root ->
+            let workingCopy = createWorkingCopyForConfigWrite root (serialize (GraceConfiguration(ServerUri = "http://example.invalid:1234")))
+            let configurationPath = Path.Combine(workingCopy, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
+            let parseResult = GraceCommand.fullRootCommand.Value.Parse(configWriteArguments true [| "--directory"; workingCopy |])
+            let connect = ref None
+
+            /// Starts a Connect's wait for its lease. The first attempt finishes before the task is returned.
+            let startConnect () =
+                let waiting = WorkingDirectoryUpdateCoordination.Lease.acquireConnect workingCopy CancellationToken.None
+                connect.Value <- Some(waiting, waiting.IsCompleted)
+
+            let write = Config.writeDefaultConfiguration startConnect parseResult workingCopy true CancellationToken.None
+
+            match write.GetAwaiter().GetResult() with
+            | Ok () -> ()
+            | Error error -> Assert.Fail(error.Error)
+
+            match connect.Value with
+            | None -> Assert.Fail("The overwrite never reached its save.")
+            | Some (waiting, acquiredDuringWrite) ->
+                use _ = waiting.GetAwaiter().GetResult()
+                acquiredDuringWrite |> should equal false
+
+                let written = deserialize<GraceConfiguration> (File.ReadAllText configurationPath)
+
+                written.ServerUri
+                |> should equal "http://127.0.0.1:5000")
 
     /// Verifies that missing config in human mode remains human oriented.
     [<Test>]

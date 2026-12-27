@@ -290,7 +290,8 @@ module RestartDurabilityHelpers =
 
             let! uploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent uploadUriParameters)
             let! uploadUriBody = requireOkAsync uploadUriResponse
-            Assert.That(uploadUriResponse.Content.Headers.ContentType, Is.Null)
+            Assert.That(uploadUriResponse.Content.Headers.ContentType, Is.Not.Null)
+            Assert.That(uploadUriResponse.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"))
 
             let uploadUri = Uri uploadUriBody
             let! uploadETag = uploadContentBlockWithSasAsync block.Payload uploadUri
@@ -3300,10 +3301,9 @@ type SharedGraceServerRestartScenarios() =
     member _.ApprovalPolicyStoreIsProcessLocalWhileGeneratedRequestsRemainActorBackedAcrossRestart() =
         ApprovalRestartScenario.verifyAfterRestartAsync (requireContext "Approval" approvalContext)
 
-    /// Verifies Webhook rules and HTTP-observable deliveries remain process-local across the shared restart.
+    /// Verifies Webhook rules survive the shared restart and deliveries remain process-local.
     [<Test>]
-    member _.WebhookRuleAndHttpObservableDeliveriesAreProcessLocalAcrossRestart() =
-        WebhookRestartScenario.verifyAfterRestartAsync (requireContext "Webhook" webhookContext)
+    member _.WebhookRuleSurvivesRestartAndDeliveriesAreProcessLocal() = WebhookRestartScenario.verifyAfterRestartAsync (requireContext "Webhook" webhookContext)
 
     /// Verifies durable actor state rehydrates and continues across the shared restart.
     [<Test>]
