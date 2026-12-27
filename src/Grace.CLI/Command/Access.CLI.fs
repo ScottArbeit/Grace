@@ -528,6 +528,29 @@ module Access =
         else
             Ok parseResult
 
+    /// Keep the Verbose option summary out of JSON selections, including local validation errors.
+    let private printAccessOptions parseResult =
+        if verbose parseResult && not (hasSelect parseResult) then
+            printParseResult parseResult
+
+    let private sendingCommand = "Sending command to the server."
+
+    /// Only successful human-readable replies get a progress row and table. The shared renderer handles all errors.
+    let private renderAccessResult parseResult description renderTable (result: GraceResult<'T>) =
+        match result with
+        | Ok reply when hasOutput parseResult && not (hasSelect parseResult) ->
+            AnsiConsole
+                .Progress(AutoRefresh = true, AutoClear = false, HideCompleted = false)
+                .Columns(progressColumns)
+                .Start(fun context ->
+                    let completed = context.AddTask($"[{Color.DodgerBlue1}]{description}[/]")
+                    completed.Increment(100.0))
+
+            renderTable parseResult reply.ReturnValue
+        | _ -> ()
+
+        renderOutput parseResult result
+
     /// Executes the grant role command by binding ParseResult values to the SDK request and CLI output contract.
     type GrantRole() =
         inherit AsynchronousCommandLineAction()
@@ -536,7 +559,7 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    printAccessOptions parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -563,27 +586,8 @@ module Access =
                                     CorrelationId = getCorrelationId parseResult
                                 )
 
-                            let! result =
-                                if parseResult |> hasOutput then
-                                    progress
-                                        .Columns(progressColumns)
-                                        .StartAsync(fun progressContext ->
-                                            task {
-                                                let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                                let! response = Access.GrantRole(parameters)
-                                                t0.Increment(100.0)
-                                                return response
-                                            })
-                                else
-                                    Access.GrantRole(parameters)
-
-                            match result with
-                            | Ok graceReturnValue ->
-                                renderAssignments parseResult graceReturnValue.ReturnValue
-                                return result |> renderOutput parseResult
-                            | Error error ->
-                                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                                return result |> renderOutput parseResult
+                            let! result = Access.GrantRole(parameters)
+                            return renderAccessResult parseResult sendingCommand renderAssignments result
                     | Error error -> return Error error |> renderOutput parseResult
                 with
                 | ex ->
@@ -601,7 +605,7 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    printAccessOptions parseResult
 
                     let graceIds = parseResult |> normalizeShowRoleAssignmentIds
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -626,27 +630,8 @@ module Access =
                                     CorrelationId = getCorrelationId parseResult
                                 )
 
-                            let! result =
-                                if parseResult |> hasOutput then
-                                    progress
-                                        .Columns(progressColumns)
-                                        .StartAsync(fun progressContext ->
-                                            task {
-                                                let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                                let! response = Access.RevokeRole(parameters)
-                                                t0.Increment(100.0)
-                                                return response
-                                            })
-                                else
-                                    Access.RevokeRole(parameters)
-
-                            match result with
-                            | Ok graceReturnValue ->
-                                renderAssignments parseResult graceReturnValue.ReturnValue
-                                return result |> renderOutput parseResult
-                            | Error error ->
-                                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                                return result |> renderOutput parseResult
+                            let! result = Access.RevokeRole(parameters)
+                            return renderAccessResult parseResult sendingCommand renderAssignments result
                     | Error error -> return Error error |> renderOutput parseResult
                 with
                 | ex ->
@@ -664,7 +649,7 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    printAccessOptions parseResult
 
                     let graceIds = parseResult |> normalizeShowRoleAssignmentIds
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -680,27 +665,8 @@ module Access =
                                 CorrelationId = getCorrelationId parseResult
                             )
 
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Loading my role assignments.[/]")
-                                            let! response = Access.ShowRoleAssignments(parameters)
-                                            t0.Increment(100.0)
-                                            return response
-                                        })
-                            else
-                                Access.ShowRoleAssignments(parameters)
-
-                        match result with
-                        | Ok graceReturnValue ->
-                            renderAssignments parseResult graceReturnValue.ReturnValue
-                            return result |> renderOutput parseResult
-                        | Error error ->
-                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                            return result |> renderOutput parseResult
+                        let! result = Access.ShowRoleAssignments(parameters)
+                        return renderAccessResult parseResult "Loading my role assignments." renderAssignments result
                     | Error error -> return Error error |> renderOutput parseResult
                 with
                 | ex ->
@@ -718,7 +684,7 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    printAccessOptions parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
@@ -749,27 +715,8 @@ module Access =
                                 CorrelationId = getCorrelationId parseResult
                             )
 
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                            let! response = Access.ListRoleAssignments(parameters)
-                                            t0.Increment(100.0)
-                                            return response
-                                        })
-                            else
-                                Access.ListRoleAssignments(parameters)
-
-                        match result with
-                        | Ok graceReturnValue ->
-                            renderAssignments parseResult graceReturnValue.ReturnValue
-                            return result |> renderOutput parseResult
-                        | Error error ->
-                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                            return result |> renderOutput parseResult
+                        let! result = Access.ListRoleAssignments(parameters)
+                        return renderAccessResult parseResult sendingCommand renderAssignments result
                     | Error error -> return Error error |> renderOutput parseResult
                 with
                 | ex ->
@@ -787,7 +734,7 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    printAccessOptions parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
@@ -815,27 +762,8 @@ module Access =
                                 CorrelationId = getCorrelationId parseResult
                             )
 
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                            let! response = Access.UpsertPathPermission(parameters)
-                                            t0.Increment(100.0)
-                                            return response
-                                        })
-                            else
-                                Access.UpsertPathPermission(parameters)
-
-                        match result with
-                        | Ok graceReturnValue ->
-                            renderPathPermissions parseResult graceReturnValue.ReturnValue
-                            return result |> renderOutput parseResult
-                        | Error error ->
-                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                            return result |> renderOutput parseResult
+                        let! result = Access.UpsertPathPermission(parameters)
+                        return renderAccessResult parseResult sendingCommand renderPathPermissions result
                     | Error error -> return Error error |> renderOutput parseResult
                 with
                 | ex ->
@@ -853,7 +781,7 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    printAccessOptions parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -869,27 +797,8 @@ module Access =
                                 CorrelationId = getCorrelationId parseResult
                             )
 
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                            let! response = Access.RemovePathPermission(parameters)
-                                            t0.Increment(100.0)
-                                            return response
-                                        })
-                            else
-                                Access.RemovePathPermission(parameters)
-
-                        match result with
-                        | Ok graceReturnValue ->
-                            renderPathPermissions parseResult graceReturnValue.ReturnValue
-                            return result |> renderOutput parseResult
-                        | Error error ->
-                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                            return result |> renderOutput parseResult
+                        let! result = Access.RemovePathPermission(parameters)
+                        return renderAccessResult parseResult sendingCommand renderPathPermissions result
                     | Error error -> return Error error |> renderOutput parseResult
                 with
                 | ex ->
@@ -907,7 +816,7 @@ module Access =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    printAccessOptions parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
@@ -926,27 +835,8 @@ module Access =
                                 CorrelationId = getCorrelationId parseResult
                             )
 
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                            let! response = Access.ListPathPermissions(parameters)
-                                            t0.Increment(100.0)
-                                            return response
-                                        })
-                            else
-                                Access.ListPathPermissions(parameters)
-
-                        match result with
-                        | Ok graceReturnValue ->
-                            renderPathPermissions parseResult graceReturnValue.ReturnValue
-                            return result |> renderOutput parseResult
-                        | Error error ->
-                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                            return result |> renderOutput parseResult
+                        let! result = Access.ListPathPermissions(parameters)
+                        return renderAccessResult parseResult sendingCommand renderPathPermissions result
                     | Error error -> return Error error |> renderOutput parseResult
                 with
                 | ex ->
@@ -1107,38 +997,22 @@ module Access =
             }
 
     /// Executes the list roles command by binding ParseResult values to the SDK request and CLI output contract.
-    type ListRoles() =
+    type ListRoles internal (listRoles: CommonParameters -> Task<GraceResult<RoleDefinition list>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Uses the SDK for the registered command.
+        new() = ListRoles(Access.ListRoles)
 
         /// Runs the asynchronous list roles action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    printAccessOptions parseResult
 
                     let parameters = CommonParameters(CorrelationId = getCorrelationId parseResult)
 
-                    let! result =
-                        if parseResult |> hasOutput then
-                            progress
-                                .Columns(progressColumns)
-                                .StartAsync(fun progressContext ->
-                                    task {
-                                        let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-                                        let! response = Access.ListRoles(parameters)
-                                        t0.Increment(100.0)
-                                        return response
-                                    })
-                        else
-                            Access.ListRoles(parameters)
-
-                    match result with
-                    | Ok graceReturnValue ->
-                        renderRoles parseResult graceReturnValue.ReturnValue
-                        return result |> renderOutput parseResult
-                    | Error error ->
-                        logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                        return result |> renderOutput parseResult
+                    let! result = listRoles parameters
+                    return renderAccessResult parseResult sendingCommand renderRoles result
                 with
                 | ex ->
                     return
