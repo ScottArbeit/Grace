@@ -556,6 +556,28 @@ module HistoryStorageTests =
             source = None
         }
 
+    /// The command after --select determines whether to record the invocation, even when the selector is named history.
+    [<TestCase("Count", "history", false, false)>]
+    [<TestCase("Count", "history", true, true)>]
+    [<TestCase("history", "quux", false, true)>]
+    let ``shouldRecord skips the select value`` (selector: string, command: string, recordHistory: bool, expected: bool) =
+        let settings = UserConfiguration.HistoryConfiguration(Enabled = true, RecordHistoryCommands = recordHistory)
+
+        let tokens =
+            [|
+                "--output"
+                "Json"
+                "--select"
+                selector
+                command
+                "quux-peek"
+            |]
+
+        let input = { branchStatusInput () with argvOriginal = tokens; argvNormalized = tokens }
+
+        HistoryStorage.shouldRecord input settings
+        |> should equal expected
+
     /// Saves a user configuration with history recording turned on or off.
     let private saveHistoryEnabled (enabled: bool) =
         let configuration = UserConfiguration.UserConfiguration()
