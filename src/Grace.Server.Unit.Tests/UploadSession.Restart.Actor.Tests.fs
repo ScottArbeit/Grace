@@ -1248,7 +1248,9 @@ type UploadSessionRestartActorTests() =
                         Assert.That(puts, Is.Zero)
                         parameters.BranchId <- String.Empty
 
-                    let interrupted = scenario = "interrupted" || scenario = "empty retry"
+                    let interrupted =
+                        scenario = "interrupted"
+                        || scenario = "empty retry"
 
                     if interrupted then
                         stored.BeforeCommit <- fun _ -> failwith "confirmation not saved"
@@ -1284,7 +1286,9 @@ type UploadSessionRestartActorTests() =
                         now <- deadline
                         let! retry = invoke ()
                         Assert.That(retry, Is.EqualTo 400)
-                    elif interrupted || scenario = "shared" || scenario = "abandon" then
+                    elif interrupted
+                         || scenario = "shared"
+                         || scenario = "abandon" then
                         Assert.That(evidence.UploadHolds.Contains owner, Is.True)
 
                         if interrupted then
