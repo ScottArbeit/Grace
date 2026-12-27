@@ -183,7 +183,7 @@ type StorageUsageAccessTests() =
 
     /// On failure, show the exact snapshot NUnit compared and both callers' answers.
     let statusFailure (statuses: int list) (sdk: GraceResult<RepositoryStorageUsage>) (output: string) =
-        Func<string>(fun () ->
+        Func<string> (fun () ->
             let result =
                 match sdk with
                 | Ok returned -> sprintf "Ok %A" returned.ReturnValue
