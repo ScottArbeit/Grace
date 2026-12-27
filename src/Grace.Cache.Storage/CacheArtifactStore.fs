@@ -44,7 +44,7 @@ exception internal CacheArtifactInjectedFailure of CacheArtifactEffect * CacheAr
 /// Holds one managed artifact root coupled to the already-owned private storage database.
 type CacheArtifactStore = private { Store: CacheStore; ManagedRoot: string }
 
-/// Holds independently verified same-root staged bytes until the short serialized publication section.
+/// Holds staged bytes whose source hash matched. Publication checks the file on disk before renaming it.
 type CacheStagedArtifact internal (tuple: CacheArtifactTuple, operationIdentity: string, path: string) =
     member internal _.Tuple = tuple
     member internal _.OperationIdentity = operationIdentity
@@ -361,8 +361,8 @@ module CacheArtifactStore =
     /// Keeps inspection and ordinary commits read-only when Complete bytes disagree.
     let private requireReset _ = RecoveryRequired "Complete SQLite state disagrees with the final file; explicit local reset is required."
 
-    /// Only staged publication can repair an exact Complete tuple while holding the store operation gate.
-    let private classifyWithConnection store tuple (connection: SqliteConnection) onCorrupt =
+    /// Always verify interrupted publications. Only an exact Complete row can use the caller's lookup policy.
+    let private classifyWithConnection store tuple (connection: SqliteConnection) onComplete =
         ensureArtifactSchema connection
         let key = artifactKey tuple
 
@@ -391,17 +391,17 @@ module CacheArtifactStore =
                 deleteExactStaging connection current
                 Absent
         | DurableComplete current when current <> tuple -> Conflict "Complete content already owns this opaque artifact key with a conflicting immutable tuple."
-        | DurableComplete current ->
-            let final = finalPath store current
+        | DurableComplete current -> onComplete (finalPath store current)
 
-            if verifyFile final current then Hit final else onCorrupt final
+    /// Explicit inspection and ordinary commits still check the stored bytes.
+    let private verifiedHit tuple path = if verifyFile path tuple then Hit path else requireReset path
 
     /// Classifies one tuple's finite residue table before a lookup can report local eligibility.
-    let private classify store tuple =
+    let private classify store tuple onComplete =
         CacheStore.withStoreOperation store.Store (fun databasePath ->
             CacheStore.withBusyRetry (fun () ->
                 use connection = CacheStore.openConnection databasePath
-                classifyWithConnection store tuple connection requireReset))
+                classifyWithConnection store tuple connection onComplete))
 
     /// Interrupts one focused test execution immediately before or after its named effect boundary.
     let private executeEffect failurePoint effect action =
@@ -457,15 +457,45 @@ module CacheArtifactStore =
 
         { Store = store; ManagedRoot = root }
 
-    /// Returns local eligibility only after restart classification has ruled out staging and verified final bytes.
-    let inspect store tuple =
+    /// Validate the request before looking up the exact immutable tuple.
+    let private lookup store tuple onComplete =
         match validateTuple tuple with
         | Error message -> Rejected message
         | Ok () ->
             try
-                classify store tuple
+                classify store tuple onComplete
             with
             | :? InvalidOperationException -> RecoveryRequired "Cache artifact metadata is invalid; explicit local reset is required."
+
+    /// Inspect the bytes even for a previously completed ZIP.
+    let inspect store tuple = lookup store tuple (verifiedHit tuple)
+
+    /// Never serve or replace a missing file or a link in the managed artifact directory.
+    let private ownedFile (file: FileInfo) =
+        file.Exists
+        && not (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        && not (file.Directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
+
+    /// A granted GET streams the Complete file once. Connect verifies the complete response before using it.
+    let internal locateForGet store tuple = lookup store tuple (fun path -> if ownedFile (FileInfo path) then Hit path else requireReset path)
+
+    /// The coordinator owns this tuple until publication. Remember which damaged file it checked before downloading.
+    let internal inspectForFill store tuple =
+        let mutable damaged = None
+
+        let outcome =
+            lookup store tuple (fun path ->
+                let file = FileInfo path
+
+                if not (ownedFile file) then
+                    requireReset path
+                elif verifyFile path tuple then
+                    Hit path
+                else
+                    damaged <- Some(file.Length, file.LastWriteTimeUtc)
+                    Absent)
+
+        outcome, damaged
 
     /// Opens only pre-existing readable Cache locations and fails without creating a database, root, lock, or schema.
     let createReader databasePath managedRoot =
@@ -532,7 +562,7 @@ module CacheArtifactStore =
                 CacheStore.withBusyRetry (fun () ->
                     use connection = CacheStore.openConnection databasePath
 
-                    match classifyWithConnection store tuple connection requireReset with
+                    match classifyWithConnection store tuple connection (verifiedHit tuple) with
                     | Hit path -> Hit path
                     | Conflict message -> Conflict message
                     | RecoveryRequired message -> RecoveryRequired message
@@ -607,10 +637,7 @@ module CacheArtifactStore =
                 _created.Dispose()
                 let observedBlake3 = writeAndHash stagedPath source
 
-                if
-                    observedBlake3 <> tuple.ExpectedBlake3
-                    || not (verifyFile stagedPath tuple)
-                then
+                if observedBlake3 <> tuple.ExpectedBlake3 then
                     Error "Staged bytes failed exact lowercase BLAKE3 verification."
                 else
                     Ok(CacheStagedArtifact(tuple, operationIdentity, stagedPath))
@@ -624,8 +651,8 @@ module CacheArtifactStore =
                     releaseStaging operationDirectory
                     Error message
 
-    /// Reclassifies and publishes independently verified staged bytes inside the short serialized section.
-    let publishStaged store (staged: CacheStagedArtifact) =
+    /// Check the staged file once, immediately before the same-root rename. The rename preserves its bytes.
+    let internal publishAfterInspection store damaged (staged: CacheStagedArtifact) =
         let tuple = staged.Tuple
         let operationDirectory = Path.GetDirectoryName(staged.Path)
 
@@ -634,7 +661,7 @@ module CacheArtifactStore =
                 CacheStore.withBusyRetry (fun () ->
                     use connection = CacheStore.openConnection databasePath
 
-                    /// Recheck the staged file under the gate before making its bytes visible.
+                    /// Verify the entire staged file before making its bytes visible.
                     let publish replaceCorrupt final =
                         if not (verifyFile staged.Path tuple) then
                             Rejected "Staged bytes changed after integrity verification."
@@ -647,30 +674,30 @@ module CacheArtifactStore =
                                 File.Move(staged.Path, final, false)
                                 markComplete connection tuple staged.OperationIdentity
 
-                            if verifyFile final tuple then
-                                Filled
-                            else
-                                invalidOp "Terminal success requires verified final bytes."
+                            Filled
 
-                    /// Preserve missing files and links for explicit recovery. Discard abandoned stages on retry.
-                    let repair final =
+                    /// A different publisher may have won while staging. Check changed files before replacing them.
+                    let complete final =
                         let file = FileInfo(final)
 
-                        if
-                            not file.Exists
-                            || file.Attributes.HasFlag(FileAttributes.ReparsePoint)
-                            || file.Directory.Attributes.HasFlag(FileAttributes.ReparsePoint)
-                        then
+                        if not (ownedFile file) then
                             requireReset final
+                        elif damaged
+                             <> Some(file.Length, file.LastWriteTimeUtc)
+                             && verifyFile final tuple then
+                            Hit final
                         else
                             clearStaging store
                             publish true final
 
-                    match classifyWithConnection store tuple connection repair with
+                    match classifyWithConnection store tuple connection complete with
                     | Absent -> publish false (finalPath store tuple)
                     | outcome -> outcome))
         finally
             releaseStaging operationDirectory
+
+    /// Independent publishers have no earlier inspection of the stored file.
+    let publishStaged store staged = publishAfterInspection store None staged
 
     /// Commits one immutable stream with one focused GC-CAL-00 failure injection for production proof.
     let internal commitWithFailure store tuple source failurePoint = commitInternal store tuple source (Some failurePoint)
