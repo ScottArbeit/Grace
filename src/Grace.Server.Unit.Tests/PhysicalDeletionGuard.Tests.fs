@@ -286,7 +286,7 @@ type PhysicalDeletionTestReminders() =
     /// What the Reminder actors hold, by reminder ID.
     member val Stored = Dictionary<Guid, ReminderDto>()
 
-/// Stands in for one Reminder grain: Create overwrites its record, and GetOrAdd keeps the first one.
+/// Stands in for one Reminder grain. Create overwrites its stored record.
 type PhysicalDeletionTestReminderProxy() =
     inherit DispatchProxy()
 
@@ -308,11 +308,6 @@ type PhysicalDeletionTestReminderProxy() =
         | "Create" ->
             this.Reminders.Stored[ this.ReminderId ] <- arguments[0] :?> ReminderDto
             box Task.CompletedTask
-        | "GetOrAdd" ->
-            if not (this.Reminders.Stored.ContainsKey this.ReminderId) then
-                this.Reminders.Stored[ this.ReminderId ] <- arguments[0] :?> ReminderDto
-
-            box (Task.FromResult this.Reminders.Stored[this.ReminderId])
         | name -> failwith $"The test reminder doesn't implement {name}."
 
 /// A RepositoryName grain a test stands in for: the actor's contract, plus the grain context Orleans reads its ID from.
