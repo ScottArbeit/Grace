@@ -40,6 +40,8 @@ public sealed class CacheFillCoordinatorTests
         {
             var result = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "blocked");
             Assert.That(result.IsError && result.ErrorValue.IsRecoveryRequired, Is.True);
+            var stillBlocked = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "still-blocked");
+            Assert.That(stillBlocked.IsError && stillBlocked.ErrorValue.IsRecoveryRequired, Is.True);
             Assert.That(File.ReadAllBytes(path), Is.EqualTo(damaged));
             Assert.That(fixture.StagingEntries, Is.Empty);
         }

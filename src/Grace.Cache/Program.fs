@@ -218,7 +218,11 @@ module Host =
                         | Error TupleConflict ->
                             return problem StatusCodes.Status409Conflict "CacheArtifactConflict" "A conflicting immutable tuple already owns this artifact."
                         | Error CacheFillError.RecoveryRequired ->
-                            return problem StatusCodes.Status409Conflict "CacheRecoveryRequired" "Local Cache state requires an explicit reset."
+                            return
+                                problem
+                                    StatusCodes.Status409Conflict
+                                    "CacheRecoveryRequired"
+                                    "The Cache could not store the ZIP. Retry the request. If it still fails, check local Cache storage."
                         | Error RedemptionFailed ->
                             return problem StatusCodes.Status403Forbidden "CachePermitRedemptionFailed" "Grace Server rejected the fill permit."
                         | Error SourceFailed -> return problem StatusCodes.Status502BadGateway "CacheSourceFailed" "The approved source could not be read."
