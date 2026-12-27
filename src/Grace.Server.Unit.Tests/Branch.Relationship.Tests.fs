@@ -348,7 +348,9 @@ module BranchRelationshipTests =
         let first = append created
         let row, saved = inspect repo c ("first", first)
         Assert.That(row.Parent, Is.EqualTo a)
-        Assert.That(string first["State"].[0].["Revision"], Is.EqualTo "1")
+        let history = first["State"]
+        let entry = history[0]
+        Assert.That(string entry["Revision"], Is.EqualTo "1")
         events.Clear()
         events.AddRange saved
         let moved = append (ParentBranchUpdated b)
