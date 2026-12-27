@@ -274,6 +274,7 @@ module ApplicationContext =
 
         let system =
             match rawSystem with
+            | null -> GracePubSubSystem.UnknownPubSubProvider
             | value when value.Equals("AzureEventHubs", StringComparison.OrdinalIgnoreCase) -> GracePubSubSystem.AzureEventHubs
             | value when value.Equals("AzureServiceBus", StringComparison.OrdinalIgnoreCase) -> GracePubSubSystem.AzureServiceBus
             | value when value.Equals("AWS_SQS", StringComparison.OrdinalIgnoreCase) -> GracePubSubSystem.AwsSqs

@@ -89,9 +89,6 @@ type Owner() =
             Assert.That(openedConnections (), Is.EqualTo 1, "The listing must leave its connection open for the read after it.")
         }
 
-    /// Exposes test context for test diagnostics.
-    member val public TestContext = TestContext.CurrentContext with get, set
-
     /// Verifies the set description with valid values scenario.
     [<Test>]
     [<Repeat(1)>]

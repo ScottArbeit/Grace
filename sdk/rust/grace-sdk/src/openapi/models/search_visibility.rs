@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum SearchVisibility {
-    #[serde(rename = "Visible")]
+    #[serde(rename = "visible")]
     Visible,
-    #[serde(rename = "NotVisible")]
+    #[serde(rename = "notVisible")]
     NotVisible,
 
 }
@@ -24,8 +24,8 @@ pub enum SearchVisibility {
 impl std::fmt::Display for SearchVisibility {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Visible => write!(f, "Visible"),
-            Self::NotVisible => write!(f, "NotVisible"),
+            Self::Visible => write!(f, "visible"),
+            Self::NotVisible => write!(f, "notVisible"),
         }
     }
 }

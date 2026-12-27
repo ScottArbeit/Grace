@@ -200,7 +200,7 @@ export type ReferenceDefaultSentinelBlake3HashEnum = typeof ReferenceDefaultSent
  * @export
  */
 export const ReferenceDefaultSentinelReferenceTypeEnum = {
-    Save: 'Save'
+    Save: 'save'
 } as const;
 export type ReferenceDefaultSentinelReferenceTypeEnum = typeof ReferenceDefaultSentinelReferenceTypeEnum[keyof typeof ReferenceDefaultSentinelReferenceTypeEnum];
 

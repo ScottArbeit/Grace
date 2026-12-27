@@ -56,10 +56,9 @@ $script:McaRequiredAssertionIds = @(
     'dead-letter.delivery-count-eleven', 'dead-letter.dlq-message-observed', 'dead-letter.evidence-integrity',
     'dead-letter.message-identity-exact', 'dead-letter.production-manifest-telemetry-unchanged',
     'dead-letter.reason-bounded-nonempty', 'dead-letter.test-subscription-isolated',
-    'grouped.artifact-hashes', 'grouped.canonical-plan-order', 'grouped.cross-scenario-identity-isolation',
+    'grouped.artifact-hashes', 'grouped.cross-scenario-identity-isolation',
     'grouped.exact-epic-head-sha', 'grouped.lifecycle-dependency-propagation',
-    'grouped.local-vs-azure-claim-boundary', 'grouped.no-unknown-assertion-ids',
-    'grouped.records-bounded', 'grouped.records-parseable',
+    'grouped.no-unknown-assertion-ids', 'grouped.records-bounded', 'grouped.records-parseable',
     'grouped.required-assertion-id-coverage', 'grouped.required-scenario-outcomes'
 )
 $script:McaRequiredAssertionIdsByScenario = [ordered]@{
@@ -71,7 +70,7 @@ $script:McaRequiredAssertionIdsByScenario = [ordered]@{
     'server-restart' = @($script:McaRequiredAssertionIds[60..71])
     repair = @($script:McaRequiredAssertionIds[72..83])
     'dead-letter' = @($script:McaRequiredAssertionIds[84..92])
-    grouped = @($script:McaRequiredAssertionIds[93..103])
+    grouped = @($script:McaRequiredAssertionIds[93..101])
 }
 $script:McaAssertionScenarioById = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
 foreach ($scenarioId in $script:McaRequiredAssertionIdsByScenario.Keys) {

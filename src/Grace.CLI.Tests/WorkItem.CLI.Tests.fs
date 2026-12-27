@@ -42,11 +42,13 @@ module WorkItemCommandTests =
         |> Array.append [| "--output"; "Silent" |]
         |> withIds
 
-    /// Runs a CLI action against an isolated local configuration and removes it after the assertion finishes.
+    /// Clears the test process's server override so the SDK uses the temporary configuration's loopback listener.
     let private withTemporaryGraceConfiguration (serverUri: string) (action: string -> unit) =
         let root = Path.Combine(Path.GetTempPath(), $"grace-description-tests-{Guid.NewGuid():N}")
         let graceDirectory = Path.Combine(root, ".grace")
         let originalDirectory = Environment.CurrentDirectory
+        let serverVariable = Grace.Shared.Constants.EnvironmentVariables.GraceServerUri
+        let originalServerUri = Environment.GetEnvironmentVariable(serverVariable)
 
         Directory.CreateDirectory(graceDirectory)
         |> ignore
@@ -59,10 +61,12 @@ module WorkItemCommandTests =
         File.WriteAllText(Path.Combine(graceDirectory, "graceconfig.json"), serialize configuration)
 
         try
+            Environment.SetEnvironmentVariable(serverVariable, null)
             Environment.CurrentDirectory <- root
             resetConfiguration ()
             action root
         finally
+            Environment.SetEnvironmentVariable(serverVariable, originalServerUri)
             Environment.CurrentDirectory <- originalDirectory
             resetConfiguration ()
 

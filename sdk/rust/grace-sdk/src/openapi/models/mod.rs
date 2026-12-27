@@ -472,6 +472,8 @@ pub mod reference_return_value;
 pub use self::reference_return_value::ReferenceReturnValue;
 pub mod reference_type;
 pub use self::reference_type::ReferenceType;
+pub mod reference_type_name;
+pub use self::reference_type_name::ReferenceTypeName;
 pub mod register_content_block_upload_parameters;
 pub use self::register_content_block_upload_parameters::RegisterContentBlockUploadParameters;
 pub mod remove_library_parameters;

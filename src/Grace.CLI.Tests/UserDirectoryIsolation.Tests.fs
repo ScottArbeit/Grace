@@ -551,6 +551,48 @@ module UserDirectoryIsolationTests =
 
         Configuration.saveConfigFile (Path.Combine(configDirectory, Constants.GraceConfigFileName)) (Configuration.GraceConfiguration())
 
+    /// Checks the search used by config write --directory. The working directory has its own configuration.
+    /// A second configuration in the made-up home stops even an unrestricted search inside this test's files.
+    [<Test>]
+    let ``explicit directory inspection stops before a parent profile`` () =
+        withOwnedRoot (fun root ->
+            let home = Path.Combine(root, "home")
+            let allowed = Path.Combine(home, "allowed")
+            let empty = Path.Combine(allowed, "empty")
+            let repository = Path.Combine(allowed, "repository")
+            let nested = Path.Combine(repository, "nested")
+
+            for directory in [ empty; nested ] do
+                Directory.CreateDirectory directory |> ignore
+
+            for directory in [ root; home; repository ] do
+                createRepository directory
+
+            let previousDirectory = Environment.CurrentDirectory
+            let previousLimit = AppContext.GetData RepositorySearch.RootSetting
+
+            /// Reports malformed files separately so a parse error cannot pass as a refused lookup.
+            let inspect directory =
+                match Configuration.tryInspectDirectoryConfiguration directory with
+                | Ok inspection -> Some inspection.RootDirectory
+                | Error (Configuration.ConfigurationFileNotFound _) -> None
+                | Error (Configuration.ConfigurationFileMalformed (_, message)) -> failwith message
+
+            try
+                Environment.CurrentDirectory <- repository
+                AppContext.SetData(RepositorySearch.RootSetting, home)
+                Assert.That(inspect empty, Is.EqualTo(Some home))
+
+                AppContext.SetData(RepositorySearch.RootSetting, allowed)
+                Assert.That(inspect empty, Is.EqualTo((None: string option)))
+                Assert.That(inspect nested, Is.EqualTo(Some repository))
+
+                AppContext.SetData(RepositorySearch.RootSetting, TestUserDirectory.NoSearch)
+                Assert.That(inspect nested, Is.EqualTo((None: string option)))
+            finally
+                AppContext.SetData(RepositorySearch.RootSetting, previousLimit)
+                Environment.CurrentDirectory <- previousDirectory)
+
     /// Runs both repository searches from a directory with a given limit, then restores everything. Returns what each found.
     let private searchFrom (directory: string) (limit: string) =
         let previousDirectory = Environment.CurrentDirectory

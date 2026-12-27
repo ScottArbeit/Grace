@@ -563,19 +563,17 @@ module Repository =
                 let validations (parameters: SetConflictResolutionPolicyParameters) =
                     [|
                         Repository.repositoryIsNotDeleted context parameters.CorrelationId RepositoryIsDeleted
-                        DiscriminatedUnion.isMemberOf<ConflictResolutionPolicy, RepositoryError>
-                            parameters.ConflictResolutionPolicy
-                            InvalidConflictResolutionPolicy
+                        Repository.toConflictResolutionPolicy parameters.ConflictResolutionPolicy parameters.ConfidenceThreshold
+                        |> Result.map ignore
+                        |> returnValueTask
                     |]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetConflictResolutionPolicyParameters) =
-                    SetConflictResolutionPolicy(
-                        discriminatedUnionFromString<ConflictResolutionPolicy>(
-                            parameters.ConflictResolutionPolicy
-                        )
-                            .Value
-                    )
+                    // The validations already refused any request that doesn't convert.
+                    Repository.toConflictResolutionPolicy parameters.ConflictResolutionPolicy parameters.ConfidenceThreshold
+                    |> Result.get
+                    |> SetConflictResolutionPolicy
                     |> returnValueTask
 
                 context.Items.Add("Command", nameof SetConflictResolutionPolicy)
