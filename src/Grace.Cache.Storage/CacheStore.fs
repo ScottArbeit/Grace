@@ -219,8 +219,7 @@ module CacheStore =
                 sharedStore.OwnershipLock.Dispose()
 
     /// Count registered operations, including those waiting for publication, so tests can coordinate overlapping requests.
-    let internal activeOperationsForTest (store: CacheStore) =
-        lock store.Shared.LifecycleGate (fun () -> store.Shared.ActiveOperationCount)
+    let internal activeOperationsForTest (store: CacheStore) = lock store.Shared.LifecycleGate (fun () -> store.Shared.ActiveOperationCount)
 
     /// Runs one serialized artifact operation while retaining database process ownership through cleanup.
     let internal withStoreOperation (store: CacheStore) operation =

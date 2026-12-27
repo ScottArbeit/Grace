@@ -361,8 +361,10 @@ module internal ConnectCache =
                         match! readProblem fillResponse correlationId cancellationToken with
                         | Error error -> return Error error
                         | Ok problem when
-                            (fillResponse.StatusCode = HttpStatusCode.TooManyRequests && problem.Code = "CacheFillCapacityExceeded")
-                            || (fillResponse.StatusCode = HttpStatusCode.ServiceUnavailable && problem.Code = "CacheSourceUnavailable")
+                            (fillResponse.StatusCode = HttpStatusCode.TooManyRequests
+                             && problem.Code = "CacheFillCapacityExceeded")
+                            || (fillResponse.StatusCode = HttpStatusCode.ServiceUnavailable
+                                && problem.Code = "CacheSourceUnavailable")
                             ->
                             match nextRetry dependencies retry problem.Code with
                             | None -> return Error(problemError correlationId "Cache fill" problem)

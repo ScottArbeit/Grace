@@ -421,7 +421,8 @@ module ConnectCacheTests =
                 try
                     let! _ = run ()
                     Assert.Fail("Expected the Cache GET to be interrupted.")
-                with :? IOException -> ()
+                with
+                | :? IOException -> ()
 
                 fills |> should equal 0
                 consumed |> should equal 0
@@ -445,8 +446,11 @@ module ConnectCacheTests =
                   | "changed-hash"),
                   Error error ->
                     if scenario = "budget" || scenario = "source-budget" then
-                        error.Error |> should contain "expired after 60 seconds"
-                        elapsed |> should equal (TimeSpan.FromSeconds(60.0))
+                        error.Error
+                        |> should contain "expired after 60 seconds"
+
+                        elapsed
+                        |> should equal (TimeSpan.FromSeconds(60.0))
 
                     consumed |> should equal 0
                     gets |> should equal 1
@@ -661,12 +665,9 @@ module ConnectCacheTests =
                                 elif request.Method = HttpMethod.Get then
                                     gets <- gets + 1
 
-                                    if gets = 1 then
-                                        return new HttpResponseMessage(HttpStatusCode.NotFound)
-                                    elif replies[posts - 1] = "bad-get" then
-                                        return zipResponse [| 5uy; 9uy |]
-                                    else
-                                        return zipResponse bytes
+                                    if gets = 1 then return new HttpResponseMessage(HttpStatusCode.NotFound)
+                                    elif replies[posts - 1] = "bad-get" then return zipResponse [| 5uy; 9uy |]
+                                    else return zipResponse bytes
                                 else
                                     let! body = request.Content.ReadAsStringAsync(token)
                                     posts <- posts + 1
@@ -709,8 +710,14 @@ module ConnectCacheTests =
             preparations |> should equal posts
             timers |> should equal 1
             delays.Count |> should equal (posts - 1)
-            let mismatches = replies |> Array.filter ((=) "bad-get") |> Array.length
-            gets |> should equal (1 + mismatches + (if succeeds then 1 else 0))
+
+            let mismatches =
+                replies
+                |> Array.filter ((=) "bad-get")
+                |> Array.length
+
+            gets
+            |> should equal (1 + mismatches + (if succeeds then 1 else 0))
 
             delays[0]
             |> should equal (TimeSpan.FromMilliseconds(100.0))
@@ -718,7 +725,8 @@ module ConnectCacheTests =
             match result with
             | Ok actual when succeeds -> actual |> should equal bytes
             | Error error when not succeeds && Array.last replies = "bad-get" ->
-                error.Error |> should contain "BLAKE3 verification failed"
+                error.Error
+                |> should contain "BLAKE3 verification failed"
             | Error error when not succeeds ->
                 error.Error
                 |> should contain $"CacheSourceUnavailable: Failure {posts}."
@@ -1014,6 +1022,7 @@ module ConnectCacheTests =
             let bytes = buffer.ToArray()
             let original = createPreparation repository version "permit-1" bytes
             let artifact = original.Artifact
+
             let tuple =
                 {
                     Kind = CacheArtifactGrantContract.ArtifactKind
@@ -1025,6 +1034,7 @@ module ConnectCacheTests =
 
             let root = Directory.CreateTempSubdirectory("connect-repair-")
             let database = Path.Combine(root.FullName, "cache.db")
+
             let store =
                 match CacheStore.openStore database with
                 | Opened store -> store
@@ -1033,7 +1043,10 @@ module ConnectCacheTests =
             try
                 let artifacts = CacheArtifactStore.create store (Path.Combine(root.FullName, "managed"))
                 use initial = new MemoryStream(bytes, false)
-                CacheArtifactStore.commit artifacts tuple initial |> should equal Filled
+
+                CacheArtifactStore.commit artifacts tuple initial
+                |> should equal Filled
+
                 let path = CacheArtifactStore.finalPathForTest artifacts tuple
                 let damaged = Array.copy bytes
                 damaged[0] <- damaged[0] ^^^ 1uy
@@ -1056,6 +1069,7 @@ module ConnectCacheTests =
                                     return jsonResponse HttpStatusCode.OK (GraceReturnValue.Create source "repair")
                                 | "/file.zip" ->
                                     sources <- sources + 1
+
                                     if sources = 1 then
                                         return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
                                     else
@@ -1094,7 +1108,10 @@ module ConnectCacheTests =
                                         | Error error -> return failwith $"Unexpected fill error {error}."
                                     else
                                         gets <- gets + 1
-                                        request.Headers.Authorization.Parameter |> should equal (if gets = 1 then "grant-permit-1" else "grant-permit-4")
+
+                                        request.Headers.Authorization.Parameter
+                                        |> should equal (if gets = 1 then "grant-permit-1" else "grant-permit-4")
+
                                         match CacheArtifactStore.locateForGet artifacts tuple with
                                         | Ok stream -> return new HttpResponseMessage(HttpStatusCode.OK, Content = new StreamContent(stream))
                                         | Error error -> return failwith $"Unexpected GET error {error}."
@@ -1129,13 +1146,18 @@ module ConnectCacheTests =
                             consume
 
                     if cancel then Assert.Fail("Expected cancellation during mismatch recovery.")
+
                     match result with
                     | Ok content -> content |> should equal "verified content"
                     | Error error -> Assert.Fail(error.Error)
-                with :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
+                with
+                | :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
 
-                (preparations, gets, posts, sources, consumed) |> should equal (if cancel then (1, 1, 0, 0, 0) else (4, 2, 2, 2, 1))
-                File.ReadAllBytes(path) |> should equal (if cancel then damaged else bytes)
+                (preparations, gets, posts, sources, consumed)
+                |> should equal (if cancel then (1, 1, 0, 0, 0) else (4, 2, 2, 2, 1))
+
+                File.ReadAllBytes(path)
+                |> should equal (if cancel then damaged else bytes)
             finally
                 use connection = CacheStore.openConnection database
                 connection.Close()
