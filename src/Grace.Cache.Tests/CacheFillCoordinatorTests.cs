@@ -29,6 +29,28 @@ public sealed class CacheFillCoordinatorTests
         Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
     }
 
+    /// <summary>A Windows sharing violation during inspection must stop the fill before any source request.</summary>
+    [Platform("Win")]
+    [Test]
+    public async Task ExclusiveLockPreventsFillInspectionUntilReleased()
+    {
+        using var fixture = FillCoordinatorFixture.Create(1);
+        var (path, original, damaged) = await DamageStoredZip(fixture);
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var blocked = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "locked");
+            Assert.That(blocked.IsError && blocked.ErrorValue.IsRecoveryRequired, Is.True);
+            Assert.That(fixture.Handler.SourceCount, Is.EqualTo(1));
+            Assert.That(fixture.StagingEntries, Is.Empty);
+        }
+
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(damaged));
+        var retry = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "released");
+        Assert.That(retry.IsOk, Is.True, () => retry.ErrorValue.ToString());
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(original));
+    }
+
     /// <summary>Windows can refuse replacement when another reader denies delete sharing. Leave the file intact for a later retry.</summary>
     [Platform("Win")]
     [Test]

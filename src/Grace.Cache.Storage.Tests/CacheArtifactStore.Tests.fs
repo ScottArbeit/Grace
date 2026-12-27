@@ -153,9 +153,9 @@ type private ConflictControlExpectation =
 [<TestFixture>]
 type CacheArtifactStoreTests() =
 
-    /// A GET started while replacement owns the file must see the installed ZIP. An earlier GET keeps its old bytes.
+    /// Start repair after GET selects its ZIP but before it opens the handle. Only the next GET sees the repair.
     [<Test>]
-    member _.``GET overlaps replacement without opening the temporary gap``() =
+    member _.``repair waits for GET to open the selected ZIP``() =
         let databasePath, _, store, artifacts = CacheArtifactStoreTestSupport.createSession ()
         let payload = CacheArtifactStoreTestSupport.payload
         let tuple = CacheArtifactStoreTestSupport.createTuple "overlap" payload
@@ -172,29 +172,30 @@ type CacheArtifactStoreTests() =
             CacheArtifactStore.commit artifacts tuple source |> CacheArtifactStoreTestSupport.requireOutcome Filled
             let damaged = Array.zeroCreate<byte> payload.Length
             File.WriteAllBytes(path, damaged)
-            use previous = CacheArtifactStore.locateForGet artifacts tuple |> CacheArtifactStoreTestSupport.requireStream
             let _, damage = CacheArtifactStore.inspectForFill artifacts tuple
             use fresh = CacheArtifactStoreTestSupport.source payload
             let staged = CacheArtifactStore.stage artifacts tuple fresh |> CacheArtifactStoreTestSupport.requireStaged
-            use gap = new Threading.ManualResetEventSlim()
-            use started = new Threading.ManualResetEventSlim()
+            use selected = new Threading.ManualResetEventSlim()
             let timeout = TimeSpan.FromSeconds(5.0)
 
-            /// Simulate a missing final name during replacement, then install the verified file.
-            let replace (candidate: string) (final: string) =
-                File.Move(final, final + ".old")
-                gap.Set()
-                if not (started.Wait(timeout)) then failwith "GET did not start."
-                File.Move(final + ".old", final)
-                File.Replace(candidate, final, null)
-
             let repair =
-                Threading.Tasks.Task.Run(fun () -> CacheArtifactStore.publishWithReplacement replace artifacts damage staged)
+                Threading.Tasks.Task.Run(fun () ->
+                    if not (selected.Wait(timeout)) then failwith "GET did not select the ZIP."
+                    CacheArtifactStore.publishAfterInspection artifacts damage staged)
 
-            if not (gap.Wait(timeout)) then failwith "Replacement did not start."
-            started.Set()
-            use current = CacheArtifactStore.locateForGet artifacts tuple |> CacheArtifactStoreTestSupport.requireStream
+            /// Both operations must be registered before GET opens the file. A premature unlock lets repair finish first.
+            let beforeOpen () =
+                selected.Set()
+
+                if not (Threading.SpinWait.SpinUntil((fun () -> repair.IsCompleted || CacheStore.activeOperationsForTest store = 2), timeout)) then
+                    failwith "Repair did not reach publication."
+
+            use previous =
+                CacheArtifactStore.locateForGetWith beforeOpen artifacts tuple
+                |> CacheArtifactStoreTestSupport.requireStream
+
             repair.GetAwaiter().GetResult() |> CacheArtifactStoreTestSupport.requireOutcome Filled
+            use current = CacheArtifactStore.locateForGet artifacts tuple |> CacheArtifactStoreTestSupport.requireStream
             Assert.That(read previous, Is.EqualTo<byte>(damaged))
             Assert.That(read current, Is.EqualTo<byte>(payload))
         finally

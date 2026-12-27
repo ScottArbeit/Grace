@@ -486,14 +486,15 @@ module CacheArtifactStore =
         && not (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
         && not (file.Directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
 
-    /// Open the selected ZIP before a repair can replace it. The response owns the handle and streams outside the lock.
-    let internal locateForGet store tuple =
+    /// Allow the overlap test to start a repair between selecting the ZIP and opening its handle.
+    let internal locateForGetWith (beforeOpen: unit -> unit) store tuple =
         /// A file removed or locked by another process is unavailable to this GET.
         let openResponse outcome =
             match outcome with
             | Hit path ->
                 try
                     if ownedFile (FileInfo path) then
+                        beforeOpen ()
                         Ok(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read ||| FileShare.Delete))
                     else
                         Error(requireReset path)
@@ -504,21 +505,28 @@ module CacheArtifactStore =
 
         lookupWith store tuple Hit openResponse
 
+    /// Open the selected ZIP before a repair can replace it. The response owns the handle and streams outside the lock.
+    let internal locateForGet store tuple = locateForGetWith ignore store tuple
+
     /// The coordinator owns this tuple until publication. Remember which damaged file it checked before downloading.
     let internal inspectForFill store tuple =
         let mutable damaged = None
 
         let outcome =
             lookup store tuple (fun path ->
-                let file = FileInfo path
+                try
+                    let file = FileInfo path
 
-                if not (ownedFile file) then
-                    requireReset path
-                elif verifyFile path tuple then
-                    Hit path
-                else
-                    damaged <- Some(file.Length, file.LastWriteTimeUtc)
-                    Absent)
+                    if not (ownedFile file) then
+                        requireReset path
+                    elif verifyFile path tuple then
+                        Hit path
+                    else
+                        damaged <- Some(file.Length, file.LastWriteTimeUtc)
+                        Absent
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException -> RecoveryRequired "The Cache could not inspect the stored ZIP.")
 
         outcome, damaged
 

@@ -1025,7 +1025,10 @@ module ConnectCacheTests =
 
             let root = Directory.CreateTempSubdirectory("connect-repair-")
             let database = Path.Combine(root.FullName, "cache.db")
-            let store = (CacheStore.openStore database).Store
+            let store =
+                match CacheStore.openStore database with
+                | Opened store -> store
+                | CacheDatabaseInUse -> failwith "The isolated Cache database is already in use."
 
             try
                 let artifacts = CacheArtifactStore.create store (Path.Combine(root.FullName, "managed"))
