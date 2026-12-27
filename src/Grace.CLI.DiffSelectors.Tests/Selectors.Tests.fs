@@ -36,6 +36,8 @@ module Selectors =
             secondHash
         |]
 
+    let private oneId = [| "directoryid"; "--directory-version-id-1"; string firstId |]
+
     let private twoIds =
         [|
             "directoryid"
@@ -49,6 +51,7 @@ module Selectors =
     let private runWithOutput json reject (arguments: string array) =
         jsonOutput <- json
         requests.Clear()
+        workingTreeAccesses <- 0
         rejectDiff <- reject
         let parsed = Diff.Build.Parse arguments
         Assert.That(parsed.Errors, Is.Empty)
@@ -288,45 +291,55 @@ module Selectors =
 
     /// With one ID, the second ID comes from Watch.
     [<Test>]
-    let ``one DirectoryVersion compares with the current root`` () =
-        expectDiff
-            [|
-                "directoryid"
-                "--directory-version-id-1"
-                string firstId
-            |]
-            (ById(firstId, rootId))
+    let ``one DirectoryVersion compares with the current root`` () = expectDiff oneId (ById(firstId, rootId))
 
-    /// Supplying both IDs must bypass the default for the second ID.
+    /// An explicit pair must not acquire a lease, resolve a write Branch or inspect pending edits.
     [<Test>]
-    let ``two DirectoryVersions compare the named versions`` () = expectDiff twoIds (ById(firstId, secondId))
+    let ``two DirectoryVersions compare the named versions`` () =
+        withoutWatch true (fun () ->
+            expectDiff twoIds (ById(firstId, secondId))
+            Assert.That(workingTreeAccesses, Is.Zero)
+            Assert.That(editPending, Is.EqualTo(Some true)))
 
-    /// Without Watch, the recorded Branch root is available without uploading or saving.
+    /// A clean scan can reuse the recorded root without a Save.
     [<Test>]
-    let ``one DirectoryVersion uses the recorded root when Watch is stopped`` () =
-        watchRunning <- false
+    let ``one DirectoryVersion reuses the clean root when Watch is stopped`` () =
+        withoutWatch false (fun () -> expectDiff oneId (ById(firstId, recordedRootId)))
 
-        try
-            expectDiff
-                [|
-                    "directoryid"
-                    "--directory-version-id-1"
-                    string firstId
-                |]
-                (ById(firstId, recordedRootId))
-        finally
-            watchRunning <- true
+    /// An edit changes only the second operand. Repeating the comparison needs no further Save.
+    [<Test>]
+    let ``one DirectoryVersion includes an unsaved edit when Watch is stopped`` () =
+        withoutWatch true (fun () ->
+            let code, output = run false oneId
+            Assert.That(code, Is.Zero, output)
+            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId; ById(firstId, rootId) |], output)
+            Assert.That(output, Does.Contain "Change from-diff.txt")
+            Assert.That(statusRoot, Is.EqualTo rootId)
+            expectDiff oneId (ById(firstId, rootId)))
+
+    /// A rejected Save cannot leave a comparison against the stale root or advance Grace Status.
+    [<Test>]
+    let ``one DirectoryVersion stops when the Save fails`` () =
+        withoutWatch true (fun () ->
+            rejectSave <- true
+            let code, output = run false oneId
+            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId |])
+            Assert.That(code, Is.Not.Zero, output)
+            Assert.That(output, Does.Contain "Save refused")
+            Assert.That(statusRoot, Is.EqualTo recordedRootId))
 
     /// Check that a request reached the rejecting stand-in before checking the exit code.
     [<TestCase("tag")>]
     [<TestCase("sha")>]
     [<TestCase("blake3")>]
     [<TestCase("directoryid")>]
+    [<TestCase("single-id")>]
     let ``a rejected comparison returns an error`` (verb: string) =
         let arguments, expected =
             match verb with
             | "tag" -> newestTag, ById(v2.DirectoryId, rootId)
             | "directoryid" -> twoIds, ById(firstId, secondId)
+            | "single-id" -> oneId, ById(firstId, rootId)
             | "sha" -> twoHashes, BySha(firstHash, secondHash)
             | "blake3" -> twoBlake3Hashes, ByBlake3(firstHash, secondHash)
             | _ -> invalidArg "verb" verb

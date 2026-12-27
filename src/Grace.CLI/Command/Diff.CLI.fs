@@ -348,8 +348,7 @@ module Diff =
         /// Stores a parsed command value for handler execution.
         member val public BranchName = BranchName String.Empty with get, set
 
-    /// Stops a JSON run if a step gathered errors about single files, so it never returns a diff that leaves a file out. Other
-    /// output prints those errors as they happen and gathers none, so it never stops here.
+    /// Stop a JSON Reference comparison or single-ID capture if a failed read would leave a file out.
     let private stopOnFileErrors (fileErrors: ConcurrentQueue<string>) =
         if not fileErrors.IsEmpty then
             let details = String.Join(Environment.NewLine, fileErrors |> Seq.distinct)
@@ -734,77 +733,55 @@ module Diff =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
             task { return! diffToReferenceType parseResult ReferenceType.Tag }
 
-    /// Executes the directory id handler command by binding ParseResult values to the SDK request and CLI output contract.
-    type DirectoryIdHandler() =
-        inherit AsynchronousCommandLineAction()
+    /// A single DirectoryVersionId and a SHA-256 comparison use the same working copy.
+    module private WorkingTreeDiff =
+        /// Select the SDK request after the working copy is ready.
+        type Comparison =
+            | ById
+            | BySha
 
-        /// Runs the asynchronous directory id handler action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
+        /// Keep the caller's first ID whether the second ID is explicit or comes from the working copy.
+        let private compareIds (parseResult: ParseResult) (graceIds: GraceIds) secondId =
+            Diff.GetDiff(
+                GetDiffParameters(
+                    OwnerId = graceIds.OwnerIdString,
+                    OwnerName = graceIds.OwnerName,
+                    OrganizationId = graceIds.OrganizationIdString,
+                    OrganizationName = graceIds.OrganizationName,
+                    RepositoryId = graceIds.RepositoryIdString,
+                    RepositoryName = graceIds.RepositoryName,
+                    DirectoryVersionId1 = parseResult.GetValue(Options.directoryVersionId1),
+                    DirectoryVersionId2 = secondId,
+                    CorrelationId = graceIds.CorrelationId
+                )
+            )
+
+        /// Two explicit IDs bypass the working tree, including write Branch resolution and capture.
+        let run (parseResult: ParseResult) comparison =
             task {
                 if parseResult |> verbose then printParseResult parseResult
 
-                let validateIncomingParameters = parseResult |> Validations.CommonValidations
+                match Validations.CommonValidations parseResult with
+                | Error error -> return (Error error) |> renderOutput parseResult
+                | Ok _ when comparison = ById && not (hasOutput parseResult) -> return 0
+                | Ok _ when comparison = ById && parseResult.GetResult(Options.directoryVersionId2) <> null ->
+                    let secondId = parseResult.GetValue(Options.directoryVersionId2)
 
-                match validateIncomingParameters with
-                | Ok _ when parseResult |> hasOutput ->
-                    let graceIds = getNormalizedIdsAndNames parseResult
-
-                    // An explicit pair needs no local state. Otherwise use the current Branch root without creating a Save.
-                    let! secondId =
-                        task {
-                            if
-                                parseResult.GetResult(Options.directoryVersionId2)
-                                <> null
-                            then
-                                return parseResult.GetValue(Options.directoryVersionId2)
-                            else
-                                match! getGraceWatchStatus () with
-                                | Some status -> return status.RootDirectoryId
-                                | None ->
-                                    let! status = readGraceStatusFile ()
-                                    return status.RootDirectoryId
-                        }
-
-                    let parameters =
-                        GetDiffParameters(
-                            OwnerId = graceIds.OwnerIdString,
-                            OwnerName = graceIds.OwnerName,
-                            OrganizationId = graceIds.OrganizationIdString,
-                            OrganizationName = graceIds.OrganizationName,
-                            RepositoryId = graceIds.RepositoryIdString,
-                            RepositoryName = graceIds.RepositoryName,
-                            DirectoryVersionId1 = parseResult.GetValue(Options.directoryVersionId1),
-                            DirectoryVersionId2 = secondId,
-                            CorrelationId = graceIds.CorrelationId
-                        )
-
-                    match! Diff.GetDiff parameters with
+                    match! compareIds parseResult (getNormalizedIdsAndNames parseResult) secondId with
                     | Ok value ->
                         printDiffResults value.ReturnValue
                         return 0
                     | Error error ->
                         logToAnsiConsole Colors.Error $"Error submitting diff: {error.Error}"
                         return 1
-                | Ok _ -> return 0
-                | Error error -> return (Error error) |> renderOutput parseResult
-            }
-
-    /// Executes the sha handler command by binding ParseResult values to the SDK request and CLI output contract.
-    type ShaHandler() =
-        inherit AsynchronousCommandLineAction()
-
-        /// Runs the asynchronous sha handler action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
-            task {
-                if parseResult |> verbose then printParseResult parseResult
-
-                let validateIncomingParameters = parseResult |> Validations.CommonValidations
-
-                match validateIncomingParameters with
                 | Ok _ ->
                     let! graceIds = getDirectoryWriteIds parseResult
 
                     if parseResult |> hasOutput then
+                        let command = if comparison = ById then "directoryid" else "sha"
+                        let fileErrors = ConcurrentQueue<string>()
+                        use _fileErrors = if comparison = ById then collectFileErrors fileErrors else null
+
                         // The diff is printed after the progress display closes.
                         let fetchedDiff = ref None
 
@@ -830,9 +807,8 @@ module Diff =
 
                                         let mutable rootDirectoryId = DirectoryVersionId.Empty
                                         let mutable rootDirectorySha256Hash = Sha256Hash String.Empty
-                                        let mutable previousDirectoryIds: HashSet<DirectoryVersionId> = null
 
-                                        // Check for latest commit and latest root directory version from grace watch. If it's running, we know GraceStatus is up-to-date.
+                                        // Watch supplies the current root. Otherwise scan the working copy before comparing.
                                         match! getGraceWatchStatus () with
                                         | Some graceWatchStatus ->
                                             t0.Value <- 100.0
@@ -843,14 +819,14 @@ module Diff =
                                             t5.Value <- 100.0
                                             rootDirectoryId <- graceWatchStatus.RootDirectoryId
                                             rootDirectorySha256Hash <- graceWatchStatus.RootDirectorySha256Hash
-                                            previousDirectoryIds <- graceWatchStatus.DirectoryIds
                                         | None ->
                                             let! previousGraceStatus = readGraceStatusFile ()
-                                            let mutable graceStatus = previousGraceStatus
                                             t0.Value <- 100.0
                                             t1.StartTask()
                                             let! differences = scanForDifferences previousGraceStatus
+                                            stopOnFileErrors fileErrors
                                             let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+                                            stopOnFileErrors fileErrors
                                             t1.Value <- 100.0
 
                                             t2.StartTask()
@@ -858,9 +834,9 @@ module Diff =
                                             let! (updatedGraceStatus, newDirectoryVersions) =
                                                 getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
 
+                                            stopOnFileErrors fileErrors
                                             rootDirectoryId <- updatedGraceStatus.RootDirectoryId
                                             rootDirectorySha256Hash <- updatedGraceStatus.RootDirectorySha256Hash
-                                            previousDirectoryIds <- updatedGraceStatus.Index.Keys.ToHashSet()
                                             t2.Value <- 100.0
 
                                             t3.StartTask()
@@ -882,6 +858,7 @@ module Diff =
                                                 )
 
                                             let! uploadResult = uploadFilesToObjectStorage getUploadMetadataForFilesParameters
+                                            stopOnFileErrors fileErrors
 
                                             let uploadedFileVersions =
                                                 match uploadResult with
@@ -932,7 +909,7 @@ module Diff =
                                                     match!
                                                         createSaveReference
                                                             (getRootDirectoryVersion updatedGraceStatus)
-                                                            $"Created during `grace diff sha` operation."
+                                                            $"Created during `grace diff {command}` operation."
                                                             (getCorrelationId parseResult)
                                                         with
                                                     | Ok saveReference -> ()
@@ -946,31 +923,33 @@ module Diff =
 
                                         t6.StartTask()
 
-                                        let sha256Hash1 = parseResult.GetValue(Options.sha256Hash1)
+                                        let! result =
+                                            match comparison with
+                                            | ById -> compareIds parseResult graceIds rootDirectoryId
+                                            | BySha ->
+                                                let sha256Hash2 =
+                                                    if parseResult.GetResult(Options.sha256Hash2) = null then
+                                                        rootDirectorySha256Hash
+                                                    else
+                                                        parseResult.GetValue(Options.sha256Hash2)
 
-                                        let sha256Hash2 =
-                                            if parseResult.GetResult(Options.sha256Hash2) = null then
-                                                rootDirectorySha256Hash
-                                            else
-                                                parseResult.GetValue(Options.sha256Hash2)
+                                                Diff.GetDiffBySha256Hash(
+                                                    GetDiffBySha256HashParameters(
+                                                        OwnerId = graceIds.OwnerIdString,
+                                                        OwnerName = graceIds.OwnerName,
+                                                        OrganizationId = graceIds.OrganizationIdString,
+                                                        OrganizationName = graceIds.OrganizationName,
+                                                        RepositoryId = graceIds.RepositoryIdString,
+                                                        RepositoryName = graceIds.RepositoryName,
+                                                        Sha256Hash1 = parseResult.GetValue(Options.sha256Hash1),
+                                                        Sha256Hash2 = sha256Hash2,
+                                                        CorrelationId = graceIds.CorrelationId
+                                                    )
+                                                )
 
-                                        let getDiffBySha256HashParameters =
-                                            GetDiffBySha256HashParameters(
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OwnerName = graceIds.OwnerName,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                OrganizationName = graceIds.OrganizationName,
-                                                RepositoryId = graceIds.RepositoryIdString,
-                                                RepositoryName = graceIds.RepositoryName,
-                                                Sha256Hash1 = sha256Hash1,
-                                                Sha256Hash2 = sha256Hash2,
-                                                CorrelationId = graceIds.CorrelationId
-                                            )
-
-                                        match! Diff.GetDiffBySha256Hash(getDiffBySha256HashParameters) with
-                                        | Ok returnValue ->
-                                            fetchedDiff.Value <- Some returnValue.ReturnValue
-                                            t6.Value <- 100.0
+                                        match result with
+                                        | Ok returnValue -> fetchedDiff.Value <- Some returnValue.ReturnValue
+                                        | Error error when comparison = ById -> logToAnsiConsole Colors.Error $"Error submitting diff: {error.Error}"
                                         | Error error -> logToAnsiConsole Colors.Error $"Failed to get diff by sha256 hash. {error}"
 
                                         t6.Value <- 100.0
@@ -982,10 +961,31 @@ module Diff =
                             return 0
                         | None -> return 1
                     else
-                        // Do the thing here
                         return 0
-                | Error error -> return (Error error) |> renderOutput parseResult
             }
+
+    /// Compare two explicit DirectoryVersions or compare one with the current working copy.
+    type DirectoryIdHandler() =
+        inherit AsynchronousCommandLineAction()
+
+        /// Report capture failures after progress closes and never compare against a stale root.
+        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
+            task {
+                try
+                    return! WorkingTreeDiff.run parseResult WorkingTreeDiff.ById
+                with
+                | ex when parseResult.GetResult(Options.directoryVersionId2) = null ->
+                    logToAnsiConsole Colors.Error (ex.GetBaseException().Message)
+                    return 1
+            }
+
+    /// Compare SHA-256 hashes using the existing working copy preparation.
+    type ShaHandler() =
+        inherit AsynchronousCommandLineAction()
+
+        /// Use the working copy hash when the caller omits the second hash.
+        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
+            WorkingTreeDiff.run parseResult WorkingTreeDiff.BySha
 
     /// Executes the blake3 handler command by binding ParseResult values to the SDK request and CLI output contract.
     type Blake3Handler() =
@@ -1106,7 +1106,7 @@ module Diff =
             new Command(
                 "directoryid",
                 Description =
-                    "Displays the difference between two versions, specified by DirectoryId. If a second DirectoryId is not supplied, the current branch's root DirectoryId will be used."
+                    "Compares two DirectoryVersions. With one ID, compares against the working copy and creates a Save if needed."
             )
             |> addCommonOptions
             |> addOption Options.directoryVersionId1

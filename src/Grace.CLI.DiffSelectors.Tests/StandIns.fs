@@ -37,6 +37,10 @@ module Synthetic =
     let mutable rejectLookup = false
     let mutable rejectSave = false
     let mutable editPending: bool option = None
+    let mutable workingTreeAccesses = 0
+
+    /// Detect even a read or a lease that finishes without uploading anything.
+    let recordWorkingTreeAccess () = workingTreeAccesses <- workingTreeAccesses + 1
 
     /// Record lookups, writes and comparison operands in call order.
     type Request =
@@ -157,7 +161,9 @@ module Services =
     let getNormalizedIdsAndNames _ = { GraceIds.Default with CorrelationId = "selectors" }
 
     /// Supply the same scope for commands that normally prepare a Save.
-    let getDirectoryWriteIds parsed = Task.FromResult(getNormalizedIdsAndNames parsed)
+    let getDirectoryWriteIds parsed =
+        recordWorkingTreeAccess ()
+        Task.FromResult(getNormalizedIdsAndNames parsed)
 
     /// Supply a stable request identifier.
     let getCorrelationId _ = "selectors"
@@ -170,6 +176,7 @@ module Services =
 
     /// Supply the current root only when the synthetic Watch is running.
     let getGraceWatchStatus () =
+        recordWorkingTreeAccess ()
         Task.FromResult(
             if watchRunning then
                 Some {| RootDirectoryId = rootId; RootDirectorySha256Hash = rootHash; DirectoryIds = HashSet [ rootId ] |}
@@ -182,6 +189,7 @@ module Services =
 
     /// Supply an in-memory status only when Watch is stopped.
     let readGraceStatusFile () =
+        recordWorkingTreeAccess ()
         if watchRunning then unexpected ()
         Task.FromResult { GraceStatus.Default with RootDirectoryId = statusRoot }
 
@@ -310,4 +318,6 @@ module internal WorkingDirectoryUpdateCoordination =
     /// The selector tests have exclusive use of their in-memory state.
     module Lease =
         /// Model a successful capture without acquiring a file lease.
-        let withCapture (_: CorrelationId) (work: unit -> Task<Result<'T, GraceError>>) = work ()
+        let withCapture (_: CorrelationId) (work: unit -> Task<Result<'T, GraceError>>) =
+            Grace.SDK.Synthetic.recordWorkingTreeAccess ()
+            work ()
