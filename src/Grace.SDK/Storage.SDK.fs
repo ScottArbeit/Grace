@@ -206,7 +206,7 @@ module Storage =
                     // Get the URI to use when downloading the file. This includes a SAS token.
                     let httpClient = ClientIdentity.getHttpClient correlationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getDownloadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getDownloadUri"
                     let jsonContent = createJsonContent getDownloadUriParameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 
@@ -275,7 +275,7 @@ module Storage =
                     | AzureBlobStorage ->
                         let httpClient = ClientIdentity.getHttpClient correlationId
                         do! Auth.addAuthorizationHeader httpClient
-                        let serviceUrl = $"{Current().ServerUri}/storage/getUploadMetadataForFiles"
+                        let serviceUrl = $"{resolveGraceServerUri ()}/storage/getUploadMetadataForFiles"
                         let jsonContent = createJsonContent parameters
                         let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 
@@ -562,7 +562,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getUploadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getUploadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readStringResponseWithLifecycle response parameters.CorrelationId (getErrorMessage StorageError.FailedToGetUploadUrls)
@@ -584,7 +584,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getDownloadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getDownloadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readDownloadUriResponse response parameters.CorrelationId
@@ -607,7 +607,7 @@ module Storage =
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     httpClient.Timeout <- httpClient.Timeout + timeToShareLink
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockUploadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getContentBlockUploadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readStringResponseWithLifecycle response parameters.CorrelationId (getErrorMessage StorageError.FailedToGetUploadUrls)
@@ -629,7 +629,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockDownloadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getContentBlockDownloadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readDownloadUriResponse response parameters.CorrelationId
@@ -650,7 +650,7 @@ module Storage =
             try
                 let httpClient = ClientIdentity.getHttpClient correlationId
                 do! Auth.addAuthorizationHeader httpClient
-                let serviceUrl = $"{Current().ServerUri}/storage/discoverContentBlocks"
+                let serviceUrl = $"{resolveGraceServerUri ()}/storage/discoverContentBlocks"
                 let jsonContent = createJsonContent parameters
                 let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 

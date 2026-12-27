@@ -1,6 +1,7 @@
 namespace Grace.SDK
 
 open Grace.Shared
+open Grace.Shared.Client.Configuration
 open Grace.Shared.Services
 open Grace.Shared.Utilities
 open Grace.Types.Auth
@@ -10,6 +11,30 @@ open System.Net.Http
 open System.Net.Http.Headers
 open System.Net.Http.Json
 open System.Threading.Tasks
+
+/// Resolves the server before either authentication or an authenticated SDK request.
+module internal ServerAddress =
+    /// Reads repository configuration only when the environment supplies no server.
+    let private resolve fallback =
+        let environmentUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+
+        if String.IsNullOrWhiteSpace environmentUri then
+            fallback ()
+        else
+            environmentUri.Trim()
+
+    /// Requires a server for a request, preserving configuration errors from Current.
+    let resolveGraceServerUri () = resolve (fun () -> string (Current().ServerUri))
+
+    /// Allows interactive authentication outside a Repository without a server.
+    let tryResolveGraceServerUri () =
+        let uri =
+            resolve (fun () ->
+                match tryCurrent () with
+                | Ok configuration -> configuration.ServerUri
+                | Error _ -> String.Empty)
+
+        if String.IsNullOrWhiteSpace uri then None else Some uri
 
 /// Converts non-success HTTP responses into Grace errors while preserving route and correlation context.
 module ResponseErrors =
@@ -108,7 +133,7 @@ module Auth =
                 use httpClient = ClientIdentity.getHttpClient correlationId
                 let startTime = getCurrentInstant ()
 
-                let graceServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+                let graceServerUri = ServerAddress.resolveGraceServerUri ()
                 let serverUri = Uri($"{graceServerUri}/authenticate/oidc/config")
 
                 let! response = Constants.DefaultAsyncRetryPolicy.ExecuteAsync(fun _ -> httpClient.GetAsync(serverUri))
