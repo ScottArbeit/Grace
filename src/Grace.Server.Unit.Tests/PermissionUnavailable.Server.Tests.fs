@@ -667,12 +667,12 @@ type PermissionUnavailableTests() =
             use writer = new StreamWriter(output, UTF8Encoding(false))
             let scopes = LoggerExternalScopeProvider() :> IExternalScopeProvider
             use scope = scopes.Push("private-scope")
-            let mutable expectedActivity: System.Diagnostics.Activity = null
-            let mutable loggedActivity: System.Diagnostics.Activity = null
+            let expectedActivity = ref (null: System.Diagnostics.Activity)
+            let loggedActivity = ref (null: System.Diagnostics.Activity)
 
             /// Inspect the ambient activity when FileLogger writes the entry.
             let currentScopes () =
-                loggedActivity <- System.Diagnostics.Activity.Current
+                loggedActivity.Value <- System.Diagnostics.Activity.Current
                 scopes
 
             use factory =
@@ -702,12 +702,12 @@ type PermissionUnavailableTests() =
 
             /// Stop inside the shared Owner query processor before it creates an actor proxy.
             let failValidation (_: Grace.Shared.Parameters.Owner.GetOwnerParameters) =
-                expectedActivity <- System.Diagnostics.Activity.Current
+                expectedActivity.Value <- System.Diagnostics.Activity.Current
                 raise (InvalidOperationException "private-exception")
 
             let handler: HttpHandler =
                 fun next context ->
-                    expectedActivity <- System.Diagnostics.Activity.Current
+                    expectedActivity.Value <- System.Diagnostics.Activity.Current
 
                     if inner then
                         let query = if route = "/owner/get" then Owner.processQuery else Owner.processRawQuery
@@ -729,9 +729,9 @@ type PermissionUnavailableTests() =
             if inner then Assert.That(entry, Does.Contain "InvalidOperationException")
             let expectedId = if id = "Bearer private-token" then "[redacted]" else id
             Assert.That(entry, Does.Contain $"CorrelationId: {expectedId}")
-            Assert.That(loggedActivity, Is.Not.Null)
-            Assert.That(loggedActivity.TraceId, Is.EqualTo expectedActivity.TraceId)
-            Assert.That(loggedActivity.SpanId, Is.EqualTo expectedActivity.SpanId)
+            Assert.That(loggedActivity.Value, Is.Not.Null)
+            Assert.That(loggedActivity.Value.TraceId, Is.EqualTo expectedActivity.Value.TraceId)
+            Assert.That(loggedActivity.Value.SpanId, Is.EqualTo expectedActivity.Value.SpanId)
         }
 
 /// Covers how an exception that escapes a handler is described (Issue #1767). The exception is made up.
