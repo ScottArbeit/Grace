@@ -160,6 +160,7 @@ type ServicesReferenceOrderingTests() =
         let unorderedReaders =
             set [ "getReferencesCreatedAtOrAfter"
                   "getReferencesByDirectoryVersionId"
+                  "getReferencesByRootHashPrefix"
                   "getReferenceHistories" ]
 
         // The DirectoryVersion visibility walk asks only whether any row is a confirmed path, so it reads rows in any order
@@ -438,7 +439,10 @@ type ServicesReferenceOrderingTests() =
 
         // The options each Reference iterator is opened with, whether the call spans one line or several.
         let requestOptionsArguments =
-            Regex.Matches(servicesSource, @"GetItemQueryIterator<ReferenceEventValue>\(\s*\w+,\s*requestOptions\s*=\s*([^\r\n]+?)\s*\)")
+            Regex.Matches(
+                servicesSource,
+                @"GetItemQueryIterator<ReferenceEventValue>\(\s*\w+,\s*(?:continuationToken\s*=\s*[\w.]+,\s*)?requestOptions\s*=\s*([^\r\n]+?)\s*\)"
+            )
             |> Seq.map (fun m -> m.Groups[1].Value)
             |> Seq.toArray
 
@@ -454,12 +458,16 @@ type ServicesReferenceOrderingTests() =
         )
 
         // findLatestPromotion builds its own partition-routed paged options, checked by the ordering test above.
+        // openLatestReferenceQuery opens its small first page with its own options, routed the same way.
         Assert.That(
             requestOptionsArguments,
             Is.EquivalentTo(
                 Array.append
-                    (Array.replicate (requestOptionsArguments.Length - 1) "routeToRepositoryPartition queryRequestOptions repositoryId")
-                    [| "requestOptions" |]
+                    (Array.replicate (requestOptionsArguments.Length - 2) "routeToRepositoryPartition queryRequestOptions repositoryId")
+                    [|
+                        "routeToRepositoryPartition latestReferenceFirstPageOptions repositoryId"
+                        "requestOptions"
+                    |]
             ),
             "Reference iterators never use the unrouted options."
         )

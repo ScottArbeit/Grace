@@ -1286,7 +1286,18 @@ module ConnectTests =
                     expected.GraceStatusFile <- Path.Combine(expected.GraceDirectory, Constants.GraceLocalStateDbFileName)
                     expected.GraceObjectCacheFile <- expected.GraceStatusFile
 
-                    Assert.That(File.ReadAllText(getGraceConfigPath root), Is.EqualTo(serialize expected))
+                    let savedText = File.ReadAllText(getGraceConfigPath root)
+
+                    let savedVersion =
+                        (deserialize<GraceConfiguration> savedText)
+                            .ConfigurationVersionId
+
+                    // Every save creates a new ConfigurationVersionId, so only its change can be predicted.
+                    Assert.That(savedVersion, Is.Not.EqualTo Guid.Empty)
+                    Assert.That(savedVersion, Is.Not.EqualTo expected.ConfigurationVersionId)
+                    expected.ConfigurationVersionId <- savedVersion
+
+                    Assert.That(savedText, Is.EqualTo(serialize expected))
 
                     for file in server.View.Files do
                         let path = Path.Combine(root, file.RelativePath)
@@ -1477,6 +1488,13 @@ module ConnectTests =
                             [
                                 connect
                                 Array.append connect [| "--force" |]
+                                [|
+                                    "--output"
+                                    "Json"
+                                    "config"
+                                    "write"
+                                    "--overwrite"
+                                |]
                                 [| "--output"; "Json"; "status" |]
                                 [| "status" |]
                                 [|
@@ -1501,6 +1519,23 @@ module ConnectTests =
                             Assert.That(words, Does.Contain "interrupted", command)
                             Assert.That(words, Does.Contain "Connect in a new directory", command)
 
+                        // Naming the directory from outside it must give the same refusal as running inside it.
+                        let exitCode, output =
+                            runGrace
+                                parent
+                                temporary
+                                [|
+                                    "--output"
+                                    "Json"
+                                    "config"
+                                    "write"
+                                    "--overwrite"
+                                    "--directory"
+                                    interrupted
+                                |]
+
+                        Assert.That(exitCode, Is.Not.Zero, output)
+                        Assert.That(output, Does.Contain "Connect did not finish")
                         Assert.That(preserved (), Is.EqualTo before, "A command changed the interrupted directory.")
                         Assert.That(server.Requests.Count, Is.EqualTo requests, "A command contacted the server from the interrupted directory."))
 

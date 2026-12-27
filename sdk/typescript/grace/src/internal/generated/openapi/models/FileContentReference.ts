@@ -60,8 +60,8 @@ export type FileContentReferenceClassEnum = typeof FileContentReferenceClassEnum
  * @export
  */
 export const FileContentReferenceReferenceTypeEnum = {
-    WholeFileContent: 'WholeFileContent',
-    FileManifest: 'FileManifest'
+    WholeFileContent: 'wholeFileContent',
+    FileManifest: 'fileManifest'
 } as const;
 export type FileContentReferenceReferenceTypeEnum = typeof FileContentReferenceReferenceTypeEnum[keyof typeof FileContentReferenceReferenceTypeEnum];
 

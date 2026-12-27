@@ -1,34 +1,24 @@
 namespace Grace.Server.Tests
 
-open FSharp.Control
 open FSharpPlus
 open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
-open Microsoft.Extensions.Logging
 open NUnit.Framework
 open System
-open System.Net.Http.Json
 open System.Net
 open System.Threading.Tasks
 open System.IO
-open System.Text
 open System.Diagnostics
 open Grace.Types.Common
 open Grace.Types
 open Grace.Types.Library
 open System.Net.Http
-open Grace.Shared.Validation
 
 /// Covers repository scenarios.
 [<Parallelizable(ParallelScope.All)>]
 type Repository() =
-
-    let log =
-        LoggerFactory
-            .Create(fun builder -> builder.AddConsole().AddDebug() |> ignore)
-            .CreateLogger("RepositoryTests")
 
     /// Grant a role on just the Repository under test.
     let grantRepositoryRoleAsync repositoryId user role =
@@ -209,9 +199,6 @@ type Repository() =
         Assert.That(status, Is.EqualTo(HttpStatusCode.BadRequest), responseText)
         let error = deserialize<GraceError> responseText
         Assert.That(error.Error, Is.EqualTo(getErrorMessage RepositoryError.RepositoryNameAlreadyExists), responseText)
-
-    /// Exposes test context for test diagnostics.
-    member val public TestContext = TestContext.CurrentContext with get, set
 
     /// Verifies a second repository can't take a name its organization already uses, so a name means one repository.
     [<Test>]

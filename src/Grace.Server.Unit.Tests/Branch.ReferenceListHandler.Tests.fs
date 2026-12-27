@@ -29,10 +29,11 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
-/// One fixed page of query results, as the Cosmos SDK hands it to a reader.
-type FixedFeedResponse<'T>(rows: 'T array) =
+/// One fixed page of query results, as the Cosmos SDK hands it to a reader. A page with more after it carries a
+/// continuation token.
+type FixedFeedResponse<'T>(rows: 'T array, continuationToken: string) =
     inherit FeedResponse<'T>()
-    override _.ContinuationToken = null
+    override _.ContinuationToken = continuationToken
     override _.Count = rows.Length
     override _.IndexMetrics = String.Empty
     override _.GetEnumerator() = (rows :> seq<'T>).GetEnumerator()
@@ -41,15 +42,19 @@ type FixedFeedResponse<'T>(rows: 'T array) =
     override _.StatusCode = HttpStatusCode.OK
     override _.Diagnostics = null
 
-/// Serves predetermined pages in order and reports each page it serves; it evaluates no query.
-type FixedFeedIterator<'T>(pages: 'T array list, onRead: unit -> unit) =
+/// Serves predetermined pages in order and reports each page it serves; it evaluates no query. A continuation token is
+/// the number of rows served before it, and `skipped` is how many the token this iterator was opened with stands for.
+type FixedFeedIterator<'T>(pages: 'T array list, skipped: int, onRead: unit -> unit) =
     inherit FeedIterator<'T>()
     let remaining = Queue<'T array>(pages)
+    let mutable served = skipped
     override _.HasMoreResults = remaining.Count > 0
 
     override _.ReadNextAsync(_cancellationToken: CancellationToken) =
         onRead ()
-        Task.FromResult(new FixedFeedResponse<'T>(remaining.Dequeue()) :> FeedResponse<'T>)
+        let rows = remaining.Dequeue()
+        served <- served + rows.Length
+        Task.FromResult(new FixedFeedResponse<'T>(rows, (if remaining.Count > 0 then $"{served}" else null)) :> FeedResponse<'T>)
 
 /// A Cosmos container stand-in that records every QueryDefinition it receives, with its request options and how many
 /// pages were read from it, and answers with predetermined pages. Every member the Reference paths don't use throws.
@@ -70,7 +75,7 @@ type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions 
     /// How many pages were read from each query, in the order the queries were received.
     member _.PagesRead = lock gate (fun () -> pagesRead.ToArray())
 
-    override _.GetItemQueryIterator<'T>(queryDefinition: QueryDefinition, _continuationToken: string, requestOptions: QueryRequestOptions) : FeedIterator<'T> =
+    override _.GetItemQueryIterator<'T>(queryDefinition: QueryDefinition, continuationToken: string, requestOptions: QueryRequestOptions) : FeedIterator<'T> =
         let index =
             lock gate (fun () ->
                 received.Add(queryDefinition)
@@ -82,7 +87,20 @@ type RecordingReferenceContainer(answer: QueryDefinition -> QueryRequestOptions 
             answer queryDefinition requestOptions
             |> List.map (Array.map (fun row -> row :?> 'T))
 
-        new FixedFeedIterator<'T>(pages, (fun () -> lock gate (fun () -> pagesRead[index] <- pagesRead[index] + 1))) :> FeedIterator<'T>
+        // A continued query answers with the rows after its token, in pages of the size it was reopened with.
+        let skipped = if isNull continuationToken then 0 else int continuationToken
+
+        let pages =
+            if skipped = 0 then
+                pages
+            else
+                let rows = pages |> Array.concat |> Array.skip skipped
+
+                rows
+                |> Array.chunkBySize (max 1 pages.Head.Length)
+                |> Array.toList
+
+        new FixedFeedIterator<'T>(pages, skipped, (fun () -> lock gate (fun () -> pagesRead[index] <- pagesRead[index] + 1))) :> FeedIterator<'T>
 
     override _.GetItemQueryIterator<'T>(_queryText: string, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator<'T> = notUsed ()
 
@@ -317,12 +335,22 @@ type BranchHashReadProxy() =
 
     member val Root = DirectoryVersion.DirectoryVersionDto.Default with get, set
     member val EmptyListing = false with get, set
+    /// A DirectoryVersion below the root that the recursive listing also returns.
+    member val Nested: DirectoryVersion.DirectoryVersionDto option = None with get, set
 
     override this.Invoke(methodInfo, _) =
         match methodInfo.Name with
         | "GetPathPermissions" -> box (Task.FromResult<PathPermission list> [])
         | "Get" -> box (Task.FromResult this.Root)
-        | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable(if this.EmptyListing then [||] else [| this.Root |])))
+        | "GetRecursiveSize" -> box (Task.FromResult 4096L)
+        | "GetRecursiveDirectoryVersions" ->
+            let listing =
+                if this.EmptyListing then
+                    [||]
+                else
+                    Array.append [| this.Root |] (Option.toArray this.Nested)
+
+            box (Task.FromResult(Orleans.Concurrency.Immutable listing))
         | other -> failwith $"Unexpected hash lookup call {other}."
 
 /// Supplies the fixed Branch and any roots configured for hash lookup.
@@ -395,7 +423,7 @@ module BranchReferenceListHandlerChild =
 
     /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
     /// options the Cosmos client uses.
-    let storedRootRow directoryId (properties: Dictionary<string, string>) (referenceId: Guid) (timestamp: Instant) =
+    let storedRootRow directoryId (rootHash: string) (properties: Dictionary<string, string>) (referenceId: Guid) (timestamp: Instant) =
         let created: Reference.ReferenceEvent =
             {
                 Event =
@@ -406,8 +434,8 @@ module BranchReferenceListHandlerChild =
                         repositoryId,
                         branchId,
                         directoryId,
-                        "0000000000000000000000000000000000000000000000000000000000001237",
-                        "0000000000000000000000000000000000000000000000000000000000001237",
+                        rootHash,
+                        rootHash,
                         ReferenceType.Save,
                         "Issue 1237 handler witness",
                         Seq.empty,
@@ -427,18 +455,50 @@ module BranchReferenceListHandlerChild =
         JsonSerializer.Deserialize<ReferenceEventValue>(json, Constants.JsonSerializerOptions)
 
     /// Reference-list cases share one directory.
-    let storedRowWith = storedRootRow (Guid.Parse("00000000-0000-4000-8000-0000000000ff"))
+    let storedRowWith = storedRootRow (Guid.Parse("00000000-0000-4000-8000-0000000000ff")) "0000000000000000000000000000000000000000000000000000000000001237"
 
     /// A Reference every caller can see: no inherited visibility, so it is public.
     let storedRow referenceId timestamp = storedRowWith (Dictionary<string, string>()) referenceId timestamp
 
-    /// A Reference the caller can't see: private and contributor-owned, created by another user.
-    let hiddenStoredRow referenceId timestamp =
+    /// The stored facts of a Reference the caller can't see: private and contributor-owned, created by another user.
+    let hiddenProperties () =
         let properties = Dictionary<string, string>()
         properties["InheritedVisibility"] <- "Private"
         properties["InheritedOwnership"] <- "ContributorOwned"
         properties["InheritedCreatorUserId"] <- "another-contributor"
-        storedRowWith properties referenceId timestamp
+        properties
+
+    /// A Reference the caller can't see.
+    let hiddenStoredRow referenceId timestamp = storedRowWith (hiddenProperties ()) referenceId timestamp
+
+    /// A hash prefix that two visible roots share.
+    [<Literal>]
+    let AmbiguousPrefix = "aaaaaaaaaaaa"
+
+    /// A hash prefix that only a hidden Reference's root has.
+    [<Literal>]
+    let HiddenPrefix = "bbbbbbbbbbbb"
+
+    /// A hash prefix that one visible root and one hidden Reference's root share.
+    [<Literal>]
+    let VisibleAndHiddenPrefix = "cccccccccccc"
+
+    /// A hash prefix that no root has.
+    [<Literal>]
+    let MissingPrefix = "dddddddddddd"
+
+    /// The visible root under VisibleAndHiddenPrefix, and the hidden root beside it.
+    let visibleSharedRoot = Guid.Parse("00000000-0000-4000-8000-00000000001c")
+    let hiddenSharedRoot = Guid.Parse("00000000-0000-4000-8000-00000000002c")
+
+    /// A hash prefix that only a DirectoryVersion below two visible roots has.
+    [<Literal>]
+    let NestedPrefix = "eeeeeeeeeeee"
+
+    /// The nested DirectoryVersion, and the older and newer roots that contain it.
+    let nestedDirectoryVersionId = Guid.Parse("00000000-0000-4000-8000-00000000003c")
+    let olderOwningRoot = Guid.Parse("00000000-0000-4000-8000-00000000004c")
+    let newerOwningRoot = Guid.Parse("00000000-0000-4000-8000-00000000005c")
 
     /// The visible References the TOP page holds at one MaxCount: N, then W at MaxCount 2; W alone at MaxCount 1.
     let visibleTopRows (maxCount: int) = if maxCount = 1 then 1 else 2
@@ -497,12 +557,33 @@ module BranchReferenceListHandlerChild =
     [<Literal>]
     let UnavailableReferenceChecks = "unavailable-references"
 
+    /// Every permission check fails to run on a Branch whose References are all public, so no answer needs one.
+    [<Literal>]
+    let UnavailableChecksOnPublicBranch = "unavailable-public-branch"
+
+    /// Checks are decided, and every Reference is gone from storage after the first query, as when a Save expires.
+    [<Literal>]
+    let EveryReferenceExpires = "every-reference-expires"
+
+    /// Checks are decided, and only the older root that contains the nested DirectoryVersion loses its Reference after the
+    /// first query.
+    [<Literal>]
+    let OlderOwnerExpires = "older-owner-expires"
+
+    /// The same, but only the newer root loses its Reference.
+    [<Literal>]
+    let NewerOwnerExpires = "newer-owner-expires"
+
+    /// The permission evaluator throws, as it would for a bug, on a Branch whose References are all public.
+    [<Literal>]
+    let BrokenChecksOnPublicBranch = "broken-public-branch"
+
     /// The failure a permission check that could not run reports.
     let unavailableCheck = TimeoutException("branch-reference-list permission store detail")
 
     /// Calls one real handler with a synthetic, ordinary caller through a request pipeline that runs the step Startup
     /// registers ahead of the endpoints, and returns what it wrote.
-    let invokeAsync (route: string) (maxCount: int) (evaluation: string) =
+    let invokeAsync (route: string) (maxCount: int) (evaluation: string) (hashPrefix: string) =
         task {
             use activity = new Diagnostics.Activity("branch-reference-list-handler")
             activity.Start() |> ignore
@@ -523,8 +604,13 @@ module BranchReferenceListHandlerChild =
                         Interlocked.Increment(&checks.contents) |> ignore
 
                         match evaluation with
-                        | DecidedChecks -> Task.FromResult denied
+                        | DecidedChecks
+                        | EveryReferenceExpires
+                        | OlderOwnerExpires
+                        | NewerOwnerExpires -> Task.FromResult denied
+                        | BrokenChecksOnPublicBranch -> raise (InvalidOperationException "The permission evaluator has a bug.")
                         | UnavailableBranchChecks
+                        | UnavailableChecksOnPublicBranch
                         | UnavailableReferenceChecks -> Task.FromResult(CouldNotEvaluate unavailableCheck)
                         | other -> failwith $"Unknown evaluation {other}."
                 }
@@ -559,6 +645,7 @@ module BranchReferenceListHandlerChild =
             let request =
                 match route with
                 | "/branch/getVersion"
+                | "/branch/getRecursiveSize"
                 | "/branch/listContents" ->
                     box
                         {|
@@ -567,7 +654,7 @@ module BranchReferenceListHandlerChild =
                             RepositoryId = parameters.RepositoryId
                             BranchId = parameters.BranchId
                             CorrelationId = correlationId
-                            Sha256Hash = "aaaaaaaaaaaa"
+                            Sha256Hash = hashPrefix
                         |}
                 | _ -> box parameters
 
@@ -608,6 +695,7 @@ module BranchReferenceListHandlerChild =
                 | "/branch/getSaves" -> Grace.Server.Branch.GetSaves
                 | "/branch/getVersion" -> Grace.Server.Branch.GetVersion
                 | "/branch/listContents" -> Grace.Server.Branch.ListContents
+                | "/branch/getRecursiveSize" -> Grace.Server.Branch.GetRecursiveSize
                 | other -> failwith $"Unknown route {other}."
 
             let pipeline = ApplicationBuilder(services)
@@ -623,7 +711,7 @@ module BranchReferenceListHandlerChild =
 
     /// Runs one route at one MaxCount with one evaluation mode and prints its outcome as one base64 JSON line. Returns
     /// the process exit code.
-    let run (route: string) (maxCount: int) (evaluation: string) =
+    let run (route: string) (maxCount: int) (evaluation: string) (hashPrefix: string) =
         try
             // Services reads the logger factory when it first loads, so this comes before anything touches it.
             Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
@@ -634,13 +722,14 @@ module BranchReferenceListHandlerChild =
             let answerQuery =
                 match route with
                 | "/branch/getVersion"
+                | "/branch/getRecursiveSize"
                 | "/branch/listContents" ->
                     Utilities.memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId Constants.MemoryCache.Exists
                     Utilities.memoryCache.CreateBranchIdEntry branchId Constants.MemoryCache.Exists
 
                     /// Pair a visible Reference with its current root and a fixed recursive response.
-                    let root id referenceId timestamp suffix empty =
-                        let hash = "aaaaaaaaaaaa" + String.replicate 52 suffix
+                    let rootWith properties prefix id referenceId timestamp suffix empty =
+                        let hash = prefix + String.replicate 52 suffix
                         let node = DirectoryVersion.CreateWithHashes id ownerId organizationId repositoryId "." hash hash (List()) (List()) 0L
                         let actor = DispatchProxy.Create<IDirectoryVersionActor, BranchHashReadProxy>()
                         (actor :?> BranchHashReadProxy).Root <- { DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = node }
@@ -649,15 +738,97 @@ module BranchReferenceListHandlerChild =
                         (factory :?> FixedBranchGrainFactory)
                             .Roots.Add(id, actor)
 
-                        box (storedRootRow id (Dictionary()) referenceId timestamp)
+                        id, hash, box (storedRootRow id hash properties referenceId timestamp)
 
-                    let rows =
+                    let visible prefix = rootWith (Dictionary()) prefix
+                    let hidden prefix = rootWith (hiddenProperties ()) prefix
+
+                    let nested =
+                        let hash = NestedPrefix + String.replicate 52 "8"
+
+                        { DirectoryVersion.DirectoryVersionDto.Default with
+                            DirectoryVersion =
+                                DirectoryVersion.CreateWithHashes
+                                    nestedDirectoryVersionId
+                                    ownerId
+                                    organizationId
+                                    repositoryId
+                                    "src"
+                                    hash
+                                    hash
+                                    (List())
+                                    (List())
+                                    0L
+                        }
+
+                    let nestedActor = DispatchProxy.Create<IDirectoryVersionActor, BranchHashReadProxy>()
+                    (nestedActor :?> BranchHashReadProxy).Root <- nested
+
+                    (factory :?> FixedBranchGrainFactory)
+                        .Roots.Add(nestedDirectoryVersionId, nestedActor)
+
+                    /// A visible root that contains the nested DirectoryVersion.
+                    let owning id timestamp suffix =
+                        let row = visible "ffffffffffff" id (Guid.NewGuid()) timestamp suffix false
+
+                        ((factory :?> FixedBranchGrainFactory).Roots[id] :?> BranchHashReadProxy).Nested <- Some nested
+
+                        row
+
+                    let publicRows =
                         [|
-                            root tenth newer (boundarySecond.PlusNanoseconds 1L) "1" true
-                            root half whole boundarySecond "2" false
+                            visible AmbiguousPrefix tenth newer (boundarySecond.PlusNanoseconds 1L) "1" true
+                            visible AmbiguousPrefix half whole boundarySecond "2" false
+                            visible VisibleAndHiddenPrefix visibleSharedRoot (Guid.NewGuid()) boundarySecond "4" false
+                            owning olderOwningRoot (boundarySecond.Minus(Duration.FromSeconds 2L)) "6"
+                            owning newerOwningRoot (boundarySecond.Minus(Duration.FromSeconds 1L)) "7"
                         |]
 
-                    fun _ -> [ rows ]
+                    let hiddenRows =
+                        [|
+                            hidden HiddenPrefix (Guid.NewGuid()) (Guid.NewGuid()) boundarySecond "3" false
+                            hidden VisibleAndHiddenPrefix hiddenSharedRoot (Guid.NewGuid()) boundarySecond "5" false
+                        |]
+
+                    let rows =
+                        if evaluation = UnavailableChecksOnPublicBranch
+                           || evaluation = BrokenChecksOnPublicBranch then
+                            publicRows
+                        else
+                            Array.append publicRows hiddenRows
+
+                    let queriesAnswered = ref 0
+
+                    // Like Cosmos, answer a query that names a root hash prefix or a root DirectoryVersion with the References
+                    // that have it, and a query that names neither with every Reference on the Branch.
+                    fun (queryDefinition: QueryDefinition) ->
+                        let valuesOf parameterName =
+                            queryDefinition.GetQueryParameters()
+                            |> Seq.choose (fun struct (name, value) -> if name = parameterName then Some $"{value}" else None)
+                            |> Seq.toArray
+
+                        let hashPrefixes = valuesOf "@sha256Hash"
+                        let rootIds = valuesOf "@directoryVersionId"
+
+                        let isStored id =
+                            match evaluation with
+                            | EveryReferenceExpires -> queriesAnswered.Value = 0
+                            | OlderOwnerExpires -> queriesAnswered.Value = 0 || id <> olderOwningRoot
+                            | NewerOwnerExpires -> queriesAnswered.Value = 0 || id <> newerOwningRoot
+                            | _ -> true
+
+                        let answered =
+                            rows
+                            |> Array.filter (fun (id: Guid, hash: string, _) ->
+                                isStored id
+                                && hashPrefixes
+                                   |> Array.forall (fun prefix -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                                && rootIds
+                                   |> Array.forall (fun rootId -> rootId = $"{id}"))
+                            |> Array.map (fun (_, _, row) -> row)
+
+                        queriesAnswered.Value <- queriesAnswered.Value + 1
+                        [ answered ]
                 | _ -> answer maxCount
 
             let container = RecordingReferenceContainer(fun queryDefinition _ -> answerQuery queryDefinition)
@@ -684,7 +855,7 @@ module BranchReferenceListHandlerChild =
             Grace.Actors.Context.setOrleansClient factory
 
             let status, body =
-                (invokeAsync route maxCount evaluation)
+                (invokeAsync route maxCount evaluation hashPrefix)
                     .GetAwaiter()
                     .GetResult()
 
@@ -729,8 +900,9 @@ module BranchReferenceListHandlerChild =
 [<NonParallelizable>]
 type BranchReferenceListHandlerTests() =
 
-    /// Runs one route at one MaxCount with one evaluation mode in a child process and returns the parsed outcome.
-    let runChild (route: string) (maxCount: int) (evaluation: string) =
+    /// Runs one route at one MaxCount with one evaluation mode and one hash prefix, which only the hash lookup routes
+    /// send, in a child process and returns the parsed outcome.
+    let runHashChild (route: string) (maxCount: int) (evaluation: string) (hashPrefix: string) =
         let startInfo = Diagnostics.ProcessStartInfo("dotnet")
         startInfo.UseShellExecute <- false
         startInfo.CreateNoWindow <- true
@@ -747,6 +919,7 @@ type BranchReferenceListHandlerTests() =
         startInfo.ArgumentList.Add(route)
         startInfo.ArgumentList.Add($"{maxCount}")
         startInfo.ArgumentList.Add(evaluation)
+        startInfo.ArgumentList.Add(hashPrefix)
 
         // Explicit local settings, as in PhysicalDeletionFailedWriteTests: Grace.Actors' context builds a Blob client from
         // them and never connects. UseDevelopmentStorage=true is Azurite's public value. Inherited credential settings are
@@ -787,6 +960,26 @@ type BranchReferenceListHandlerTests() =
 
         let json = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring("OUTCOME ".Length)))
         JsonDocument.Parse(json)
+
+    /// Runs one route at one MaxCount with one evaluation mode; a hash lookup route sends the ambiguous prefix.
+    let runChild route maxCount evaluation = runHashChild route maxCount evaluation BranchReferenceListHandlerChild.AmbiguousPrefix
+
+    /// Runs one hash lookup and returns its status and body, with the prefix the caller sent and the time of the answer masked.
+    let hashLookup route evaluation (hashPrefix: string) =
+        use outcome = runHashChild route 2 evaluation hashPrefix
+
+        let body =
+            outcome
+                .RootElement
+                .GetProperty("Body")
+                .GetString()
+                .Replace(hashPrefix, "<prefix>")
+
+        outcome
+            .RootElement
+            .GetProperty("Status")
+            .GetInt32(),
+        Text.RegularExpressions.Regex.Replace(body, "\"EventTime\": \"[^\"]+\"", "\"EventTime\": \"<time>\"")
 
     /// Reads one recorded query's parameters by name.
     let parametersOf (query: JsonElement) =
@@ -1043,3 +1236,74 @@ type BranchReferenceListHandlerTests() =
         let body = response.GetProperty("Body").GetString()
         Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 400, body)
         Assert.That(body, Does.Contain("is ambiguous in repository scope"))
+
+    /// A caller who can observe the Branch gets the same answer for a hash that only a hidden Reference on it has as for a
+    /// hash that no Reference has, whether the checks that decide the hidden Reference run or can't run.
+    [<TestCase("/branch/getVersion", BranchReferenceListHandlerChild.DecidedChecks, 200)>]
+    [<TestCase("/branch/listContents", BranchReferenceListHandlerChild.DecidedChecks, 200)>]
+    [<TestCase("/branch/getVersion", BranchReferenceListHandlerChild.UnavailableReferenceChecks, 503)>]
+    [<TestCase("/branch/listContents", BranchReferenceListHandlerChild.UnavailableReferenceChecks, 503)>]
+    member _.HiddenRootHashAnswersAsMissing(route: string, evaluation: string, expectedStatus: int) =
+        let hiddenStatus, hiddenBody = hashLookup route evaluation BranchReferenceListHandlerChild.HiddenPrefix
+        let missingStatus, missingBody = hashLookup route evaluation BranchReferenceListHandlerChild.MissingPrefix
+
+        Assert.That(hiddenStatus, Is.EqualTo expectedStatus, hiddenBody)
+        Assert.That(missingStatus, Is.EqualTo expectedStatus, missingBody)
+        Assert.That(hiddenBody, Is.EqualTo missingBody)
+
+    /// A hidden Reference on the Branch whose root shares the prefix neither answers nor makes the prefix ambiguous.
+    [<TestCase("/branch/getVersion")>]
+    [<TestCase("/branch/listContents")>]
+    member _.HiddenRootSharingThePrefixLeavesTheVisibleRootUnique(route: string) =
+        let status, body = hashLookup route BranchReferenceListHandlerChild.DecidedChecks BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+
+        Assert.That(status, Is.EqualTo 200, body)
+        Assert.That(body, Does.Contain $"{BranchReferenceListHandlerChild.visibleSharedRoot}")
+        Assert.That(body, Does.Not.Contain $"{BranchReferenceListHandlerChild.hiddenSharedRoot}")
+
+    /// While permission checks can't run, a caller still gets the answer that needs none: every Reference on the Branch is
+    /// public, so a visible root is found and a missing hash is missing.
+    [<TestCase("/branch/getVersion")>]
+    [<TestCase("/branch/listContents")>]
+    member _.PublicBranchHashAnswersWhilePermissionChecksCannotRun(route: string) =
+        let outage = BranchReferenceListHandlerChild.UnavailableChecksOnPublicBranch
+        let foundStatus, foundBody = hashLookup route outage BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+        let missingStatus, missingBody = hashLookup route outage BranchReferenceListHandlerChild.MissingPrefix
+
+        Assert.That(foundStatus, Is.EqualTo 200, foundBody)
+        Assert.That(foundBody, Does.Contain $"{BranchReferenceListHandlerChild.visibleSharedRoot}")
+        Assert.That(missingStatus, Is.EqualTo 200, missingBody)
+        Assert.That(missingBody, Does.Not.Contain $"{BranchReferenceListHandlerChild.visibleSharedRoot}")
+
+    /// A match whose only References expire while the lookup runs gets the same answer as a hash that no Reference has.
+    [<TestCase("/branch/getVersion", BranchReferenceListHandlerChild.VisibleAndHiddenPrefix)>]
+    [<TestCase("/branch/listContents", BranchReferenceListHandlerChild.VisibleAndHiddenPrefix)>]
+    [<TestCase("/branch/getRecursiveSize", BranchReferenceListHandlerChild.NestedPrefix)>]
+    member _.MatchThatExpiresDuringTheLookupAnswersAsMissing(route: string, prefix: string) =
+        let status, body = hashLookup route BranchReferenceListHandlerChild.EveryReferenceExpires prefix
+        let missingStatus, missingBody = hashLookup route BranchReferenceListHandlerChild.DecidedChecks BranchReferenceListHandlerChild.MissingPrefix
+
+        Assert.That(status, Is.EqualTo 200, body)
+        Assert.That(missingStatus, Is.EqualTo 200, missingBody)
+        Assert.That(body, Is.EqualTo missingBody)
+
+    /// A bug in the permission evaluator reaches the caller as an error. It is not an outage, so it reads no Reference.
+    [<TestCase("/branch/getVersion")>]
+    [<TestCase("/branch/listContents")>]
+    member _.HashLookupFailsWhenThePermissionEvaluatorHasABug(route: string) =
+        use outcome = runHashChild route 2 BranchReferenceListHandlerChild.BrokenChecksOnPublicBranch BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+
+        let response = outcome.RootElement
+        Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 500, response.GetProperty("Body").GetString())
+        Assert.That(response.GetProperty("Queries").GetArrayLength(), Is.EqualTo 0)
+
+    /// A nested DirectoryVersion is still found when one root that contains it expires during the lookup and another remains,
+    /// whichever root the lookup confirms first.
+    [<TestCase(BranchReferenceListHandlerChild.OlderOwnerExpires)>]
+    [<TestCase(BranchReferenceListHandlerChild.NewerOwnerExpires)>]
+    member _.NestedMatchIsFoundWhileAnyOwningRootRemains(expiry: string) =
+        let route = "/branch/getRecursiveSize"
+        let status, body = hashLookup route expiry BranchReferenceListHandlerChild.NestedPrefix
+
+        Assert.That(status, Is.EqualTo 200, body)
+        Assert.That(body, Does.Contain "4096")

@@ -8,7 +8,7 @@ Because this project is Alpha, only the **latest code on `main`** is supported.
 
 ## Reporting a vulnerability
 
-If you believe you have found a security issue, please report it by opening a **GitHub Issue** and applying the **`Security`** label.
+If you believe you have found a vulnerability in Grace, please report it privately using [GitHub's "Report a vulnerability" form](https://github.com/ScottArbeit/Grace/security/advisories/new). Do not open a public issue for it.
 
 When filing a report, include as much of the following as you can:
 
@@ -19,6 +19,8 @@ When filing a report, include as much of the following as you can:
 - Any proof-of-concept code or logs (redact secrets)
 
 If the issue includes sensitive information (tokens, credentials, private URLs, etc.), **do not post secrets**. Remove/rotate them before submitting.
+
+Use a public **GitHub Issue** with the **`Security`** label only for security work that does not reveal a vulnerability, such as general hardening.
 
 ## What to expect
 
