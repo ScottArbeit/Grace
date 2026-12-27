@@ -662,7 +662,6 @@ module CommandOutputContract =
             "library.sync.resume", typeof<Grace.CLI.Command.LibrarySynchronization.LibrarySynchronizationStatus>
             "library.sync.status", typeof<Grace.CLI.Command.LibrarySynchronization.LibrarySynchronizationStatus>
             "review.checkpoint", typeof<string>
-            "review.deepen", typeof<string>
             "review.resolve", typeof<string>
             "review.inbox", typeof<obj>
             "review.open", typeof<Grace.Types.Review.ReviewNotes option>
