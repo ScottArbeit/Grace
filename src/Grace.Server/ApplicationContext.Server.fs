@@ -52,7 +52,6 @@ module ApplicationContext =
 
     /// Orleans client instance for the application.
     let mutable grainFactory: IGrainFactory = null
-    //let orleansClient = ServiceCollection().FirstOrDefault(fun service -> service.ServiceType = typeof<IGrainFactory>).ImplementationInstance :?> IGrainFactory
 
     let mutable serviceProvider: IServiceProvider = null
 
@@ -80,7 +79,6 @@ module ApplicationContext =
         logToConsole $"Grace Server build: {buildInfo.InformationalVersion}."
 
         configuration <- config
-    //configuration.AsEnumerable() |> Seq.iter (fun kvp -> logToConsole $"{kvp.Key}: {kvp.Value}")
 
     /// Whether this server creates contributor-owned Branches and private PromotionSets. Off until startup reads
     /// `grace__visibility__contributor_owned_work_enabled` as `true` (Issue #1248). Tests turn it on.
