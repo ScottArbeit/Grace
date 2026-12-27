@@ -27,11 +27,11 @@ class WebhookDeliveryStatus(str, Enum):
     """
     allowed enum values
     """
-    PENDING = 'Pending'
-    SUCCEEDED = 'Succeeded'
-    RETRYSCHEDULED = 'RetryScheduled'
-    FAILED = 'Failed'
-    DEADLETTERED = 'DeadLettered'
+    PENDING = 'pending'
+    SUCCEEDED = 'succeeded'
+    RETRYSCHEDULED = 'retryScheduled'
+    FAILED = 'failed'
+    DEADLETTERED = 'deadLettered'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:
