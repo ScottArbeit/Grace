@@ -333,14 +333,20 @@ module Selectors =
 
     /// Filtered working copies must refuse commands that can save, while explicit pairs remain read-only.
     [<Test>]
-    let ``only a single DirectoryVersion needs a writable working copy`` () =
+    let ``only a single DirectoryVersion or SHA needs a writable working copy`` () =
         let savedOutput = jsonOutput
+        let oneHash = Diff.Build.Parse twoHashes[0..2]
+        let bothHashes = Diff.Build.Parse twoHashes
 
         try
             jsonOutput <- false
+            Assert.That(Diff.shaUsesWorkingTree oneHash, Is.True)
+            Assert.That(Diff.shaUsesWorkingTree bothHashes, Is.False)
             Assert.That(Diff.directoryIdUsesWorkingTree (Diff.Build.Parse oneId), Is.True)
             Assert.That(Diff.directoryIdUsesWorkingTree (Diff.Build.Parse twoIds), Is.False)
             jsonOutput <- true
+            Assert.That(Diff.shaUsesWorkingTree oneHash, Is.False)
+            Assert.That(Diff.shaUsesWorkingTree bothHashes, Is.False)
             Assert.That(Diff.directoryIdUsesWorkingTree (Diff.Build.Parse oneId), Is.False)
         finally
             jsonOutput <- savedOutput

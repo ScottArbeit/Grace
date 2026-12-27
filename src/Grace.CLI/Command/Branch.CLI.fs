@@ -6176,8 +6176,8 @@ module Branch =
                     if pending.Scope <> scope
                        || pending.RepositoryId <> branch.RepositoryId
                        || pending.BranchId <> branch.BranchId
-                       || pending.ParentBranchId <> parent.BranchId
-                       || pending.ParentBranchId <> branch.ParentBranchId
+                       || pending.ParentBranchId = Guid.Empty
+                       || parent.BranchId <> branch.ParentBranchId
                        || pending.ReferenceId = Guid.Empty
                        || pending.SaveId = Guid.Empty
                        || pending.PromotionId = Guid.Empty
@@ -6226,6 +6226,12 @@ module Branch =
                         && saved.DirectoryId = current.RootDirectoryId
                         && saved.Sha256Hash = current.RootDirectorySha256Hash
                         && saved.Blake3Hash = current.RootDirectoryBlake3Hash
+
+                    // Changing ParentBranchId leaves BasedOn intact. Finish only the requests saved before the change.
+                    if pending.ParentBranchId <> branch.ParentBranchId then
+                        logToAnsiConsole
+                            Colors.Important
+                            $"The parent Branch changed. Retrying the interrupted Rebase onto Promotion {pending.PromotionId} from Branch {pending.ParentBranchId}. Run Rebase again after success to incorporate changes from the new parent Branch {branch.ParentBranchId}."
 
                     return! finishRebase injection false laterSave branch pending saveMerged record correlationId
                 | None ->

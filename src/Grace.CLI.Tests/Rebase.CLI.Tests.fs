@@ -538,6 +538,9 @@ module RebaseTests =
                   "retry-missing-tree",
                   "retry-missing-save",
                   "retry-changed-parent",
+                  "retry-reparented",
+                  "retry-reparented-refused",
+                  "retry-reparented-new-base",
                   "saved",
                   "late-edit",
                   "partial-tree")>] scenario: string)
@@ -574,6 +577,8 @@ module RebaseTests =
 
             let saveFailure =
                 scenario = "retry-save"
+                || scenario = "retry-reparented"
+                || scenario = "retry-reparented-refused"
                 || scenario = "retry-order"
                 || scenario = "retry-advanced-watch"
                 || scenario = "retry-advanced-save"
@@ -833,6 +838,7 @@ module RebaseTests =
 
                 Task.FromResult(
                     if scenario = "record-error"
+                       || scenario = "retry-reparented-refused"
                        || (recordFailure && not restarting) then
                         Error(fail "record failed")
                     else
@@ -1041,8 +1047,18 @@ module RebaseTests =
             let parentBranch =
                 if scenario = "retry-changed-parent" then
                     { parentBranch with LatestPromotion = reference based }
+                elif scenario.StartsWith("retry-reparented", StringComparison.Ordinal) then
+                    { parentBranch with BranchId = Guid.NewGuid(); LatestPromotion = reference based }
                 else
                     parentBranch
+
+            let branch =
+                if scenario = "retry-reparented-new-base" then
+                    { branch with ParentBranchId = parentBranch.BranchId; BasedOn = parentBranch.LatestPromotion }
+                elif scenario.StartsWith("retry-reparented", StringComparison.Ordinal) then
+                    { branch with ParentBranchId = parentBranch.BranchId }
+                else
+                    branch
 
             let beforeRetry = readWorkingFiles root
 
@@ -1161,6 +1177,7 @@ module RebaseTests =
             | "retry-advanced-record"
             | "retry-marker"
             | "retry-save"
+            | "retry-reparented"
             | "retry-lost-save"
             | "retry-lost-record"
             | "retry-record" ->
@@ -1175,15 +1192,30 @@ module RebaseTests =
                     | "retry-order"
                     | "retry-marker"
                     | "retry-advanced-save"
+                    | "retry-reparented"
                     | "retry-save" -> [| "save"; "rebase" |]
                     | "retry-lost-record" -> Array.empty
                     | _ -> [| "rebase" |]
 
                 Assert.That(calls.ToArray(), Is.EqualTo expected)
                 checkDraft ()
+            | "retry-reparented-refused" ->
+                Assert.That(Result.isError outcome, Is.True)
+                Assert.That((disk = beforeRetry), Is.True)
+                Assert.That(recorded.ToArray(), Is.EqualTo [| (requestId, originalPromotionId) |])
+                let pending = LocalStateDb.readRebaseRecovery cfg.GraceStatusFile |> Option.get
+                Assert.That(pending.Saved, Is.True)
+                Assert.That(pending.PromotionId, Is.EqualTo originalPromotionId)
+                Assert.That(pending.ReferenceId, Is.EqualTo requestId)
+            | "retry-reparented-new-base"
             | "retry-edited"
             | "retry-missing-save" ->
                 Assert.That(Result.isError outcome, Is.True)
+
+                if scenario = "retry-reparented-new-base" then
+                    let pending = LocalStateDb.readRebaseRecovery cfg.GraceStatusFile |> Option.get
+                    Assert.That(pending.PromotionId, Is.EqualTo originalPromotionId)
+                    Assert.That(pending.Applied, Is.False)
 
                 if scenario = "retry-edited" then
                     let changed =
