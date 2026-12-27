@@ -62,12 +62,6 @@ module Owner =
                 /// Coordinates handle command processing for Grace Server.
                 let handleCommand (ownerId: string) cmd =
                     task {
-                        let t = cmd.GetType()
-
-                        let isSupported =
-                            not <| (isNull t.Namespace)
-                            && t.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)
-
                         let ownerGuid = Guid.Parse(ownerId)
                         let actorProxy = Owner.CreateActorProxy ownerGuid (getCorrelationId context)
                         let metadata = createMetadata context
