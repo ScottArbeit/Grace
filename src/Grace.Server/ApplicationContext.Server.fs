@@ -28,7 +28,6 @@ open System.Globalization
 open System.IO
 open System.Linq
 open System.Net.Http
-open System.Net.Sockets
 open System.Reflection
 open System.Security.Cryptography.X509Certificates
 open System.Text
@@ -45,7 +44,6 @@ module ApplicationContext =
 
     let mutable private configuration: IConfiguration = null
     let Configuration () : IConfiguration = configuration
-    let mutable private log: ILogger = null
 
     /// Global dictionary of timing information for each request.
     let timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
@@ -125,7 +123,6 @@ module ApplicationContext =
     /// Sets the ILoggerFactory for the application.
     let setLoggerFactory logFactory =
         loggerFactory <- logFactory
-        log <- loggerFactory.CreateLogger("ApplicationContext.Server")
         setLoggerFactory loggerFactory
 
     /// Writes pub sub settings onto the current response or server state.
@@ -133,11 +130,7 @@ module ApplicationContext =
         pubSubSettings <- settings
         setPubSubSettings settings
 
-    /// Holds information about each Azure Storage Account used by the application.
-    type StorageAccount = { StorageAccountName: string; StorageAccountConnectionString: string }
-
     let mutable sharedKeyCredential: StorageSharedKeyCredential = null
-    let mutable grpcPortListener: TcpListener = null
     let secondsToDelayReminderProcessing = 30.0
 
     let useManagedIdentity = AzureEnvironment.useManagedIdentity
@@ -147,8 +140,6 @@ module ApplicationContext =
 
         if not (String.IsNullOrWhiteSpace storageKey) then
             sharedKeyCredential <- StorageSharedKeyCredential(DefaultObjectStorageAccount, storageKey)
-
-    let defaultObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage
 
     let cosmosClientOptions =
         CosmosClientOptions(
