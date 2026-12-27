@@ -80,6 +80,10 @@ Assert-Pattern $labTemplate "modules/redis-container\.bicep" 'The lab profile mu
 Assert-PatternAbsent $labTemplate "modules/redis\.bicep" 'The lab profile must not deploy Azure Managed Redis.'
 
 $cosmosModule = Get-Content -LiteralPath (Join-Path $infraRoot 'modules/cosmos.bicep') -Raw
+Assert-Pattern $productionTemplate "(?m)^\s*continuousBackup:\s*true\s*$" 'Production must enable continuous Cosmos backup.'
+Assert-PatternAbsent $labTemplate 'continuousBackup|backupPolicy' 'Leave the lab backup policy unchanged.'
+Assert-Pattern $cosmosModule 'param continuousBackup bool = false' 'Backup changes require an explicit opt-in.'
+Assert-Pattern $cosmosModule "\.\.\.\(continuousBackup \? \{\s*backupPolicy:\s*\{\s*type: 'Continuous'\s*continuousModeProperties:\s*\{\s*tier: 'Continuous7Days'\s*\}\s*\}\s*\} : \{\}\)" 'Use seven-day continuous backup only when enabled.'
 foreach ($profile in @($labTemplate, $productionTemplate)) {
     Assert-Pattern $profile "module\s+cosmos\s+'modules/cosmos\.bicep'" 'Both profiles must deploy the shared Cosmos module.'
 }

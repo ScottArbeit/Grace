@@ -22,6 +22,13 @@ Redis database disables access-key authentication and grants that identity the s
 which intentionally permits all Redis commands and keys for this Product V1 slice. Private networking and environment-specific
 reliability decisions remain separate work.
 
+## Restore the production Cosmos database
+
+`main.production.bicep` enables point-in-time restore for the last seven days. The lab keeps its existing policy.
+Azure includes backups at no extra charge in this tier. [Microsoft's pricing example](https://learn.microsoft.com/en-us/azure/cosmos-db/continuous-backup-restore-introduction)
+uses USD 0.15 per GB restored. Reapply role assignments and network settings on the restored account before
+connecting Grace. A Cosmos restore cannot recover deleted blobs, so check that the files it references still exist.
+
 ## Build and deploy Grace Server
 
 The production container listens for HTTP on port 5000. Container Apps terminates public HTTPS and forwards requests to

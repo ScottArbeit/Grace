@@ -101,6 +101,7 @@ module cosmos 'modules/cosmos.bicep' = {
   name: 'cosmos'
   params: {
     containerName: primaryContainerName
+    continuousBackup: true
     databaseName: 'grace-${environmentName}'
     developerPrincipalId: developerPrincipalId
     graceServerPrincipalId: identity.outputs.principalId

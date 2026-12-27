@@ -10,6 +10,9 @@ param tags object
 @description('Whether to use consumption-based serverless request units.')
 param serverless bool
 
+@description('Enable seven days of continuous backups. Otherwise leave the account policy unspecified.')
+param continuousBackup bool = false
+
 @description('Provisioned database throughput. Ignored by the serverless profile.')
 @minValue(400)
 param provisionedThroughput int = 400
@@ -34,6 +37,14 @@ resource account 'Microsoft.DocumentDB/databaseAccounts@2024-05-15' = {
   tags: tags
   kind: 'GlobalDocumentDB'
   properties: {
+    ...(continuousBackup ? {
+      backupPolicy: {
+        type: 'Continuous'
+        continuousModeProperties: {
+          tier: 'Continuous7Days'
+        }
+      }
+    } : {})
     capabilities: serverless ? [
       {
         name: 'EnableServerless'
