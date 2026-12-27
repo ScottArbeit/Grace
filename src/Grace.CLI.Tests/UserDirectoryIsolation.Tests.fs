@@ -792,7 +792,11 @@ module UserDirectoryIsolationTests =
 
     /// Checks the two Doctor results and says whether the malformed file was the one the test wrote.
     let private foundMalformedConfig (configPath: string) (report: System.Text.Json.JsonElement) =
-        let checks = report.GetProperty("ReturnValue").GetProperty("Checks")
+        let checks =
+            report
+                .GetProperty("ReturnValue")
+                .GetProperty("Checks")
+
         Assert.That(checks.GetArrayLength(), Is.EqualTo(2))
         Assert.That(checks[ 0 ].GetProperty("Id").GetString(), Is.EqualTo("user-config.file.discover"))
         Assert.That(checks[ 0 ].GetProperty("Status").GetString(), Is.EqualTo("Ok"))
