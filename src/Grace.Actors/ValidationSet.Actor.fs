@@ -8,6 +8,7 @@ open Grace.Actors.Types
 open Grace.Shared
 open Grace.Shared.Constants
 open Grace.Shared.Utilities
+open Grace.Shared.Validation.Errors
 open Grace.Types.Events
 open Grace.Types.Common
 open Grace.Types.Validation
@@ -122,6 +123,15 @@ module ValidationSet =
                                 <> ValidationSetId.Empty
                                 ->
                                 return Error(GraceError.Create "ValidationSet already exists." eventMetadata.CorrelationId)
+                            // An event saved before Create has no ValidationSetId, and it stops every read of the Repository's ValidationSets.
+                            | ValidationSetCommand.Update _
+                            | ValidationSetCommand.DeleteLogical _ when validationSet.ValidationSetId = ValidationSetId.Empty ->
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            (ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist)
+                                            eventMetadata.CorrelationId
+                                    )
                             | _ -> return Ok validationSetCommand
                     }
 
