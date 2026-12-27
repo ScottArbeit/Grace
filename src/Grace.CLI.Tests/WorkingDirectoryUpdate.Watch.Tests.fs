@@ -182,6 +182,12 @@ module WorkingDirectoryUpdateWatchTests =
 
             if Directory.Exists(root) then Directory.Delete(root, true)
 
+    /// A skipped refresh can leave both the status file and its parent directory absent.
+    let private cleanWatchStatus (ipc: string) =
+        if File.Exists(ipc) then File.Delete(ipc)
+        let directory = Path.GetDirectoryName(ipc)
+        if Directory.Exists(directory) then Directory.Delete(directory)
+
     /// Rebase must leave Watch status absent when no Watch owns the working directory, even if Watch just stopped.
     [<TestCase(false)>]
     [<TestCase(true)>]
@@ -193,8 +199,9 @@ module WorkingDirectoryUpdateWatchTests =
 
             // The synthetic lock reports Held while the status file exists and Free after it is removed.
             let stopWatch () =
-                File.Delete(ipc)
-                stopped <- true
+                if File.Exists(ipc) then
+                    File.Delete(ipc)
+                    stopped <- true
 
             Assert.That(File.Exists(ipc), Is.False)
 
@@ -214,9 +221,47 @@ module WorkingDirectoryUpdateWatchTests =
 
                 Assert.That(File.Exists(ipc), Is.False, "Rebase published a Watch status without a running Watch.")
             finally
-                File.Delete(ipc)
-                let directory = Path.GetDirectoryName(ipc)
-                if Directory.Exists(directory) then Directory.Delete(directory))
+                cleanWatchStatus ipc)
+
+    /// Watch can remove its file after Rebase has observed the lock and read the last status.
+    [<Test>]
+    let ``Rebase does not recreate status deleted after the final inspection`` () =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
+            let merged, mergedRoot = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("promoted"))
+            let mutable deleted = false
+
+            // Snapshot creation looks up the merged root after the final inspection and before opening the file.
+            // Inserting the first key into an empty index needs no equality comparison.
+            let comparer =
+                { new IEqualityComparer<DirectoryVersionId> with
+                    member _.GetHashCode(id) = id.GetHashCode()
+
+                    member _.Equals(left, right) =
+                        if not deleted && File.Exists(ipc) then
+                            File.Delete(ipc)
+                            deleted <- true
+
+                        left = right
+                }
+
+            Assert.That(File.Exists(ipc), Is.False)
+            let index = GraceIndex(comparer)
+            index[merged.RootDirectoryId] <- mergedRoot
+
+            try
+                (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
+                Assert.That(Services.inspectGraceWatchStatus().Result.WatchIsRunning, Is.True)
+
+                (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState { merged with Index = index } None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                Assert.That(deleted, Is.True, "The refresh never reached the merged root lookup.")
+                Assert.That(File.Exists(ipc), Is.False, "Rebase recreated the status after Watch deleted it.")
+            finally
+                cleanWatchStatus ipc)
 
     /// A fresh status left by a killed Watch is not evidence that Watch still owns the working directory.
     [<Test>]
@@ -243,9 +288,7 @@ module WorkingDirectoryUpdateWatchTests =
                     Assert.That(File.ReadAllBytes(ipc), Is.EqualTo(original), string observation)
             finally
                 SyntheticWatchLock.install ()
-                File.Delete(ipc)
-                let directory = Path.GetDirectoryName(ipc)
-                if Directory.Exists(directory) then Directory.Delete(directory))
+                cleanWatchStatus ipc)
 
     /// Proves restart consumes only pending Watch completion facts and cannot rewrite already-verified working bytes.
     [<Test>]
