@@ -6498,14 +6498,21 @@ type BranchDeleteReferenceCascadeTests() =
 
                 grain
 
-            let root = BranchDeleteCascadeStorage.storedDocument<BranchEvent> [ branchCreated mainBranchId "main" DefaultParentBranchId ]
+            let root =
+                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
+                    [
+                        branchCreated mainBranchId "main" DefaultParentBranchId
+                    ]
+
             let find id = if id = mainBranchId then root else branches |> List.find (fst >> (=) id) |> snd
             let store = BranchTestStore.create find (List.map fst branches)
-            let coordinator = lazy (
-                let grain = Grace.Actors.BranchRelationships.Coordinator(store)
-                let id = GrainId.Create(GrainType.Create("coordinator"), GrainIdKeyExtensions.CreateGuidKey(repositoryId))
-                ActorTestHarness.attachGrain grain id factory.Value ignore
-                grain)
+
+            let coordinator =
+                lazy
+                    (let grain = Grace.Actors.BranchRelationships.Coordinator(store)
+                     let id = GrainId.Create(GrainType.Create("coordinator"), GrainIdKeyExtensions.CreateGuidKey(repositoryId))
+                     ActorTestHarness.attachGrain grain id factory.Value ignore
+                     grain)
 
             factory.Value <-
                 ActorTestHarness.grainFactory (fun grainInterface key ->
@@ -6579,6 +6586,7 @@ type BranchDeleteReferenceCascadeTests() =
                         task {
                             for step in steps do
                                 RequestContext.Set(nameof RepositoryId, repositoryId)
+
                                 match step with
                                 | BranchDeleteCascadeStorage.Command (branchId, command, correlationId) ->
                                     let grain = activateBranch branchId

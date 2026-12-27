@@ -144,17 +144,18 @@ module Orleans =
     /// Resolve Branch ids using exactly the provider used for Orleans activation reads.
     type private BranchDocumentIds(options: Microsoft.Extensions.Options.IOptions<Orleans.Configuration.ClusterOptions>) =
         let ids = Cosmos.DefaultDocumentIdProvider(options)
+
         interface IDocumentIds with
             member _.Id grain = ids.GetId(StateName.Branch, grain)
 
     /// Keep Orleans reads and other grain types unchanged. Write the index in the same item as the events.
     type private BranchStorage(inner: Storage.IGrainStorage, ids: IDocumentIds) =
         interface Storage.IGrainStorage with
-            member _.ReadStateAsync<'T>(name, grain, state: IGrainState<'T>) =
-                inner.ReadStateAsync(name, grain, state)
+            member _.ReadStateAsync<'T>(name, grain, state: IGrainState<'T>) = inner.ReadStateAsync(name, grain, state)
 
             member _.WriteStateAsync<'T>(name, grain, state: IGrainState<'T>) : Task =
-                if name <> StateName.Branch then inner.WriteStateAsync(name, grain, state)
+                if name <> StateName.Branch then
+                    inner.WriteStateAsync(name, grain, state)
                 else
                     task {
                         let repository = getRepositoryId ()
@@ -168,7 +169,8 @@ module Orleans =
                     :> Task
 
             member _.ClearStateAsync<'T>(name, grain, state: IGrainState<'T>) : Task =
-                if name <> StateName.Branch then inner.ClearStateAsync(name, grain, state)
+                if name <> StateName.Branch then
+                    inner.ClearStateAsync(name, grain, state)
                 else
                     task {
                         let repository = getRepositoryId ()
@@ -192,8 +194,12 @@ module Orleans =
             silo.Services.AddKeyedSingleton<Cosmos.IDocumentIdProvider, GraceDocumentIdProvider>(cosmosStorage)
             |> ignore
 
-            silo.Services.AddSingleton<IDocumentIds, BranchDocumentIds>() |> ignore
-            silo.Services.AddSingleton<IStore, CosmosStore>() |> ignore
+            silo.Services.AddSingleton<IDocumentIds, BranchDocumentIds>()
+            |> ignore
+
+            silo.Services.AddSingleton<IStore, CosmosStore>()
+            |> ignore
+
             Grace.Actors.RetireOnFailedSave.addStorage silo.Services Constants.GraceActorStorage Constants.backoffWithJitter (fun services ->
                 BranchStorage(services.GetRequiredKeyedService<Storage.IGrainStorage> cosmosStorage, services.GetRequiredService<IDocumentIds>()))
 

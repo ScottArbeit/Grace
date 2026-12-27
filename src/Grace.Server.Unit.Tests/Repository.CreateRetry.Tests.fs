@@ -140,8 +140,7 @@ type RepositoryCreateRetryTests() =
                             answer
 
                     let branchGrains = ConcurrentDictionary<Guid, obj>()
-                    let branchFor key =
-                        branchGrains.GetOrAdd(key, fun id -> activate "branch" id (Grace.Actors.Branch.BranchActor(branch.Activate())))
+                    let branchFor key = branchGrains.GetOrAdd(key, (fun id -> activate "branch" id (Grace.Actors.Branch.BranchActor(branch.Activate()))))
 
                     let resolve (kind: Type) (key: Guid) =
                         if kind = typeof<IRepositoryActor> then

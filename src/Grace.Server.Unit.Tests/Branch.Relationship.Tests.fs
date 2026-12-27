@@ -20,6 +20,7 @@ module internal BranchTestStore =
             let state = document.Activate()
             let events = state.State.ToArray()
             let row = fold repository id state.Etag events
+
             let fence original =
                 if original <> document.CurrentEtag then invalidOp "Lost version."
                 document.Version <- document.Version + 1L
@@ -29,12 +30,14 @@ module internal BranchTestStore =
 
         { new IStore with
             member _.Read(repository, id) = Task.FromResult(snapshot repository id)
+
             member _.Children(repository, id) =
                 keys
                 |> List.choose (fun key ->
                     let row, _, _ = snapshot repository key
                     if not row.Deleted && row.Parent = id then Some key else None)
-                |> Task.FromResult }
+                |> Task.FromResult
+        }
 
 /// Plan against the relationships visible after each completed command.
 module BranchRelationshipTests =
@@ -44,47 +47,75 @@ module BranchRelationshipTests =
         let gateway = Microsoft.Azure.Cosmos.ConnectionMode.Gateway
         let loopback = Uri("https://127.0.0.1:8081")
         Assert.That((strategy gateway true loopback).HasValue, Is.False)
-        for configured, endpoint in [ false, loopback; true, Uri("https://localhost.example.org") ] do
-            Assert.Throws<UnsupportedGateway>(fun () -> strategy gateway configured endpoint |> ignore) |> ignore
+
+        for configured, endpoint in
+            [
+                false, loopback
+                true, Uri("https://localhost.example.org")
+            ] do
+            Assert.Throws<UnsupportedGateway>(fun () -> strategy gateway configured endpoint |> ignore)
+            |> ignore
+
         let direct = strategy Microsoft.Azure.Cosmos.ConnectionMode.Direct true loopback
         Assert.That(direct.Value, Is.EqualTo(Microsoft.Azure.Cosmos.ReadConsistencyStrategy.LastCommittedSingleWriteRegion))
 
     let private root, a, b, c = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
 
     /// Give each Branch a concrete storage version.
-    let private live id parent =
-        { Id = id; Parent = parent; Deleted = false; Version = string id }
+    let private live id parent = { Id = id; Parent = parent; Deleted = false; Version = string id }
 
     /// Count current point reads and logical child queries.
     let private run (rows: Row list) id command =
         let mutable reads = 0
         let mutable queries = 0
+
         let read key =
             reads <- reads + 1
             Task.FromResult(rows |> List.find (fun row -> row.Id = key))
 
         let children key =
             queries <- queries + 1
-            rows |> List.choose (fun row -> if not row.Deleted && row.Parent = key then Some row.Id else None)
+
+            rows
+            |> List.choose (fun row -> if not row.Deleted && row.Parent = key then Some row.Id else None)
             |> Task.FromResult
 
-        let steps = (plan read children id command).GetAwaiter().GetResult()
-        steps |> List.map (fun (row, change) -> row.Id, change), reads, queries
+        let steps =
+            (plan read children id command)
+                .GetAwaiter()
+                .GetResult()
 
-    let private moved = [ live root DefaultParentBranchId; live a root; live b root; live c b ]
+        steps
+        |> List.map (fun (row, change) -> row.Id, change),
+        reads,
+        queries
+
+    let private moved =
+        [
+            live root DefaultParentBranchId
+            live a root
+            live b root
+            live c b
+        ]
+
     let private delete force = BranchCommand.DeleteLogical(force, "delete", false, None)
 
     /// A completed state check must not advise repeating an impossible command.
     [<Test>]
     let permanentRefusalsAndUncertainFailures () =
         let deleted = { live b root with Deleted = true }
-        for rows, command in [ [ deleted ], delete false
-                               [ deleted ], BranchCommand.UpdateParentBranch a
-                               moved, BranchCommand.Undelete
-                               [ live b Guid.Empty ], delete true ] do
+
+        for rows, command in
+            [
+                [ deleted ], delete false
+                [ deleted ], BranchCommand.UpdateParentBranch a
+                moved, BranchCommand.Undelete
+                [ live b Guid.Empty ], delete true
+            ] do
             let failure = Assert.Throws<Refused>(fun () -> run rows b command |> ignore)
             let error = failureResult "request" failure
             Assert.That(error.Properties.ContainsKey("IsRetryable"), Is.False)
+
         let transient = failureResult "request" (TimeoutException("private"))
         Assert.That(string transient.Properties["IsRetryable"], Is.EqualTo("true"))
         Assert.That(transient.Error, Does.Not.Contain("private"))
@@ -93,7 +124,7 @@ module BranchRelationshipTests =
     [<Test>]
     let childFailuresExposeOnlyKnownClassifications () =
         let privateError = GraceError.Create "hidden child" "child"
-        privateError.Properties["BranchName"] <- "hidden child"
+        privateError.Properties[ "BranchName" ] <- "hidden child"
         let reason, generic = childFailure "parent" false privateError
         Assert.That(string reason, Is.EqualTo("FailedWhileApplyingEvent"))
         Assert.That(generic.Error, Does.Not.Contain("hidden child"))
@@ -112,7 +143,9 @@ module BranchRelationshipTests =
             Assert.That(steps |> List.map fst, Is.EqualTo([ a ]))
             Assert.That((reads, queries), Is.EqualTo((1, 1)))
 
-        Assert.Throws<HasChildren>(fun () -> run moved b (delete false) |> ignore) |> ignore
+        Assert.Throws<HasChildren>(fun () -> run moved b (delete false) |> ignore)
+        |> ignore
+
         let steps, _, queries = run moved b (delete true)
         Assert.That(steps |> List.map fst, Is.EqualTo([ c; b ]))
         Assert.That(queries, Is.EqualTo(2))
@@ -122,6 +155,7 @@ module BranchRelationshipTests =
     let forceTakesPrecedenceOverReassignment () =
         let command = BranchCommand.DeleteLogical(true, "delete", true, Some a)
         let steps, _, _ = run moved b command
+
         match steps with
         | [ (child, BranchCommand.DeleteLogical (true, _, false, None)); (parent, BranchCommand.DeleteLogical (true, _, _, _)) ] ->
             Assert.That((child, parent), Is.EqualTo((c, b)))
@@ -142,17 +176,33 @@ module BranchRelationshipTests =
     /// Reject both self parenting and the second opposing move.
     [<Test>]
     let cannotCloseCycle () =
-        for parent in [ b; c; Guid.Empty; DefaultParentBranchId ] do
-            Assert.Throws<InvalidParent>(fun () -> run moved b (BranchCommand.UpdateParentBranch parent) |> ignore)
+        for parent in
+            [
+                b
+                c
+                Guid.Empty
+                DefaultParentBranchId
+            ] do
+            Assert.Throws<InvalidParent> (fun () ->
+                run moved b (BranchCommand.UpdateParentBranch parent)
+                |> ignore)
             |> ignore
 
     /// A deleted parent prevents restore but an administrator can move a live orphan.
     [<Test>]
     let repairRequiresLiveDestination () =
-        let rows = [ live root DefaultParentBranchId; { live b root with Deleted = true }; live a root ]
-        Assert.Throws<InvalidParent>(fun () ->
-            run ({ live c b with Deleted = true } :: rows) c BranchCommand.Undelete |> ignore)
+        let rows =
+            [
+                live root DefaultParentBranchId
+                { live b root with Deleted = true }
+                live a root
+            ]
+
+        Assert.Throws<InvalidParent> (fun () ->
+            run ({ live c b with Deleted = true } :: rows) c BranchCommand.Undelete
+            |> ignore)
         |> ignore
+
         let steps, _, _ = run (live c b :: rows) c (BranchCommand.UpdateParentBranch a)
         Assert.That(steps.Length, Is.EqualTo(1))
 
@@ -160,10 +210,18 @@ module BranchRelationshipTests =
     [<Test>]
     let incompleteTraversalFails () =
         let read id = Task.FromResult(moved |> List.find (fun row -> row.Id = id))
-        let children id =
-            if id = b then Task.FromResult [ c ] else Task.FromException<Guid list>(TimeoutException())
 
-        Assert.Throws<TimeoutException>(fun () -> (plan read children b (delete true)).GetAwaiter().GetResult() |> ignore)
+        let children id =
+            if id = b then
+                Task.FromResult [ c ]
+            else
+                Task.FromException<Guid list>(TimeoutException())
+
+        Assert.Throws<TimeoutException> (fun () ->
+            (plan read children b (delete true))
+                .GetAwaiter()
+                .GetResult()
+            |> ignore)
         |> ignore
 
     /// Losing the recovery reply requires a winner read for both create and replace.
@@ -172,6 +230,7 @@ module BranchRelationshipTests =
     let lostRecoveryReply (version: string) =
         let mutable reads = 0
         let mutable writes = 0
+
         let read () =
             reads <- reads + 1
             Task.FromResult(if reads = 1 then version else "winner")
@@ -181,7 +240,11 @@ module BranchRelationshipTests =
             Assert.That(original, Is.EqualTo(version))
             Task.FromException<string>(TimeoutException())
 
-        let winner = (settle version read fence).GetAwaiter().GetResult()
+        let winner =
+            (settle version read fence)
+                .GetAwaiter()
+                .GetResult()
+
         Assert.That((winner, reads, writes), Is.EqualTo(("winner", 2, 1)))
 
     /// Whichever conditional write wins must exclude the other, including on first Create.
@@ -192,33 +255,51 @@ module BranchRelationshipTests =
     let delayedWriteCannotAdoptWinningVersion absent originalFirst =
         let expected = if absent then null else "before"
         let mutable version = expected
+
         let attempt condition next =
             if condition <> version then invalidOp "Conflict"
             version <- next
+
         let delayed () = attempt expected "event"
+
         let recover condition =
             if originalFirst then delayed ()
             attempt condition "unchanged"
             Task.FromResult version
-        let winner = (settle expected (fun () -> Task.FromResult version) recover).GetAwaiter().GetResult()
+
+        let winner =
+            (settle expected (fun () -> Task.FromResult version) recover)
+                .GetAwaiter()
+                .GetResult()
+
         if originalFirst then
             Assert.That(winner, Is.EqualTo("event"))
         else
-            Assert.Throws<InvalidOperationException>(fun () -> delayed ()) |> ignore
+            Assert.Throws<InvalidOperationException>(fun () -> delayed ())
+            |> ignore
+
             Assert.That(winner, Is.EqualTo("unchanged"))
 
     /// A point read of a changed version needs no recovery write. An unchanged second read must stop.
     [<Test>]
     let recoveryNeedsAConfirmedWinner () =
         let mutable attempts = 0
+
         let fence (_: string) =
             attempts <- attempts + 1
             Task.FromException<string>(TimeoutException())
+
         let resolve version =
-            (settle "before" (fun () -> Task.FromResult version) fence).GetAwaiter().GetResult()
+            (settle "before" (fun () -> Task.FromResult version) fence)
+                .GetAwaiter()
+                .GetResult()
+
         Assert.That(resolve "after", Is.EqualTo("after"))
         Assert.That(attempts, Is.Zero)
-        Assert.Throws<InvalidOperationException>(fun () -> resolve "before" |> ignore) |> ignore
+
+        Assert.Throws<InvalidOperationException>(fun () -> resolve "before" |> ignore)
+        |> ignore
+
         Assert.That(attempts, Is.EqualTo(1))
 
     /// Never treat an empty first page or an exception after a match as a complete search.
@@ -226,17 +307,23 @@ module BranchRelationshipTests =
     let readEveryRangeOrFail () =
         let run first second =
             let mutable calls = 0
+
             let next () =
                 calls <- calls + 1
                 if calls = 1 then Task.FromResult((first, Some "next")) else second
+
             (pages next).GetAwaiter().GetResult()
 
         Assert.That(run [||] (Task.FromResult(([| c |], None))), Is.EqualTo([ c ]))
-        Assert.Throws<TimeoutException>(fun () ->
-            run [| c |] (Task.FromException<Guid array * string option>(TimeoutException())) |> ignore)
+
+        Assert.Throws<TimeoutException> (fun () ->
+            run [| c |] (Task.FromException<Guid array * string option>(TimeoutException()))
+            |> ignore)
         |> ignore
-        Assert.Throws<InvalidOperationException>(fun () ->
-            run [| c |] (Task.FromResult(([||], Some "next"))) |> ignore)
+
+        Assert.Throws<InvalidOperationException> (fun () ->
+            run [| c |] (Task.FromResult(([||], Some "next")))
+            |> ignore)
         |> ignore
 
     /// Verify the serialized storage field through a move, unrelated write, deletion, restore and physical clear.
@@ -245,12 +332,14 @@ module BranchRelationshipTests =
         let repo = Guid.NewGuid()
         let grain = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(c))
         let events = ResizeArray<BranchEvent>()
+
         let append event =
             events.Add({ Event = event; Metadata = EventMetadata.New "index" "admin" })
             envelope repo grain "document" events
 
-        let created = Created(c, "child", a, Guid.Empty, Guid.NewGuid(), Guid.NewGuid(), repo, [],
-                              ResourceVisibility.Private, ResourceOwnership.RepositoryOwned, "")
+        let created =
+            Created(c, "child", a, Guid.Empty, Guid.NewGuid(), Guid.NewGuid(), repo, [], ResourceVisibility.Private, ResourceOwnership.RepositoryOwned, "")
+
         let first = append created
         let moved = append (ParentBranchUpdated b)
         let setting = append (EnabledSave true)
@@ -261,15 +350,23 @@ module BranchRelationshipTests =
         /// Compare the stored Created event independently of subsequent events.
         let creation (document: System.Text.Json.Nodes.JsonObject) =
             let history = document["State"]
-            history[0].ToJsonString()
+            history[ 0 ].ToJsonString()
 
         Assert.That(string first["liveParentBranchId"], Is.EqualTo(string a))
+
         for doc in [ moved; setting; restored ] do
             Assert.That(string doc["liveParentBranchId"], Is.EqualTo(string b))
             Assert.That(creation doc, Is.EqualTo(creation first))
-        Assert.That(deleted.ContainsKey("liveParentBranchId") && isNull deleted["liveParentBranchId"], Is.True)
+
+        Assert.That(
+            deleted.ContainsKey("liveParentBranchId")
+            && isNull deleted["liveParentBranchId"],
+            Is.True
+        )
+
         Assert.That(cleared.ContainsKey("liveParentBranchId"), Is.False)
         Assert.That(isNull cleared["State"], Is.True)
         restored.Remove("liveParentBranchId") |> ignore
+
         Assert.Throws<InvalidOperationException>(fun () -> inspect repo c ("version", restored) |> ignore)
         |> ignore

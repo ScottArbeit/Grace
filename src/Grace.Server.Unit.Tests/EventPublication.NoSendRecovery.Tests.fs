@@ -155,10 +155,18 @@ type EventPublicationNoSendRecoveryTests() =
                         task {
                             if Grace.Actors.BranchRelationships.structural command then
                                 RequestContext.Set(nameof RepositoryId, repositoryId)
-                                let! result, _ = (grain :> Grace.Actors.BranchRelationships.IStep).Apply(repositoryId, stored.Etag, command, metadata, None)
+
+                                let! result, _ =
+                                    (grain :> Grace.Actors.BranchRelationships.IStep)
+                                        .Apply(repositoryId, stored.Etag, command, metadata, None)
+
                                 return result
                             else
-                                return! (grain :> Grace.Actors.Interfaces.IBranchActor).Handle command metadata
+                                return!
+                                    (grain :> Grace.Actors.Interfaces.IBranchActor)
+                                        .Handle
+                                        command
+                                        metadata
                         }
 
                     if processStops then

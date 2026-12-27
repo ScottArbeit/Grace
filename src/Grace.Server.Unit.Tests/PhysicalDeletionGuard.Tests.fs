@@ -1286,6 +1286,7 @@ module PhysicalDeletionActorChild =
             // Exercise the name release and clear inside the versioned Branch turn.
             RequestContext.Set(nameof RepositoryId, repo)
             let worker = box branch :?> Grace.Actors.BranchRelationships.IStep
+
             if scenario.StartsWith("command", StringComparison.Ordinal) then
                 let! result, _ = worker.Apply(repo, null, Branch.BranchCommand.DeletePhysical, metadata "erase", None)
 
