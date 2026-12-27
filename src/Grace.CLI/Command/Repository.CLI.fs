@@ -853,6 +853,7 @@ module Repository =
                     | Error error -> return Error error
                 | Error error -> return Error error
             with
+            | :? System.IO.IOException as ex -> return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
             | ex -> return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
         }
 

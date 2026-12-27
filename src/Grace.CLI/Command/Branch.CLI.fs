@@ -1495,6 +1495,7 @@ module Branch =
     let internal saveFailureError (ex: exn) correlationId =
         match ex with
         | SaveStopped error -> error
+        | :? IOException -> GraceError.Create ex.Message correlationId
         | ex -> GraceError.Create $"{ExceptionResponse.Create ex}" correlationId
 
     /// Uploads a save's new DirectoryVersions, reading the previous tree through `readSavedTree`. A previous root the
@@ -1575,9 +1576,7 @@ module Branch =
             | Error error -> return Error error
         }
 
-    /// Saves the working directory's changes and creates one Reference from them. Every output mode runs these same steps.
-    /// Normal and Verbose print progress and errors about single files as they happen. The other modes print only their
-    /// result, so there an error about a single file stops the save before it creates a Reference.
+    /// An incomplete scan stops every output mode before upload or Reference creation.
     let private createReferenceHandler (parseResult: ParseResult) (message: string) (command: CreateReferenceCommand) (commandType: string) =
         task {
             try
@@ -5349,6 +5348,7 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error(GraceError.Create ex.Message (parseResult |> getCorrelationId)))
                 | ReferenceSwitchValidationFailure error ->
                     return renderOutput parseResult (GraceResult.Error(GraceError.Create error (getCorrelationId parseResult)))
+                | :? IOException as ex -> return renderOutput parseResult (GraceResult.Error(GraceError.Create ex.Message (getCorrelationId parseResult)))
                 | ex ->
                     logToConsole $"{ExceptionResponse.Create ex}"
                     logToAnsiConsole Colors.Error (Markup.Escape($"{ExceptionResponse.Create ex}"))
@@ -6303,26 +6303,24 @@ module Branch =
                     let! changes = scanForDifferences status
                     let correlation = getCorrelationId parseResult
 
-                    if not (wasLastScanForDifferencesSuccessful ()) then
-                        return renderOutput parseResult (Error(GraceError.Create "Could not scan the working directory." correlation))
-                    else
-                        let summary =
-                            if changes.Count = 0 then
-                                "No differences"
-                            else
-                                changes
-                                |> Seq.map (fun change -> string change.RelativePath)
-                                |> String.concat Environment.NewLine
+                    let summary =
+                        if changes.Count = 0 then
+                            "No differences"
+                        else
+                            changes
+                            |> Seq.map (fun change -> string change.RelativePath)
+                            |> String.concat Environment.NewLine
 
-                        if
-                            parseResult |> hasOutput
-                            && not (parseResult |> json)
-                        then
-                            Console.WriteLine(summary)
+                    if
+                        parseResult |> hasOutput
+                        && not (parseResult |> json)
+                    then
+                        Console.WriteLine(summary)
 
-                        return renderOutput parseResult (Ok(GraceReturnValue.Create summary correlation))
+                    return renderOutput parseResult (Ok(GraceReturnValue.Create summary correlation))
                 | None -> return! statusHandlerImpl parseResult
             with
+            | :? IOException as ex -> return renderOutput parseResult (Error(GraceError.Create ex.Message (getCorrelationId parseResult)))
             | :? OperationCanceledException -> return 1
             | ex ->
                 logToAnsiConsole Colors.Error (Markup.Escape($"{ExceptionResponse.Create ex}"))

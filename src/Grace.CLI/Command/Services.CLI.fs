@@ -1317,43 +1317,51 @@ module Services =
     /// Checks whether a repository directory remains eligible for Grace indexing.
     let shouldNotIgnoreDirectory (directoryPath: string) = not <| shouldIgnoreDirectory directoryPath
 
-    /// Maps a FileInfo entry into the local file-version shape used by repository scans.
+    /// Reads an eligible file. A failed read must never produce a partial DirectoryVersion.
+    let private readRequiredFileVersion (fileInfo: FileInfo) =
+        task {
+            try
+                let relativePath = Path.GetRelativePath(Current().RootDirectory, fileInfo.FullName)
+
+                // Open makes FileInfo read the write time again, and by then the file at this path can be a newer one than the one hashed.
+                let lastWriteTimeUtc = fileInfo.LastWriteTimeUtc
+                use stream = fileInfo.Open(fileStreamOptionsRead)
+
+                let! isBinary = isBinaryFile stream
+
+                stream.Position <- 0
+                let! sha256Hash = computeSha256ForFile stream relativePath
+
+                stream.Position <- 0
+                let! fileContentHash = computeBlake3ForFile stream
+                let blake3Hash = Blake3Hash $"{fileContentHash}"
+                let hashedLength = stream.Position
+
+                return
+                    LocalFileVersion.CreateWithHashes
+                        relativePath
+                        sha256Hash
+                        blake3Hash
+                        isBinary
+                        hashedLength
+                        (Instant.FromDateTimeUtc(lastWriteTimeUtc))
+                        true
+                        lastWriteTimeUtc
+            with
+            | ex -> return raise (IOException($"Error reading {fileInfo.FullName}: {ex.Message}", ex))
+        }
+
+    /// Watch can defer a file that is missing or busy and try it again on a later pass.
     let createLocalFileVersion (fileInfo: FileInfo) =
         task {
             if fileInfo.Exists then
                 try
-                    let relativePath = Path.GetRelativePath(Current().RootDirectory, fileInfo.FullName)
-
-                    // Open makes FileInfo read the write time again, and by then the file at this path can be a newer one than the one hashed.
-                    let lastWriteTimeUtc = fileInfo.LastWriteTimeUtc
-                    use stream = fileInfo.Open(fileStreamOptionsRead)
-
-                    let! isBinary = isBinaryFile stream
-
-                    stream.Position <- 0
-                    let! sha256Hash = computeSha256ForFile stream relativePath
-
-                    stream.Position <- 0
-                    let! fileContentHash = computeBlake3ForFile stream
-                    let blake3Hash = Blake3Hash $"{fileContentHash}"
-                    let hashedLength = stream.Position
-
-                    let returnValue =
-                        LocalFileVersion.CreateWithHashes
-                            relativePath
-                            sha256Hash
-                            blake3Hash
-                            isBinary
-                            hashedLength
-                            (Instant.FromDateTimeUtc(lastWriteTimeUtc))
-                            true
-                            lastWriteTimeUtc
-
-                    return Some returnValue
+                    let! version = readRequiredFileVersion fileInfo
+                    return Some version
                 with
                 | ex ->
                     reportFileError
-                        $"Error reading {fileInfo.FullName}: {ex.Message}"
+                        ex.Message
                         [
                             $"Exception in createLocalFileVersion for file {fileInfo.FullName}:"
                             $"{ExceptionResponse.Create ex}"
@@ -1575,10 +1583,10 @@ module Services =
 
     let mutable private lastScanForDifferencesSucceeded = true
 
-    /// Coordinates was last scan for differences successful behavior for this CLI command path.
+    /// Only Watch's resync uses this flag. Command scans fail the awaiting task directly.
     let internal wasLastScanForDifferencesSuccessful () = lastScanForDifferencesSucceeded
 
-    /// Coordinates set last scan for differences successful for watch tests behavior for this CLI command path.
+    /// Records the result of Watch's scan with its own ignore snapshot.
     let internal setLastScanForDifferencesSuccessfulForWatchTests succeeded = lastScanForDifferencesSucceeded <- succeeded
 
     /// Preserves the old test reset hook after working-tree scans moved to fresh per-scan write-time maps.
@@ -1597,13 +1605,18 @@ module Services =
         let rec addWorkingDirectoryWriteTimes (directoryInfo: DirectoryInfo) =
             if classify false RepositoryPathKind.DirectoryPath directoryInfo.FullName = Eligible then
                 localWriteTimes[(FileSystemEntryType.Directory, relativePath directoryInfo)] <- struct (directoryInfo.LastWriteTimeUtc, 0L, false)
-                let struct (files, subdirectories) = listWorkingDirectory classify directoryInfo
 
-                for file in files do
-                    localWriteTimes[(FileSystemEntryType.File, relativePath file)] <- listedFileState file
+                try
+                    let struct (files, subdirectories) = listWorkingDirectory classify directoryInfo
 
-                Parallel.ForEach(subdirectories, Constants.ParallelOptions, addWorkingDirectoryWriteTimes)
-                |> ignore
+                    for file in files do
+                        localWriteTimes[(FileSystemEntryType.File, relativePath file)] <- listedFileState file
+
+                    Parallel.ForEach(subdirectories, Constants.ParallelOptions, addWorkingDirectoryWriteTimes)
+                    |> ignore
+                with
+                | :? AggregateException as ex -> raise (ex.Flatten())
+                | ex -> raise (IOException($"Error scanning {directoryInfo.FullName}: {ex.Message}", ex))
 
         addWorkingDirectoryWriteTimes directoryInfo
         localWriteTimes
@@ -1687,7 +1700,7 @@ module Services =
     let upsertObjectCache (newDirectoryVersions: IEnumerable<LocalDirectoryVersion>) =
         LocalStateDb.upsertObjectCache (getLocalStateDbPath ()) newDirectoryVersions
 
-    /// Compared the repository's working directory against the Grace index file and returns the differences.
+    /// Returns differences only after every eligible directory was listed and every new or changed file was readable.
     let scanForDifferences (previousGraceStatus: GraceStatus) =
         task {
             try
@@ -1728,7 +1741,16 @@ module Services =
                         not
                         <| lookupCache.ContainsKey((fileSystemEntryType, relativePath))
                     then
-                        // This is new file or directory.
+                        // Additions have no previous hash to compare. Check access before capture copies any files.
+                        if fileSystemEntryType.IsFile then
+                            let path = Path.Combine(Current().RootDirectory, relativePath)
+
+                            try
+                                use _stream = File.Open(path, fileStreamOptionsRead)
+                                ()
+                            with
+                            | ex -> raise (IOException($"Error reading {path}: {ex.Message}", ex))
+
                         differences.Push(FileSystemDifference.Create Add fileSystemEntryType relativePath)
 
                     // Check for changes
@@ -1740,17 +1762,15 @@ module Services =
                             // If it's a directory, ignore it. I don't care when the local directory was created vs. the one stored in GraceIndex.
                             // If this is a file, then check that the contents have actually changed.
                             let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, relativePath))
+                            let! newFileVersion = readRequiredFileVersion fileInfo
 
-                            match! createLocalFileVersion fileInfo with
-                            | Some newFileVersion ->
-                                if hasFileContentChanged existingSha256Hash existingBlake3Hash newFileVersion then
-                                    differences.Push(FileSystemDifference.Create Change fileSystemEntryType relativePath)
+                            if hasFileContentChanged existingSha256Hash existingBlake3Hash newFileVersion then
+                                differences.Push(FileSystemDifference.Create Change fileSystemEntryType relativePath)
 
-                                    if parseResult |> isOutputFormat "Verbose" then
-                                        logToAnsiConsole
-                                            Colors.Verbose
-                                            $"scanForDifferences: Found change in file: {relativePath}; existing Sha256Hash: {getShortSha256Hash existingSha256Hash}; new Sha256Hash: {getShortSha256Hash newFileVersion.Sha256Hash}; existing Blake3Hash: {existingBlake3Hash}; new Blake3Hash: {newFileVersion.Blake3Hash}."
-                            | None -> ()
+                                if parseResult |> isOutputFormat "Verbose" then
+                                    logToAnsiConsole
+                                        Colors.Verbose
+                                        $"scanForDifferences: Found change in file: {relativePath}; existing Sha256Hash: {getShortSha256Hash existingSha256Hash}; new Sha256Hash: {getShortSha256Hash newFileVersion.Sha256Hash}; existing Blake3Hash: {existingBlake3Hash}; new Blake3Hash: {newFileVersion.Blake3Hash}."
 
                 // Check for deletions
                 for keyValuePair in lookupCache do
@@ -1765,13 +1785,10 @@ module Services =
 
                         differences.Push(FileSystemDifference.Create Delete fileSystemEntryType relativePath)
 
-                lastScanForDifferencesSucceeded <- true
                 return differences.ToList()
             with
-            | ex ->
-                lastScanForDifferencesSucceeded <- false
-                reportFileError $"Error scanning the working directory: {ex.Message}" [ $"{ExceptionResponse.Create ex}" ]
-                return List<FileSystemDifference>()
+            | :? IOException as ex -> return raise ex
+            | ex -> return raise (IOException($"Error scanning the working directory: {ex.Message}", ex))
         }
 
     //let processedThings = ConcurrentQueue<string>()
@@ -1803,14 +1820,8 @@ module Services =
                             (fun fileInfo continuationToken ->
                                 ValueTask(
                                     task {
-                                        try
-                                            match! createLocalFileVersion fileInfo with
-                                            | Some fileVersion -> files.Enqueue(fileVersion)
-                                            | None -> ()
-                                        with
-                                        | ex ->
-                                            logToAnsiConsole Colors.Error $"Exception in getDirectoryContents (Parallel.ForEachAsync):"
-                                            logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
+                                        let! fileVersion = readRequiredFileVersion fileInfo
+                                        files.Enqueue(fileVersion)
                                     }
                                 ))
                         )
@@ -1825,68 +1836,63 @@ module Services =
                             (fun subdirectoryInfo continuationToken ->
                                 ValueTask(
                                     task {
-                                        try
+                                        let subdirectoryRelativePath = Path.GetRelativePath(Current().RootDirectory, subdirectoryInfo.FullName)
 
-                                            let subdirectoryRelativePath = Path.GetRelativePath(Current().RootDirectory, subdirectoryInfo.FullName)
+                                        let! (subdirectoryVersions: List<LocalDirectoryVersion>,
+                                              filesInSubdirectory: List<LocalFileVersion>,
+                                              sha256Hash,
+                                              blake3Hash) =
+                                            collectDirectoriesAndFiles subdirectoryRelativePath previousDirectoryVersions newGraceStatus parseResult
 
+                                        // Check if we already have a LocalDirectoryVersion for this subdirectory.
+                                        let existingSubdirectoryVersion =
+                                            match previousDirectoryVersions.TryGetValue(normalizeFilePath subdirectoryRelativePath) with
+                                            | true, existingDirectoryVersion -> existingDirectoryVersion
+                                            | _ -> LocalDirectoryVersion.Default
 
-                                            let! (subdirectoryVersions: List<LocalDirectoryVersion>,
-                                                  filesInSubdirectory: List<LocalFileVersion>,
-                                                  sha256Hash,
-                                                  blake3Hash) =
-                                                collectDirectoriesAndFiles subdirectoryRelativePath previousDirectoryVersions newGraceStatus parseResult
+                                        // Check if we already have this exact SHA-256 hash for this relative path; if so, keep the existing SubdirectoryVersion and its Guid.
+                                        // If the DirectoryId is Guid.Empty (from LocalDirectoryVersion.Default), or the Sha256Hash doesn't match, create a new LocalDirectoryVersion reflecting the changes.
+                                        if existingSubdirectoryVersion.DirectoryVersionId = Guid.Empty
+                                           || existingSubdirectoryVersion.Sha256Hash
+                                              <> sha256Hash
+                                           || existingSubdirectoryVersion.Blake3Hash
+                                              <> blake3Hash then
+                                            let directoryIds =
+                                                subdirectoryVersions
+                                                    .OrderBy(fun d -> d.RelativePath)
+                                                    .Select(fun d -> d.DirectoryVersionId)
+                                                    .ToList()
 
-                                            // Check if we already have a LocalDirectoryVersion for this subdirectory.
-                                            let existingSubdirectoryVersion =
-                                                match previousDirectoryVersions.TryGetValue(normalizeFilePath subdirectoryRelativePath) with
-                                                | true, existingDirectoryVersion -> existingDirectoryVersion
-                                                | _ -> LocalDirectoryVersion.Default
+                                            let subdirectoryVersion =
+                                                LocalDirectoryVersion.CreateWithHashes
+                                                    (Guid.NewGuid())
+                                                    (Current().OwnerId)
+                                                    (Current().OrganizationId)
+                                                    (Current().RepositoryId)
+                                                    (RelativePath(normalizeFilePath subdirectoryRelativePath))
+                                                    sha256Hash
+                                                    blake3Hash
+                                                    directoryIds
+                                                    filesInSubdirectory
+                                                    (getLocalDirectorySize filesInSubdirectory)
+                                                    subdirectoryInfo.LastWriteTimeUtc
+                                            //processedThings.Enqueue($"New      {subdirectoryVersion.RelativePath}")
+                                            newGraceStatus.Index.TryAdd(subdirectoryVersion.DirectoryVersionId, subdirectoryVersion)
+                                            |> ignore
 
-                                            // Check if we already have this exact SHA-256 hash for this relative path; if so, keep the existing SubdirectoryVersion and its Guid.
-                                            // If the DirectoryId is Guid.Empty (from LocalDirectoryVersion.Default), or the Sha256Hash doesn't match, create a new LocalDirectoryVersion reflecting the changes.
-                                            if existingSubdirectoryVersion.DirectoryVersionId = Guid.Empty
-                                               || existingSubdirectoryVersion.Sha256Hash
-                                                  <> sha256Hash
-                                               || existingSubdirectoryVersion.Blake3Hash
-                                                  <> blake3Hash then
-                                                let directoryIds =
-                                                    subdirectoryVersions
-                                                        .OrderBy(fun d -> d.RelativePath)
-                                                        .Select(fun d -> d.DirectoryVersionId)
-                                                        .ToList()
+                                            Interlocked.Increment(&newDirectoryVersionCount)
+                                            |> ignore
 
-                                                let subdirectoryVersion =
-                                                    LocalDirectoryVersion.CreateWithHashes
-                                                        (Guid.NewGuid())
-                                                        (Current().OwnerId)
-                                                        (Current().OrganizationId)
-                                                        (Current().RepositoryId)
-                                                        (RelativePath(normalizeFilePath subdirectoryRelativePath))
-                                                        sha256Hash
-                                                        blake3Hash
-                                                        directoryIds
-                                                        filesInSubdirectory
-                                                        (getLocalDirectorySize filesInSubdirectory)
-                                                        subdirectoryInfo.LastWriteTimeUtc
-                                                //processedThings.Enqueue($"New      {subdirectoryVersion.RelativePath}")
-                                                newGraceStatus.Index.TryAdd(subdirectoryVersion.DirectoryVersionId, subdirectoryVersion)
-                                                |> ignore
+                                            directories.Enqueue(subdirectoryVersion)
+                                        else
+                                            //processedThings.Enqueue($"Existing {existingSubdirectoryVersion.RelativePath}")
+                                            newGraceStatus.Index.TryAdd(existingSubdirectoryVersion.DirectoryVersionId, existingSubdirectoryVersion)
+                                            |> ignore
 
-                                                Interlocked.Increment(&newDirectoryVersionCount)
-                                                |> ignore
+                                            Interlocked.Increment(&existingDirectoryVersionCount)
+                                            |> ignore
 
-                                                directories.Enqueue(subdirectoryVersion)
-                                            else
-                                                //processedThings.Enqueue($"Existing {existingSubdirectoryVersion.RelativePath}")
-                                                newGraceStatus.Index.TryAdd(existingSubdirectoryVersion.DirectoryVersionId, existingSubdirectoryVersion)
-                                                |> ignore
-
-                                                Interlocked.Increment(&existingDirectoryVersionCount)
-                                                |> ignore
-
-                                                directories.Enqueue(existingSubdirectoryVersion)
-                                        with
-                                        | ex -> logToAnsiConsole Colors.Error $"Exception in getDirectoryContents: {ExceptionResponse.Create ex}"
+                                            directories.Enqueue(existingSubdirectoryVersion)
                                     }
                                 ))
                         )
@@ -1897,26 +1903,17 @@ module Services =
                              .ToList(),
                          files.OrderBy(fun d -> d.RelativePath).ToList())
                 with
-                | ex ->
-                    logToAnsiConsole Colors.Error $"Exception in getDirectoryContents:"
-                    logToAnsiConsole Colors.Error $"{ExceptionResponse.Create ex}"
-                    return (List<LocalDirectoryVersion>(), List<LocalFileVersion>())
+                | :? IOException as ex -> return raise ex
+                | ex -> return raise (IOException($"Error scanning {directoryInfo.FullName}: {ex.Message}", ex))
             }
 
         task {
-            try
-                let directoryInfo = DirectoryInfo(Path.Combine(Current().RootDirectory, relativeDirectoryPath))
+            let directoryInfo = DirectoryInfo(Path.Combine(Current().RootDirectory, relativeDirectoryPath))
 
-                let! (directories, files) = getDirectoryContents previousDirectoryVersions directoryInfo
-                //for file in files do processedThings.Enqueue(file.RelativePath)
+            let! (directories, files) = getDirectoryContents previousDirectoryVersions directoryInfo
+            let sha256Hash, blake3Hash = computeDirectoryVersionHashes relativeDirectoryPath directories files
 
-                let sha256Hash, blake3Hash = computeDirectoryVersionHashes relativeDirectoryPath directories files
-
-                return (directories, files, sha256Hash, blake3Hash)
-            with
-            | ex ->
-                logToAnsiConsole Colors.Error $"Exception in collectDirectoriesAndFiles: {ExceptionResponse.Create ex}"
-                return (List<LocalDirectoryVersion>(), List<LocalFileVersion>(), Sha256Hash.Empty, Blake3Hash String.Empty)
+            return (directories, files, sha256Hash, blake3Hash)
         }
 
     /// Scans the working directory while optionally preserving a server-selected root identity for materialization.
@@ -2010,9 +2007,8 @@ module Services =
 
                 return newGraceStatus
             with
-            | ex ->
-                logToAnsiConsole Colors.Error $"Exception in createNewGraceStatusFile: {ExceptionResponse.Create ex}"
-                return GraceStatus.Default
+            | :? IOException as ex -> return raise ex
+            | ex -> return raise (IOException($"Could not build Grace Status for {Current().RootDirectory}: {ex.Message}", ex))
         }
 
     /// Scans the repository working directory and assigns local identity to a changed root.
@@ -2757,15 +2753,13 @@ module Services =
                 else
                     newGraceStatus.Index.Values.FirstOrDefault((fun dv -> dv.RelativePath = relativeDirectoryPath), LocalDirectoryVersion.Default)
 
-            match! createLocalFileVersion fileInfo with
-            | Some fileVersion ->
-                directoryVersion.Files.Add(fileVersion)
-                directoryVersion.Size <- directoryVersion.Files.Sum(fun file -> int64 (file.Size))
-                let updated = directoryVersion
+            let! fileVersion = readRequiredFileVersion fileInfo
+            directoryVersion.Files.Add(fileVersion)
+            directoryVersion.Size <- directoryVersion.Files.Sum(fun file -> int64 (file.Size))
+            let updated = directoryVersion
 
-                changedDirectoryVersions.AddOrUpdate(directoryVersion.RelativePath, (fun _ -> updated), (fun _ _ -> updated))
-                |> ignore
-            | None -> ()
+            changedDirectoryVersions.AddOrUpdate(directoryVersion.RelativePath, (fun _ -> updated), (fun _ _ -> updated))
+            |> ignore
         }
 
     /// Processes file changes (updates)
@@ -2791,20 +2785,19 @@ module Services =
             let existingFileIndex = directoryVersion.Files.FindIndex(fun file -> file.RelativePath = difference.RelativePath)
             let existingFileVersion = directoryVersion.Files[existingFileIndex]
 
-            match! createLocalFileVersion fileInfo with
-            | Some fileVersion ->
-                if fileVersion.Sha256Hash
-                   <> existingFileVersion.Sha256Hash
-                   || fileVersion.Blake3Hash
-                      <> existingFileVersion.Blake3Hash then
-                    directoryVersion.Files.RemoveAt(existingFileIndex)
-                    directoryVersion.Files.Add(fileVersion)
-                    directoryVersion.Size <- directoryVersion.Files.Sum(fun file -> int64 (file.Size))
-                    let updated = directoryVersion
+            let! fileVersion = readRequiredFileVersion fileInfo
 
-                    changedDirectoryVersions.AddOrUpdate(directoryVersion.RelativePath, (fun _ -> updated), (fun _ _ -> updated))
-                    |> ignore
-            | None -> ()
+            if fileVersion.Sha256Hash
+               <> existingFileVersion.Sha256Hash
+               || fileVersion.Blake3Hash
+                  <> existingFileVersion.Blake3Hash then
+                directoryVersion.Files.RemoveAt(existingFileIndex)
+                directoryVersion.Files.Add(fileVersion)
+                directoryVersion.Size <- directoryVersion.Files.Sum(fun file -> int64 (file.Size))
+                let updated = directoryVersion
+
+                changedDirectoryVersions.AddOrUpdate(directoryVersion.RelativePath, (fun _ -> updated), (fun _ _ -> updated))
+                |> ignore
         }
 
     /// Processes file deletions
@@ -4990,8 +4983,8 @@ module Services =
                         )
         }
 
-    /// Resolves cli current state target reference from command options, configuration, or local state.
-    let resolveCliCurrentStateTargetReference operations (explicitReferenceId: ReferenceId option) (saveMessage: string) (correlationId: CorrelationId) =
+    /// Resolves a Reference from the explicit selection, Watch, or a complete scan.
+    let private resolveCurrentStateCore operations (explicitReferenceId: ReferenceId option) (saveMessage: string) (correlationId: CorrelationId) =
         task {
             match explicitReferenceId with
             | Some referenceId when referenceId <> ReferenceId.Empty ->
@@ -5154,6 +5147,15 @@ module Services =
                                         return! createSaveAndApplyStatus outcome
         }
 
+    /// Report local read failures to the caller before it can use a stale Reference.
+    let resolveCliCurrentStateTargetReference operations explicitReferenceId saveMessage correlationId =
+        task {
+            try
+                return! resolveCurrentStateCore operations explicitReferenceId saveMessage correlationId
+            with
+            | :? IOException as ex -> return Error(GraceError.Create ex.Message correlationId)
+        }
+
     /// Parses command input into typed values.
     let parseCreatedReferenceId correlationId (returnValue: GraceReturnValue<string>) =
         let mutable referenceIdProperty = Unchecked.defaultof<obj>
@@ -5308,10 +5310,7 @@ module Services =
                                 match! copyToObjectDirectory (Path.Combine(Current().RootDirectory, relativePath)) with
                                 | Some fileVersion -> newFileVersions.Enqueue(fileVersion.ToLocalFileVersion(DateTime.UtcNow))
                                 //logToAnsiConsole Colors.Verbose $"Copied {fileVersion.RelativePath} to {fileVersion.GetObjectFileName} in object storage."
-                                | None ->
-                                    // When errors are gathered, copyToObjectDirectory has already added this file's.
-                                    if isNull fileErrorsForOperation.Value then
-                                        logToAnsiConsole Colors.Error $"Failed to copy {relativePath} to object storage."
+                                | None -> raise (IOException($"Could not copy {relativePath} to the object cache."))
 
                                 match progressTask with
                                 | Some t -> t.Increment(increment)

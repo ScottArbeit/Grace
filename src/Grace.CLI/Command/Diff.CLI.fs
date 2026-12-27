@@ -690,6 +690,9 @@ module Diff =
                 return
                     (Error(GraceError.CreateWithException cause cause.Message (getCorrelationId parseResult)): GraceResult<DiffDto>)
                     |> renderOutput parseResult
+            | :? IOException as ex ->
+                logToAnsiConsole Colors.Error ex.Message
+                return 1
         }
 
     /// Executes the promotion handler command by binding ParseResult values to the SDK request and CLI output contract.
@@ -993,7 +996,14 @@ module Diff =
 
         /// Use the working copy hash when the caller omits the second hash.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Task<int> =
-            WorkingTreeDiff.run parseResult WorkingTreeDiff.BySha
+            task {
+                try
+                    return! WorkingTreeDiff.run parseResult WorkingTreeDiff.BySha
+                with
+                | :? IOException as ex ->
+                    logToAnsiConsole Colors.Error ex.Message
+                    return 1
+            }
 
     /// Executes the blake3 handler command by binding ParseResult values to the SDK request and CLI output contract.
     type Blake3Handler() =

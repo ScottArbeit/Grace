@@ -2076,9 +2076,7 @@ module internal WorkingDirectoryUpdate =
                                             if revisionBeforeValidation
                                                <> revisionAfterValidation then
                                                 return incomplete "Doctor found local status changed during pending Reference validation."
-                                            elif not (Services.wasLastScanForDifferencesSuccessful ())
-                                                 || differences.Count <> 0
-                                                 || not exactBytesMatch then
+                                            elif differences.Count <> 0 || not exactBytesMatch then
                                                 return incomplete "Doctor found working-tree bytes or paths do not match the pending Reference target."
                                             else
                                                 let! finalization = finalizeReferenceCompletionUnderLease scope receipt cancellationToken ignore
