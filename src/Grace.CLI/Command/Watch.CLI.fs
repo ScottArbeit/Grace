@@ -5655,6 +5655,20 @@ module Watch =
             .AddJsonProtocol(configureGraceSignalRJsonProtocol)
             .Build()
 
+    /// Describes a closed SignalR connection. SignalR passes a null exception when it closes without an error.
+    let internal signalRConnectionClosedMessage (ex: exn) =
+        if isNull ex then
+            "SignalR connection closed. Live notifications have stopped."
+        else
+            $"SignalR connection closed: {ex.Message}."
+
+    /// Describes a reconnecting SignalR connection, with the error text when SignalR supplies an exception.
+    let internal signalRConnectionReconnectingMessage (ex: exn) =
+        if isNull ex then
+            "SignalR connection reconnecting."
+        else
+            $"SignalR connection reconnecting: {ex.Message}."
+
     /// Reads a GUID-valued property from a SignalR automation event payload without throwing on unsupported input.
     let private tryParseAutomationEventGuidProperty (propertyName: string) (dataJson: string) =
         try
@@ -7154,11 +7168,7 @@ module Watch =
                                                 | Blocked reason ->
                                                     setGraceWatchPendingWorkStatusFlag false
                                                     publishPendingWatchWorkTransitionIfNeeded ()
-
-                                                    if currentBranchReferenceNotificationTargetsCurrentAndPersistedBranch payload then
-                                                        return outcome CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint acceptedDecision
-                                                    else
-                                                        return outcome CurrentBranchMaterializationCoordinatorOutcomeReason.NotCurrentBranch acceptedDecision
+                                                    return waitForBlockedState acceptedDecision reason true
                                                 | Degraded reason ->
                                                     setGraceWatchPendingWorkStatusFlag false
                                                     publishPendingWatchWorkTransitionIfNeeded ()
@@ -10585,7 +10595,7 @@ module Watch =
                             invalidateSignalRRegistrationForConnectionLoss ()
                             |> ignore
 
-                            logToAnsiConsole Colors.Error $"SignalR connection closed: {ex.Message}."
+                            logToAnsiConsole Colors.Error (signalRConnectionClosedMessage ex)
                         })
 
                     signalRConnection.add_Reconnecting (fun ex ->
@@ -10593,7 +10603,7 @@ module Watch =
                             invalidateSignalRRegistrationForConnectionLoss ()
                             |> ignore
 
-                            logToAnsiConsole Colors.Important $"SignalR connection reconnecting: {ex.Message}."
+                            logToAnsiConsole Colors.Important (signalRConnectionReconnectingMessage ex)
                         })
 
                     signalRConnection.add_Reconnected (fun connectionId ->
