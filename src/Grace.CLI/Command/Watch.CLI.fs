@@ -7246,17 +7246,26 @@ module Watch =
         (payload: CurrentBranchReferenceNotification)
         =
         task {
-            let! localSelfEchoConsumed = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
+            let! completedLocalSave = localCurrentBranchReferenceEchoLedger.TryConsume(payload)
+            do! currentBranchMaterializationCoordinatorLane.WaitAsync()
 
-            if localSelfEchoConsumed then
-                retireCurrentBranchWaitTransition payload
+            try
+                // An earlier replay event may have replaced the root since this process completed the Save.
+                let localStatus = graceStatus
 
-                return
-                    { ReferenceId = payload.ReferenceId; Reason = CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed; Decision = None }
-            else
-                do! currentBranchMaterializationCoordinatorLane.WaitAsync()
+                if completedLocalSave
+                   && localStatus.RootDirectoryId = payload.DirectoryId
+                   && localStatus.RootDirectorySha256Hash = payload.Sha256Hash
+                   && localStatus.RootDirectoryBlake3Hash = payload.Blake3Hash then
+                    retireCurrentBranchWaitTransition payload
 
-                try
+                    return
+                        {
+                            ReferenceId = payload.ReferenceId
+                            Reason = CurrentBranchMaterializationCoordinatorOutcomeReason.LocalSelfEchoConsumed
+                            Decision = None
+                        }
+                else
                     let! outcome = processCurrentBranchMaterializationNotification clients payload
 
                     match outcome.Reason with
@@ -7265,9 +7274,9 @@ module Watch =
                     | _ -> retireCurrentBranchWaitTransition payload
 
                     return outcome
-                finally
-                    currentBranchMaterializationCoordinatorLane.Release()
-                    |> ignore
+            finally
+                currentBranchMaterializationCoordinatorLane.Release()
+                |> ignore
         }
 
     /// Names the terminal result of one cursor-backed replay wake.
