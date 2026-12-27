@@ -10,7 +10,6 @@ open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Services
 open Grace.Actors.Types
 open Grace.Shared
-open Grace.Shared.Combinators
 open Grace.Shared.Constants
 open Grace.Shared.Resources.Text
 open Grace.Shared.Resources.Utilities
@@ -301,7 +300,7 @@ module Repository =
                         // Add the new event to the list of events, and write the state to storage.
                         state.State.Add repositoryEvent
                         lastEventIsUncommitted <- true
-                        do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                        do! state.WriteStateAsync()
                         lastEventIsUncommitted <- false
 
                         if Option.isSome (PhysicalDeletionGuard.repositoryDeletionEvent repositoryEvent) then

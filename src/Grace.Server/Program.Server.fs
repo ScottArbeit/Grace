@@ -438,9 +438,6 @@ module Program =
         hostBuilder
             .UseContentRoot(Directory.GetCurrentDirectory())
             .UseOrleans(fun siloBuilder ->
-                siloBuilder.Services.AddKeyedSingleton<IDocumentIdProvider, GraceDocumentIdProvider>(GraceActorStorage)
-                |> ignore
-
                 registerLibraryDocumentProvider siloBuilder LibraryPersistence.ControlStorageName 1
                 registerLibraryDocumentProvider siloBuilder LibraryPersistence.ChangesStorageName 2
                 registerLibraryDocumentProvider siloBuilder LibraryPersistence.CurrentStorageName 2
@@ -489,8 +486,7 @@ module Program =
                         waitForAzureTableReady tableServiceClient
 
                         options.TableServiceClient <- tableServiceClient)
-                    .AddCosmosGrainStorage(
-                        GraceActorStorage,
+                    .AddGraceActorStorage(
                         (fun (options: CosmosGrainStorageOptions) ->
                             options.PartitionKeyLevelCount <- 3
                             ActorStorage.configureSizeDiagnostics options
@@ -582,7 +578,7 @@ module Program =
 
                 siloBuilder.Services.AddKeyedSingleton<IGrainStorage>(
                     GraceDiffStorage,
-                    Func<IServiceProvider, obj, IGrainStorage>(fun _ name -> DiffBlobGrainStorage(string name, Context.blobServiceClient, diffContainerName))
+                    Func<IServiceProvider, obj, IGrainStorage>(fun _ _ -> DiffBlobGrainStorage(Context.blobServiceClient, diffContainerName))
                 )
                 |> ignore
 

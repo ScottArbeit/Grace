@@ -13,7 +13,6 @@ open Grace.Shared.Parameters.Queue
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
 open Grace.Shared.Validation.Utilities
-open Grace.Types.RequiredAction
 open Grace.Types.Policy
 open Grace.Types.Queue
 open Grace.Types.Common

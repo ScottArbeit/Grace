@@ -214,13 +214,37 @@ module internal ConnectCache =
     let private problemError correlationId operation (problem: CacheProblem) =
         GraceError.Create $"{operation} failed: {problem.Code}: {problem.Detail}" correlationId
 
-    /// Caps exponential capacity backoff at two seconds.
+    /// Caps exponential backoff for both kinds of fill retry at two seconds.
     let private retryDelay attempt =
         let milliseconds = min 2000 (100 * (1 <<< min attempt 5))
         TimeSpan.FromMilliseconds(float milliseconds)
 
-    /// Creates the distinct terminal result for exhaustion of typed Cache backpressure retry.
-    let private retryBudgetError correlationId = GraceError.Create "CacheFillCapacityExceeded retry budget expired after 60 seconds." correlationId
+    /// Both problems share the first rejection's clock. Only source failures spend a source retry.
+    type private FillRetry = { Elapsed: unit -> TimeSpan; Attempt: int; SourceRetries: int; Code: string }
+
+    /// Match the status and code together so an unrelated 503 never starts a retry.
+    let private nextFillRetry dependencies (retry: FillRetry option) status code =
+        let attempt, sourceRetries =
+            match retry with
+            | Some state -> state.Attempt, state.SourceRetries
+            | None -> 0, 0
+
+        let next count =
+            Some
+                {
+                    Elapsed =
+                        retry
+                        |> Option.map (fun state -> state.Elapsed)
+                        |> Option.defaultWith dependencies.StartTimer
+                    Attempt = attempt + 1
+                    SourceRetries = count
+                    Code = code
+                }
+
+        match status, code with
+        | HttpStatusCode.TooManyRequests, "CacheFillCapacityExceeded" -> next sourceRetries
+        | HttpStatusCode.ServiceUnavailable, "CacheSourceUnavailable" when sourceRetries < 2 -> next (sourceRetries + 1)
+        | _ -> None
 
     /// Reads the current Cache process public key from its loopback endpoint.
     let private readPublicKey dependencies cacheUri correlationId cancellationToken =
@@ -250,7 +274,7 @@ module internal ConnectCache =
 
         dependencies.Prepare parameters
 
-    /// Waits cancellably for Server preparation and applies the remaining retry budget when capacity retry is active.
+    /// Waits cancellably for Server preparation and limits retry preparation to the remaining time.
     let private awaitPreparation
         dependencies
         repositoryId
@@ -275,7 +299,7 @@ module internal ConnectCache =
                 | :? TimeoutException -> return Error()
         }
 
-    /// Retries only Cache fill-capacity rejection and obtains a fresh Server permit for every attempt.
+    /// Obtain a fresh permit for each retry. The deadline limits when a fill may start, not how long it may run.
     let rec private fillUntilAvailable
         (dependencies: Dependencies)
         (cacheUri: Uri)
@@ -284,8 +308,7 @@ module internal ConnectCache =
         (publicKey: P256PublicJwk)
         (correlationId: string)
         (cancellationToken: CancellationToken)
-        (elapsed: (unit -> TimeSpan) option)
-        (attempt: int)
+        (retry: FillRetry option)
         (prepared: GraceReturnValue<DirectoryVersionZipPreparation> option)
         =
         task {
@@ -293,12 +316,19 @@ module internal ConnectCache =
             let budget = TimeSpan.FromSeconds(60.0)
 
             let remaining =
-                elapsed
-                |> Option.map (fun readElapsed -> budget - readElapsed ())
+                retry
+                |> Option.map (fun state -> budget - state.Elapsed())
+
+            let expired code = Error(GraceError.Create $"{code} retry budget expired after 60 seconds." correlationId)
+
+            let lastCode =
+                retry
+                |> Option.map (fun state -> state.Code)
+                |> Option.defaultValue "Cache fill"
 
             if remaining
                |> Option.exists (fun value -> value <= TimeSpan.Zero) then
-                return Error(retryBudgetError correlationId)
+                return expired lastCode
             else
                 let! awaitedPreparation =
                     match prepared with
@@ -306,12 +336,12 @@ module internal ConnectCache =
                     | None -> awaitPreparation dependencies repositoryId directoryVersionId publicKey correlationId remaining cancellationToken
 
                 match awaitedPreparation with
-                | Error () -> return Error(retryBudgetError correlationId)
+                | Error () -> return expired lastCode
                 | Ok _ when
-                    elapsed
-                    |> Option.exists (fun readElapsed -> readElapsed () >= budget)
+                    retry
+                    |> Option.exists (fun state -> state.Elapsed() >= budget)
                     ->
-                    return Error(retryBudgetError correlationId)
+                    return expired lastCode
                 | Ok (Error error) -> return Error error
                 | Ok (Ok preparation) ->
                     use! fillResponse =
@@ -319,38 +349,35 @@ module internal ConnectCache =
 
                     if fillResponse.StatusCode = HttpStatusCode.NoContent then
                         return Ok preparation
-                    elif fillResponse.StatusCode = HttpStatusCode.TooManyRequests then
+                    elif fillResponse.StatusCode = HttpStatusCode.TooManyRequests
+                         || fillResponse.StatusCode = HttpStatusCode.ServiceUnavailable then
                         let! problemResult = readProblem fillResponse correlationId cancellationToken
 
                         match problemResult with
                         | Error error -> return Error error
-                        | Ok problem when problem.Code = "CacheFillCapacityExceeded" ->
-                            let readElapsed =
-                                elapsed
-                                |> Option.defaultWith dependencies.StartTimer
+                        | Ok problem ->
+                            match nextFillRetry dependencies retry fillResponse.StatusCode problem.Code with
+                            | None -> return Error(problemError correlationId "Cache fill" problem)
+                            | Some next ->
+                                let remaining = budget - next.Elapsed()
 
-                            let remaining = budget - readElapsed ()
+                                if remaining <= TimeSpan.Zero then
+                                    return expired problem.Code
+                                else
+                                    let delay = min remaining (retryDelay (next.Attempt - 1))
+                                    do! dependencies.Delay delay cancellationToken
 
-                            if remaining <= TimeSpan.Zero then
-                                return Error(retryBudgetError correlationId)
-                            else
-                                let requestedDelay = retryDelay attempt
-                                let delay = if requestedDelay < remaining then requestedDelay else remaining
-                                do! dependencies.Delay delay cancellationToken
-
-                                return!
-                                    fillUntilAvailable
-                                        dependencies
-                                        cacheUri
-                                        repositoryId
-                                        directoryVersionId
-                                        publicKey
-                                        correlationId
-                                        cancellationToken
-                                        (Some readElapsed)
-                                        (attempt + 1)
-                                        None
-                        | Ok problem -> return Error(problemError correlationId "Cache fill" problem)
+                                    return!
+                                        fillUntilAvailable
+                                            dependencies
+                                            cacheUri
+                                            repositoryId
+                                            directoryVersionId
+                                            publicKey
+                                            correlationId
+                                            cancellationToken
+                                            (Some next)
+                                            None
                     else
                         return Error(unexpectedStatus correlationId "Cache fill" fillResponse.StatusCode)
         }
@@ -389,7 +416,7 @@ module internal ConnectCache =
                 let! initialPreparation = awaitPreparation dependencies repositoryId directoryVersionId publicKey correlationId None cancellationToken
 
                 match initialPreparation with
-                | Error () -> return Error(retryBudgetError correlationId)
+                | Error () -> return Error(GraceError.Create "Cache fill preparation timed out." correlationId)
                 | Ok (Error error) -> return Error error
                 | Ok (Ok preparation) ->
                     use! response = send dependencies HttpMethod.Get uri (Some preparation.ReturnValue.ArtifactGrant) cancellationToken
@@ -407,7 +434,6 @@ module internal ConnectCache =
                                 correlationId
                                 cancellationToken
                                 None
-                                0
                                 (Some preparation)
 
                         match fillResult with
