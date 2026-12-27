@@ -7,12 +7,10 @@ open Grace.Shared.Utilities
 module Log =
 
     /// Models log level values passed between the parser and log handlers.
-    type LogLevel =
-        | Verbose
+    type LogLevel = | Verbose
 
     /// Configures CLI logging so command output stays separate from diagnostic events.
-    let Log (level: LogLevel) (message: string) =
-        printfn $"({getCurrentInstantExtended ()} {Utilities.getDiscriminatedUnionFullName level}) {message}"
+    let Log (level: LogLevel) (message: string) = printfn $"({getCurrentInstantExtended ()} {Utilities.getDiscriminatedUnionFullName level}) {message}"
 
     /// Configures CLI logging so command output stays separate from diagnostic events.
     let LogVerbose (message: string) = Log LogLevel.Verbose message
