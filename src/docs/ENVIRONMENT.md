@@ -126,24 +126,17 @@ Debug/TestAuth mode is additive when OIDC is configured. Grace PAT bearer tokens
 interactive OIDC/MSA bearer tokens use JWT bearer validation, and explicit `x-grace-user-id` requests still use
 TestAuth for first-time local bootstrap. `GRACE_TOKEN` remains PAT-only; do not put OIDC access tokens in it.
 
-Use this path when you want zero external auth for a new local environment:
-
-PowerShell:
+To start DebugLocal without an OIDC tenant, run the same command in PowerShell, bash, or zsh.
 
 ```powershell
-pwsh ./scripts/start-debuglocal.ps1 -GraceServerUri "http://localhost:5000" -SkipAuthProbe
+pwsh ./scripts/start-debuglocal.ps1 -GraceServerUri "http://localhost:5000"
 ```
 
-bash / zsh:
+The script checks `/authenticate/oidc/config` first. If Grace Server reports that OIDC is not configured,
+DebugLocal continues to TestAuth. Other errors stop the script.
 
-```bash
-pwsh ./scripts/start-debuglocal.ps1 --GraceServerUri "http://localhost:5000" -SkipAuthProbe
-```
-
-The script creates a PAT through explicit TestAuth headers so the first local SystemAdmin can get started without an
-OIDC tenant. `-SkipAuthProbe` is required for this true zero-OIDC path because the default preflight checks
-`/authenticate/oidc/config` before TestAuth PAT creation. Omit it when OIDC/MSA settings are configured and you want
-the script to verify `/authenticate/oidc/config` and `/authenticate/me` before creating the PAT.
+With or without OIDC, the script calls `/authenticate/me` with the bootstrap user's ID in the
+`x-grace-user-id` header. This TestAuth check must pass before the script requests a PAT.
 
 Use this path when the server has OIDC/MSA settings and you want normal interactive auth:
 
