@@ -867,10 +867,6 @@ module Reference =
                         | _ -> Error graceError
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Reference actor state.
-            member this.GetRepositoryId correlationId = referenceDto.RepositoryId |> returnTask
-
         interface IReferenceActor with
             /// Reports whether this Reference actor has persisted state.
             member this.Exists correlationId =
@@ -892,11 +888,6 @@ module Reference =
                     do! this.EnsureStateResolvedAsync()
                     return referenceDto
                 }
-
-            /// Returns reference type data from the Reference actor state or related storage.
-            member this.GetReferenceType correlationId =
-                this.correlationId <- correlationId
-                referenceDto.ReferenceType |> returnTask
 
             /// Converges the existing Save or Checkpoint automatic-expiry reminder through its stable Reminder actor.
             member this.EnsureAutomaticPhysicalDeletionReminderAsync correlationId =
