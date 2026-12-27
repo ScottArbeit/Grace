@@ -251,7 +251,6 @@ type ServicesReferenceOrderingTests() =
                     "getReferencesBySha256Hash"
                     "getReferences"
                     "getReferencesByType"
-                    "getLatestReference"
                     "getLatestReferenceByReferenceTypes"
                     "getLatestReferenceOfEachTypeInOneQuery"
                     "getLatestReferenceByType"
