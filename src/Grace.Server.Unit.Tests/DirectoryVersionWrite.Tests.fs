@@ -85,6 +85,21 @@ type DirectoryVersionWriteTests() =
         Assert.That(reports[0].RequestCharge, Is.EqualTo(7.25))
         Assert.That((error event (AggregateException(mapped))).Error, Is.EqualTo(message))
 
+    /// The block addresses alone fill 2 MiB even though the directory contains only two files.
+    [<Test>]
+    member _.``a large manifest does not make two files too many for one directory``() =
+        let version = DirectoryVersion(RelativePath = "media")
+        version.Files.Add(FileVersion(RelativePath = "media/notes.txt"))
+        let address = String.replicate 64 "a"
+        let blockSize = 1048576L
+        let blocks = List.init 32768 (fun index -> ContentBlock.Create(address, int64 index * blockSize, blockSize))
+        let manifest = FileManifest.Create("manifest", int64 blocks.Length * blockSize, blocks)
+        version.Files.Add(FileVersion(RelativePath = "media/video.bin", Size = manifest.Size, ContentReference = FileContentReference.FileManifest manifest))
+
+        let event = Created version
+        let result = error event (rejected event ignore raw |> wrapped)
+        Assert.That(result.Error, Is.EqualTo("Directory 'media' has 2 files and is too large to save"))
+
     /// Non-size failures must still pass through the existing exception response.
     [<Test>]
     member _.``unrelated failures and mixed causes retain their details``() =

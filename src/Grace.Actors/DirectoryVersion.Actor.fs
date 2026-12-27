@@ -105,14 +105,24 @@ module internal DirectoryVersionWrite =
         | :? AggregateException as errors when errors.InnerExceptions.Count = 1 -> isSizeRejection errors.InnerException
         | _ -> false
 
-    /// A large entry can exceed the item limit even with zero or one direct file.
+    /// Check for an embedded manifest without walking its blocks or requiring a content reference.
+    let private hasManifest (file: FileVersion) =
+        not (isNull (box file))
+        && not (isNull (box file.ContentReference))
+        && file.ContentReference.Manifest.IsSome
+
+    /// A manifest's block list can exceed the item limit even when there are few files.
     let private sizeMessage (version: DirectoryVersion) =
         match version.Files.Count with
-        | 0 -> $"Directory '{version.RelativePath}' has 0 files and is too large to save"
         | 1 -> $"Directory '{version.RelativePath}' has 1 file and is too large to save"
         | count ->
             let formatted = count.ToString("N0", Globalization.CultureInfo.InvariantCulture)
-            $"Directory '{version.RelativePath}' has {formatted} files. That's too many for one directory"
+            let description = $"Directory '{version.RelativePath}' has {formatted} files"
+
+            if count = 0 || version.Files.Exists(hasManifest) then
+                $"{description} and is too large to save"
+            else
+                $"{description}. That's too many for one directory"
 
     /// Preserve the properties of the current DTO even when the attempted event failed.
     let error (current: DirectoryVersion) (directoryVersionEvent: DirectoryVersionEvent) ex =
