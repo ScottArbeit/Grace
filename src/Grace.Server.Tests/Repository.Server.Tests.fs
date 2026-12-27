@@ -418,7 +418,6 @@ type Repository() =
 
     /// Verifies the set description with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithValidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -445,7 +444,6 @@ type Repository() =
 
     /// Verifies the set description with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryDescriptionParameters()
@@ -462,7 +460,6 @@ type Repository() =
 
     /// Verifies the set description with empty description scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithEmptyDescription() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -500,7 +497,6 @@ type Repository() =
 
     /// Verifies the set save days with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSaveDaysWithValidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -521,7 +517,6 @@ type Repository() =
 
     /// Verifies the set save days with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSaveDaysWithInvalidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -541,7 +536,6 @@ type Repository() =
 
     /// Verifies the set checkpoint days with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetCheckpointDaysWithValidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -562,7 +556,6 @@ type Repository() =
 
     /// Verifies the set checkpoint days with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetCheckpointDaysWithInvalidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -582,7 +575,6 @@ type Repository() =
 
     /// Verifies the get branches with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.GetBranchesWithValidValues() =
         task {
             let parameters = Parameters.Repository.GetBranchesParameters()
@@ -598,7 +590,6 @@ type Repository() =
 
     /// Verifies the get branches with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.GetBranchesWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.GetBranchesParameters()
@@ -721,7 +712,6 @@ type Repository() =
 
     /// Verifies the set status with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetStatusWithValidValues() =
         task {
             let! repo = createRepositoryAsync ()
@@ -743,7 +733,6 @@ type Repository() =
 
     /// Verifies the set status with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetStatusWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryStatusParameters()
@@ -760,7 +749,6 @@ type Repository() =
 
     /// Verifies the set status with empty status scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetStatusWithEmptyStatus() =
         task {
             let! repo = createRepositoryAsync ()
@@ -780,7 +768,6 @@ type Repository() =
 
     /// Verifies the set visibility with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetVisibilityWithValidValues() =
         task {
             let! repositoryId, before = this.CreateFreshRepositoryForConnectAsync()
@@ -811,7 +798,6 @@ type Repository() =
 
     /// Verifies the set visibility with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetVisibilityWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryVisibilityParameters()
