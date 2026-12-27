@@ -60,6 +60,21 @@ module OrleansFsharpFix =
     [<assembly: Orleans.ApplicationPartAttribute("Grace.Orleans.CodeGen")>]
     do ()
 
+/// Configures the shared actor store independently of the Library stores.
+module internal ActorStorage =
+    /// Observe both executor overloads before Orleans replaces the SDK exception with text.
+    let configureSizeDiagnostics (options: CosmosGrainStorageOptions) =
+        let inner = options.OperationExecutor
+
+        options.OperationExecutor <-
+            { new ICosmosOperationExecutor with
+                member _.ExecuteOperation<'Arg, 'Result>(operation: Func<'Arg, Task<'Result>>, arg: 'Arg) =
+                    DirectoryVersionWrite.execute (fun () -> inner.ExecuteOperation(operation, arg))
+
+                member _.ExecuteOperation<'Arg, 'Result>(operation: Func<'Arg, Task<'Result>>, arg: 'Arg, cancellationToken: CancellationToken) =
+                    DirectoryVersionWrite.execute (fun () -> inner.ExecuteOperation(operation, arg, cancellationToken))
+            }
+
 /// Contains Grace Server program behavior and supporting helpers.
 module Program =
 
@@ -482,6 +497,7 @@ module Program =
                         GraceActorStorage,
                         (fun (options: CosmosGrainStorageOptions) ->
                             options.PartitionKeyLevelCount <- 3
+                            ActorStorage.configureSizeDiagnostics options
                             options.ContainerName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBContainerName]
                             options.DatabaseName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBDatabaseName]
 

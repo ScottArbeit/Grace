@@ -17,6 +17,7 @@
     <Compile Include="DirectoryVersionZip.Tests.fs" />
     <Compile Include="EventPublication.Server.Tests.fs" />
     <Compile Include="DirectoryVersionSizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="DirectoryVersionWrite.Tests.fs" />
     <Compile Include="TextContentSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="ArtifactSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="LibrarySizeDiagnosis.Server.Tests.fs" />

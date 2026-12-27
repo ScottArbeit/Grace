@@ -47,6 +47,90 @@ open MessagePack
 open System.Threading
 open Azure.Storage
 
+/// Handles state writes and the error returned by the DirectoryVersion actor.
+module internal DirectoryVersionWrite =
+    /// Provider fields safe to record in the actor log.
+    type Diagnostic = { Status: System.Net.HttpStatusCode; SubStatus: int; ActivityId: Guid option; RequestCharge: float }
+
+    // GraceActorStorage is shared. Only the async flow saving a Created event opts in.
+    let private currentReport = AsyncLocal<(Diagnostic -> unit) option>()
+
+    /// Restore the caller's scope before the actor updates its DTO or publishes the event.
+    let write event report (save: unit -> Task) =
+        match event with
+        | Created _ ->
+            task {
+                let previous = currentReport.Value
+                currentReport.Value <- Some report
+
+                try
+                    do! save ()
+                finally
+                    currentReport.Value <- previous
+            }
+            :> Task
+        | _ -> save ()
+
+    /// Orleans preserves an existing WrappedException. Carry the reason without SDK text or headers.
+    type private SizeRejection() =
+        inherit WrappedException("Cosmos DB rejected the request.")
+
+    /// Recognize only a direct SDK rejection after the provider executor has handled retries.
+    let execute (run: unit -> Task<'T>) =
+        match currentReport.Value with
+        | None -> run ()
+        | Some report ->
+            task {
+                try
+                    return! run ()
+                with
+                | :? Microsoft.Azure.Cosmos.CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.RequestEntityTooLarge ->
+                    try
+                        let activityId =
+                            match Guid.TryParseExact(ex.ActivityId, "D") with
+                            | true, id -> Some id
+                            | _ -> None
+
+                        report { Status = ex.StatusCode; SubStatus = ex.SubStatusCode; ActivityId = activityId; RequestCharge = ex.RequestCharge }
+                    with
+                    | _ -> () // A logging failure must not replace the write error.
+
+                    return raise (SizeRejection())
+            }
+
+    /// A mixed aggregate must retain every cause in the existing exception response.
+    let rec private isSizeRejection (ex: exn) =
+        match ex with
+        | :? SizeRejection -> true
+        | :? AggregateException as errors when errors.InnerExceptions.Count = 1 -> isSizeRejection errors.InnerException
+        | _ -> false
+
+    /// A large entry can exceed the item limit even with zero or one direct file.
+    let private sizeMessage (version: DirectoryVersion) =
+        match version.Files.Count with
+        | 0 -> $"Directory '{version.RelativePath}' has 0 files and is too large to save"
+        | 1 -> $"Directory '{version.RelativePath}' has 1 file and is too large to save"
+        | count ->
+            let formatted = count.ToString("N0", Globalization.CultureInfo.InvariantCulture)
+            $"Directory '{version.RelativePath}' has {formatted} files. That's too many for one directory"
+
+    /// Preserve the properties of the current DTO even when the attempted event failed.
+    let error (current: DirectoryVersion) (directoryVersionEvent: DirectoryVersionEvent) ex =
+        let graceError =
+            match directoryVersionEvent.Event with
+            | Created attempted when isSizeRejection ex -> GraceError.Create (sizeMessage attempted) directoryVersionEvent.Metadata.CorrelationId
+            | _ ->
+                GraceError.CreateWithException
+                    ex
+                    (DirectoryVersionError.getErrorMessage DirectoryVersionError.FailedWhileApplyingEvent)
+                    directoryVersionEvent.Metadata.CorrelationId
+
+        graceError
+            .enhance(nameof RepositoryId, current.RepositoryId)
+            .enhance(nameof DirectoryVersionId, current.DirectoryVersionId)
+            .enhance(nameof Sha256Hash, current.Sha256Hash)
+            .enhance (nameof DirectoryVersionEventType, getDiscriminatedUnionFullName directoryVersionEvent.Event)
+
 /// Groups Orleans actor helpers for directory version keys, proxies, state, or workflow transitions.
 module DirectoryVersion =
 
@@ -1483,7 +1567,18 @@ module DirectoryVersion =
                     // Add the event to the list of events, and save it to actor state.
                     state.State.Add(directoryVersionEvent)
                     stateWrite <- StateWriteOutcome.Unknown
-                    do! state.WriteStateAsync()
+                    // Keep provider diagnostics in the actor log, separate from the public error.
+                    let report (diagnostic: DirectoryVersionWrite.Diagnostic) =
+                        log.LogWarning(
+                            "Cosmos DB rejected a DirectoryVersion write. CorrelationId {CorrelationId}, status {StatusCode}, substatus {SubStatusCode}, activity {ActivityId}, request charge {RequestCharge}.",
+                            directoryVersionEvent.Metadata.CorrelationId,
+                            int diagnostic.Status,
+                            diagnostic.SubStatus,
+                            Option.toNullable diagnostic.ActivityId,
+                            diagnostic.RequestCharge
+                        )
+
+                    do! DirectoryVersionWrite.write directoryVersionEvent.Event report (fun () -> state.WriteStateAsync())
                     stateWrite <- StateWriteOutcome.Known
 
                     // Update the Dto with the event.
@@ -1506,21 +1601,7 @@ module DirectoryVersion =
 
                     return Ok returnValue
                 with
-                | ex ->
-                    let graceError =
-                        GraceError.CreateWithException
-                            ex
-                            (getErrorMessage DirectoryVersionError.FailedWhileApplyingEvent)
-                            directoryVersionEvent.Metadata.CorrelationId
-
-                    graceError
-                        .enhance(nameof RepositoryId, directoryVersionDto.DirectoryVersion.RepositoryId)
-                        .enhance(nameof DirectoryVersionId, directoryVersionDto.DirectoryVersion.DirectoryVersionId)
-                        .enhance(nameof Sha256Hash, directoryVersionDto.DirectoryVersion.Sha256Hash)
-                        .enhance (nameof DirectoryVersionEventType, getDiscriminatedUnionFullName directoryVersionEvent.Event)
-                    |> ignore
-
-                    return Error graceError
+                | ex -> return Error(DirectoryVersionWrite.error directoryVersionDto.DirectoryVersion directoryVersionEvent ex)
             }
 
         interface IHasRepositoryId with
