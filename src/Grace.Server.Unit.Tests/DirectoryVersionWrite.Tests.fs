@@ -178,7 +178,7 @@ type DirectoryVersionWriteTests() =
         Assert.That(result.Error, Does.Contain("DirectoryVersion 'unrelated'"))
         Assert.That(result.Error, Does.Contain("DirectoryVersion 'mixed'"))
         Assert.That(result.Error, Does.Not.Contain("DirectoryVersion 'dependent'"))
-        Assert.That(MissingDirectoryVersions.get result, Is.EqualTo<Guid>([| absent |]))
+        Assert.That(MissingDirectoryVersions.get result, Is.EqualTo<DirectoryVersionId array>([| absent |]))
 
     /// Non-size failures must still pass through the existing exception response.
     [<Test>]
