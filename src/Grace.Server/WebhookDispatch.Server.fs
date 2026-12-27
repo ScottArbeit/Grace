@@ -405,6 +405,7 @@ module WebhookDispatch =
         {
             Body: byte array
             LockedUntil: unit -> DateTimeOffset
+            WaitForRenewal: TimeSpan -> CancellationToken -> Task
             Renew: CancellationToken -> Task
             Settle: (byte array * Instant) option -> CancellationToken -> Task
         }
@@ -498,6 +499,7 @@ module WebhookDispatch =
                     return Some {
                         Body = message.Body.ToArray()
                         LockedUntil = fun () -> message.LockedUntil
+                        WaitForRenewal = fun delay token -> Task.Delay(delay, token)
                         Renew = fun renewalToken -> receiver.Value.RenewMessageLockAsync(message, renewalToken)
                         Settle = settle
                     }
@@ -511,8 +513,15 @@ module WebhookDispatch =
             member _.DisposeAsync() =
                 if client.IsValueCreated then client.Value.DisposeAsync() else ValueTask()
 
+    /// Broker messages can contain caller data. Keep only the SDK reason or the exception type.
+    let rec internal queueFailureReason (error: exn) =
+        match error with
+        | :? ServiceBusException as broker -> string broker.Reason
+        | cause when not (isNull cause.InnerException) -> queueFailureReason cause.InnerException
+        | cause -> cause.GetType().Name
+
     /// Queue failures must reach the event subscriber so it can retry the event.
-    exception RetryScheduleFailed of WebhookDeliveryId * WebhookRuleId
+    exception RetryScheduleFailed of WebhookDeliveryId * WebhookRuleId * string
 
     /// Exclude previous error text from the message. Only waiting deliveries need another send.
     let private replacementFor scope payload (delivery: WebhookDelivery) =
@@ -531,10 +540,10 @@ module WebhookDispatch =
                     do! queue.Schedule body due token
                     WebhookStore.forgetLocalDelivery delivery
                 | None -> invalidOp "Expected a waiting webhook delivery."
-            with _ ->
+            with error ->
                 WebhookStore.upsertDelivery delivery |> ignore
                 token.ThrowIfCancellationRequested()
-                return raise (RetryScheduleFailed(delivery.WebhookDeliveryId, delivery.WebhookRuleId))
+                return raise (RetryScheduleFailed(delivery.WebhookDeliveryId, delivery.WebhookRuleId, queueFailureReason error))
         }
 
     /// Implements retry delay seconds for the server request pipeline.
@@ -960,7 +969,7 @@ module WebhookDispatch =
                     let lifetime = remaining ()
                     if lifetime <= TimeSpan.Zero then invalidOp "Webhook retry lock expired."
                     let delay = max (lifetime / 2.0) (lifetime - margin)
-                    let! _ = Task.WhenAny(running :> Task, Task.Delay(delay, timer.Token))
+                    let! _ = Task.WhenAny(running :> Task, message.WaitForRenewal delay timer.Token)
 
                     if not running.IsCompleted then
                         do! message.Renew work.Token
@@ -979,11 +988,19 @@ module WebhookDispatch =
                 return raise ex
         }
 
+    /// Use the hosted poll interval when a rule asks for an immediate retry.
+    let internal retryPollInterval (configuration: IConfiguration) =
+        let seconds = max 1 (configuration.GetValue<int>("grace:webhooks:retryProcessor:pollIntervalSeconds", 30))
+        TimeSpan.FromSeconds(float seconds)
+
     /// Once HTTP returns, finish settlement independently of host shutdown. Only replacements require a transaction.
     let drainQueueOnceAsync (queue: RetryQueue) readRules logger configuration hostEnvironment transport recheckSource maxDeliveries (token: CancellationToken) =
         task {
             let mutable result = ScheduledRetryResult.Empty
             let mutable remaining = maxDeliveries
+            let attempted = HashSet<WebhookDeliveryId>()
+            let interval = Duration.FromTimeSpan(retryPollInterval configuration)
+            let nextPass = (getCurrentInstant ()).Plus(interval)
 
             while remaining > 0 && not token.IsCancellationRequested do
                 token.ThrowIfCancellationRequested()
@@ -994,18 +1011,28 @@ module WebhookDispatch =
                 | Some locked ->
                     token.ThrowIfCancellationRequested()
                     let retry = decodeRetry locked.Body
-                    let! updated =
-                        underLock locked token (retryOne readRules logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) retry)
+                    // A long pass can overlap the next tick. Do not POST the same delivery twice.
+                    let first = attempted.Add retry.Delivery.WebhookDeliveryId
+                    let! outcome =
+                        if first then
+                            underLock locked token (retryOne readRules logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) retry)
+                        else
+                            Task.FromResult retry.Delivery
+
+                    let now = getCurrentInstant ()
+                    let updated =
+                        match outcome.NextAttemptAt with
+                        | Some due when due <= now || not first ->
+                            let later = if nextPass > now then nextPass else now.Plus(interval)
+                            { outcome with NextAttemptAt = Some(max due later) }
+                        | _ -> outcome
 
                     let replacement = replacementFor retry.Scope retry.PayloadJson updated
                     use settlement = new CancellationTokenSource(TimeSpan.FromSeconds(10.0))
                     do! locked.Settle replacement settlement.Token
                     result <- countRetry logger result retry.Delivery updated
 
-                    // A zero-delay replacement may already be visible to the next receive.
-                    match replacement with
-                    | Some (_, due) when due <= getCurrentInstant () -> remaining <- 0
-                    | _ -> remaining <- remaining - 1
+                    remaining <- remaining - 1
 
             return result
         }
@@ -1171,13 +1198,12 @@ type WebhookRetryHostedService
     ) =
     inherit BackgroundService()
 
-    let pollIntervalSeconds = max 1 (configuration.GetValue<int>("grace:webhooks:retryProcessor:pollIntervalSeconds", 30))
     let initialDelaySeconds = max 0 (configuration.GetValue<int>("grace:webhooks:retryProcessor:initialDelaySeconds", 5))
 
     let maxDeliveriesPerTick =
         max 1 (configuration.GetValue<int>("grace:webhooks:retryProcessor:maxDeliveriesPerTick", WebhookDispatch.DefaultMaxRetryDeliveriesPerTick))
 
-    let pollInterval = TimeSpan.FromSeconds(float pollIntervalSeconds)
+    let pollInterval = WebhookDispatch.retryPollInterval configuration
     let initialDelay = TimeSpan.FromSeconds(float initialDelaySeconds)
 
     /// Internal entry point used by tests to execute one webhook dispatch pass with supplied dependencies.
@@ -1221,7 +1247,7 @@ type WebhookRetryHostedService
                             )
                     with
                     | :? OperationCanceledException when stoppingToken.IsCancellationRequested -> ()
-                    | ex -> logger.LogError("Webhook retry pass failed ({ErrorType}). Processing resumes next tick.", ex.GetType().Name)
+                    | ex -> logger.LogError("Webhook retry pass failed ({Reason}). Processing resumes next tick.", WebhookDispatch.queueFailureReason ex)
 
                     let! tick = periodicTimer.WaitForNextTickAsync(stoppingToken)
                     ticked <- tick
