@@ -273,6 +273,14 @@ module Notification =
     let internal canObserveCurrentBranchForSubscription (services: IServiceProvider) principal (correlationId: CorrelationId) (branchDto: Branch.BranchDto) =
         decideAsOneRequest services principal correlationId (fun context -> BranchAudience.canObserveBranch context branchDto)
 
+    /// Apply the same BranchRead and audience checks at registration and when notifying Watch of a parent change.
+    let private checkCurrentBranchSubscription services evaluator principal correlationId repositoryId branchId branchDto =
+        task {
+            match! canRegisterCurrentBranchSubscription evaluator principal repositoryId branchId branchDto with
+            | Permitted -> return! canObserveCurrentBranchForSubscription services principal correlationId branchDto
+            | answer -> return answer
+        }
+
     /// Decides, from one delivery's assignments, whether one registered connection may receive a same-branch Reference:
     /// the connection's own identity must hold BranchRead and observe the Reference through its Branch, by the Branch
     /// routes' rule. Reads nothing; a decision that cannot run is `PermissionUnavailable`.
@@ -478,7 +486,10 @@ module Notification =
                     permission
         }
 
-    /// Adds a connection to a parent branch's notification group. `branchId` must be the connection's authorized current
+    [<Literal>]
+    let private ParentBranchGroupItemKey = "Grace.Notification.ParentBranchGroup"
+
+    /// Replaces a connection's parent group after permission succeeds. `branchId` must be the connection's authorized current
     /// branch, which gives the repository to load the parent branch from; repository read is then checked on the
     /// repository the stored parent branch names.
     let internal registerParentBranchSubscription
@@ -501,14 +512,23 @@ module Notification =
                     | _ -> return Refused
                 }
 
+            let group = parentBranchGroupKey parentBranchId
+
+            if permission = Permitted then
+                match items.TryGetValue ParentBranchGroupItemKey with
+                | true, (:? string as previous) when previous <> group -> do! groups.RemoveFromGroupAsync(connectionId, previous)
+                | _ -> ()
+
             do!
                 joinPermittedGroup
                     groups
                     connectionId
-                    (parentBranchGroupKey parentBranchId)
+                    group
                     parentBranchSubscriptionRefusedMessage
                     $"ParentBranchId {parentBranchId} of BranchId {branchId}"
                     permission
+
+            items[ParentBranchGroupItemKey] <- group
         }
 
     /// Defines the contract for igrace client connection.
@@ -527,6 +547,8 @@ module Notification =
         abstract member NotifyLibraryContentAvailable: LibraryContentAvailable -> Task
         /// Defines the notify current branch reference operation for implementers.
         abstract member NotifyCurrentBranchReference: Reference.CurrentBranchReferenceNotification -> Task
+        /// Tells Watch to look up the current parent of its registered Branch.
+        abstract member NotifyParentBranchUpdated: RepositoryId * BranchId -> Task
         /// Defines the notify on commit operation for implementers.
         abstract member NotifyOnCommit: BranchName * BranchName * BranchId * ReferenceId -> Task
         /// Defines the notify on checkpoint operation for implementers.
@@ -732,9 +754,7 @@ module Notification =
                         | true ->
                             let! branchDto = branchActorProxy.Get correlationId
 
-                            match! canRegisterCurrentBranchSubscription evaluator this.Context.User repositoryId branchId branchDto with
-                            | Permitted -> return! canObserveCurrentBranchForSubscription services this.Context.User correlationId branchDto
-                            | answer -> return answer
+                            return! checkCurrentBranchSubscription services evaluator this.Context.User correlationId repositoryId branchId branchDto
                     }
 
                 match permission with
@@ -1846,8 +1866,41 @@ module Notification =
             match recordedEvent.Metadata.Properties.TryGetValue name with
             | true, value when not (String.IsNullOrWhiteSpace value) -> value
             | _ ->
-                invalidOp
-                    $"The Branch {getDiscriminatedUnionCaseName recordedEvent.Event} event {recordedEvent.Metadata.CorrelationId} doesn't record {name}, so its References can't be brought in line."
+                invalidOp $"The Branch {getDiscriminatedUnionCaseName recordedEvent.Event} event {recordedEvent.Metadata.CorrelationId} doesn't record {name}."
+
+        /// Tell only current readers of the changed Branch to refresh. The parent is resolved by Watch through GetParentBranch.
+        let internal notifyParentBranchUpdated
+            (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
+            (services: IServiceProvider)
+            (loadBranch: BranchId -> RepositoryId -> CorrelationId -> Task<Branch.BranchDto>)
+            (branchEvent: Grace.Types.Branch.BranchEvent)
+            =
+            task {
+                let repositoryId = Guid.Parse(recordedOn branchEvent (nameof RepositoryId))
+                let branchId = Guid.Parse(recordedOn branchEvent (nameof BranchId))
+                let registered = currentBranchRecipients repositoryId branchId
+
+                if registered.Length > 0 then
+                    let correlationId = branchEvent.Metadata.CorrelationId
+                    let! branch = loadBranch branchId repositoryId correlationId
+                    let evaluator = services.GetService<IGracePermissionEvaluator>()
+                    let permitted = ResizeArray<string * int64>()
+
+                    if branch.DeletedAt.IsNone then
+                        for connectionId, principal, generation in registered do
+                            match! checkCurrentBranchSubscription services evaluator principal correlationId repositoryId branchId branch with
+                            | Permitted -> permitted.Add((connectionId, generation))
+                            | _ -> ()
+
+                    let recipients = currentBranchRecipientsStillRegistered repositoryId branchId (permitted.ToArray())
+
+                    if recipients.Length > 0 then
+                        do!
+                            hubContext
+                                .Clients
+                                .Clients(recipients)
+                                .NotifyParentBranchUpdated(repositoryId, branchId)
+            }
 
         /// Brings a Branch's References in line with the Branch's current delete-related history when Service Bus delivers
         /// its LogicalDeleted or Undeleted event (#1405). Each Reference delete and undelete reuses the CorrelationId of
@@ -2149,6 +2202,8 @@ module Notification =
                     do! reconcileReferencesOfBranch branchEvent
 
                     match branchEvent.Event with
+                    | Grace.Types.Branch.BranchEventType.ParentBranchUpdated _ ->
+                        do! notifyParentBranchUpdated hubContext serviceProvider getBranchDto branchEvent
                     | Grace.Types.Branch.BranchEventType.Revealed (operationId, true, _) -> do! revealReferences operationId branchEvent
                     | Grace.Types.Branch.BranchEventType.Revealed (operationId, false, Some sourceReferenceId) ->
                         do! finishRevealCopy operationId sourceReferenceId branchEvent
