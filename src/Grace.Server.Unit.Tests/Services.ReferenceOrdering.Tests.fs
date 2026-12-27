@@ -58,7 +58,9 @@ type ServicesReferenceOrderingTests() =
                 Blake3Hash "0123456789abcdef",
                 referenceType,
                 ReferenceText "stored shape",
-                [ ReferenceLinkType.BasedOn promotionId ],
+                [
+                    ReferenceLinkType.BasedOn promotionId
+                ],
                 System.Text.Json.Serialization.Skippable.Skip
             )
 
@@ -68,7 +70,7 @@ type ServicesReferenceOrderingTests() =
 
         // Both Rebases link to a Promotion. Only an explicit Rebase also records BasedOn in the event metadata.
         basedOn
-        |> Option.iter (fun id -> first.Metadata.Properties["BasedOn"] <- string id)
+        |> Option.iter (fun id -> first.Metadata.Properties[ "BasedOn" ] <- string id)
 
         let state = ReferenceEventValue()
 
