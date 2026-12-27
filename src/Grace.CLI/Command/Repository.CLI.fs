@@ -1075,7 +1075,6 @@ module Repository =
                     | Ok _ ->
                         let parameters =
                             Repository.GetBranchesParameters(
-                                // The table resolves parent names and promotions from the same listing.
                                 MaxCount = 1000,
                                 OwnerId = graceIds.OwnerIdString,
                                 OwnerName = graceIds.OwnerName,
@@ -1117,72 +1116,72 @@ module Repository =
                                         TableColumn($"[{Colors.Important}]Based on latest promotion[/]")
                                         TableColumn($"[{Colors.Important}]Parent branch[/]")
                                         TableColumn($"[{Colors.Important}]When[/]", Alignment = Justify.Right)
-                                        TableColumn($"[{Colors.Important}]Updated at[/]")
+                                        TableColumn($"[{Colors.Important}]Last activity[/]")
                                     |]
                                 )
                                 |> ignore
 
-                                let allBranches = returnValue.ReturnValue
+                                let allBranches = returnValue.ReturnValue |> Seq.toArray
+                                let parents = allBranches.ToDictionary(fun branch -> branch.BranchId)
 
-                                // Get the parent branch names and latest promotions for all branches
-                                let parents =
-                                    allBranches.Select (fun branch ->
-                                        {|
-                                            BranchId = branch.BranchId
-                                            BranchName =
-                                                if branch.ParentBranchId = Constants.DefaultParentBranchId then
-                                                    "root"
-                                                else
-                                                    allBranches
-                                                        .Where(fun br -> br.BranchId = branch.ParentBranchId)
-                                                        .Select(fun br -> br.BranchName)
-                                                        .First()
-                                            LatestPromotion =
-                                                if branch.ParentBranchId = Constants.DefaultParentBranchId then
-                                                    branch.LatestPromotion
-                                                else
-                                                    allBranches
-                                                        .Where(fun br -> br.BranchId = branch.ParentBranchId)
-                                                        .Select(fun br -> br.LatestPromotion)
-                                                        .First()
-                                        |})
-
-                                let branchesWithParentNames =
+                                let missing =
                                     allBranches
-                                        .Join(
-                                            parents,
-                                            (fun branch -> branch.BranchId),
-                                            (fun parent -> parent.BranchId),
-                                            (fun branch parent ->
-                                                {|
-                                                    BranchId = branch.BranchId
-                                                    BranchName = branch.BranchName
-                                                    Sha256Hash = branch.LatestReference.Sha256Hash
-                                                    UpdatedAt = branch.UpdatedAt
-                                                    Ago = ago branch.CreatedAt
-                                                    ParentBranchName = parent.BranchName
-                                                    BasedOnLatestPromotion = (branch.BasedOn.ReferenceId = parent.LatestPromotion.ReferenceId)
-                                                |})
-                                        )
-                                        .OrderBy(fun branch -> branch.UpdatedAt)
+                                    |> Array.map (fun branch -> branch.ParentBranchId)
+                                    |> Array.distinct
+                                    |> Array.filter (fun id ->
+                                        id <> Constants.DefaultParentBranchId
+                                        && not (parents.ContainsKey id))
 
-                                for br in branchesWithParentNames do
-                                    let updatedAt =
-                                        match br.UpdatedAt with
-                                        | Some t -> instantToLocalTime (t)
-                                        | None -> String.Empty
+                                // The by-id route applies the same visibility check. Never add these parents to the listing.
+                                if missing.Length > 0 then
+                                    let lookup =
+                                        Repository.GetBranchesByBranchIdParameters(
+                                            OwnerId = parameters.OwnerId,
+                                            OwnerName = parameters.OwnerName,
+                                            OrganizationId = parameters.OrganizationId,
+                                            OrganizationName = parameters.OrganizationName,
+                                            RepositoryId = parameters.RepositoryId,
+                                            RepositoryName = parameters.RepositoryName,
+                                            IncludeDeleted = parameters.IncludeDeleted,
+                                            CorrelationId = parameters.CorrelationId,
+                                            BranchIds = missing,
+                                            MaxCount = missing.Length
+                                        )
+
+                                    let! additional = Repository.GetBranchesByBranchId lookup
+
+                                    match additional with
+                                    | Ok response ->
+                                        for parent in response.ReturnValue do
+                                            parents[parent.BranchId] <- parent
+                                    | Error _ -> ()
+
+                                for br in allBranches do
+                                    let parentName, promotion =
+                                        if br.ParentBranchId = Constants.DefaultParentBranchId then
+                                            "root", Some br.LatestPromotion
+                                        else
+                                            match parents.TryGetValue br.ParentBranchId with
+                                            | true, parent -> Markup.Escape(parent.BranchName), Some parent.LatestPromotion
+                                            | _ -> "Unavailable", None
+
+                                    let basedOnLatest =
+                                        match promotion with
+                                        | None -> "Unknown"
+                                        | Some latest when br.BasedOn.ReferenceId = latest.ReferenceId -> $"[{Colors.Added}]Yes[/]"
+                                        | Some _ -> $"[{Colors.Important}]No[/]"
+
+                                    let activity = Grace.Types.Branch.BranchDto.LastActivity(defaultArg br.UpdatedAt br.CreatedAt, br)
 
                                     table.AddRow(
-                                        br.BranchName,
+                                        Markup.Escape(br.BranchName),
                                         $"[{Colors.Deemphasized}]{br.BranchId}[/]",
-                                        br.Sha256Hash |> getShortSha256Hash,
-                                        (if br.BasedOnLatestPromotion then
-                                             $"[{Colors.Added}]Yes[/]"
-                                         else
-                                             $"[{Colors.Important}]No[/]"),
-                                        br.ParentBranchName,
-                                        br.Ago,
-                                        $"[{Colors.Deemphasized}]{updatedAt}[/]"
+                                        br.LatestReference.Sha256Hash
+                                        |> getShortSha256Hash,
+                                        basedOnLatest,
+                                        parentName,
+                                        ago activity,
+                                        $"[{Colors.Deemphasized}]{instantToLocalTime activity}[/]"
                                     )
                                     |> ignore
 

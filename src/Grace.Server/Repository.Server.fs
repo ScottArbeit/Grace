@@ -899,16 +899,15 @@ module Repository =
                             let graceIds = context.Items[nameof GraceIds] :?> GraceIds
                             let includeDeleted = context.Items["IncludeDeleted"] :?> bool
 
-                            let! branches =
-                                getBranches
+                            return!
+                                getRecentBranches
                                     graceIds.OwnerId
                                     graceIds.OrganizationId
                                     graceIds.RepositoryId
-                                    Int32.MaxValue
+                                    maxCount
                                     includeDeleted
                                     (getCorrelationId context)
-
-                            return! filterObservableBranches context maxCount branches
+                                    (BranchAudience.canObserveBranch context)
                         }
 
                     let! parameters = context |> parse<GetBranchesParameters>

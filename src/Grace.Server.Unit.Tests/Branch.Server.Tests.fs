@@ -25,6 +25,119 @@ open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.DependencyInjection
 open Orleans.Storage
 
+/// Exercises the listing with synthetic Cosmos pages and normalized Branch reads.
+type RecentBranchTests() =
+    /// Compare each prefix with an exhaustive sort, including a hidden prefix and a skewed Reference history.
+    [<TestCase(1, false)>]
+    [<TestCase(1, true)>]
+    [<TestCase(30, false)>]
+    [<TestCase(30, true)>]
+    [<TestCase(1000, false)>]
+    [<TestCase(1000, true)>]
+    member _.OrdersVisibleBranches(limit: int, includeDeleted: bool) =
+        task {
+            let id i = Guid(i, 0s, 0s, Array.zeroCreate 8)
+            let at i = Instant.FromUnixTimeSeconds(int64 i)
+
+            let eligible =
+                [|
+                    for i in 1..5000 do
+                        if includeDeleted || i % 5 <> 0 then yield id i, at (i / 2)
+                |]
+
+            let visible =
+                eligible
+                |> Array.filter (fun (_, t) -> t < at 2490 && t >= at 2000)
+
+            let latest branchId =
+                if branchId = id 4001 then at 8000 + Duration.FromMilliseconds(100L)
+                elif branchId = id 4002 then at 8000 + Duration.FromMilliseconds(110L)
+                else at 1
+
+            let expected =
+                visible
+                |> Array.sortBy (fun (key, time) -> (Instant.MaxValue - max time (latest key)), key)
+                |> Array.truncate limit
+                |> Array.map fst
+
+            let pages =
+                [|
+                    yield
+                        [|
+                            id 5000, at 10000
+                            id 4003, at 9000
+                        |]
+                    yield Array.empty
+                    yield [| id 4001, latest (id 4001) |]
+                    yield [| id 4002, latest (id 4002) |]
+                    for i in 1..100 do
+                        yield Array.create 100 (id 4002, at (8000 - i))
+                    yield [| id 1, at 2 |]
+                    yield [| id 2, at 1 |]
+                |]
+
+            for pass in 1..2 do
+                let mutable reads = 0
+                let calls = HashSet<Guid>()
+
+                let read () =
+                    reads <- reads + 1
+                    Task.FromResult(pages[reads - 1], reads < pages.Length)
+
+                let resolve key =
+                    Assert.That(calls.Add key, Is.True)
+
+                    visible
+                    |> Array.tryFind (fst >> (=) key)
+                    |> Option.map (fun (_, eventTime) ->
+                        { BranchDto.Default with
+                            BranchId = key
+                            // Simulate a warm projection and a fresh replay with different transient update times.
+                            UpdatedAt = Some(if pass = 1 then latest key else eventTime)
+                            LatestReference = { ReferenceDto.Default with BranchId = key; ReferenceId = key; CreatedAt = latest key }
+                        })
+                    |> Task.FromResult
+
+                let timer = Stopwatch.StartNew()
+                let! result = Grace.Actors.Services.selectRecentBranches limit eligible read resolve
+                timer.Stop()
+                Assert.That(result |> Array.map (fun b -> b.BranchId), Is.EqualTo(expected))
+                if limit <= 30 then Assert.That(calls.Count, Is.LessThan(60))
+                if limit = 1 then Assert.That(reads, Is.EqualTo(5))
+
+                TestContext.WriteLine(
+                    $"pass={pass} limit={limit} deleted={includeDeleted} baselineActors={eligible.Length} actors={calls.Count} pages={reads} rows={pages |> Seq.take reads |> Seq.sumBy Array.length} ms={timer.ElapsedMilliseconds}"
+                )
+        }
+
+    /// A failed continuation must not turn a partial second into a successful listing.
+    [<Test>]
+    member _.RejectsIncompleteRead() =
+        let key = Guid.NewGuid()
+        let mutable first = true
+
+        let read () =
+            if not first then raise (IOException("continuation failed"))
+            first <- false
+
+            Task.FromResult(
+                [|
+                    key, Instant.FromUnixTimeSeconds(1)
+                |],
+                true
+            )
+
+        Assert.ThrowsAsync<IOException> (fun () ->
+            Grace.Actors.Services.selectRecentBranches
+                1
+                [|
+                    key, Instant.FromUnixTimeSeconds(0)
+                |]
+                read
+                (fun _ -> Task.FromResult None)
+            :> Task)
+        |> ignore
+
 /// Simulates durable Branch state with a bounded number of definite write failures.
 type private ScriptedBranchEventState(initialDurableEvents: seq<BranchEvent>, failedWrites: int, failedReads: int) =
     let mutable durableEvents = List<BranchEvent>(initialDurableEvents)
