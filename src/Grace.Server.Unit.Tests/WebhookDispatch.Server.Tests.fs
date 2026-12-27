@@ -1341,7 +1341,7 @@ type WebhookDispatchUnitTests() =
                         elif scenario = "shutdown"
                              || scenario = "renew"
                              || request.DeliveryId = second.WebhookDeliveryId then
-                            Task.FromResult(Succeeded 200)
+                            Task.FromResult(OutboundWebhookResult.Succeeded 200)
                         else
                             Task.FromResult(TransientFailure(Some 503, "busy"))
                 }
@@ -1386,7 +1386,7 @@ type WebhookDispatchUnitTests() =
                                                 Assert.That(posts, Is.EqualTo(1))
                                                 Assert.That(inFlight.Task.IsCompleted, Is.False)
                                                 if scenario = "failed" then raise (TimeoutException("renewal failed"))
-                                                inFlight.SetResult(Succeeded 200)
+                                                inFlight.SetResult(OutboundWebhookResult.Succeeded 200)
 
                                             Task.CompletedTask
                                     Settle = settle
@@ -1563,10 +1563,10 @@ type WebhookDispatchUnitTests() =
                 if scenario = "success" || scenario = "settlement" then
                     [
                         TransientFailure(Some 503, "busy")
-                        Succeeded 200
+                        OutboundWebhookResult.Succeeded 200
                     ]
                 else
-                    [ Succeeded 200 ]
+                    [ OutboundWebhookResult.Succeeded 200 ]
 
             let transport = WebhookDispatchTestHelpers.RecordingTransport(replies)
 
