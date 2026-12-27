@@ -47,12 +47,15 @@ command arguments and deployment outputs. The Container App setting `grace__libr
 the `library-token-secret` secret.
 
 Run the deployment from an Azure network as the configured Microsoft Entra SQL administrator with the
-PowerShell `SqlServer` module available. The production firewall lets any Azure network reach SQL sign-in.
+PowerShell `SqlServer` module available. The setup connection uses `Active Directory Default`. Verify that
+the credential it selects belongs to the administrator named by `developerPrincipalId` and `developerPrincipalName`.
+Selecting an Azure subscription alone does not establish that identity. The production firewall lets any Azure network reach SQL sign-in.
 SQL accepts only Entra identities. The lab still allows the specified client IP.
 
 The SQL step after the template deployment creates the `ops` schema and storage history table if missing.
-It uses the managed identity's principal ID for the database user and grants only `SELECT` and `INSERT` on
-`ops.RepositoryStorageChange`. Grace Server uses the client ID to sign in. If setup fails, correct the failure
+It converts the managed identity's client ID to the binary SID for the `GraceServer` database user. Grace Server
+uses that same client ID to sign in. Azure role assignments still use the principal ID. Setup stops if an existing
+user has a different SID. It grants only `SELECT` and `INSERT` on `ops.RepositoryStorageChange`. If setup fails, correct the failure
 and rerun the step before accepting traffic. The storage meter retries pending changes when SQL becomes available.
 
 PowerShell:
@@ -125,11 +128,11 @@ $deployment = az deployment group create `
 if ($LASTEXITCODE -ne 0) { throw 'Production deployment failed.' }
 
 $outputs = $deployment | ConvertFrom-Json
-$principal = [guid]::Parse($outputs.graceServerIdentityPrincipalId.value)
-$sid = [Convert]::ToHexString($principal.ToByteArray())
+$clientId = [guid]::Parse($outputs.graceServerIdentityClientId.value)
+$sid = [Convert]::ToHexString($clientId.ToByteArray())
 Invoke-Sqlcmd -ConnectionString $outputs.sqlConnectionString.value `
     -InputFile ./infra/Initialize-Operations.sql `
-    -Variable "PrincipalSid=0x$sid" -AbortOnError -ErrorAction Stop
+    -Variable "ClientSid=0x$sid" -AbortOnError -ErrorAction Stop
 
 $fqdn = $outputs.graceServerFqdn.value
 

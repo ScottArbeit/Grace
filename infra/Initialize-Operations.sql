@@ -17,13 +17,13 @@ IF OBJECT_ID(N'ops.RepositoryStorageChange', N'U') IS NULL
         PRIMARY KEY (RepositoryId, CounterKey, Revision)
     );
 
--- The principal object ID supplies the SID without a directory lookup.
+-- Use the managed identity's client ID as the binary SID for both creation and verification.
 IF DATABASE_PRINCIPAL_ID(N'GraceServer') IS NULL
-    CREATE USER [GraceServer] WITH SID = $(PrincipalSid), TYPE = E;
+    CREATE USER [GraceServer] WITH SID = $(ClientSid), TYPE = E;
 
 IF NOT EXISTS (
     SELECT 1 FROM sys.database_principals
-    WHERE name = N'GraceServer' AND type = 'E' AND sid = $(PrincipalSid)
+    WHERE name = N'GraceServer' AND type = 'E' AND sid = $(ClientSid)
 )
     THROW 50001, 'GraceServer does not match the deployed managed identity.', 1;
 

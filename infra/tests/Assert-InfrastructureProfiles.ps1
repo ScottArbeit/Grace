@@ -141,7 +141,12 @@ $table = [regex]::Match($operationsData, '(?s)CREATE TABLE ops\.RepositoryStorag
 if (!$table -or !$setupSql.Replace("`r", '').Contains($table.Replace("`r", ''))) {
     throw 'Deployment must create the same storage change table as local setup.'
 }
-Assert-Pattern $setupSql 'CREATE USER \[GraceServer\] WITH SID = \$\(PrincipalSid\), TYPE = E' 'Bind the database user to the deployed principal.'
+$identityModule = Get-Content -LiteralPath (Join-Path $infraRoot 'modules/managed-identity.bicep') -Raw
+Assert-Pattern $identityModule 'output clientId string = identity\.properties\.clientId\b' 'Expose the managed identity client ID.'
+Assert-Pattern $infraReadme '(?m)^\$clientId = \[guid\]::Parse\(\$outputs\.graceServerIdentityClientId\.value\)\s+\$sid = \[Convert\]::ToHexString\(\$clientId\.ToByteArray\(\)\)\s+Invoke-Sqlcmd\b' 'Build the SQL SID from the deployed client ID.'
+Assert-Pattern $infraReadme '-Variable "ClientSid=0x\$sid"' 'Pass the binary client ID to SQL setup.'
+Assert-Pattern $setupSql 'CREATE USER \[GraceServer\] WITH SID = \$\(ClientSid\), TYPE = E' 'Create the database user with the managed identity client ID.'
+Assert-Pattern $setupSql 'AND sid = \$\(ClientSid\)' 'Check the existing user against the same client ID.'
 Assert-Pattern $setupSql 'GRANT SELECT, INSERT ON OBJECT::ops.RepositoryStorageChange TO \[GraceServer\]' 'Permit only storage change reads and inserts.'
 Assert-PatternAbsent $setupSql '(?im)^\s*(ALTER ROLE|GRANT (?!SELECT, INSERT ON OBJECT::ops\.RepositoryStorageChange ))' 'Do not grant additional rights.'
 Assert-Pattern $sqlModule "Microsoft\.Sql/servers/databases@2025-01-01" 'The SQL module must use the API version that supports free-limit behavior.'
@@ -165,7 +170,7 @@ Assert-Pattern $productionTemplate 'bootstrapSystemAdminUsers:\s*bootstrapSystem
 Assert-Pattern $productionTemplate "startsWith\(validatedGraceServerImage, '\$\{registry\.outputs\.loginServer\}/'\)" 'Grace Server must use the registry created by its deployment.'
 Assert-Pattern $productionTemplate 'output\s+graceServerFqdn\s+string' 'The production-shaped profile must expose the Grace Server hostname.'
 Assert-Pattern $productionTemplate 'output\s+graceServerReadyRevisionName\s+string\s*=\s*graceServer\.outputs\.latestReadyRevisionName' 'The production-shaped profile must expose the latest ready Grace Server revision.'
-Assert-Pattern $productionTemplate 'output\s+graceServerIdentityClientId\s+string' 'The production-shaped profile must expose the Grace Server identity client ID.'
+Assert-Pattern $productionTemplate 'output\s+graceServerIdentityClientId\s+string\s*=\s*identity\.outputs\.clientId\b' 'The production-shaped profile must expose the Grace Server identity client ID.'
 Assert-Pattern $productionTemplate 'output\s+graceServerIdentityPrincipalId\s+string' 'The production-shaped profile must expose the Grace Server identity principal ID.'
 
 Assert-Pattern $containerRegistryModule 'adminUserEnabled:\s*false' 'The registry must not enable administrator credentials.'
