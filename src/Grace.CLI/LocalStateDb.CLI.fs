@@ -1400,13 +1400,13 @@ module LocalStateDb =
         use connection = openConnection dbPath
         readRecovery connection
 
-    /// Check for an incomplete file application without creating or migrating a database during Watch polling.
-    let internal rebaseApplicationPending dbPath =
+    /// A later Save must wait until the merged Save succeeds, even if the files have already committed.
+    let internal rebaseSavePending dbPath =
         if File.Exists dbPath then
             use connection = openReadOnlyConnection dbPath (shouldUseImmutableReadOnlySnapshot dbPath)
 
             readRecovery connection
-            |> Option.exists (fun pending -> not pending.Applied)
+            |> Option.exists (fun pending -> not pending.Applied || not pending.Saved)
         else
             false
 

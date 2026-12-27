@@ -2,7 +2,9 @@ namespace Grace.CLI.Command
 
 open Grace.CLI
 open Grace.Shared.Client
+open Grace.Shared.Client.Configuration
 open Grace.Shared.Constants
+open Grace.Types.Common
 open System
 open System.Globalization
 open System.IO
@@ -330,6 +332,46 @@ module internal WorkingDirectoryUpdateCoordination =
 
         /// Releases the held operating-system handle without deleting durable coordination evidence.
         let dispose (lease: Lease) = (lease :> IDisposable).Dispose()
+
+        /// Serialize working-tree capture and publication of a Rebase plan across processes.
+        let acquireWorkingTree () =
+            let config = Current()
+
+            let scope =
+                Scope.create config.RepositoryId config.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            acquire scope CancellationToken.None
+
+        /// A stopped Rebase releases its handle but leaves its unfinished Save in SQLite.
+        let tryAcquireCapture () =
+            task {
+                let! lease = acquireWorkingTree ()
+                let mutable handedOff = false
+
+                try
+                    if LocalStateDb.rebaseSavePending (Current().GraceStatusFile) then
+                        return None
+                    else
+                        handedOff <- true
+                        return Some lease
+                finally
+                    if not handedOff then dispose lease
+            }
+
+        /// Explain why a command cannot create a new Save yet.
+        let captureError correlationId =
+            GraceError.Create "Rebase has not finished saving the merged files. Retry Rebase before saving other changes." correlationId
+
+        /// Hold the lease from before the first scan through the Save and its local status write.
+        let withCapture correlationId (work: unit -> Task<Result<'a, GraceError>>) =
+            task {
+                match! tryAcquireCapture () with
+                | None -> return Error(captureError correlationId)
+                | Some lease ->
+                    use _capture = lease
+                    return! work ()
+            }
 
     /// Supplies versioned marker serialization, inspection, and exact-token cleanup.
     module Marker =

@@ -348,6 +348,14 @@ module Diff =
         /// Stores a parsed command value for handler execution.
         member val public BranchName = BranchName String.Empty with get, set
 
+    /// Both Reference and SHA comparisons can scan the working tree and create an implicit Save.
+    let internal runWorkingTreeDiff correlationId (run: unit -> Task<'a>) =
+        WorkingDirectoryUpdateCoordination.Lease.withCapture correlationId (fun () ->
+            task {
+                let! result = run ()
+                return Ok result
+            })
+
     /// Builds and runs the diff request for a specific reference type.
     let private diffToReferenceType (parseResult: ParseResult) (referenceType: ReferenceType) =
         task {
@@ -363,7 +371,7 @@ module Diff =
                     // The diff is printed after the progress display closes.
                     let fetchedDiff = ref None
 
-                    do!
+                    let compareWorkingTree () =
                         progress
                             .Columns(progressColumns)
                             .StartAsync(fun progressContext ->
@@ -610,9 +618,11 @@ module Diff =
                                 //AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
                                 })
 
-                    fetchedDiff.Value |> Option.iter printDiffResults
-
-                    return 0
+                    match! runWorkingTreeDiff (getCorrelationId parseResult) compareWorkingTree with
+                    | Error error -> return (Error error) |> renderOutput parseResult
+                    | Ok () ->
+                        fetchedDiff.Value |> Option.iter printDiffResults
+                        return 0
                 else
                     // Do the thing here
                     return 0
@@ -695,7 +705,7 @@ module Diff =
                         // The diff is printed after the progress display closes.
                         let fetchedDiff = ref None
 
-                        do!
+                        let compareWorkingTree () =
                             progress
                                 .Columns(progressColumns)
                                 .StartAsync(fun progressContext ->
@@ -859,9 +869,11 @@ module Diff =
                                         t6.Value <- 100.0
                                     })
 
-                        fetchedDiff.Value |> Option.iter printDiffResults
-
-                        return 0
+                        match! runWorkingTreeDiff (getCorrelationId parseResult) compareWorkingTree with
+                        | Error error -> return (Error error) |> renderOutput parseResult
+                        | Ok () ->
+                            fetchedDiff.Value |> Option.iter printDiffResults
+                            return 0
                     else
                         // Do the thing here
                         return 0

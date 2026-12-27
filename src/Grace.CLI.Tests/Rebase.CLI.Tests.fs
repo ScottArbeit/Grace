@@ -523,6 +523,11 @@ module RebaseTests =
                   "retry-record",
                   "retry-advanced-save",
                   "retry-advanced-record",
+                  "retry-advanced-watch",
+                  "retry-order",
+                  "retry-diff",
+                  "retry-annotate",
+                  "retry-switch",
                   "retry-marker",
                   "retry-unrelated",
                   "retry-timer",
@@ -569,6 +574,8 @@ module RebaseTests =
 
             let saveFailure =
                 scenario = "retry-save"
+                || scenario = "retry-order"
+                || scenario = "retry-advanced-watch"
                 || scenario = "retry-advanced-save"
                 || scenario = "retry-marker"
                 || scenario = "retry-lost-save"
@@ -811,10 +818,12 @@ module RebaseTests =
             let requestId = Guid.NewGuid()
             let saveIds = ResizeArray<Guid>()
             let recorded = ResizeArray<Guid * Guid>()
+            let publications = ResizeArray<string>()
 
             /// Keep the request IDs even when the caller loses the reply.
             let saveMerged id root message =
                 saveIds.Add id
+                if restarting then publications.Add "merged"
                 capture.CreateSaveReference root message
 
             /// Records attempts to change BasedOn.
@@ -842,11 +851,46 @@ module RebaseTests =
                     (fun () ->
                         Watch.withWorkingTreeCapture () (fun () ->
                             processed <- true
+                            publications.Add "Watch"
                             idle ()))
                     idle
                     (fun () -> true)
                     (fun () -> false)
                     (fun _ -> failwith "Unexpected replay")
+
+            /// Run each command's capture step with a stand-in that records any attempt to read the working tree.
+            let tryCommandCapture () =
+                let mutable captured = false
+
+                let capture () =
+                    captured <- true
+                    Task.FromResult(Error(fail "capture ran"))
+
+                let result =
+                    match scenario with
+                    | "retry-diff" ->
+                        Diff.runWorkingTreeDiff "test" (fun () ->
+                            captured <- true
+                            Task.FromResult 0)
+                    | "retry-switch" -> Branch.runSwitchSave true "test" capture
+                    | "retry-annotate" ->
+                        task {
+                            let! result = Branch.resolveAnnotateReferenceWith (fun _ _ -> capture ()) None "test"
+                            return Result.map (fun _ -> 0) result
+                        }
+                    | _ -> failwith "Unexpected command"
+
+                let outcome = result.GetAwaiter().GetResult()
+                captured, outcome
+
+            let commandCapture =
+                List.contains
+                    scenario
+                    [
+                        "retry-diff"
+                        "retry-switch"
+                        "retry-annotate"
+                    ]
 
             if interrupted then
                 /// Count only file replacements, as the update can create a directory first.
@@ -887,6 +931,12 @@ module RebaseTests =
                     Assert.That(readStatusRoot (), Is.EqualTo uploadedRoot)
                     File.WriteAllText("a.txt", "later work")
 
+                    if scenario = "retry-order" then (timer ()).GetAwaiter().GetResult()
+
+                    if scenario = "retry-record" then
+                        (timer ()).GetAwaiter().GetResult()
+                        Assert.That(processed, Is.True, "Watch should resume after the merged Save")
+
                     if scenario.StartsWith("retry-advanced", StringComparison.Ordinal) then
                         let later =
                             createRoot
@@ -911,6 +961,7 @@ module RebaseTests =
                             .GetResult()
 
                         Assert.That(readStatusRoot (), Is.EqualTo later.DirectoryVersionId)
+                        if scenario = "retry-advanced-watch" then publications.Add "Watch"
                 else
                     Assert.That(reason, Does.Contain "interrupted")
                     Assert.That(saves.Count, Is.EqualTo 1)
@@ -922,6 +973,27 @@ module RebaseTests =
 
                     if scenario = "retry-unrelated" then
                         File.WriteAllText("draft.txt", "later work")
+
+                    if commandCapture then
+                        let captured, outcome = tryCommandCapture ()
+                        Assert.That(captured, Is.False, $"{scenario} captured a partial Rebase")
+
+                        match outcome with
+                        | Error e -> Assert.That(e.Error, Does.Contain "Retry Rebase")
+                        | Ok _ -> Assert.Fail "Expected capture to stop"
+
+                        if scenario = "retry-annotate" then
+                            let explicitId = Guid.NewGuid()
+
+                            let resolve (id: ReferenceId option) _ =
+                                Assert.That(id, Is.EqualTo(Some explicitId))
+                                Task.FromResult(Error(fail "explicit reference"))
+
+                            match (Branch.resolveAnnotateReferenceWith resolve (Some explicitId) "test")
+                                .Result
+                                with
+                            | Error e -> Assert.That(e.Error, Is.EqualTo "explicit reference")
+                            | Ok _ -> Assert.Fail "Expected the explicit resolver result"
 
                     if scenario = "retry-timer" && not automatic then
                         (timer ()).GetAwaiter().GetResult()
@@ -955,6 +1027,9 @@ module RebaseTests =
             let branch =
                 if scenario = "retry-lost-record" then
                     { branch with BasedOn = parentBranch.LatestPromotion }
+                elif scenario = "retry-advanced-watch" then
+                    let saved = reference (Services.getRootDirectoryVersion restart)
+                    { branch with LatestSave = saved; LatestReference = saved }
                 elif scenario = "retry-lost-save" then
                     let saved = reference (Services.getRootDirectoryVersion restart)
                     { branch with LatestSave = { saved with ReferenceId = saveIds[0] } }
@@ -1031,6 +1106,16 @@ module RebaseTests =
 
             let outcome = Option.get result
 
+            if commandCapture then
+                Assert.That(fst (tryCommandCapture ()), Is.True, "Capture should resume after Rebase")
+
+            if scenario = "retry-order" then
+                if not processed then (timer ()).GetAwaiter().GetResult()
+                Assert.That(publications.ToArray(), Is.EqualTo [| "merged"; "Watch" |], "The later Watch Save must remain latest")
+
+            if scenario = "retry-advanced-watch" then
+                Assert.That(publications.ToArray(), Is.EqualTo [| "Watch" |], "An older Save replaced a later Watch Save")
+
             if scenario = "retry-timer" && automatic then
                 Assert.That(ranDuringRebase, Is.False, "Timer did not wait for automatic Rebase")
                 Assert.That(tick.Wait(TimeSpan.FromSeconds 5.), Is.True)
@@ -1070,6 +1155,8 @@ module RebaseTests =
                 )
 
             match scenario with
+            | "retry-order"
+            | "retry-advanced-watch"
             | "retry-advanced-save"
             | "retry-advanced-record"
             | "retry-marker"
@@ -1085,6 +1172,7 @@ module RebaseTests =
 
                 let expected =
                     match scenario with
+                    | "retry-order"
                     | "retry-marker"
                     | "retry-advanced-save"
                     | "retry-save" -> [| "save"; "rebase" |]
@@ -1096,12 +1184,30 @@ module RebaseTests =
             | "retry-edited"
             | "retry-missing-save" ->
                 Assert.That(Result.isError outcome, Is.True)
+
+                if scenario = "retry-edited" then
+                    let changed =
+                        beforeRetry
+                        |> Map.findKey (fun _ data -> data = bytes "later work")
+
+                    let reason =
+                        match outcome with
+                        | Error message -> message
+                        | _ -> failwith "Expected refusal"
+
+                    Assert.That(reason, Does.Contain changed)
+                    Assert.That(reason, Does.Contain "Rebase stopped")
+                    Assert.That(reason, Does.Contain "your edit")
+
                 Assert.That((marker () |> Option.map (fun m -> m.OperationId)), Is.EqualTo(firstMarker |> Option.map (fun m -> m.OperationId)))
                 Assert.That((disk = beforeRetry), Is.True)
                 Assert.That(final.RootDirectoryId, Is.EqualTo restart.RootDirectoryId)
                 Assert.That(saves.Count, Is.EqualTo 1)
                 Assert.That(calls.Contains "upload" || calls.Contains "rebase", Is.False)
                 checkDraft ()
+            | "retry-diff"
+            | "retry-switch"
+            | "retry-annotate"
             | "retry-timer"
             | "retry-unrelated"
             | "retry-before-commit"

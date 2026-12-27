@@ -1573,31 +1573,8 @@ module Branch =
 
     module Coordination = WorkingDirectoryUpdateCoordination
 
-    /// Serialize capture and publication of the Rebase plan with working-file application across processes.
-    let private acquireWorkingTreeLease () =
-        let config = Current()
-
-        let scope =
-            Coordination.Scope.create config.RepositoryId config.RootDirectory
-            |> Result.defaultWith invalidOp
-
-        Coordination.Lease.acquire scope CancellationToken.None
-
-    /// Hold the lease from the pending check through capture. A crashed Rebase releases its handle but leaves the plan.
-    let internal tryAcquireWorkingTreeCapture () =
-        task {
-            let! lease = acquireWorkingTreeLease ()
-            let mutable handedOff = false
-
-            try
-                if Grace.CLI.LocalStateDb.rebaseApplicationPending (Current().GraceStatusFile) then
-                    return None
-                else
-                    handedOff <- true
-                    return Some lease
-            finally
-                if not handedOff then (lease :> IDisposable).Dispose()
-        }
+    /// Save and Watch share the same admission check as commands that create an implicit Save.
+    let internal tryAcquireWorkingTreeCapture = Coordination.Lease.tryAcquireCapture
 
     /// Saves the working directory's changes and creates one Reference from them. Every output mode runs these same steps.
     /// Normal and Verbose print progress and errors about single files as they happen. The other modes print only their
@@ -1617,14 +1594,7 @@ module Branch =
 
                     use _lease =
                         capture
-                        |> Option.defaultWith (fun () ->
-                            raise (
-                                SaveStopped(
-                                    GraceError.Create
-                                        "Rebase has not finished updating the working directory. Retry Rebase before saving."
-                                        (getCorrelationId parseResult)
-                                )
-                            ))
+                        |> Option.defaultWith (fun () -> raise (SaveStopped(Coordination.Lease.captureError (getCorrelationId parseResult))))
 
                     let! graceIds = getDirectoryWriteIds parseResult
 
@@ -2449,6 +2419,12 @@ module Branch =
 
             AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {annotation.Spans.Length} annotation spans.[/]")
 
+    /// Annotating a named Reference never captures the working tree.
+    let internal resolveAnnotateReferenceWith (resolve: BranchAnnotateTargetReferenceResolver) id correlationId =
+        match id with
+        | Some _ -> resolve id correlationId
+        | None -> Coordination.Lease.withCapture correlationId (fun () -> resolve None correlationId)
+
     /// Runs the annotate handler flow with an injected service function so tests can exercise the command without the real SDK call.
     let internal annotateHandlerWith
         (annotateCommand: BranchAnnotateCommand)
@@ -2541,7 +2517,10 @@ module Branch =
                     if parseResult |> verbose then printParseResult parseResult
 
                     let! result =
-                        annotateHandlerWith (fun parameters -> Branch.Annotate parameters) resolveCliCurrentStateTargetReferenceForBranchAnnotate parseResult
+                        annotateHandlerWith
+                            (fun parameters -> Branch.Annotate parameters)
+                            (resolveAnnotateReferenceWith resolveCliCurrentStateTargetReferenceForBranchAnnotate)
+                            parseResult
 
                     let rendered = result |> renderOutput parseResult
 
@@ -3660,6 +3639,13 @@ module Branch =
                         if markerCreatedByThisInvocation then
                             deleteBranchSwitchUpdateMarkerIfOwned updateMarkerFileName markerText
         }
+
+    /// Release the Save lease before Switch asks WorkingDirectoryUpdate for its own lease.
+    let internal runSwitchSave enabled correlationId capture =
+        if enabled then
+            Coordination.Lease.withCapture correlationId capture
+        else
+            capture ()
 
     /// Defines the action-boundary operations used to exercise built Reference-only switch routing without a server.
     type internal SwitchTestOperations =
@@ -5266,20 +5252,31 @@ module Branch =
                     /// Coordinates generate result behavior for this CLI command path.
                     let generateResult (progressTasks: ProgressTask array) =
                         task {
+                            let correlationId = getCorrelationId parseResult
+
+                            /// Check before reading files and keep the lease until the pre-switch Save is recorded.
+                            let saveCurrent ((_, _, _, current: BranchDto) as state) =
+                                runSwitchSave current.SaveEnabled correlationId (fun () ->
+                                    readGraceStatusFile progressTasks[1] state
+                                    >>=! scanForDifferences progressTasks[2]
+                                    >>=! getNewGraceStatusAndDirectoryVersions progressTasks[3]
+                                    >>=! uploadChangedFilesToObjectStorage progressTasks[4]
+                                    >>=! uploadNewDirectoryVersions progressTasks[5]
+                                    >>=! createSaveReference progressTasks[6]
+                                    >>=! sealSaveAdmission progressTasks[6])
+
+                            /// The selected Branch can have a different Save setting.
+                            let saveSelected ((_, _, _, selected: BranchDto, _) as state) =
+                                runSwitchSave selected.SaveEnabled correlationId (fun () -> createSaveReference progressTasks[9] state)
+
                             let! result =
                                 (showOutput, parseResult, switchParameters)
                                 |> validateIncomingParameters
                                 >>=! getCurrentBranch progressTasks[0]
-                                >>=! readGraceStatusFile progressTasks[1]
-                                >>=! scanForDifferences progressTasks[2]
-                                >>=! getNewGraceStatusAndDirectoryVersions progressTasks[3]
-                                >>=! uploadChangedFilesToObjectStorage progressTasks[4]
-                                >>=! uploadNewDirectoryVersions progressTasks[5]
-                                >>=! createSaveReference progressTasks[6]
-                                >>=! sealSaveAdmission progressTasks[6]
+                                >>=! saveCurrent
                                 >>=! getVersionToSwitchTo progressTasks[7]
                                 >>=! updateWorkingDirectory progressTasks[8]
-                                >>=! createSaveReference progressTasks[9]
+                                >>=! saveSelected
 
                             match result with
                             | Ok _ -> return 0
@@ -6038,6 +6035,7 @@ module Branch =
     let private finishRebase
         injection
         fresh
+        laterSave
         (branch: BranchDto)
         (pending: Grace.CLI.LocalStateDb.RebaseRecovery)
         (saveMerged: ReferenceId -> LocalDirectoryVersion -> string -> Task<Result<ReferenceId, GraceError>>)
@@ -6062,7 +6060,7 @@ module Branch =
             if not applied.Saved then
                 do!
                     task {
-                        use! _lease = acquireWorkingTreeLease ()
+                        use! _lease = Coordination.Lease.acquireWorkingTree ()
                         let! revision = Grace.CLI.LocalStateDb.readLocalStatusRevisionReadOnly dbPath
 
                         if revision = applied.Revision then
@@ -6083,7 +6081,7 @@ module Branch =
                         && r.Sha256Hash = root.Sha256Hash
                         && r.Blake3Hash = root.Blake3Hash)
 
-                if not alreadySaved then
+                if not alreadySaved && not laterSave then
                     let! saved = saveMerged applied.SaveId root applied.SaveMessage
 
                     match saved with
@@ -6179,7 +6177,26 @@ module Branch =
                     Grace.CLI.LocalStateDb.validateCompleteStatusTree pending.Merged
                     |> Result.defaultWith invalidOp
 
-                    return! finishRebase injection false branch pending saveMerged record correlationId
+                    // A previous Watch could save later work before the merged Save was acknowledged.
+                    // A revision alone is insufficient. Require the Branch's Save to name this exact later root.
+                    let saved = branch.LatestSave
+
+                    let laterSave =
+                        pending.Applied
+                        && revision > pending.Revision
+                        && saved.ReferenceId <> Guid.Empty
+                        && saved.ReferenceId <> pending.SaveId
+                        && saved.ReferenceType = ReferenceType.Save
+                        && saved.BranchId = branch.BranchId
+                        && saved.DirectoryId
+                           <> pending.Accepted.RootDirectoryId
+                        && saved.DirectoryId
+                           <> pending.Merged.RootDirectoryId
+                        && saved.DirectoryId = current.RootDirectoryId
+                        && saved.Sha256Hash = current.RootDirectorySha256Hash
+                        && saved.Blake3Hash = current.RootDirectoryBlake3Hash
+
+                    return! finishRebase injection false laterSave branch pending saveMerged record correlationId
                 | None ->
                     let promotion = parent.LatestPromotion
                     let! baseResult = readTree branch.BasedOn.DirectoryId
@@ -6258,11 +6275,11 @@ module Branch =
 
                     let! acceptedRevision =
                         task {
-                            use! _lease = acquireWorkingTreeLease ()
+                            use! _lease = Coordination.Lease.acquireWorkingTree ()
                             return! Grace.CLI.LocalStateDb.beginRebase config.GraceStatusFile recovery dirs diffs
                         }
 
-                    return! finishRebase injection interrupted.IsNone branch { recovery with Revision = acceptedRevision } saveMerged record correlationId
+                    return! finishRebase injection interrupted.IsNone false branch { recovery with Revision = acceptedRevision } saveMerged record correlationId
             with
             | ex -> return Error ex.Message
         }
