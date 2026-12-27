@@ -185,7 +185,10 @@ type SaveBoundaryActorTests() =
             Manifest = manifest
             CounterCommand =
                 RepositoryContentCounterCommand.AddReference(operationId, repositoryId, manifest.StoragePoolId, manifest.ManifestAddress, manifest.Size)
-            WorkflowRanges = [| { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = manifest.Blocks[0].Address } |]
+            WorkflowRanges =
+                [|
+                    { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = manifest.Blocks[0].Address }
+                |]
         }
 
     /// Verifies that save Boundary Rejects Unfinalized Manifest References.

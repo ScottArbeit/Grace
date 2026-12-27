@@ -992,7 +992,12 @@ type ManifestContributionWorkflowActorTests() =
 
         Assert.That(range1Done.Workflow.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
         Assert.That(pendingRanges range1Done.Workflow, Is.Empty)
-        Assert.That(range1Done.Workflow.CompletedRanges |> Array.map (fun completed -> completed.Range), Is.EquivalentTo([| range0; range1 |]))
+
+        Assert.That(
+            range1Done.Workflow.CompletedRanges
+            |> Array.map (fun completed -> completed.Range),
+            Is.EquivalentTo([| range0; range1 |])
+        )
 
     /// A Handle request from a build that still wrote commands with the generated codec arrives here with its command
     /// unreadable. The grain gives the typed refusal that build gave the same request, and writes nothing.
