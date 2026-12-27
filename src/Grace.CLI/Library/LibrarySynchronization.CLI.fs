@@ -488,7 +488,13 @@ module internal LibrarySynchronization =
 
     /// Requires every existing directory from the working root down to a Library folder to be an ordinary directory,
     /// so creating or using that folder can't follow a junction or land beside a file.
-    let private requireOrdinaryAncestry (configuration: GraceConfiguration) (library: string) =
+    let internal requireOrdinaryAncestryWith
+        fileExists
+        directoryExists
+        (getAttributes: string -> FileAttributes)
+        (configuration: GraceConfiguration)
+        (library: string)
+        =
         let workingRoot =
             Path
                 .GetFullPath(configuration.RootDirectory)
@@ -496,19 +502,22 @@ module internal LibrarySynchronization =
 
         let mutable current = Path.GetDirectoryName(fullPath configuration library)
 
-        while current.Length > workingRoot.Length do
-            if File.Exists(current) then
+        while not (isNull current)
+              && current.Length > workingRoot.Length do
+            if fileExists current then
                 invalidOp $"A file is in the way of the Library folder '{library}'."
 
             if
-                Directory.Exists(current)
-                && File
-                    .GetAttributes(current)
-                    .HasFlag(FileAttributes.ReparsePoint)
+                directoryExists current
+                && (getAttributes current).HasFlag(FileAttributes.ReparsePoint)
             then
                 invalidOp $"Library synchronization does not follow reparse points above '{library}'."
 
             current <- Path.GetDirectoryName(current)
+
+    /// Checks the current filesystem before adopting or using a Library.
+    let private requireOrdinaryAncestry configuration library =
+        requireOrdinaryAncestryWith File.Exists Directory.Exists File.GetAttributes configuration library
 
     /// Requires an added Library's folder to be absent or an empty ordinary directory. Anything else stops sync with a
     /// next step and leaves the folder alone, so files that were there before it became a Library never sync.
@@ -629,6 +638,26 @@ module internal LibrarySynchronization =
     /// Reports the selected rename using a typed internal outcome until the CLI output boundary.
     type RenameResult = { OperationId: Guid; SourcePath: string; TargetPath: string; Outcome: RenameOutcome }
 
+    /// Checks every materialized parent before reading the file selected for rename.
+    let internal requireRenameParentsWith directoryExists (getAttributes: string -> FileAttributes) (configuration: GraceConfiguration) (sourceFull: string) =
+        let mutable parent = Path.GetDirectoryName(sourceFull)
+
+        let root =
+            Path
+                .GetFullPath(configuration.RootDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar)
+
+        while not (isNull parent)
+              && parent.Length >= root.Length do
+            if
+                not (directoryExists parent)
+                || (getAttributes parent)
+                    .HasFlag(FileAttributes.ReparsePoint)
+            then
+                invalidOp "Library rename requires ordinary materialized directories."
+
+            parent <- Path.GetDirectoryName(parent)
+
     /// Selects one clean materialized file under root exclusion, or resumes its unchanged durable namespace intent. A
     /// retired rejection is a record, not an intent: rerunning the command selects again with the same checks as a first
     /// run, under a new operation.
@@ -689,23 +718,7 @@ module internal LibrarySynchronization =
             let target = parentPath items ns.Parent + "/" + name
             let sourceFull = fullPath configuration source
             let targetFull = fullPath configuration target
-            let mutable parent = Path.GetDirectoryName(sourceFull)
-
-            let root =
-                Path
-                    .GetFullPath(configuration.RootDirectory)
-                    .TrimEnd(Path.DirectorySeparatorChar)
-
-            while parent.Length >= root.Length do
-                if
-                    not (Directory.Exists(parent))
-                    || File
-                        .GetAttributes(parent)
-                        .HasFlag(FileAttributes.ReparsePoint)
-                then
-                    invalidOp "Library rename requires ordinary materialized directories."
-
-                parent <- Path.GetDirectoryName(parent)
+            requireRenameParentsWith Directory.Exists File.GetAttributes configuration sourceFull
 
             let actual = LibraryFilesystem.stableIdentity sourceFull
 
@@ -1804,6 +1817,26 @@ module internal LibrarySynchronization =
                 && (accepted.Item.Content
                     |> Option.map contentFingerprint) = actual))
 
+    /// Rechecks the destination parents immediately before publication.
+    let internal requirePublicationParentsWith directoryExists (getAttributes: string -> FileAttributes) (configuration: GraceConfiguration) (target: string) =
+        let mutable parent = Path.GetDirectoryName(target)
+
+        let root =
+            Path
+                .GetFullPath(configuration.RootDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar)
+
+        while not (isNull parent)
+              && parent.Length >= root.Length do
+            if
+                not (directoryExists parent)
+                || (getAttributes parent)
+                    .HasFlag(FileAttributes.ReparsePoint)
+            then
+                invalidOp "Library filesystem ancestry changed before publication."
+
+            parent <- Path.GetDirectoryName(parent)
+
     /// Applies one ordered accepted result after saving any newer local bytes and rechecking exact local preconditions.
     let internal applyChangeWithCancellation
         afterPublication
@@ -2076,23 +2109,7 @@ module internal LibrarySynchronization =
 
                     requireTargetUnobstructed ()
 
-                    let mutable parent = Path.GetDirectoryName(target)
-
-                    let root =
-                        Path
-                            .GetFullPath(configuration.RootDirectory)
-                            .TrimEnd(Path.DirectorySeparatorChar)
-
-                    while parent.Length >= root.Length do
-                        if
-                            not (Directory.Exists(parent))
-                            || File
-                                .GetAttributes(parent)
-                                .HasFlag(FileAttributes.ReparsePoint)
-                        then
-                            invalidOp "Library filesystem ancestry changed before publication."
-
-                        parent <- Path.GetDirectoryName(parent)
+                    requirePublicationParentsWith Directory.Exists File.GetAttributes configuration target
 
                 revalidate ()
 
