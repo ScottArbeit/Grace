@@ -54,10 +54,6 @@ module internal OperationsUsageSchemaBootstrapPlan =
 [<RequireQualifiedAccess>]
 module OperationsUsageSql =
 
-    /// Names the SQL schema used by Grace operations data.
-    [<Literal>]
-    let SchemaName = "ops"
-
     /// Creates the operations schema when it is absent.
     [<Literal>]
     let CreateSchema = "IF SCHEMA_ID(N'ops') IS NULL EXEC(N'CREATE SCHEMA ops');"
