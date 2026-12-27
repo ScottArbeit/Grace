@@ -3534,6 +3534,72 @@ type BranchServer() =
             Assert.That(assignedBranch.LatestPromotion.Blake3Hash, Is.EqualTo(root.Blake3Hash))
         }
 
+    /// An invalid create input should name the field and leave the requested Branch absent.
+    [<TestCase("Unknown", "RepositoryOwned", "The Branch visibility is invalid.")>]
+    [<TestCase("Public", "Unknown", "The Branch ownership is invalid.")>]
+    [<TestCase("Unknown", "Unknown", "The Branch visibility is invalid.")>]
+    member _.CreateNamesInvalidBranchInput(visibility: string, ownership: string, expected: string) =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parent = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let branchId = Guid.NewGuid()
+            let parameters = Parameters.Branch.CreateBranchParameters()
+            parameters.OwnerId <- ownerId
+            parameters.OrganizationId <- organizationId
+            parameters.RepositoryId <- repositoryId
+            parameters.BranchId <- string branchId
+            parameters.BranchName <- $"InvalidInput{branchId:N}"
+            parameters.ParentBranchId <- string parent.BranchId
+            parameters.ParentBranchName <- string parent.BranchName
+            parameters.ReferenceId <- Guid.NewGuid()
+            parameters.Visibility <- visibility
+            parameters.Ownership <- ownership
+            parameters.CorrelationId <- generateCorrelationId ()
+
+            use! response = Client.PostAsync("/branch/create", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+            Assert.That((deserialize<GraceError> body).Error, Is.EqualTo(expected), body)
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesByIdAsync repositoryId [| branchId |]
+            Assert.That(branches, Is.Empty)
+        }
+
+    /// A supplied ID or hash that matches no root must not advance the Branch.
+    [<Test>]
+    member _.AssignReportsUnmatchedRoot() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! parent = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parent $"AssignUnknown{Guid.NewGuid():N}"
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId branch
+
+            /// Count stored Branch events after enabling Assign so a refused request cannot silently append one.
+            let eventCountAsync () =
+                task {
+                    use! response = BranchServerTestHelpers.postBranchIdRouteAsync Client "/branch/getEvents" repositoryId (string branch.BranchId)
+                    do! BranchServerTestHelpers.assertOk response
+                    let! events = deserializeContent<GraceReturnValue<string array>> response
+                    return events.ReturnValue.Length
+                }
+
+            let! before = eventCountAsync ()
+            let hash = $"{Guid.NewGuid():N}{Guid.NewGuid():N}"
+
+            for send in
+                [
+                    fun () -> BranchServerTestHelpers.assignReferenceResponseAsync repositoryId branch (Guid.NewGuid()) (Sha256Hash "")
+                    fun () -> BranchServerTestHelpers.assignReferenceResponseAsync repositoryId branch DirectoryVersionId.Empty (Sha256Hash hash)
+                    fun () -> BranchServerTestHelpers.assignReferenceByBlake3ResponseAsync repositoryId branch DirectoryVersionId.Empty (Blake3Hash hash)
+                ] do
+                use! response = send ()
+                let! body = response.Content.ReadAsStringAsync()
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+                Assert.That((deserialize<GraceError> body).Error, Is.EqualTo("No root DirectoryVersion matched the supplied ID or hash."), body)
+
+            let! after = eventCountAsync ()
+            Assert.That(after, Is.EqualTo(before))
+        }
+
     /// Verifies the assign with directory version ID and mismatched BLAKE3 fails before mutation scenario.
     [<Test>]
     member _.AssignWithDirectoryVersionIdAndMismatchedBlake3FailsBeforeMutation() =

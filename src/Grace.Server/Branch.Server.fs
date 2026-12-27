@@ -843,11 +843,15 @@ module Branch =
             }
 
 
+    /// Accepts omitted visibility or a value supported by Branch creation.
+    let private acceptsVisibility visibility =
+        String.IsNullOrWhiteSpace visibility
+        || (tryParseVisibilityInput visibility).IsSome
+
     /// Validates an optional visibility input without accepting deferred values.
     let private visibilityInputIsImplemented (visibility: string) =
         ValueTask<Result<unit, BranchError>>(
-            if String.IsNullOrWhiteSpace visibility
-               || (tryParseVisibilityInput visibility).IsSome then
+            if acceptsVisibility visibility then
                 Ok()
             else
                 Error BranchError.InvalidReferenceType
@@ -1439,7 +1443,16 @@ module Branch =
                         return result
                 else
                     let! error = validationResults |> getFirstError
-                    let errorMessage = BranchError.getErrorMessage error
+
+                    // Create shares one error case for these two checks. Visibility is checked first.
+                    let errorMessage =
+                        match error, (parameters :> BranchParameters) with
+                        | BranchError.InvalidReferenceType, (:? CreateBranchParameters as create) ->
+                            if acceptsVisibility create.Visibility then
+                                "The Branch ownership is invalid."
+                            else
+                                "The Branch visibility is invalid."
+                        | _ -> BranchError.getErrorMessage error
 
                     log.LogDebug("{CurrentInstant}: error: {error}", getCurrentInstantExtended (), errorMessage)
 
@@ -2328,11 +2341,15 @@ module Branch =
                             match tryGetBranchHashLookupError context with
                             | Some graceError -> return! context |> result400BadRequest graceError
                             | None ->
-                                return!
-                                    context
-                                    |> result400BadRequest (
-                                        GraceError.Create (getErrorMessage BranchError.EitherDirectoryVersionIdOrSha256HashRequired) (getCorrelationId context)
-                                    )
+                                let message =
+                                    if parameters.DirectoryVersionId = DirectoryVersionId.Empty
+                                       && String.IsNullOrEmpty parameters.Sha256Hash
+                                       && String.IsNullOrEmpty parameters.Blake3Hash then
+                                        getErrorMessage BranchError.EitherDirectoryVersionIdOrSha256HashRequired
+                                    else
+                                        "No root DirectoryVersion matched the supplied ID or hash."
+
+                                return! context |> result400BadRequest (GraceError.Create message (getCorrelationId context))
             }
 
     /// Records a pre-change rejection when the source Branch a Promote names doesn't prove the base it supplies.
