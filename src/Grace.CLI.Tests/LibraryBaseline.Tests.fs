@@ -21,7 +21,7 @@ open System.Threading.Tasks
 /// Uses real SQLite and Windows publication plus controlled remote DTO responses. Keep its transaction interruptions
 /// and partial-installation capture controls distinct from the actual hosted CLI scenario in
 /// Grace.Server.Tests/LibrarySynchronization.Windows.Server.Tests.fs.
-[<NonParallelizable>]
+[<NonParallelizable; OwnTempDirectory>]
 module LibraryBaselineTests =
 
     /// Retains only remote fixture inputs and observations; every invocation rereads production client state.
