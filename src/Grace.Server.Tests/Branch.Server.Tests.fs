@@ -1239,26 +1239,15 @@ module BranchServerTestHelpers =
             let fileVersion =
                 FileVersion.CreateWithHashes relativePath (sha256Hex contentBytes) (blake3Hex contentBytes) String.Empty false (int64 contentBytes.Length)
 
-            let tempRoot = Path.Combine(Path.GetTempPath(), "grace-annotate-tests", Guid.NewGuid().ToString("N"))
-            let filePath = Path.Combine(tempRoot, relativePath.Replace('/', Path.DirectorySeparatorChar))
+            do! uploadFileToObjectStorageAsync repositoryId contentBytes fileVersion
 
-            Directory.CreateDirectory(Path.GetDirectoryName(filePath))
-            |> ignore
+            let directoryVersion = createRootDirectoryVersion repositoryId fileVersion
 
-            do! File.WriteAllTextAsync(filePath, content)
+            do! saveDirectoryVersionAsync repositoryId directoryVersion
+            do! saveBranchReferenceAsync repositoryId branch directoryVersion
 
-            try
-                do! uploadFileToObjectStorageAsync repositoryId contentBytes fileVersion
-
-                let directoryVersion = createRootDirectoryVersion repositoryId fileVersion
-
-                do! saveDirectoryVersionAsync repositoryId directoryVersion
-                do! saveBranchReferenceAsync repositoryId branch directoryVersion
-
-                let! savedBranch = getBranchAsync repositoryId $"{branch.BranchId}"
-                return savedBranch, fileVersion, savedBranch.LatestSave.ReferenceId
-            finally
-                if Directory.Exists(tempRoot) then Directory.Delete(tempRoot, true)
+            let! savedBranch = getBranchAsync repositoryId $"{branch.BranchId}"
+            return savedBranch, fileVersion, savedBranch.LatestSave.ReferenceId
         }
 
     /// Builds a deterministic dot root with child directory versions for integration setup fixture for the server integration branch assertions.
