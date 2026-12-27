@@ -537,7 +537,9 @@ type StorageWholeFileCompatibility() =
         Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
 
     /// Asserts raw string content for integration responses.
-    let assertRawStringContent (response: HttpResponseMessage) = Assert.That(response.Content.Headers.ContentType, Is.Null)
+    let assertRawStringContent (response: HttpResponseMessage) =
+        Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
+        Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"))
 
     /// Asserts whole file content reference for integration responses.
     let assertWholeFileContentReference (metadata: JsonElement) =
@@ -1715,7 +1717,9 @@ module internal StorageManifestUploadHelpers =
         Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
 
     /// Asserts raw string content for integration responses.
-    let assertRawStringContent (response: HttpResponseMessage) = Assert.That(response.Content.Headers.ContentType, Is.Null)
+    let assertRawStringContent (response: HttpResponseMessage) =
+        Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
+        Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"))
 
     /// Builds a deterministic discovery JSON for integration setup fixture for the server integration storage assertions.
     let createDiscoveryJson repositoryId (keyChunkAddresses: string array) =
