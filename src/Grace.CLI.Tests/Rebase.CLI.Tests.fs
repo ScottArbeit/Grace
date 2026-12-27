@@ -518,6 +518,11 @@ module RebaseTests =
                   "parent-add",
                   "child-add",
                   "retry",
+                  "retry-before-commit",
+                  "retry-save",
+                  "retry-record",
+                  "retry-lost-save",
+                  "retry-lost-record",
                   "retry-nested",
                   "retry-edited",
                   "retry-missing-tree",
@@ -556,6 +561,17 @@ module RebaseTests =
             let bytes (text: string) = Encoding.UTF8.GetBytes text
             let draft = bytes "my draft"
             let interrupted = scenario.StartsWith("retry", StringComparison.Ordinal)
+
+            let saveFailure =
+                scenario = "retry-save"
+                || scenario = "retry-lost-save"
+
+            let recordFailure =
+                scenario = "retry-record"
+                || scenario = "retry-lost-record"
+
+            let afterCommit = saveFailure || recordFailure
+            let mutable restarting = false
 
             let originalFiles =
                 Map.ofList [ "a.txt", bytes "old"
@@ -716,7 +732,7 @@ module RebaseTests =
 
             /// A newly uploaded root normally has no visible Reference until the merged Save.
             let read id =
-                if id = retryRoot && scenario <> "retry-nested" then
+                if id = retryRoot then
                     calls.Add "unreferenced"
                     Task.FromResult(Error(fail "No visible Reference for the merged root."))
                 else
@@ -756,7 +772,8 @@ module RebaseTests =
 
                             Task.FromResult(
                                 if scenario = "save-error"
-                                   || scenario = "merged-save-error" then
+                                   || scenario = "merged-save-error"
+                                   || (saveFailure && not restarting && saves.Count = 2) then
                                     Error(fail "save failed")
                                 else
                                     Ok(Guid.NewGuid())
@@ -783,10 +800,27 @@ module RebaseTests =
 
                 Task.FromResult(if scenario = "download-error" then Error "download a.txt failed" else Ok())
 
+            let requestId = Guid.NewGuid()
+            let saveIds = ResizeArray<Guid>()
+            let recorded = ResizeArray<Guid * Guid>()
+
+            /// Keep the request IDs even when the caller loses the reply.
+            let saveMerged id root message =
+                saveIds.Add id
+                capture.CreateSaveReference root message
+
             /// Records attempts to change BasedOn.
-            let record () =
+            let record id promotionId =
+                recorded.Add(id, promotionId)
                 calls.Add "rebase"
-                Task.FromResult(if scenario = "record-error" then Error(fail "record failed") else Ok())
+
+                Task.FromResult(
+                    if scenario = "record-error"
+                       || (recordFailure && not restarting) then
+                        Error(fail "record failed")
+                    else
+                        Ok()
+                )
 
             let mutable result = None
 
@@ -800,29 +834,65 @@ module RebaseTests =
                     { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
                         ThrowAt =
                             fun point ->
-                                if point = WorkingDirectoryUpdate.BranchDirectoryVersion.DuringApplication
+                                if scenario = "retry-before-commit"
+                                   && point = WorkingDirectoryUpdate.BranchDirectoryVersion.BeforeCommit then
+                                    raise (IOException "interrupted before commit")
+
+                                if not afterCommit
+                                   && scenario <> "retry-before-commit"
+                                   && point = WorkingDirectoryUpdate.BranchDirectoryVersion.DuringApplication
                                    && not (changedFiles ()).IsEmpty then
                                     raise (IOException "interrupted after one file")
                     }
 
                 let first =
-                    (Branch.rebaseWithInjection stop capture read download record branch parentBranch initial "first")
+                    (Branch.rebaseWithInjection stop capture read download saveMerged record requestId branch parentBranch initial "first")
                         .Result
 
-                Assert.That(first, Is.EqualTo(Error "interrupted after one file": Result<unit, string>))
-                Assert.That(saves.Count, Is.EqualTo 1)
-                Assert.That(calls.Contains "rebase", Is.False)
-                Assert.That(readStatusRoot (), Is.EqualTo saves[0].DirectoryVersionId)
-                let changed = changedFiles ()
-                Assert.That(changed, Has.Length.EqualTo 1)
+                let reason =
+                    match first with
+                    | Error e -> e
+                    | Ok () -> failwith "Expected interruption"
+
+                if afterCommit then
+                    Assert.That(reason, Does.Contain(if saveFailure then "save failed" else "record failed"))
+                    Assert.That(readStatusRoot (), Is.EqualTo uploadedRoot)
+                    File.WriteAllText("a.txt", "later work")
+                else
+                    Assert.That(reason, Does.Contain "interrupted")
+                    Assert.That(saves.Count, Is.EqualTo 1)
+                    Assert.That(calls.Contains "rebase", Is.False)
+                    Assert.That(readStatusRoot (), Is.EqualTo saves[0].DirectoryVersionId)
+                    let changed = changedFiles ()
+                    Assert.That(changed, Has.Length.EqualTo(if scenario = "retry-before-commit" then 2 else 1))
+                    if scenario = "retry-edited" then File.WriteAllText(changed.Head, "later work")
+
                 retryRoot <- uploadedRoot
-                if scenario = "retry-edited" then File.WriteAllText(changed.Head, "later work")
+
+                let recovery =
+                    LocalStateDb.readRebaseRecovery cfg.GraceStatusFile
+                    |> Option.get
+
+                Assert.That(recovery.Applied, Is.EqualTo afterCommit)
+                Assert.That(recovery.Saved, Is.EqualTo recordFailure)
+                Assert.That(recovery.Prior.RootDirectoryId, Is.EqualTo initial.RootDirectoryId)
+                Assert.That(recovery.Accepted.RootDirectoryId, Is.EqualTo saves[0].DirectoryVersionId)
+                Assert.That(recovery.Merged.RootDirectoryId, Is.EqualTo retryRoot)
+                Assert.That(recovery.ReferenceId, Is.EqualTo requestId)
+                SqliteConnection.ClearAllPools()
+                restarting <- true
                 calls.Clear()
 
             let restart = (Services.readGraceStatusFile ()).Result
+            let originalPromotionId = parentBranch.LatestPromotion.ReferenceId
 
             let branch =
-                if interrupted && scenario <> "retry-missing-save" then
+                if scenario = "retry-lost-record" then
+                    { branch with BasedOn = parentBranch.LatestPromotion }
+                elif scenario = "retry-lost-save" then
+                    let saved = reference (Services.getRootDirectoryVersion restart)
+                    { branch with LatestSave = { saved with ReferenceId = saveIds[0] } }
+                elif interrupted && scenario <> "retry-missing-save" then
                     { branch with LatestReference = reference (Services.getRootDirectoryVersion restart) }
                 else
                     branch
@@ -845,12 +915,12 @@ module RebaseTests =
                     .Result
 
             let firstMarker = marker ()
-            if interrupted then Assert.That(firstMarker.IsSome, Is.True)
+            if interrupted then Assert.That(firstMarker.IsSome, Is.EqualTo(not afterCommit))
 
             /// Captures the shared result even when Watch discards the return value.
             let run status =
                 task {
-                    let! outcome = Branch.rebaseWith capture read download record branch parentBranch status "test"
+                    let! outcome = Branch.rebaseWith capture read download saveMerged record (Guid.NewGuid()) branch parentBranch status "test"
                     result <- Some outcome
                 }
 
@@ -894,6 +964,20 @@ module RebaseTests =
             let disk = readWorkingFiles root
             TestContext.Out.WriteLine(sprintf "%A %A" outcome (calls.ToArray()))
 
+            if interrupted && Result.isOk outcome then
+                Assert.That(
+                    (LocalStateDb.readRebaseRecovery cfg.GraceStatusFile)
+                        .IsNone,
+                    Is.True
+                )
+
+                Assert.That(saveIds |> Seq.distinct |> Seq.length, Is.EqualTo 1)
+                Assert.That(recorded, Is.Not.Empty)
+
+                for id, promotionId in recorded do
+                    Assert.That(id, Is.EqualTo requestId)
+                    Assert.That(promotionId, Is.EqualTo originalPromotionId)
+
             /// Verifies the first Save points to the unsaved bytes, independent of later working files.
             let checkDraft () =
                 let expected = Convert.ToHexStringLower(SHA256.HashData draft)
@@ -906,10 +990,24 @@ module RebaseTests =
                 )
 
             match scenario with
+            | "retry-save"
+            | "retry-lost-save"
+            | "retry-lost-record"
+            | "retry-record" ->
+                Assert.That(outcome, Is.EqualTo(Ok(): Result<unit, string>))
+                Assert.That((disk = beforeRetry), Is.True)
+                Assert.That(final.RootDirectoryId, Is.EqualTo retryRoot)
+
+                let expected =
+                    match scenario with
+                    | "retry-save" -> [| "save"; "rebase" |]
+                    | "retry-lost-record" -> Array.empty
+                    | _ -> [| "rebase" |]
+
+                Assert.That(calls.ToArray(), Is.EqualTo expected)
+                checkDraft ()
             | "retry-edited"
-            | "retry-missing-tree"
-            | "retry-missing-save"
-            | "retry-changed-parent" ->
+            | "retry-missing-save" ->
                 Assert.That(Result.isError outcome, Is.True)
                 Assert.That((marker () |> Option.map (fun m -> m.OperationId)), Is.EqualTo(firstMarker |> Option.map (fun m -> m.OperationId)))
                 Assert.That((disk = beforeRetry), Is.True)
@@ -917,6 +1015,9 @@ module RebaseTests =
                 Assert.That(saves.Count, Is.EqualTo 1)
                 Assert.That(calls.Contains "upload" || calls.Contains "rebase", Is.False)
                 checkDraft ()
+            | "retry-before-commit"
+            | "retry-missing-tree"
+            | "retry-changed-parent"
             | "retry-nested"
             | "retry"
             | "parent-add"
@@ -951,7 +1052,8 @@ module RebaseTests =
                     Assert.That(calls.Contains "upload", Is.False)
                     Assert.That(calls.Contains "unreferenced", Is.False)
 
-                    if scenario = "retry-nested" then
+                    if scenario = "retry-nested"
+                       || scenario = "retry-missing-tree" then
                         Assert.That(final.Index.ContainsKey(trees[retryRoot].Directories[0]), Is.True)
                         Assert.That(File.ReadAllText("new/c.txt"), Is.EqualTo "nested")
 
@@ -975,7 +1077,15 @@ module RebaseTests =
                     Assert.That(calls.Contains "rebase", Is.False)
 
                 match scenario with
-                | "late-edit" -> Assert.That(File.ReadAllText("a.txt"), Is.EqualTo "late edit")
+                | "late-edit" ->
+                    Assert.That(File.ReadAllText("a.txt"), Is.EqualTo "late edit")
+
+                    Assert.That(
+                        (LocalStateDb.readRebaseRecovery cfg.GraceStatusFile)
+                            .IsNone,
+                        Is.True,
+                        "A refused update must not block a later Rebase"
+                    )
                 | "record-error" -> Assert.That(error, Does.Contain "record failed")
                 | "merged-save-error" -> Assert.That(error, Does.Contain "save failed")
                 | _ ->
