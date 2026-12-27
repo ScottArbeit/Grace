@@ -487,8 +487,7 @@ function Invoke-McaCommand {
     $source = Get-McaCleanSource $repositoryRoot
     $sha = $source.Sha
     $branch = $source.Branch
-    $dotnetVersion = (& dotnet --version).Trim()
-    $dockerVersion = (& docker version --format '{{.Server.Version}}').Trim()
+    & docker version --format '{{.Server.Version}}' | Out-Null
     if ($LASTEXITCODE -ne 0) { Throw-McaFailure 'docker-unavailable' 'docker-version' }
     $started = [DateTimeOffset]::UtcNow.ToString('O')
     $actualCommand = Get-McaInvocationCommand $RequestedOutput
