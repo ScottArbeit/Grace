@@ -809,6 +809,51 @@ type DependencyExitDuringStartTests() =
             Assert.That(wentOn (), Is.False, "The start must not go on after a dependency exited.")
         }
 
+    /// The report should name the unhealthy dependency beside Grace.Server, even when another container is unhealthy.
+    [<TestCase("Starting")>]
+    [<TestCase("Waiting")>]
+    member _.ReportNamesTheRunningUnhealthyDependency(state: string) =
+        let server = ContainerResource("grace-server")
+        let sql = ContainerResource("operations-sql")
+        server.Annotations.Add(WaitAnnotation(sql, WaitType.WaitUntilHealthy))
+
+        let starting = snapshot state Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+
+        let states =
+            Map.ofList [ server.Name, starting
+                         sql.Name, unhealthy
+                         "unrelated", unhealthy ]
+
+        let report = AspireTestHost.describeStartingResource states server
+
+        Assert.That(report, Does.Contain("Health dependency [operations-sql] is Running/Unhealthy"))
+        Assert.That(report, Does.Not.Contain("unrelated"))
+
+    /// A healthy, exited or missing dependency doesn't explain this wait. Neither does a wait for start alone.
+    [<Test>]
+    member _.ReportOnlyNamesAnOutstandingHealthDependency() =
+        let server = ContainerResource("grace-server")
+        let sql = ContainerResource("operations-sql")
+        server.Annotations.Add(WaitAnnotation(sql, WaitType.WaitUntilHealthy))
+        server.Annotations.Add(WaitAnnotation(ContainerResource("redis"), WaitType.WaitUntilStarted))
+
+        let starting = snapshot KnownResourceStates.Starting Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+
+        let states =
+            Map.ofList [ server.Name, starting
+                         "redis", unhealthy ]
+
+        for current in
+            [
+                states
+                states.Add(sql.Name, healthy)
+                states.Add(sql.Name, exited)
+                states
+                    .Add(sql.Name, unhealthy)
+                    .Add(server.Name, healthy)
+            ] do
+            Assert.That(AspireTestHost.describeStartingResource current server, Does.Not.Contain("Health dependency"))
+
     /// A dependency that exits while it is running but not yet healthy fails the start.
     [<TestCase("operations-sql")>]
     [<TestCase("operations")>]

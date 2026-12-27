@@ -29,13 +29,7 @@ open Microsoft.Extensions.Caching.Memory
 module Common =
 
     /// Resolves Grace Server from the process environment before falling back to repository configuration.
-    let internal resolveGraceServerUri () =
-        let environmentUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
-
-        if String.IsNullOrWhiteSpace(environmentUri) then
-            string (Current().ServerUri)
-        else
-            environmentUri.Trim()
+    let internal resolveGraceServerUri () = ServerAddress.resolveGraceServerUri ()
 
     /// <summary>
     /// Sends GET commands to Grace Server.

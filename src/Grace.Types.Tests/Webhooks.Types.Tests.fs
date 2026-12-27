@@ -64,29 +64,6 @@ type WebhookContractSerializationTests() =
 
         WebhookContractTestHelpers.assertRoundTrips request
 
-    /// Verifies that approval notification delivery round trips serialization without becoming webhook delivery.
-    [<Test>]
-    member _.ApprovalNotificationDeliveryRoundTripsSerializationWithoutBecomingWebhookDelivery() =
-        let delivery =
-            { ApprovalNotificationDelivery.Default with
-                ApprovalNotificationDeliveryId = Guid.Parse("88888888-8888-8888-8888-888888888888")
-                ApprovalRequestId = Guid.Parse("77777777-7777-7777-7777-777777777777")
-                ApprovalPolicyId = Guid.Parse("66666666-6666-6666-6666-666666666666")
-                Url = { Url = "http://localhost:8080/approval"; Safety = OutboundUrlSafety.LocalUnsafeDevOnly }
-                Status = ApprovalNotificationDeliveryStatus.Pending
-                CreatedAt = instant
-            }
-
-        let json = Utilities.serialize delivery
-        let deserialized = Utilities.deserialize<ApprovalNotificationDelivery> json
-
-        Assert.Multiple(
-            Action (fun () ->
-                Assert.That(deserialized, Is.EqualTo(delivery))
-                Assert.That(deserialized.Class, Is.EqualTo(nameof ApprovalNotificationDelivery))
-                Assert.That(deserialized.Class, Is.Not.EqualTo(nameof WebhookDelivery)))
-        )
-
     /// Verifies that promotion set approval summary round trips serialization.
     [<Test>]
     member _.PromotionSetApprovalSummaryRoundTripsSerialization() =

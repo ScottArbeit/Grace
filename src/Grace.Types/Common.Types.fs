@@ -1304,18 +1304,6 @@ module Common =
                 SideBySideNew = sideBySideNew
             }
 
-    /// Represents promotion type.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type PromotionType =
-        | SingleStep
-        | Complex
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<PromotionType>()
-
-        /// Returns the display representation for this value.
-        override this.ToString() = getDiscriminatedUnionFullName this
-
     /// Defines how promotions are handled for a branch.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
     type BranchPromotionMode =

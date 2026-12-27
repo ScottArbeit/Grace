@@ -70,15 +70,6 @@ module AgentCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let promptOrigin =
-            new Option<string>(
-                "--prompt-origin",
-                [| "--promptOrigin" |],
-                Required = false,
-                Description = "Optional prompt origin metadata.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let addSummaryPromotionSetId =
             new Option<string>(
                 "--promotion-set-id",
@@ -499,10 +490,6 @@ module AgentCommand =
             let workItemIdRaw = parseResult.GetValue(Options.addSummaryWorkItemId)
             let summaryFilePath = parseResult.GetValue(Options.summaryFile)
 
-            let promptOrigin =
-                tryGetOptionString parseResult Options.promptOrigin
-                |> Option.defaultValue String.Empty
-
             let promotionSetIdOption = tryGetOptionString parseResult Options.addSummaryPromotionSetId
 
             let promptFilePath =
@@ -523,11 +510,6 @@ module AgentCommand =
                         && not <| File.Exists(promptFilePath)
                     then
                         return Error(GraceError.Create $"Prompt file does not exist: {promptFilePath}" (getCorrelationId parseResult))
-                    elif
-                        not (String.IsNullOrWhiteSpace(promptOrigin))
-                        && String.IsNullOrWhiteSpace(promptFilePath)
-                    then
-                        return Error(GraceError.Create "Prompt origin can only be provided when --prompt-file is provided." (getCorrelationId parseResult))
                     else
                         match tryNormalizePromotionSetId promotionSetIdOption parseResult with
                         | Error error -> return Error error
@@ -555,7 +537,6 @@ module AgentCommand =
                                                      String.Empty
                                                  else
                                                      inferMimeType promptFilePath),
-                                            PromptOrigin = promptOrigin,
                                             PromotionSetId = promotionSetId,
                                             OwnerId = graceIds.OwnerIdString,
                                             OwnerName = graceIds.OwnerName,
@@ -1213,7 +1194,6 @@ module AgentCommand =
             |> addOption Options.addSummaryWorkItemId
             |> addOption Options.summaryFile
             |> addOption Options.promptFile
-            |> addOption Options.promptOrigin
             |> addOption Options.addSummaryPromotionSetId
             |> addCommonOptions
 

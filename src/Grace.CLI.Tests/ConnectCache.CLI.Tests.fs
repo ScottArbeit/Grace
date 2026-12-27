@@ -490,9 +490,99 @@ module ConnectCacheTests =
                 |]
         }
 
-    /// A 429 with any other typed Cache problem is terminal and never consumes retry time.
-    [<Test>]
-    let ``cache fill does not retry another 429 problem code`` () =
+    /// Each client gets two fresh source retries even when capacity rejections intervene.
+    [<TestCase("source,capacity,source,success", true)>]
+    [<TestCase("source,source,source", false)>]
+    [<TestCase("source,capacity,source,capacity,source", false)>]
+    let ``cache fill bounds source retries separately from capacity`` (sequence: string) (succeeds: bool) =
+        task {
+            let repositoryId = Guid.NewGuid()
+            let directoryVersionId = Guid.NewGuid()
+            let bytes = [| 5uy; 8uy |]
+            let replies = sequence.Split(',')
+            let mutable preparations = 0
+            let mutable posts = 0
+            let mutable gets = 0
+            let mutable timers = 0
+            let delays = ResizeArray<TimeSpan>()
+
+            let dependencies: ConnectCache.Dependencies =
+                {
+                    Send =
+                        fun request token ->
+                            task {
+                                if request.RequestUri.AbsolutePath = "/fill-public-key" then
+                                    return jsonResponse HttpStatusCode.OK cachePublicKey
+                                elif request.Method = HttpMethod.Get then
+                                    gets <- gets + 1
+
+                                    if gets = 1 then
+                                        return new HttpResponseMessage(HttpStatusCode.NotFound)
+                                    else
+                                        return zipResponse bytes
+                                else
+                                    let! body = request.Content.ReadAsStringAsync(token)
+                                    posts <- posts + 1
+                                    body |> should contain $"permit-{posts}"
+
+                                    match replies[posts - 1] with
+                                    | "success" -> return new HttpResponseMessage(HttpStatusCode.NoContent)
+                                    | "capacity" -> return jsonResponse HttpStatusCode.TooManyRequests { Code = "CacheFillCapacityExceeded"; Detail = "Full." }
+                                    | _ ->
+                                        return jsonResponse HttpStatusCode.ServiceUnavailable { Code = "CacheSourceUnavailable"; Detail = $"Failure {posts}." }
+                            }
+                    Prepare =
+                        fun _ ->
+                            preparations <- preparations + 1
+                            let value = createPreparation repositoryId directoryVersionId $"permit-{preparations}" bytes
+                            Task.FromResult(Ok(GraceReturnValue.Create value "source"))
+                    StartTimer =
+                        fun () ->
+                            timers <- timers + 1
+                            fun () -> TimeSpan.Zero
+                    Delay =
+                        fun delay _ ->
+                            delays.Add(delay)
+                            Task.CompletedTask
+                    UtcNow = fun () -> DateTimeOffset.UnixEpoch
+                }
+
+            let! result =
+                ConnectCache.useVerifiedZipWith
+                    dependencies
+                    (Uri("http://localhost:5341/"))
+                    (string repositoryId)
+                    (string directoryVersionId)
+                    "source"
+                    CancellationToken.None
+                    readBytes
+
+            posts |> should equal replies.Length
+            preparations |> should equal posts
+            timers |> should equal 1
+            delays.Count |> should equal (posts - 1)
+
+            delays[0]
+            |> should equal (TimeSpan.FromMilliseconds(100.0))
+
+            match result with
+            | Ok actual when succeeds ->
+                actual |> should equal bytes
+                gets |> should equal 2
+            | Error error when not succeeds ->
+                error.Error
+                |> should contain $"CacheSourceUnavailable: Failure {posts}."
+
+                gets |> should equal 1
+            | _ -> Assert.Fail($"Unexpected result for {sequence}.")
+        }
+
+    /// Only the agreed status and problem code together permit a retry.
+    [<TestCase(429, "CacheRecoveryRequired")>]
+    [<TestCase(429, "CacheSourceUnavailable")>]
+    [<TestCase(503, "CacheFillCapacityExceeded")>]
+    [<TestCase(503, "CacheArtifactGrantValidationKeyUnavailable")>]
+    let ``cache fill does not retry other problem codes`` (status: int) (code: string) =
         task {
             let repositoryId = Guid.NewGuid()
             let directoryVersionId = Guid.NewGuid()
@@ -512,7 +602,7 @@ module ConnectCacheTests =
                                 match requestNumber with
                                 | 1 -> return jsonResponse HttpStatusCode.OK cachePublicKey
                                 | 2 -> return new HttpResponseMessage(HttpStatusCode.NotFound)
-                                | 3 -> return jsonResponse HttpStatusCode.TooManyRequests { Code = "CacheRecoveryRequired"; Detail = "Reset is required." }
+                                | 3 -> return jsonResponse (enum<HttpStatusCode> status) { Code = code; Detail = "Terminal." }
                                 | other -> return raise (InvalidOperationException($"Unexpected Cache request {other}."))
                             }
                     Prepare =
@@ -538,19 +628,18 @@ module ConnectCacheTests =
                     (fun _ -> Task.FromResult())
 
             match result with
-            | Ok _ -> Assert.Fail("Expected the non-capacity 429 to be terminal.")
-            | Error error ->
-                error.Error
-                |> should contain "CacheRecoveryRequired"
+            | Ok _ -> Assert.Fail("Expected a terminal fill error.")
+            | Error error -> error.Error |> should contain code
 
             preparationCount |> should equal 1
             delayCount |> should equal 0
             requestNumber |> should equal 3
         }
 
-    /// Capacity retry never starts another permit attempt after the monotonic 60-second budget expires.
-    [<Test>]
-    let ``cache fill capacity stops at the monotonic retry budget`` () =
+    /// Neither retry starts another permit attempt after the monotonic 60-second budget expires.
+    [<TestCase(429, "CacheFillCapacityExceeded")>]
+    [<TestCase(503, "CacheSourceUnavailable")>]
+    let ``cache fill stops at the monotonic retry budget`` (status: int) (code: string) =
         task {
             let repositoryId = Guid.NewGuid()
             let directoryVersionId = Guid.NewGuid()
@@ -571,11 +660,7 @@ module ConnectCacheTests =
                                 match requestNumber with
                                 | 1 -> return jsonResponse HttpStatusCode.OK cachePublicKey
                                 | 2 -> return new HttpResponseMessage(HttpStatusCode.NotFound)
-                                | 3 ->
-                                    return
-                                        jsonResponse
-                                            HttpStatusCode.TooManyRequests
-                                            { Code = "CacheFillCapacityExceeded"; Detail = "Distinct fill capacity is full." }
+                                | 3 -> return jsonResponse (enum<HttpStatusCode> status) { Code = code; Detail = "Retry." }
                                 | other -> return raise (InvalidOperationException($"Unexpected Cache request {other}."))
                             }
                     Prepare =
@@ -604,6 +689,8 @@ module ConnectCacheTests =
             match result with
             | Ok _ -> Assert.Fail("Expected Cache fill retry budget failure.")
             | Error error ->
+                error.Error |> should contain code
+
                 error.Error
                 |> should contain "expired after 60 seconds"
 
