@@ -60,6 +60,12 @@ module CacheArtifactStoreTestSupport =
     /// Supplies a new readable source stream because every commit consumes its input exactly once.
     let source bytes = new MemoryStream(bytes, false)
 
+    /// Return the open GET handle to the test that owns its lifetime.
+    let requireStream (result: Result<FileStream, CacheArtifactOutcome>) =
+        match result with
+        | Ok stream -> stream
+        | Error outcome -> failwith $"Expected an open ZIP, got {outcome}."
+
     /// Requires the expected artifact result while preserving a useful diagnostic for a changed state transition.
     let requireOutcome (expected: CacheArtifactOutcome) (actual: CacheArtifactOutcome) = Assert.That(actual, Is.EqualTo(expected))
 
@@ -147,6 +153,53 @@ type private ConflictControlExpectation =
 [<TestFixture>]
 type CacheArtifactStoreTests() =
 
+    /// A GET started while replacement owns the file must see the installed ZIP. An earlier GET keeps its old bytes.
+    [<Test>]
+    member _.``GET overlaps replacement without opening the temporary gap``() =
+        let databasePath, _, store, artifacts = CacheArtifactStoreTestSupport.createSession ()
+        let payload = CacheArtifactStoreTestSupport.payload
+        let tuple = CacheArtifactStoreTestSupport.createTuple "overlap" payload
+        let path = CacheArtifactStore.finalPathForTest artifacts tuple
+
+        /// Copy the GET response after publication has released the store lock.
+        let read (stream: FileStream) =
+            use buffer = new MemoryStream()
+            stream.CopyTo(buffer)
+            buffer.ToArray()
+
+        try
+            use source = CacheArtifactStoreTestSupport.source payload
+            CacheArtifactStore.commit artifacts tuple source |> CacheArtifactStoreTestSupport.requireOutcome Filled
+            let damaged = Array.zeroCreate<byte> payload.Length
+            File.WriteAllBytes(path, damaged)
+            use previous = CacheArtifactStore.locateForGet artifacts tuple |> CacheArtifactStoreTestSupport.requireStream
+            let _, damage = CacheArtifactStore.inspectForFill artifacts tuple
+            use fresh = CacheArtifactStoreTestSupport.source payload
+            let staged = CacheArtifactStore.stage artifacts tuple fresh |> CacheArtifactStoreTestSupport.requireStaged
+            use gap = new Threading.ManualResetEventSlim()
+            use started = new Threading.ManualResetEventSlim()
+            let timeout = TimeSpan.FromSeconds(5.0)
+
+            /// Simulate a missing final name during replacement, then install the verified file.
+            let replace (candidate: string) (final: string) =
+                File.Move(final, final + ".old")
+                gap.Set()
+                if not (started.Wait(timeout)) then failwith "GET did not start."
+                File.Move(final + ".old", final)
+                File.Replace(candidate, final, null)
+
+            let repair =
+                Threading.Tasks.Task.Run(fun () -> CacheArtifactStore.publishWithReplacement replace artifacts damage staged)
+
+            if not (gap.Wait(timeout)) then failwith "Replacement did not start."
+            started.Set()
+            use current = CacheArtifactStore.locateForGet artifacts tuple |> CacheArtifactStoreTestSupport.requireStream
+            repair.GetAwaiter().GetResult() |> CacheArtifactStoreTestSupport.requireOutcome Filled
+            Assert.That(read previous, Is.EqualTo<byte>(damaged))
+            Assert.That(read current, Is.EqualTo<byte>(payload))
+        finally
+            CacheArtifactStoreTestSupport.closeSession databasePath store
+
     /// Model replacement errors on either side of publication using only this test's files.
     [<TestCase("missing")>]
     [<TestCase("damaged")>]
@@ -192,10 +245,12 @@ type CacheArtifactStoreTests() =
 
             try
                 match residue, CacheArtifactStore.locateForGet current tuple with
-                | "installed", Hit found -> Assert.That(found, Is.EqualTo(path))
+                | "installed", Ok stream ->
+                    use found = stream
+                    Assert.That(found.Name, Is.EqualTo(path))
                 | ("missing"
                   | "damaged"),
-                  Absent ->
+                  Error Absent ->
                     let next, previous = CacheArtifactStore.inspectForFill current tuple
                     CacheArtifactStoreTestSupport.requireOutcome Absent next
 
@@ -212,9 +267,9 @@ type CacheArtifactStoreTests() =
         finally
             CacheArtifactStoreTestSupport.closeSession databasePath store
 
-    /// A GET may locate a Complete ZIP even when the test holds the only handle allowed to read its contents.
+    /// An exclusive lock or a missing file produces a GET miss instead of an unhandled open failure.
     [<Test>]
-    member _.``GET locates an exact Complete ZIP without opening its bytes``() =
+    member _.``GET handles a locked or missing Complete ZIP``() =
         let databasePath, _, store, artifacts = CacheArtifactStoreTestSupport.createSession ()
         let payload = CacheArtifactStoreTestSupport.payload
         let tuple = CacheArtifactStoreTestSupport.createTuple "granted-get" payload
@@ -228,14 +283,18 @@ type CacheArtifactStoreTests() =
             let path = CacheArtifactStore.finalPathForTest artifacts tuple
             use held = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None)
 
-            CacheArtifactStore.locateForGet artifacts tuple
-            |> CacheArtifactStoreTestSupport.requireOutcome (Hit path)
+            match CacheArtifactStore.locateForGet artifacts tuple with
+            | Error (RecoveryRequired _) -> ()
+            | Ok stream ->
+                stream.Dispose()
+                Assert.Fail("GET opened an exclusively locked ZIP.")
+            | other -> Assert.Fail($"Unexpected locked GET result {other}.")
 
             held.Dispose()
             File.Delete(path)
 
             match CacheArtifactStore.locateForGet artifacts tuple with
-            | RecoveryRequired _ -> ()
+            | Error (RecoveryRequired _) -> ()
             | other -> Assert.Fail($"Missing ZIP returned {other}.")
         finally
             CacheArtifactStoreTestSupport.closeSession databasePath store

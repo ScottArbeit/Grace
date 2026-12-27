@@ -1,7 +1,6 @@
 namespace Grace.Cache
 
 open System
-open System.IO
 open System.Net
 open System.Net.Http
 open Grace.Cache.Storage
@@ -185,12 +184,9 @@ module Host =
                                     "The Server validation key is unavailable."
                         | Ok artifact ->
                             match CacheArtifactStore.locateForGet artifacts (tupleForArtifact artifact) with
-                            | Hit finalPath ->
-                                // Keep this response on its open file while a repair renames a verified ZIP into place.
-                                let stream = File.Open(finalPath, FileMode.Open, FileAccess.Read, FileShare.Read ||| FileShare.Delete)
-                                return Results.File(stream, "application/zip")
-                            | Rejected message -> return problem StatusCodes.Status400BadRequest "CacheRequestInvalid" message
-                            | _ -> return Results.NotFound()
+                            | Ok stream -> return Results.File(stream, "application/zip")
+                            | Error (Rejected message) -> return problem StatusCodes.Status400BadRequest "CacheRequestInvalid" message
+                            | Error _ -> return Results.NotFound()
                     | _ -> return problem StatusCodes.Status400BadRequest "CacheRequestInvalid" "Repository and directory version identities must be GUIDs."
                 })
         )

@@ -406,13 +406,6 @@ module CacheArtifactStore =
     /// Explicit inspection and ordinary commits still check the stored bytes.
     let private verifiedHit tuple path = if verifyFile path tuple then Hit path else requireReset path
 
-    /// Classifies one tuple's finite residue table before a lookup can report local eligibility.
-    let private classify store tuple onComplete =
-        CacheStore.withStoreOperation store.Store (fun databasePath ->
-            CacheStore.withBusyRetry (fun () ->
-                use connection = CacheStore.openConnection databasePath
-                classifyWithConnection store tuple connection onComplete))
-
     /// Interrupts one focused test execution immediately before or after its named effect boundary.
     let private executeEffect failurePoint effect action =
         match failurePoint with
@@ -467,15 +460,22 @@ module CacheArtifactStore =
 
         { Store = store; ManagedRoot = root }
 
-    /// Validate the request before looking up the exact immutable tuple.
-    let private lookup store tuple onComplete =
+    /// Finish the lookup under the publication lock, after closing SQLite so a busy retry cannot reopen a stream.
+    let private lookupWith store tuple onComplete finish =
         match validateTuple tuple with
-        | Error message -> Rejected message
+        | Error message -> finish (Rejected message)
         | Ok () ->
             try
-                classify store tuple onComplete
+                CacheStore.withStoreOperation store.Store (fun databasePath ->
+                    CacheStore.withBusyRetry (fun () ->
+                        use connection = CacheStore.openConnection databasePath
+                        classifyWithConnection store tuple connection onComplete)
+                    |> finish)
             with
-            | :? InvalidOperationException -> RecoveryRequired "Cache artifact metadata is invalid; explicit local reset is required."
+            | :? InvalidOperationException -> finish (RecoveryRequired "Cache artifact metadata is invalid; explicit local reset is required.")
+
+    /// Return the classification directly for inspection and fill decisions.
+    let private lookup store tuple onComplete = lookupWith store tuple onComplete id
 
     /// Inspect the bytes even for a previously completed ZIP.
     let inspect store tuple = lookup store tuple (verifiedHit tuple)
@@ -486,8 +486,23 @@ module CacheArtifactStore =
         && not (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
         && not (file.Directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
 
-    /// A granted GET streams the Complete file once. Connect verifies the complete response before using it.
-    let internal locateForGet store tuple = lookup store tuple (fun path -> if ownedFile (FileInfo path) then Hit path else requireReset path)
+    /// Open the selected ZIP before a repair can replace it. The response owns the handle and streams outside the lock.
+    let internal locateForGet store tuple =
+        /// A file removed or locked by another process is unavailable to this GET.
+        let openResponse outcome =
+            match outcome with
+            | Hit path ->
+                try
+                    if ownedFile (FileInfo path) then
+                        Ok(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read ||| FileShare.Delete))
+                    else
+                        Error(requireReset path)
+                with
+                | :? IOException
+                | :? UnauthorizedAccessException -> Error(RecoveryRequired "The Cache could not open the ZIP.")
+            | other -> Error other
+
+        lookupWith store tuple Hit openResponse
 
     /// The coordinator owns this tuple until publication. Remember which damaged file it checked before downloading.
     let internal inspectForFill store tuple =

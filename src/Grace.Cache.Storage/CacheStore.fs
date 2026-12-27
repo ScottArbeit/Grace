@@ -10,6 +10,7 @@ open Microsoft.Data.Sqlite
 open SQLitePCL
 
 [<assembly: InternalsVisibleTo("Grace.Cache.Storage.Tests")>]
+[<assembly: InternalsVisibleTo("Grace.CLI.Tests")>]
 [<assembly: InternalsVisibleTo("Grace.Cache")>]
 do ()
 

@@ -217,7 +217,7 @@ module internal ConnectCache =
     /// A full Cache delays the next attempt without spending a download retry.
     type private FillRetry = { Elapsed: unit -> TimeSpan; Attempt: int; DownloadRetries: int; Code: string }
 
-    /// Carry the first retry's deadline through preparation, fill and GET.
+    /// The first retry starts a 60-second window for starting further fills. In-flight fills and GETs may finish later.
     let private retryBudget = TimeSpan.FromSeconds(60.0)
 
     /// Source failures and hash mismatches spend the same two retries. Capacity only advances backoff.
