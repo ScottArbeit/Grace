@@ -6371,7 +6371,9 @@ type BranchServer() =
                 BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent $"{newParent.BranchId}" String.Empty reusedCorrelationId
 
             Assert.That(status, Is.Not.EqualTo(HttpStatusCode.OK), body)
-            Assert.That(body, Does.Contain($"{child.BranchId}"), "The failure names the child that did not move.")
+            let error = deserialize<GraceError> body
+            Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.DuplicateCorrelationId))
+            Assert.That(body, Does.Not.Contain($"{child.BranchId}"), "The failure must not disclose the child that did not move.")
 
             let! parentAfterFailure = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId
             Assert.That(parentAfterFailure.DeletedAt, Is.EqualTo(None), "The Branch stays live.")
@@ -6462,7 +6464,9 @@ type BranchServer() =
                 BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent $"{newParent.BranchId}" String.Empty reusedCorrelationId
 
             Assert.That(status, Is.Not.EqualTo(HttpStatusCode.OK), body)
-            Assert.That(body, Does.Contain($"{stuckChild.BranchId}"), "The failure names the child that did not move.")
+            let error = deserialize<GraceError> body
+            Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.DuplicateCorrelationId))
+            Assert.That(body, Does.Not.Contain($"{stuckChild.BranchId}"), "The failure must not disclose the child that did not move.")
             Assert.That(body, Does.Not.Contain($"{movedChild.BranchId}"), "The failure does not name the child that moved.")
 
             let! parentAfterFailure = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId

@@ -257,10 +257,16 @@ module BranchRelationshipTests =
         let deleted = append (LogicalDeleted(false, "delete", false, None))
         let restored = append Undeleted
         let cleared = envelope repo grain "document" null
+
+        /// Compare the stored Created event independently of subsequent events.
+        let creation (document: System.Text.Json.Nodes.JsonObject) =
+            let history = document["State"]
+            history[0].ToJsonString()
+
         Assert.That(string first["liveParentBranchId"], Is.EqualTo(string a))
         for doc in [ moved; setting; restored ] do
             Assert.That(string doc["liveParentBranchId"], Is.EqualTo(string b))
-            Assert.That(doc["State"][0].ToJsonString(), Is.EqualTo(first["State"][0].ToJsonString()))
+            Assert.That(creation doc, Is.EqualTo(creation first))
         Assert.That(deleted.ContainsKey("liveParentBranchId") && isNull deleted["liveParentBranchId"], Is.True)
         Assert.That(cleared.ContainsKey("liveParentBranchId"), Is.False)
         Assert.That(isNull cleared["State"], Is.True)
