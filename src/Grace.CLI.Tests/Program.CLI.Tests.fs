@@ -4044,6 +4044,20 @@ module RepositoryCreateConfigurationTests =
         saved.OrganizationId |> should equal organizationId
         saved.OrganizationName |> should equal String.Empty
 
+    /// Names supplied alongside unchanged IDs must not replace the configured names.
+    [<Test>]
+    let ``repository create keeps both configured names when neither parent changes`` () =
+        let configuration = current ()
+        configuration.OwnerId <- ownerId
+        configuration.OrganizationId <- organizationId
+        let saved = switch configuration (request ())
+        saved.OwnerId |> should equal ownerId
+        saved.OwnerName |> should equal "OwnerA"
+        saved.OrganizationId |> should equal organizationId
+        saved.OrganizationName |> should equal "OrganizationA"
+        saved.RepositoryId |> should equal repositoryId
+        saved.BranchId |> should equal branchId
+
     /// Name-only requests identify the parents by the supplied names.
     [<Test>]
     let ``repository create saves names used to resolve changed parents`` () =
