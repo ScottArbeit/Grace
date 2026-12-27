@@ -16,9 +16,10 @@ without this script. The real HOME and USERPROFILE stay, so dotnet, NuGet and us
 
 On Windows the directory is removed when dotnet returns, unless a test run kept its user directory there or this script can't tell.
 
-When dotnet returns, this script also prints one "Test user directory cleanup" line for each of those user directories: removed,
-kept, missing or unknown, and why. It compares what the test process recorded with what is on disk. The lines never change the
-exit code. If Ctrl+C interrupts the launcher during dotnet test, it reports where to look for records, skips cleanup
+When dotnet returns, this script compares each test process's cleanup record with what is on disk. Locally it prints the
+outcome and reason. On GitHub Actions it reports selection, test host creation and cleanup by run ID and profile number,
+without paths or record details. The lines never change the exit code. If Ctrl+C interrupts the launcher during dotnet test,
+it reports the records location locally or the run ID on GitHub Actions, skips cleanup
 and requests exit code 130 for pwsh -File. A forced process kill can leave records without a message.
 
 .EXAMPLE
@@ -63,18 +64,28 @@ function Get-Presence([string]$Path) {
     }
 }
 
-# Prints what happened to each user directory of this run. $Records has one file for each, named after its profile. The last line
-# of the file is the last thing that MSBuild or the test process said about it. Only the names in $Records and $Found are looked at,
-# because other runs use the same /tmp.
+# Compare each profile's own record with the disk. Only inspect names in $Records and $Found because runs share /tmp.
 function Write-CleanupReport([string]$Directory, [string]$Records, [string[]]$Found) {
     $recorded = if ([IO.Directory]::Exists($Records)) { [IO.Directory]::GetFiles($Records) | ForEach-Object { [IO.Path]::GetFileName($_) } }
     $profiles = @(@($recorded) + @($Found) | Where-Object { $_ -cmatch '^grace-tests-user-[0-9a-f]{32}\z' } | Sort-Object -Unique)
     if ($profiles.Count -eq 0) {
-        Write-Host 'Test user directory cleanup: no user directory was recorded, so none was checked.'
+        if ($githubActions) { Write-Host "Test profile evidence: run=$cleanupId profilesFound=False" }
+        else { Write-Host 'Test user directory cleanup: no user directory was recorded, so none was checked.' }
+        return
     }
 
+    $number = 0
     foreach ($name in $profiles) {
-        $line = if ($recorded -ccontains $name) { [IO.File]::ReadAllLines([IO.Path]::Combine($Records, $name)) | Select-Object -Last 1 }
+        $number++
+        $lines = @()
+        if ($recorded -ccontains $name) { $lines = [IO.File]::ReadAllLines([IO.Path]::Combine($Records, $name)) }
+        $presence = Get-Presence ([IO.Path]::Combine($Directory, $name))
+        if ($githubActions) {
+            Write-Host (& $evidenceScript $cleanupId $number $lines $presence)
+            continue
+        }
+
+        $line = if ($lines.Count) { $lines[-1] }
         $state, $detail = "$line" -split ' ', 2
         $said = switch -CaseSensitive ($state) {
             'selected' { 'the test process did not say that it created it' }
@@ -84,7 +95,7 @@ function Write-CleanupReport([string]$Directory, [string]$Records, [string[]]$Fo
             'failed' { "the test process could not remove all of it ($detail)" }
             default { 'it has no readable record' }
         }
-        $outcome = switch (Get-Presence ([IO.Path]::Combine($Directory, $name))) {
+        $outcome = switch ($presence) {
             'yes' { 'kept' }
             'no' { $state -ceq 'removed' ? 'removed' : 'missing' }
             default { 'unknown' }
@@ -115,6 +126,15 @@ if ($IsWindows) {
 # UserDirectoryIsolation.targets creates this directory when it selects the first user directory.
 $cleanupId = [guid]::NewGuid().ToString('N')
 $records = [IO.Path]::Combine($directory, "grace-tests-cleanup-$cleanupId")
+$githubActions = $env:GITHUB_ACTIONS -eq 'true'
+$interruption = "Test run interrupted. Cleanup was skipped. Check for records in '$records'."
+if ($githubActions) {
+    # The output pipeline can already be stopped when the finally block runs.
+    $evidenceScript = Join-Path $PSScriptRoot 'test-profile-evidence.ps1'
+    $interruption = "Test run interrupted. Cleanup was skipped. Run $cleanupId."
+    try { $interruption = & $evidenceScript $cleanupId -Interrupted }
+    catch { Write-Warning 'Could not prepare test profile evidence.' }
+}
 
 $settings = @{
     TMP = $directory
@@ -152,7 +172,7 @@ try {
         }
     }
     if ($running) {
-        & "$PSScriptRoot/report-test-interruption.ps1" "Test run interrupted. Cleanup was skipped. Check for records in '$records'."
+        & "$PSScriptRoot/report-test-interruption.ps1" $interruption
     }
 }
 
@@ -161,7 +181,8 @@ try {
     $found = if ($IsWindows) { [IO.Directory]::GetFileSystemEntries($directory, 'grace-tests-user-*') | ForEach-Object { [IO.Path]::GetFileName($_) } }
     Write-CleanupReport $directory $records $found
 } catch {
-    Write-Warning "Could not report the cleanup of this run's user directories: $($_.Exception.Message)"
+    if ($githubActions) { Write-Warning "Could not report test profile cleanup for run $cleanupId." }
+    else { Write-Warning "Could not report the cleanup of this run's user directories: $($_.Exception.Message)" }
 }
 
 if ($IsWindows) {
@@ -171,17 +192,22 @@ if ($IsWindows) {
     try {
         $keep = [IO.Directory]::GetFileSystemEntries($directory, 'grace-tests-user-*').Count -gt 0
     } catch {
-        Write-Warning "Could not look for a kept user directory: $($_.Exception.Message)"
+        if ($githubActions) { Write-Warning "Could not check for a kept profile for run $cleanupId." }
+        else { Write-Warning "Could not look for a kept user directory: $($_.Exception.Message)" }
     }
 
     if ($keep) {
-        Write-Host "Kept this test run's temporary directory: $directory"
+        if ($githubActions) { Write-Host "Test temporary directory: run=$cleanupId kept=True" }
+        else { Write-Host "Kept this test run's temporary directory: $directory" }
     } else {
         try {
             Remove-Item -LiteralPath $directory -Recurse -Force
-            Write-Host "Removed this test run's temporary directory: $directory (on disk now: $(Get-Presence $directory))"
+            $presence = Get-Presence $directory
+            if ($githubActions) { Write-Host "Test temporary directory: run=$cleanupId absent=$($presence -eq 'no')" }
+            else { Write-Host "Removed this test run's temporary directory: $directory (on disk now: $presence)" }
         } catch {
-            Write-Warning "Could not remove this test run's temporary directory, ${directory}: $($_.Exception.Message)"
+            if ($githubActions) { Write-Warning "Could not remove temporary directory for run $cleanupId." }
+            else { Write-Warning "Could not remove this test run's temporary directory, ${directory}: $($_.Exception.Message)" }
         }
     }
 } elseif ([IO.Directory]::Exists($records)) {
@@ -189,7 +215,8 @@ if ($IsWindows) {
     try {
         Remove-Item -LiteralPath $records -Recurse -Force
     } catch {
-        Write-Warning "Could not remove this test run's cleanup records, ${records}: $($_.Exception.Message)"
+        if ($githubActions) { Write-Warning "Could not remove cleanup records for run $cleanupId." }
+        else { Write-Warning "Could not remove this test run's cleanup records, ${records}: $($_.Exception.Message)" }
     }
 }
 
