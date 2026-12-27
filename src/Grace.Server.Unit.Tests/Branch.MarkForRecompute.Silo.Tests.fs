@@ -29,6 +29,7 @@ open System.Reflection
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Connections
 open Microsoft.AspNetCore.Http
 open System.Security.Claims
 open Grace.Shared.Parameters
@@ -146,6 +147,162 @@ type SiloGrainStorage() =
             with
             | ex -> Task.FromException ex
 
+/// Hold both loopback ports until the host is ready to bind them.
+module private SiloListeners =
+    /// A failed disposal rules out another attempt. Preserve the original exception and its stack.
+    let disposeFailedHost (host: IHost) (failure: exn) =
+        try
+            host.Dispose()
+        with
+        | disposal ->
+            TestContext.Error.WriteLine($"Disposing the silo host also failed: {disposal}")
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
+
+    /// Another listener can still claim a port between Stop and StartAsync. Rebuild once if that happens.
+    let rec private attempt canRetry (build: int -> int -> IHost * 'T) : Task<'T> =
+        task {
+            use silo = new TcpListener(IPAddress.Loopback, 0)
+            use gateway = new TcpListener(IPAddress.Loopback, 0)
+            silo.Start()
+            gateway.Start()
+            let host, state = build (silo.LocalEndpoint :?> IPEndPoint).Port (gateway.LocalEndpoint :?> IPEndPoint).Port
+
+            try
+                silo.Stop()
+                gateway.Stop()
+                do! host.StartAsync()
+                return state
+            with
+            | failure ->
+                disposeFailedHost host failure
+
+                if canRetry && failure :? AddressInUseException then
+                    TestContext.Error.WriteLine($"Orleans listener address in use. Retrying once with fresh ports. {failure.Message}")
+                    return! attempt false build
+                else
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
+                    return raise failure
+        }
+
+    /// Start the host and return the state belonging to the successful attempt.
+    let start build = attempt true build
+
+/// Exercise startup with loopback sockets and a stand-in host. No Orleans services are registered.
+type SiloListenerTests() =
+    /// A successful host keeps both sockets open until disposal.
+    let buildHost (start: unit -> unit) (dispose: unit -> unit) siloPort gatewayPort =
+        let silo = new TcpListener(IPAddress.Loopback, siloPort)
+        let gateway = new TcpListener(IPAddress.Loopback, gatewayPort)
+
+        let host =
+            { new IHost with
+                member _.Services = null
+
+                member _.StartAsync(_) =
+                    silo.Start()
+                    start ()
+                    gateway.Start()
+                    Task.CompletedTask
+
+                member _.StopAsync(_) = Task.CompletedTask
+
+                member _.Dispose() =
+                    silo.Dispose()
+                    gateway.Dispose()
+                    dispose ()
+            }
+
+        host, host
+
+    /// Neither port may be claimed while the builder prepares the host.
+    [<Test>]
+    member _.ReservesBothPortsUntilStartup() =
+        task {
+            let build (siloPort: int) (gatewayPort: int) =
+                Assert.That(siloPort, Is.Not.EqualTo(gatewayPort))
+
+                for port in [ siloPort; gatewayPort ] do
+                    use contender = new TcpListener(IPAddress.Loopback, port)
+
+                    Assert.Throws<SocketException>(fun () -> contender.Start())
+                    |> ignore
+
+                buildHost ignore ignore siloPort gatewayPort
+
+            use! host = SiloListeners.start build
+            return ()
+        }
+
+    /// Force an address conflict after one socket binds. Keep the first host running throughout.
+    [<Test>]
+    member _.RebuildsOnlyTheFailedHostOnce() =
+        task {
+            use! first = SiloListeners.start (buildHost ignore ignore)
+            let mutable attempts = 0
+            let mutable disposed = 0
+
+            let start () =
+                attempts <- attempts + 1
+
+                if attempts = 1 then raise (AddressInUseException("occupied"))
+
+                Assert.That(disposed, Is.EqualTo(1))
+
+            use! second = SiloListeners.start (buildHost start (fun () -> disposed <- disposed + 1))
+            Assert.That(attempts, Is.EqualTo(2))
+        }
+
+    /// If cleanup fails, keep the bind error and leave the replacement host unbuilt.
+    [<Test>]
+    member _.FailedDisposalStopsRetry() =
+        task {
+            let failure = AddressInUseException("occupied")
+            let mutable attempts = 0
+
+            let start () =
+                attempts <- attempts + 1
+                raise failure
+
+            let! actual =
+                Assert.CatchAsync(
+                    Func<Task> (fun () ->
+                        task {
+                            use! host = SiloListeners.start (buildHost start (fun () -> failwith "cleanup"))
+                            return ()
+                        }
+                        :> Task)
+                )
+
+            Assert.That(actual, Is.SameAs(failure))
+            Assert.That(attempts, Is.EqualTo(1))
+        }
+
+    /// A second conflict or any unrelated error must escape unchanged.
+    [<TestCase(true); TestCase(false)>]
+    member _.PropagatesStartupFailure(conflict: bool) =
+        task {
+            let mutable disposed = 0
+
+            let failure: exn =
+                if conflict then
+                    AddressInUseException("occupied")
+                else
+                    InvalidOperationException("startup")
+
+            let! actual =
+                Assert.CatchAsync(
+                    Func<Task> (fun () ->
+                        task {
+                            use! host = SiloListeners.start (buildHost (fun () -> raise failure) (fun () -> disposed <- disposed + 1))
+                            return ()
+                        }
+                        :> Task)
+                )
+
+            Assert.That(actual, Is.SameAs(failure))
+            Assert.That(disposed, Is.EqualTo(if conflict then 2 else 1))
+        }
+
 /// One or two Orleans silos in the test process host the real Branch and PromotionSet grains, so the Orleans runtime,
 /// not a simulation, decides which request may run while another is suspended. Its response timeout stands in for
 /// production's 60 s. `Incoming` and `Outgoing` see every grain call the silo dispatches or sends.
@@ -229,28 +386,11 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
     /// The silo's grain factory.
     member _.GrainFactory = host.Services.GetRequiredService<IGrainFactory>()
 
-    /// Disposes a host that failed to start or stop, then rethrows that failure even when disposal fails too.
-    static member private DisposeAfterFailure(host: IHost, failure: exn) =
-        try
-            host.Dispose()
-        with
-        | disposal -> TestContext.Error.WriteLine($"Disposing the silo host also failed: {disposal}")
-
-        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
-
     /// Starts a localhost silo whose calls time out after `responseTimeout`. With `primary`, it joins that silo's cluster
     /// and shares its grain storage. Otherwise it is a cluster of its own, over `savedStorage` when given, as a restart is.
-    /// `configure` runs last, so it can replace a registration.
+    /// `configure` runs last on each attempt, so it can replace a registration.
     static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo, ?savedStorage: SiloGrainStorage, ?configure: ISiloBuilder -> unit) =
-        task {
-            let freePort () =
-                use slot = new TcpListener(IPAddress.Loopback, 0)
-                slot.Start()
-                (slot.LocalEndpoint :?> IPEndPoint).Port
-
-            let siloPort = freePort ()
-            let gatewayPort = freePort ()
-
+        let build siloPort gatewayPort =
             let clusterId, storage, primaryPort =
                 match primary with
                 | Some silo -> silo.ClusterId, silo.Storage, silo.Address.Endpoint.Port
@@ -306,14 +446,9 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
             |> ignore
 
             let host = builder.Build()
+            host, new InProcessSilo(host, storage, clusterId)
 
-            try
-                do! host.StartAsync()
-            with
-            | failure -> InProcessSilo.DisposeAfterFailure(host, failure)
-
-            return new InProcessSilo(host, storage, clusterId)
-        }
+        SiloListeners.start build
 
     interface IAsyncDisposable with
         member _.DisposeAsync() =
@@ -324,7 +459,9 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
                 try
                     do! host.StopAsync()
                 with
-                | failure -> InProcessSilo.DisposeAfterFailure(host, failure)
+                | failure ->
+                    SiloListeners.disposeFailedHost host failure
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
 
                 host.Dispose()
             }
