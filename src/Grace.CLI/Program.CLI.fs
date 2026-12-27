@@ -1566,6 +1566,11 @@ module GraceCommand =
                         if not (parseResult |> isGraceDoctor) then
                             LocalStateDb.setVerbose (parseResult |> verbose)
 
+                    use _catalog =
+                        Services.beginLibraryCatalog (fun parameters ->
+                            parameters.CorrelationId <- getCorrelationId parseResult
+                            Services.readLibraryCatalog parameters)
+
                     let helpAction =
                         match parseResult.Action with
                         | :? HelpAction as action -> Some action

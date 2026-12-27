@@ -293,6 +293,9 @@ type DiffWithReferenceCommandTests() =
             let reference = { ReferenceDto.Default with ReferenceId = Guid.NewGuid(); DirectoryId = referenceDirectoryId }
 
             match route.ToLowerInvariant() with
+            | "/libraries/catalog/get" ->
+                let catalog = Grace.Types.Library.LibraryCatalogDto.CreateInitial(Guid.Empty, NodaTime.Instant.MinValue, "loopback")
+                200, serialize (GraceReturnValue.Create { catalog with Libraries = [| "library" |] } "server")
             | "/branch/getsaves"
             | "/branch/getcommits"
             | "/branch/getcheckpoints" -> 200, serialize (GraceReturnValue.Create [| reference |] "server")
@@ -412,6 +415,20 @@ type DiffWithReferenceCommandTests() =
 
     /// Lists the routes that the server received.
     let routes (requests: ConcurrentQueue<string * string>) = requests |> Seq.map fst |> Seq.toArray
+
+    /// With Watch stopped, editing only Library content must not stage it for a Reference diff.
+    [<Test>]
+    member _.``diff skips changed Library content without Watch``() =
+        withServer
+            (fun _ -> None)
+            (fun root requests ->
+                requests.Clear()
+                Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+                File.WriteAllText(Path.Combine(root, "library", "private.txt"), "Library edit")
+                let exitCode, output, error = run [| "diff"; "save"; "--output"; "Json" |]
+                Assert.That(exitCode, Is.Zero, output + error)
+                Assert.That(routes requests, Does.Contain "/diff/getdiff")
+                Assert.That(requests |> Seq.exists (fun (_, body) -> body.Contains("private.txt")), Is.False))
 
     /// Every command that compares with a Reference prints the server's diff between that Reference and the working directory.
     [<TestCase("save")>]

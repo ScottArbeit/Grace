@@ -209,6 +209,55 @@ module Services =
         let libraries = librariesForOperation.Value
         if isNull libraries then Array.empty else libraries
 
+    /// Identifies the Repository whose Library roots the CLI needs.
+    type private CatalogParameters = Grace.Shared.Parameters.Library.GetLibraryCatalogParameters
+
+    let private catalogForCommand = AsyncLocal<(CatalogParameters -> Task<string array>) option>()
+
+    /// Reads the Repository's Library roots. A failed read must never authorize an ordinary scan.
+    let internal readLibraryCatalog (parameters: Grace.Shared.Parameters.Library.GetLibraryCatalogParameters) =
+        task {
+            match! Grace.SDK.Libraries.GetCatalog parameters with
+            | Ok result when isNull result.ReturnValue.Libraries -> return invalidOp "The Library catalog did not include a Library list."
+            | Ok result -> return result.ReturnValue.Libraries
+            | Error error -> return raise (InvalidOperationException($"Error retrieving Library policy: {error.Error}"))
+        }
+
+    /// Shares the first catalog request for each Repository across all steps of one CLI invocation.
+    let internal beginLibraryCatalog (read: Grace.Shared.Parameters.Library.GetLibraryCatalogParameters -> Task<string array>) =
+        let previous = catalogForCommand.Value
+        let requests = ConcurrentDictionary<string * string * string, Lazy<Task<string array>>>()
+
+        /// Names identify selectors for which the command has no ID yet.
+        let load (parameters: CatalogParameters) =
+            let selector id name = if String.IsNullOrWhiteSpace id || id = string Guid.Empty then name else id
+            let key =
+                selector parameters.OwnerId parameters.OwnerName,
+                selector parameters.OrganizationId parameters.OrganizationName,
+                selector parameters.RepositoryId parameters.RepositoryName
+
+            requests.GetOrAdd(key, fun _ -> lazy (read parameters)).Value
+
+        catalogForCommand.Value <- Some load
+        { new IDisposable with
+            member _.Dispose() = catalogForCommand.Value <- previous }
+
+    /// Uses the same catalog for explicit command selectors and working-tree operations.
+    let internal getCurrentLibraries ownerId ownerName organizationId organizationName repositoryId repositoryName correlationId =
+        let parameters =
+            CatalogParameters(
+                OwnerId = string ownerId,
+                OwnerName = string ownerName,
+                OrganizationId = string organizationId,
+                OrganizationName = string organizationName,
+                RepositoryId = string repositoryId,
+                RepositoryName = string repositoryName,
+                CorrelationId = correlationId
+            )
+
+        let read = defaultArg catalogForCommand.Value readLibraryCatalog
+        read parameters
+
     // This section is "borrowed" from Common.CLI.fs, because Services.CLI.fs comes before Common.CLI.fs in the build order.
 
     /// Checks if the output format from the command line is a specific format.
@@ -1005,6 +1054,23 @@ module Services =
     /// Coordinates reset invocation correlation id behavior for this CLI command path.
     let resetInvocationCorrelationId () = invocationCorrelationId <- None
 
+    /// Watch and commands with explicit selectors already supply a snapshot, including an explicitly empty one.
+    let internal workingTreeLibrariesFor (current: GraceConfiguration) =
+        match librariesForOperation.Value, catalogForCommand.Value with
+        | null, Some _ ->
+            getCurrentLibraries
+                current.OwnerId
+                current.OwnerName
+                current.OrganizationId
+                current.OrganizationName
+                current.RepositoryId
+                current.RepositoryName
+                String.Empty
+        | _ -> Task.FromResult(currentLibraries ())
+
+    /// Uses the configuration active when the scan starts, after Connect has selected its Repository.
+    let internal workingTreeLibraries () = workingTreeLibrariesFor (Current())
+
     /// Reads cli assembly file version from ParseResult, local configuration, or Grace ids.
     let getCliAssemblyFileVersion () =
         let assembly = Assembly.GetExecutingAssembly()
@@ -1177,6 +1243,12 @@ module Services =
     /// Reports whether a path is a directory itself or a separator-bounded descendant under the supplied comparison policy.
     let isPathWithinDirectoryWithComparison pathComparison directoryPath candidatePath =
         isNormalizedPathWithin pathComparison directoryPath (normalizeRepositoryClassifierPath candidatePath)
+
+    /// Matches status entries against the same Library roots as the disk walk, including files missing on disk.
+    let internal libraryOwnsRelativePath comparison (libraries: string array) (path: RelativePath) =
+        let relative = (string path).Replace('\\', '/')
+        libraries
+        |> Array.exists (fun library -> String.Equals(relative, library, comparison) || relative.StartsWith(library + "/", comparison))
 
     /// Resolves the configured repository paths once and returns the classifier that uses them, so a tree walk doesn't resolve them again
     /// for every path. Pass `parentIsEligible` only when this classifier already found the candidate's parent directory eligible; the
@@ -1535,7 +1607,8 @@ module Services =
                 for kvp in lookupCache do
                     let fileSystemEntryType, relativePath = kvp.Key
 
-                    if not (localWriteTimes.ContainsKey((fileSystemEntryType, relativePath))) then
+                    if not (localWriteTimes.ContainsKey((fileSystemEntryType, relativePath)))
+                       && not (libraryOwnsRelativePath pathComparison scanInput.Libraries relativePath) then
                         differences.Add(FileSystemDifference.Create Delete fileSystemEntryType relativePath)
 
                 return Ok differences
@@ -1690,6 +1763,8 @@ module Services =
     /// Compared the repository's working directory against the Grace index file and returns the differences.
     let scanForDifferences (previousGraceStatus: GraceStatus) =
         task {
+            let! libraries = workingTreeLibraries ()
+            use _policy = beginLibraryPolicy libraries
             try
                 let lookupCache = Dictionary<FileSystemEntryType * RelativePath, (DateTime * int64 * Sha256Hash * Blake3Hash)>()
 
@@ -1753,13 +1828,12 @@ module Services =
                             | None -> ()
 
                 // Check for deletions
+                let comparison = if runningOnWindows then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
                 for keyValuePair in lookupCache do
                     let (fileSystemEntryType, relativePath) = keyValuePair.Key
 
-                    if
-                        not
-                        <| localWriteTimes.ContainsKey((fileSystemEntryType, relativePath))
-                    then
+                    if not (localWriteTimes.ContainsKey((fileSystemEntryType, relativePath)))
+                       && not (libraryOwnsRelativePath comparison libraries relativePath) then
                         if parseResult |> isOutputFormat "Verbose" then
                             logToAnsiConsole Colors.Verbose $"scanForDifferences: Deletion found: {relativePath}."
 
@@ -1926,6 +2000,8 @@ module Services =
         (parseResult: ParseResult)
         =
         task {
+            let! libraries = workingTreeLibraries ()
+            use _policy = beginLibraryPolicy libraries
             try
                 // Start with a new GraceStatus instance.
                 let newGraceStatus = GraceStatus.Default
@@ -4626,6 +4702,16 @@ module Services =
         (correlationId: CorrelationId)
         =
         task {
+            let! libraries = workingTreeLibraries ()
+            use _policy = beginLibraryPolicy libraries
+            let owned = libraryOwnsRelativePath StringComparison.OrdinalIgnoreCase libraries
+
+            // Validate the whole selection before the first copy or recursive delete.
+            if not (Array.isEmpty libraries) then
+                for directory in updatedGraceStatus.Index.Values do
+                    if owned directory.RelativePath || (directory.Files |> Seq.exists (fun file -> owned file.RelativePath)) then
+                        invalidOp "The selected DirectoryVersion contains a Library path."
+
             // Loop through each new DirectoryVersion.
             for newDirectoryVersionDto in newDirectoryVersionDtos do
                 let newDirectoryVersion = newDirectoryVersionDto.DirectoryVersion
@@ -4740,12 +4826,13 @@ module Services =
                 for subdirectoryInfo in directoryInfo.EnumerateDirectories().ToArray() do
                     // If we don't have this subdirectory listed in new parent DirectoryVersion, and it's a directory that we shouldn't ignore,
                     //    that means that it was deleted, and we should delete it from the working directory.
-                    let relativeSubdirectoryPath = Path.GetRelativePath(Current().RootDirectory, subdirectoryInfo.FullName)
+                    let relativeSubdirectoryPath = Path.GetRelativePath(Current().RootDirectory, subdirectoryInfo.FullName) |> normalizeFilePath
 
-                    if not
-                       <| (subdirectoryVersions
-                           |> Seq.exists (fun subdirectoryVersion -> subdirectoryVersion.RelativePath = relativeSubdirectoryPath))
-                       && shouldNotIgnoreDirectory subdirectoryInfo.FullName then
+                    let retained = subdirectoryVersions |> Seq.exists (fun subdirectoryVersion -> subdirectoryVersion.RelativePath = relativeSubdirectoryPath)
+
+                    if not retained
+                       && shouldNotIgnoreDirectory subdirectoryInfo.FullName
+                       && not (libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap relativeSubdirectoryPath)) then
                         //logToAnsiConsole Colors.Verbose $"Deleting directory {subdirectoryInfo.FullName}."
                         subdirectoryInfo.Delete(true)
 
@@ -4755,9 +4842,8 @@ module Services =
                     // If we don't have this file in the new version of the directory, and it's a file that we shouldn't ignore,
                     //   that means that it was deleted, and we should delete it from the working directory.
                     // Ignored files get... ignored.
-                    if not
-                       <| newLocalFileVersions.Any(fun fileVersion -> fileVersion.FullName = fileInfo.FullName)
-                       && not <| shouldIgnoreFile fileInfo.FullName then
+                    if not (newLocalFileVersions.Any(fun fileVersion -> fileVersion.FullName = fileInfo.FullName))
+                       && not (shouldIgnoreFile fileInfo.FullName) then
                         //logToAnsiConsole Colors.Verbose $"Deleting file {fileInfo.FullName}."
                         fileInfo.Delete()
         }

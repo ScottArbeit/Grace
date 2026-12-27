@@ -1558,25 +1558,6 @@ module Branch =
     /// Models create reference command values passed between the parser and branch handlers.
     type CreateReferenceCommand = CreateReferenceParameters -> Task<GraceResult<String>>
 
-    /// Reads the remote repository root policy that ordinary version-control paths must exclude for one operation.
-    let private getCurrentLibraries ownerId ownerName organizationId organizationName repositoryId repositoryName correlationId =
-        task {
-            let parameters =
-                Grace.Shared.Parameters.Library.GetLibraryCatalogParameters(
-                    OwnerId = string ownerId,
-                    OwnerName = string ownerName,
-                    OrganizationId = string organizationId,
-                    OrganizationName = string organizationName,
-                    RepositoryId = string repositoryId,
-                    RepositoryName = string repositoryName,
-                    CorrelationId = correlationId
-                )
-
-            match! Grace.SDK.Libraries.GetCatalog parameters with
-            | Ok result -> return result.ReturnValue.Libraries
-            | Error error -> return raise (InvalidOperationException($"Error retrieving Library policy: {error.Error}"))
-        }
-
     /// Routes the create reference command from parsed options through validation, the SDK call, and result rendering.
     /// Builds the operations a save uses to recover from DirectoryVersions the server no longer has, scoped to the
     /// command's Grace ids.

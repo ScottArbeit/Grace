@@ -186,12 +186,12 @@ module internal WorkingDirectoryUpdate =
             |> (=) targetBlake3
 
         /// Builds the complete tracked file and directory maps from one status snapshot while rejecting Windows collisions.
-        let private trackedTopology (status: GraceStatus) =
+        let private trackedTopology owned (status: GraceStatus) =
             let files = Dictionary<string, LocalFileVersion>(StringComparer.Ordinal)
             let directories = Dictionary<string, LocalDirectoryVersion>(StringComparer.Ordinal)
             let mutable rejection = None
 
-            for directoryVersion in orderedTrackedDirectories status.Index.Values do
+            for directoryVersion in orderedTrackedDirectories status.Index.Values |> Seq.filter (fun directory -> not (owned directory.RelativePath)) do
                 let directoryKey = pathKey directoryVersion.RelativePath
 
                 if
@@ -202,7 +202,7 @@ module internal WorkingDirectoryUpdate =
                 else
                     directories[directoryKey] <- directoryVersion
 
-                for fileVersion in orderedTrackedFiles directoryVersion.Files do
+                for fileVersion in orderedTrackedFiles directoryVersion.Files |> Seq.filter (fun file -> not (owned file.RelativePath)) do
                     let fileKey = pathKey fileVersion.RelativePath
 
                     if
@@ -377,7 +377,8 @@ module internal WorkingDirectoryUpdate =
         let private planSynchronously allowExactAdoption allowTargetReplacement (currentStatus: GraceStatus) manifest =
             let scanInput = currentScanInput ()
             let classifier = classifierInput scanInput
-            let trackedRejection, trackedFiles, trackedDirectories = trackedTopology currentStatus
+            let owned = Services.libraryOwnsRelativePath classifier.PathComparison scanInput.Libraries
+            let trackedRejection, trackedFiles, trackedDirectories = trackedTopology owned currentStatus
             let targetRejection, targetFiles, targetDirectories = targetTopology manifest
 
             match trackedRejection, targetRejection with
@@ -431,6 +432,7 @@ module internal WorkingDirectoryUpdate =
                           <> Constants.RootDirectoryPath then
                         match fullPathUnderRoot scanInput.RootDirectory targetDirectory with
                         | Error value -> rejection <- Some value
+                        | Ok _ when owned targetDirectory -> rejection <- Some { Path = targetDirectory; Classification = Ignored }
                         | Ok fullPath ->
                             match actualKind fullPath with
                             | Missing when isDeletedByUser (trackedDirectories.ContainsKey(pathKey targetDirectory)) ->
@@ -471,6 +473,7 @@ module internal WorkingDirectoryUpdate =
 
                         match fullPathUnderRoot scanInput.RootDirectory targetPath with
                         | Error value -> rejection <- Some value
+                        | Ok _ when owned targetPath -> rejection <- Some { Path = targetPath; Classification = Ignored }
                         | Ok fullPath ->
                             match actualKind fullPath with
                             | Missing when isDeletedByUser (trackedFiles.ContainsKey(pathKey targetPath)) ->
@@ -557,6 +560,7 @@ module internal WorkingDirectoryUpdate =
                         && string directoryPath
                            <> Constants.RootDirectoryPath
                         && not (targetDirectories.ContainsKey(pathKey directoryPath))
+                        && not (scanInput.Libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap (string directoryPath)))
                     then
                         match fullPathUnderRoot scanInput.RootDirectory directoryPath with
                         | Error value -> rejection <- Some value
@@ -1255,6 +1259,8 @@ module internal WorkingDirectoryUpdate =
                 let mutable mutationStarted = false
 
                 try
+                    let! libraries = Services.workingTreeLibraries ()
+                    use _policy = Services.beginLibraryPolicy libraries
                     match! publishObjects preparedContent objectMetadata failureInjection with
                     | Some publishError -> return! rejectAndClean scope attemptToken publishError
                     | None ->

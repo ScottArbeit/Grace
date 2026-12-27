@@ -351,9 +351,9 @@ module Doctor =
                 Category = "Working tree"
                 Title = "Working-tree drift scan"
                 Description =
-                    "Skipped by default; --full or an explicit working-tree.scan selection compares the working tree to a read-only local-state snapshot."
+                    "With --full or --check working-tree.scan, compares files to read-only local state. Requires the Repository Library catalog. Offline reports explain why the scan is unavailable."
                 DefaultEnabled = true
-                SupportsOffline = true
+                SupportsOffline = false
             }
             {
                 Id = "identity.auth-session"
@@ -429,7 +429,7 @@ module Doctor =
             catalog
             |> Array.filter (fun check ->
                 (full || listOnly || check.DefaultEnabled)
-                && (listOnly || not offline || check.SupportsOffline))
+                && (listOnly || not offline || check.SupportsOffline || check.Id = WorkingTreeScanCheckId))
 
         if Array.isEmpty requestedTokens then
             Ok(profileEntries)
@@ -539,8 +539,8 @@ module Doctor =
             let pathText = relativePath.TrimStart('/')
             Ok(Uri($"{baseText}/{pathText}"))
 
-    /// Coordinates default server probe behavior for this CLI command path.
-    let private defaultServerProbe (request: ServerProbeRequest) =
+    /// Sends a bounded read-only Doctor request without loading global configuration or starting interactive authentication.
+    let private sendServerProbe (content: HttpContent option) (request: ServerProbeRequest) =
         task {
             match buildProbeUri request.BaseUri request.RelativePath with
             | Error message -> return ServerProbeInvalidUri message
@@ -550,7 +550,9 @@ module Doctor =
                 httpClient.Timeout <- Timeout.InfiniteTimeSpan
                 ClientIdentity.applyHeaders httpClient |> ignore
 
-                use httpRequest = new HttpRequestMessage(HttpMethod.Get, requestUri)
+                let httpMethod = if content.IsSome then HttpMethod.Post else HttpMethod.Get
+                use httpRequest = new HttpRequestMessage(httpMethod, requestUri)
+                content |> Option.iter (fun body -> httpRequest.Content <- body)
 
                 match request.BearerToken with
                 | Some token -> httpRequest.Headers.Authorization <- AuthenticationHeaderValue("Bearer", token)
@@ -585,6 +587,9 @@ module Doctor =
                 | :? HttpRequestException as ex -> return ServerProbeConnectionFailed $"Could not connect to {requestUri}: {ex.Message}"
                 | ex -> return ServerProbeFailed $"Unexpected server probe failure for {requestUri}: {ex.Message}"
         }
+
+    /// Health and principal checks use GET.
+    let private defaultServerProbe request = sendServerProbe None request
 
     let mutable private serverProbeFactory: ServerProbeRequest -> Task<ServerProbeInspection> = defaultServerProbe
 
@@ -779,7 +784,7 @@ module Doctor =
             | Some message -> $"Skipped because {StateDbReadOnlyOpenCheckId} could not open the database read-only: {message}"
             | None -> $"Skipped because {checkId} requires a read-only local state database inspection."
 
-    /// Sends or polls the working tree scan explicitly requested OIDC/auth request used by interactive CLI authentication.
+    /// Recognizes an explicit selection by check ID or category.
     let private workingTreeScanExplicitlyRequested (context: DoctorInspectionContext) =
         context.RequestedTokens
         |> Array.exists (fun token ->
@@ -795,8 +800,9 @@ module Doctor =
     let private workingTreeScanRemediation =
         "Run `grace maintenance scan` to inspect details or `grace maintenance update-index` when you intentionally want local state to match the current working tree."
 
-    /// Models the explicit access-assignment scope selected by mutually exclusive CLI options.
+    /// Distinguishes an unavailable scan from a completed comparison or a scan failure.
     type private WorkingTreeScanSummaryResult =
+        | LibraryCatalogUnavailable
         | WorkingTreeScanPrerequisiteSkipped of string
         | WorkingTreeScanFailed of string
         | WorkingTreeScanSummary of string
@@ -809,7 +815,34 @@ module Doctor =
     /// Coordinates reset working tree scanner for tests behavior for this CLI command path.
     let resetWorkingTreeScannerForTests () = workingTreeScanner <- Services.scanWorkingTreeForDifferencesReadOnly
 
-    /// Coordinates working tree scan summary behavior for this CLI command path.
+    /// Read the same catalog as other commands using Doctor's inspected URI, timeout and optional environment token.
+    let private readInspectedCatalog (context: DoctorInspectionContext) (parameters: Grace.Shared.Parameters.Library.GetLibraryCatalogParameters) =
+        task {
+            match resolveEffectiveServerUri context.ConfigurationState context.EnvironmentServerUri with
+            | EffectiveServerUriUnavailable message -> return invalidOp message
+            | EffectiveServerUriResolved (uri, _) ->
+                parameters.CorrelationId <- Utilities.ensureNonEmptyCorrelationId parameters.CorrelationId
+                use body = Utilities.createJsonContent parameters
+                let request =
+                    {
+                        BaseUri = uri
+                        RelativePath = "libraries/catalog/get"
+                        BearerToken = validEnvironmentPat context.AuthInspection
+                        Timeout = TimeSpan.FromMilliseconds(float DoctorServerProbeTimeoutMilliseconds)
+                    }
+
+                match! sendServerProbe (Some body) request with
+                | ServerProbeSucceeded response when response.StatusCode = HttpStatusCode.OK ->
+                    let result = Utilities.deserialize<GraceReturnValue<Grace.Types.Library.LibraryCatalogDto>> response.Body
+                    let catalog = result.ReturnValue
+                    if catalog.RepositoryId <> Guid.Parse(parameters.RepositoryId) || isNull catalog.Libraries then
+                        invalidOp "The response did not contain this Repository's Library catalog."
+
+                    return catalog.Libraries
+                | _ -> return invalidOp "The Library catalog is unavailable."
+        }
+
+    /// Compares files only after both the read-only snapshot and the Repository's Library roots are available.
     let private workingTreeScanSummary (context: DoctorInspectionContext) =
         match context.ConfigurationState with
         | ConfigurationMissing _ ->
@@ -850,34 +883,44 @@ module Doctor =
                             + workingTreeScanRemediation
                         )
                     else
-                        let scanInput: Services.WorkingTreeScanInput =
-                            {
-                                RootDirectory = inspection.RootDirectory
-                                GraceDirectory = configuration.GraceDirectory
-                                GraceStatusFile = configuration.GraceStatusFile
-                                DirectoryIgnoreEntries =
-                                    inspection.Ignore.DirectoryEntries
-                                    |> Array.map (fun entry -> $"*{entry}")
-                                    |> Array.distinct
-                                FileIgnoreEntries = inspection.Ignore.FileEntries
-                                Libraries = Array.empty
-                            }
+                        let libraries =
+                            try
+                                use _catalog = Services.beginLibraryCatalog (readInspectedCatalog context)
+                                Some((Services.workingTreeLibrariesFor configuration).GetAwaiter().GetResult())
+                            with _ ->
+                                None
 
-                        let scanResult =
-                            workingTreeScanner scanInput snapshot
-                            |> fun task -> task.GetAwaiter().GetResult()
+                        match libraries with
+                        | None -> LibraryCatalogUnavailable
+                        | Some roots ->
+                            let scanInput: Services.WorkingTreeScanInput =
+                                {
+                                    RootDirectory = inspection.RootDirectory
+                                    GraceDirectory = configuration.GraceDirectory
+                                    GraceStatusFile = configuration.GraceStatusFile
+                                    DirectoryIgnoreEntries =
+                                        inspection.Ignore.DirectoryEntries
+                                        |> Array.map (fun entry -> $"*{entry}")
+                                        |> Array.distinct
+                                    FileIgnoreEntries = inspection.Ignore.FileEntries
+                                    Libraries = roots
+                                }
 
-                        match scanResult with
-                        | Error message -> WorkingTreeScanFailed $"Working-tree scan failed without updating local state: {message}"
-                        | Ok differences when differences.Count = 0 ->
-                            WorkingTreeScanSummary "Working tree matches the read-only local-state snapshot. Doctor did not update the maintenance index."
-                        | Ok differences ->
-                            let added = countDifferences Add differences
-                            let changed = countDifferences Change differences
-                            let deleted = countDifferences Delete differences
+                            let scanResult =
+                                workingTreeScanner scanInput snapshot
+                                |> fun task -> task.GetAwaiter().GetResult()
 
-                            WorkingTreeScanSummary
-                                $"Working tree differs from the read-only local-state snapshot: {differences.Count} total, {added} added, {changed} changed, {deleted} deleted. {workingTreeScanRemediation}"
+                            match scanResult with
+                            | Error message -> WorkingTreeScanFailed $"Working-tree scan failed without updating local state: {message}"
+                            | Ok differences when differences.Count = 0 ->
+                                WorkingTreeScanSummary "Working tree matches the read-only local-state snapshot. Doctor did not update the maintenance index."
+                            | Ok differences ->
+                                let added = countDifferences Add differences
+                                let changed = countDifferences Change differences
+                                let deleted = countDifferences Delete differences
+
+                                WorkingTreeScanSummary
+                                    $"Working tree differs from the read-only local-state snapshot: {differences.Count} total, {added} added, {changed} changed, {deleted} deleted. {workingTreeScanRemediation}"
 
     /// Coordinates oidc summary behavior for this CLI command path.
     let private oidcSummary (auth: Auth.AuthInspection) =
@@ -1135,8 +1178,12 @@ module Doctor =
                 skipped
                     check
                     $"Skipped in the default profile because working-tree drift scanning can hash repository files. Re-run with --full or --check {WorkingTreeScanCheckId}. {workingTreeScanRemediation}"
+            elif context.Offline then
+                warning "working-tree.scan unavailable with --offline. Doctor needs the Repository Library catalog before scanning files. Run online with --check working-tree.scan."
             else
                 match workingTreeScanSummary context with
+                | LibraryCatalogUnavailable ->
+                    warning "working-tree.scan unavailable. Doctor could not read the Repository Library catalog. Check server access and retry with --check working-tree.scan."
                 | WorkingTreeScanPrerequisiteSkipped message -> skipped check message
                 | WorkingTreeScanFailed message -> failed message
                 | WorkingTreeScanSummary summary when summary.StartsWith("Working tree matches", StringComparison.Ordinal) -> ok summary

@@ -251,6 +251,74 @@ module WorkingDirectoryUpdateTopologyTests =
         | WorkingDirectoryUpdate.Topology.Rejected _ -> snapshotTree root |> should equal before
         | WorkingDirectoryUpdate.Topology.Planned _ -> Assert.Fail("Expected a pre-mutation topology rejection.")
 
+    /// A scan, an init-style rebuild and a switch share one catalog even when status still contains Library files.
+    [<Test>]
+    let ``ordinary scans and switch leave stale Library paths alone`` () =
+        withTempRepo (fun root _ ->
+            let mutable reads = 0
+            use _catalog =
+                Services.beginLibraryCatalog (fun _ ->
+                    reads <- reads + 1
+                    System.Threading.Tasks.Task.FromResult [| "library" |])
+
+            Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+            let path = Path.Combine(root, "library", "edited.txt")
+            File.WriteAllText(path, "local edit")
+            File.WriteAllText(Path.Combine(root, "library-other.txt"), "ordinary")
+            let stale = status [] [ trackedFile "library/edited.txt" [| 1uy |] ]
+            let changes = (Services.scanForDifferences stale).GetAwaiter().GetResult()
+            changes |> Seq.map (fun change -> string change.RelativePath) |> Seq.toList |> should equal [ "library-other.txt" ]
+
+            let rebuilt = (Services.createNewGraceStatusFile stale Services.parseResult).GetAwaiter().GetResult()
+            rebuilt.Index.Values
+            |> Seq.collect (fun directory -> directory.Files)
+            |> Seq.map (fun file -> string file.RelativePath)
+            |> Seq.toList
+            |> should equal [ "library-other.txt" ]
+
+            let empty = status [] []
+            let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = empty.Index[empty.RootDirectoryId].ToDirectoryVersion }
+            (Services.updateWorkingDirectory stale empty [| dto |] ReferenceId.Empty "library-switch").GetAwaiter().GetResult()
+            File.ReadAllText(path) |> should equal "local edit"
+            reads |> should equal 1
+
+            use _policy = Services.beginLibraryPolicy [| "library" |]
+            match plan stale (manifest []) with
+            | WorkingDirectoryUpdate.Topology.Planned result -> WorkingDirectoryUpdate.Topology.Plan.actions result |> should be Empty
+            | WorkingDirectoryUpdate.Topology.Rejected _ -> Assert.Fail("Stale Library entries must not block switching."))
+
+    /// Even an absent Library directory belongs to the Repository's catalog.
+    [<Test>]
+    let ``switch cannot create missing Library paths`` () =
+        withTempRepo (fun root _ ->
+            use _policy = Services.beginLibraryPolicy [| "library" |]
+            let before = snapshotTree root
+            plan (status [] []) (manifest [ targetFile "library/new.txt" [| 1uy |] ])
+            |> shouldRejectWithoutTreeChange root before)
+
+    /// Failed catalog reads must stop before a scan can return a clean result or a rebuild can replace status.
+    [<Test>]
+    let ``catalog failure stops scans and updates`` () =
+        withTempRepo (fun _ _ ->
+            use _catalog = Services.beginLibraryCatalog (fun _ -> invalidOp "catalog unavailable")
+            let empty = status [] []
+            let fails action =
+                let error = Assert.Throws<InvalidOperationException>(fun () -> action ())
+                error.Message |> should equal "catalog unavailable"
+
+            fails (fun () -> (Services.scanForDifferences empty).GetAwaiter().GetResult() |> ignore)
+            fails (fun () -> (Services.createNewGraceStatusFile empty Services.parseResult).GetAwaiter().GetResult() |> ignore)
+            fails (fun () -> (Services.updateWorkingDirectory empty empty Array.empty ReferenceId.Empty "failure").GetAwaiter().GetResult()))
+
+    /// An empty catalog leaves ordinary files eligible.
+    [<Test>]
+    let ``empty catalog keeps ordinary scan results`` () =
+        withTempRepo (fun root _ ->
+            use _catalog = Services.beginLibraryCatalog (fun _ -> System.Threading.Tasks.Task.FromResult Array.empty)
+            File.WriteAllText(Path.Combine(root, "ordinary.txt"), "edit")
+            let changes = (Services.scanForDifferences (status [] [])).GetAwaiter().GetResult()
+            changes |> Seq.map (fun change -> string change.RelativePath) |> Seq.toList |> should equal [ "ordinary.txt" ])
+
     /// Proves ignored user bytes at a target file can never be planned for replacement.
     [<Test>]
     let ``topology rejects ignored target file without changing distinct user bytes`` () =

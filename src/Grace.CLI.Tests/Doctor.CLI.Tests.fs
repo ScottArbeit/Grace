@@ -41,6 +41,7 @@ module DoctorCliTests =
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
             setAnsiConsoleOutput standardOutWriter
+            use _policy = Services.beginLibraryPolicy [| "library" |]
             let exitCode = GraceCommand.main args
             exitCode, standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
@@ -2394,6 +2395,69 @@ module DoctorCliTests =
 
                 snapshotFiles root |> should equal beforeRoot))
 
+    /// An offline report must explain the missing scan and still run independent local checks.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``offline doctor names the unavailable scan without walking the tree`` full =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                seedWorkingTreeSnapshot root |> ignore
+                let before = snapshotFiles root
+                let mutable scans = 0
+                let mutable probes = 0
+
+                withDoctorServerProbeFactory
+                    (fun _ ->
+                        probes <- probes + 1
+                        Task.FromResult noLifecycleProbe)
+                    (fun () ->
+                        withWorkingTreeScanner
+                            (fun _ _ ->
+                                scans <- scans + 1
+                                Task.FromResult(Ok(List<FileSystemDifference>())))
+                            (fun () ->
+                                let selection =
+                                    if full then [| "--full" |]
+                                    else [| "--check"; "working-tree.scan"; "--check"; "config.file.discover" |]
+
+                                let args = Array.append [| "--output"; "Json"; "doctor"; "--offline" |] selection
+                                let exitCode, output, error = runWithCapturedStdoutAndStderr args
+                                exitCode |> should equal 0
+                                error |> should equal String.Empty
+                                use document = JsonDocument.Parse output
+                                let report = document.RootElement.GetProperty("ReturnValue")
+                                report.GetProperty("Status").GetString() |> should equal "Warning"
+                                let checks = report.GetProperty("Checks")
+                                let scan = findCheckById checks "working-tree.scan"
+                                scan.GetProperty("Status").GetString() |> should equal "Warning"
+                                scan.GetProperty("Summary").GetString() |> should contain "Library catalog"
+                                scan.GetProperty("Summary").GetString() |> should contain "--offline"
+                                (findCheckById checks "config.file.discover").GetProperty("Status").GetString() |> should equal "Ok"
+                                scans |> should equal 0
+                                probes |> should equal 0
+                                snapshotFiles root |> should equal before))))
+
+    /// An unavailable online catalog cannot produce a clean scan or prevent other checks.
+    [<Test>]
+    let ``doctor skips traversal when the catalog cannot be reached`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                seedWorkingTreeSnapshot root |> ignore
+                withEnv Constants.EnvironmentVariables.GraceServerUri (Some "invalid-uri") (fun () ->
+                    let checks = Doctor.catalog |> Array.filter (fun check -> check.Id = "working-tree.scan" || check.Id = "config.file.discover")
+                    let mutable scans = 0
+                    withWorkingTreeScanner
+                        (fun _ _ ->
+                            scans <- scans + 1
+                            Task.FromResult(Ok(List<FileSystemDifference>())))
+                        (fun () ->
+                            let report = Doctor.createReportForChecks true false false checks
+                            let scan = report.Checks |> Array.find (fun check -> check.Id = "working-tree.scan")
+                            scan.Status |> should equal "Warning"
+                            scan.Summary |> should contain "Library catalog"
+                            report.Status |> should equal "Warning"
+                            scans |> should equal 0))))
+
     /// Verifies that doctor full working tree scan reports drift warning without mutation.
     [<Test>]
     let ``doctor full working-tree scan reports drift warning without mutation`` () =
@@ -2408,7 +2472,8 @@ module DoctorCliTests =
                                                       "Json"
                                                       "doctor"
                                                       "--full"
-                                                      "--offline"
+                                                      "--check"
+                                                      "working-tree.scan"
                                                       "--select"
                                                       "Checks" |]
 
@@ -2444,6 +2509,8 @@ module DoctorCliTests =
                 File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "ignored.txt")
                 seedWorkingTreeSnapshot root |> ignore
                 File.WriteAllText(Path.Combine(root, "ignored.txt"), "ignored content")
+                Directory.CreateDirectory(Path.Combine(root, "library")) |> ignore
+                File.WriteAllText(Path.Combine(root, "library", "edit.txt"), "Library edit")
                 File.WriteAllText(Path.Combine(root, Constants.GraceConfigDirectory, "grace-local.db-wal.extra"), "sidecar-ish content")
                 let beforeRoot = snapshotFiles root
 

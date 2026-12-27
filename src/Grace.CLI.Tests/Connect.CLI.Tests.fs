@@ -1029,6 +1029,8 @@ module ConnectTests =
                                 | "/owner/get" -> envelope owner
                                 | "/organization/get" -> envelope organization
                                 | "/repository/get" -> envelope repository
+                                | "/libraries/catalog/get" ->
+                                    envelope (Grace.Types.Library.LibraryCatalogDto.CreateInitial(repository.RepositoryId, NodaTime.Instant.MinValue, "loopback"))
                                 | "/branch/get" -> envelope { BranchDto.Default with BranchId = view.Boundary.BranchId; BranchName = view.BranchName }
                                 | "/branch/getconnect" -> envelope view
                                 | "/directory/getdirectoryversionsrecursive" ->
