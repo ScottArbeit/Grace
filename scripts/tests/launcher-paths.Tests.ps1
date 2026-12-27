@@ -193,6 +193,8 @@ exit 0
     $info.Environment['PATH'] = $bin
     $info.Environment['CASE_ROOT'] = $root
     $info.Environment['SCENARIO'] = $Scenario
+    # Both interruption cases expect the local message with the cleanup records path.
+    if ($interrupt) { [void]$info.Environment.Remove('GITHUB_ACTIONS') }
     $info.Environment['DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE'] = 'true'
     # The hosted runner must override even a caller that enables certificate generation.
     if (-not $HelpCheck) { $info.Environment['DOTNET_GENERATE_ASPNET_CERTIFICATE'] = 'true' }
