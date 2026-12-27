@@ -27,17 +27,17 @@ class UploadSessionLifecycleState(str, Enum):
     """
     allowed enum values
     """
-    NOTSTARTED = 'NotStarted'
-    STARTED = 'Started'
-    DISCOVERING = 'Discovering'
-    UPLOADINGBLOCKS = 'UploadingBlocks'
-    CLAIMINGRANGES = 'ClaimingRanges'
-    FINALIZINGMANIFEST = 'FinalizingManifest'
-    FINALIZED = 'Finalized'
-    ABANDONED = 'Abandoned'
-    EXPIRED = 'Expired'
-    RETENTIONPENDING = 'RetentionPending'
-    STATEDELETED = 'StateDeleted'
+    NOTSTARTED = 'notStarted'
+    STARTED = 'started'
+    DISCOVERING = 'discovering'
+    UPLOADINGBLOCKS = 'uploadingBlocks'
+    CLAIMINGRANGES = 'claimingRanges'
+    FINALIZINGMANIFEST = 'finalizingManifest'
+    FINALIZED = 'finalized'
+    ABANDONED = 'abandoned'
+    EXPIRED = 'expired'
+    RETENTIONPENDING = 'retentionPending'
+    STATEDELETED = 'stateDeleted'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

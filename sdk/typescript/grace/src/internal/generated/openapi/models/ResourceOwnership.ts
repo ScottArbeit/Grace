@@ -18,8 +18,8 @@
  * @export
  */
 export const ResourceOwnership = {
-    RepositoryOwned: 'RepositoryOwned',
-    ContributorOwned: 'ContributorOwned'
+    RepositoryOwned: 'repositoryOwned',
+    ContributorOwned: 'contributorOwned'
 } as const;
 export type ResourceOwnership = typeof ResourceOwnership[keyof typeof ResourceOwnership];
 

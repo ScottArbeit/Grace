@@ -9,10 +9,13 @@ open Grace.Types.Common
 open Grace.Types.UploadSession
 open NodaTime
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
+open System.Runtime.ExceptionServices
 open System.Security.Cryptography
 open System.Text
+open System.Threading
 open System.Threading.Tasks
 
 /// Plans manifest-backed file uploads, coordinates dedupe discovery, transfers missing blocks, and finalizes manifests.
@@ -23,6 +26,11 @@ open System.Threading.Tasks
 module ManifestUpload =
     [<Literal>]
     let OptInEnvironmentVariable = "GRACE_MANIFEST_UPLOADS"
+
+    /// How many ContentBlocks of one file are registered or sent at the same time. The upload session handles one command at
+    /// a time, so more would mostly wait there, and on a slow link each block's share of the bandwidth would shrink.
+    [<Literal>]
+    let private MaximumConcurrentBlocks = 4
 
     /// Repository identity, source file, FileVersion, correlation id, and planner options for a manifest upload.
     type ManifestUploadRequest =
@@ -99,8 +107,17 @@ module ManifestUpload =
             Some(FileManifest.Create(manifestAddress, plan.ChunkingSuiteId, plan.FileContentHash, plan.ExpectedSize, blocks))
 
     /// Encodes one planned ContentBlock payload and verifies that the encoded address still matches the plan.
-    let private encodeBlock correlationId (uploadPlan: LocalPlanner.ContentBlockUploadPlan) =
-        match ContentBlockFormat.encode [ { PhysicalOffset = 0L; Bytes = uploadPlan.Bytes } ] with
+    let private encodeBlock correlationId (plan: LocalPlanner.LocalFilePlan) (uploadPlan: LocalPlanner.ContentBlockUploadPlan) =
+        let block = plan.Blocks[uploadPlan.BlockIndex]
+
+        let inputChunks =
+            block.ChunkIndexes
+            |> Array.map (fun chunkIndex ->
+                let chunk = plan.Chunks[chunkIndex]
+                let offset = chunk.Offset - block.Offset
+                ContentBlockFormat.createChunk offset (Array.sub uploadPlan.Bytes (int offset) chunk.Length))
+
+        match ContentBlockFormat.encode inputChunks with
         | Error encodeError -> error correlationId $"Failed to encode ContentBlock {uploadPlan.BlockAddress}: {encodeError}."
         | Ok encodedBlock when encodedBlock.Address <> uploadPlan.BlockAddress ->
             error correlationId $"Encoded ContentBlock address mismatch. Expected {uploadPlan.BlockAddress}, actual {encodedBlock.Address}."
@@ -120,16 +137,10 @@ module ManifestUpload =
         parameters
 
     /// Builds the key-chunk discovery request used to find reusable ContentBlocks.
-    let private buildDiscoveryParameters request (plan: LocalPlanner.LocalFilePlan) =
+    let private buildDiscoveryParameters request keyChunkAddresses =
         let parameters = DiscoverContentBlocksParameters()
         setStorageParameters request parameters |> ignore
-
-        parameters.KeyChunkAddresses <-
-            plan.KeyChunks
-            |> Array.map (fun keyChunk -> keyChunk.Address)
-            |> Array.distinct
-            |> Array.truncate MaxDiscoveryKeyChunkAddresses
-
+        parameters.KeyChunkAddresses <- keyChunkAddresses
         parameters
 
     /// Builds the positive-candidate dedupe discovery request with reusable range hints.
@@ -228,8 +239,13 @@ module ManifestUpload =
                candidate.ProtectedChunkAddresses
                |> Array.exists (fun protectedAddress -> protectedAddress = protectedChunkAddress candidate.StoragePoolId chunkAddress))
 
-    /// Selects dedupe reuse hints from discovery candidates that meet the policy run-length threshold.
-    let private reusableHints (plan: LocalPlanner.LocalFilePlan) (discovery: DiscoverContentBlocksResult) =
+    /// Selects dedupe reuse hints from discovery candidates that meet the policy run-length threshold, leaving out blocks an
+    /// earlier batch claimed, because the server rejects a claim that repeats a claimed range.
+    let private reusableHints
+        (plan: LocalPlanner.LocalFilePlan)
+        (coveredBlockAddresses: HashSet<ContentBlockAddress>)
+        (discovery: DiscoverContentBlocksResult)
+        =
         if isNull discovery.CandidateContentBlocks
            || isNull (box discovery.Policy)
            || discovery.Policy.PositiveCandidatesEnabled |> not then
@@ -237,7 +253,7 @@ module ManifestUpload =
         else
             let minimumRunLength = discovery.Policy.MinimumAcceptedReuseRunLength
             let hints = ResizeArray<ContentBlockReuseRangeHint>()
-            let claimedBlockAddresses = HashSet<ContentBlockAddress>()
+            let claimedBlockAddresses = HashSet<ContentBlockAddress>(coveredBlockAddresses)
             let mutable candidateIndex = 0
 
             while candidateIndex < discovery.CandidateContentBlocks.Length do
@@ -278,6 +294,95 @@ module ManifestUpload =
 
                 claimedRangeIndex <- claimedRangeIndex + 1
 
+    /// Asks the server which planned blocks it already stores and claims them, adding each fully claimed block to
+    /// `coveredBlockAddresses`. It asks with one chunk per block, in batches the server accepts. The session keeps only its
+    /// latest discovery, so each batch is claimed before the next one is issued. A batch that fails claims nothing, and its
+    /// blocks are uploaded.
+    let private claimReusableBlocks
+        (client: ManifestUploadClient)
+        request
+        (plan: LocalPlanner.LocalFilePlan)
+        uploadSessionId
+        (coveredBlockAddresses: HashSet<ContentBlockAddress>)
+        =
+        task {
+            let batches =
+                plan.Blocks
+                |> Array.map (fun block -> block.KeyChunkAddress)
+                |> Array.distinct
+                |> Array.chunkBySize MaxDiscoveryKeyChunkAddresses
+
+            for batchIndex in 0 .. batches.Length - 1 do
+                let keyChunkAddresses = batches[batchIndex]
+
+                match! client.DiscoverContentBlocks(buildDiscoveryParameters request keyChunkAddresses) with
+                | Error _ -> ()
+                | Ok discoveryResult ->
+                    let reuseHints = reusableHints plan coveredBlockAddresses discoveryResult.ReturnValue
+
+                    if reuseHints.Length > 0 then
+                        let policy = discoveryResult.ReturnValue.Policy
+
+                        let issueParameters =
+                            buildIssueDiscoveryParameters
+                                request
+                                uploadSessionId
+                                batchIndex
+                                (getCurrentInstant()
+                                    .Plus(Duration.FromSeconds(int64 policy.ResponseTtlSeconds)))
+                                policy.MinimumAcceptedReuseRunLength
+                                keyChunkAddresses
+                                reuseHints
+
+                        match! client.IssueDedupeDiscovery issueParameters with
+                        | Error _ -> ()
+                        | Ok _ ->
+                            let claimParameters = buildClaimReuseRangesParameters request uploadSessionId batchIndex issueParameters.OperationId reuseHints
+
+                            match! client.ClaimReuseRanges claimParameters with
+                            | Ok claimResult -> addFullyClaimedBlockAddresses plan coveredBlockAddresses claimResult.ReturnValue.Session
+                            | Error _ -> ()
+        }
+
+    /// Runs `send` for each item, up to `MaximumConcurrentBlocks` at once. After the first failure no further item starts.
+    /// Items already started are awaited, because the server may be recording them. The first failure is then returned, or
+    /// thrown again if it was an exception.
+    let private sendConcurrently (items: 'T array) (send: 'T -> Task<GraceError option>) =
+        task {
+            let failures = ConcurrentQueue<Choice<GraceError, ExceptionDispatchInfo>>()
+            let nextIndex = ref -1
+
+            let stopAfter failure =
+                failures.Enqueue failure
+
+                Interlocked.Exchange(nextIndex, items.Length)
+                |> ignore
+
+            let sendUntilDone (_: int) =
+                task {
+                    let mutable index = Interlocked.Increment nextIndex
+
+                    while index < items.Length do
+                        try
+                            match! send items[index] with
+                            | None -> ()
+                            | Some error -> stopAfter (Choice1Of2 error)
+                        with
+                        | ex -> stopAfter (Choice2Of2(ExceptionDispatchInfo.Capture ex))
+
+                        index <- Interlocked.Increment nextIndex
+                }
+
+            let! _ = Task.WhenAll(Array.init (min MaximumConcurrentBlocks items.Length) sendUntilDone)
+
+            match Seq.tryHead failures with
+            | None -> return None
+            | Some (Choice1Of2 error) -> return Some error
+            | Some (Choice2Of2 thrown) ->
+                thrown.Throw()
+                return None
+        }
+
     /// Uploads a local file through injected storage callbacks, reusing claimed blocks and uploading only missing payloads.
     let uploadFileWithClient (client: ManifestUploadClient) (request: ManifestUploadRequest) : Task<GraceResult<ManifestUploadResult>> =
         task {
@@ -299,7 +404,7 @@ module ManifestUpload =
                     let mutable uploadPlanIndex = 0
 
                     while uploadPlanIndex < plan.ContentBlockUploads.Length do
-                        match encodeBlock request.CorrelationId plan.ContentBlockUploads[uploadPlanIndex] with
+                        match encodeBlock request.CorrelationId plan plan.ContentBlockUploads[uploadPlanIndex] with
                         | Ok encodedBlock ->
                             encodedBlocks.Add encodedBlock
                             encodedBlocksByAddress[encodedBlock.Address] <- encodedBlock
@@ -319,68 +424,27 @@ module ManifestUpload =
                             let manifest = { manifest with StoragePoolId = started.StoragePoolId }
                             let coveredBlockAddresses = HashSet<ContentBlockAddress>()
 
-                            let discoveryParameters = buildDiscoveryParameters request plan
+                            do! claimReusableBlocks client request plan uploadSessionId coveredBlockAddresses
 
-                            match! client.DiscoverContentBlocks discoveryParameters with
-                            | Ok discoveryResult when
-                                not (isNull discoveryResult.ReturnValue.CandidateContentBlocks)
-                                && discoveryResult.ReturnValue.CandidateContentBlocks.Length > 0
-                                ->
-                                let reuseHints = reusableHints plan discoveryResult.ReturnValue
+                            let confirmations = ConcurrentQueue<ConfirmedBlockUpload array>()
 
-                                if reuseHints.Length > 0 then
-                                    let issueParameters =
-                                        buildIssueDiscoveryParameters
-                                            request
-                                            uploadSessionId
-                                            0
-                                            (getCurrentInstant()
-                                                .Plus(Duration.FromSeconds(int64 discoveryResult.ReturnValue.Policy.ResponseTtlSeconds)))
-                                            discoveryResult.ReturnValue.Policy.MinimumAcceptedReuseRunLength
-                                            discoveryParameters.KeyChunkAddresses
-                                            reuseHints
-
-                                    match! client.IssueDedupeDiscovery issueParameters with
-                                    | Ok _ ->
-                                        let claimParameters = buildClaimReuseRangesParameters request uploadSessionId 0 issueParameters.OperationId reuseHints
-
-                                        match! client.ClaimReuseRanges claimParameters with
-                                        | Ok claimResult -> addFullyClaimedBlockAddresses plan coveredBlockAddresses claimResult.ReturnValue.Session
-                                        | Error _ -> ()
-                                    | Error _ -> ()
-                            | _ -> ()
-
-                            let errors = ResizeArray<GraceError>()
-                            let mutable confirmations = Array.empty<ConfirmedBlockUpload>
-                            let mutable registerIndex = 0
-
-                            while registerIndex < plan.Blocks.Length do
-                                let logicalBlockPlan = plan.Blocks[registerIndex]
-
-                                if coveredBlockAddresses.Contains logicalBlockPlan.Address then
-                                    ()
-                                else
-                                    match encodedBlocksByAddress.TryGetValue logicalBlockPlan.Address with
+                            /// Records where one block of the manifest goes and what its payload length must be.
+                            let register (block: LocalPlanner.ContentBlockPlan) =
+                                task {
+                                    match encodedBlocksByAddress.TryGetValue block.Address with
                                     | false, _ ->
-                                        errors.Add(
-                                            GraceError.Create
-                                                $"Missing encoded ContentBlock payload for manifest block {logicalBlockPlan.Address}."
-                                                request.CorrelationId
-                                        )
+                                        return
+                                            Some(
+                                                GraceError.Create
+                                                    $"Missing encoded ContentBlock payload for manifest block {block.Address}."
+                                                    request.CorrelationId
+                                            )
                                     | true, encodedBlock ->
                                         match!
                                             client.RegisterBlockUpload
-                                                (
-                                                    buildRegisterParameters
-                                                        request
-                                                        uploadSessionId
-                                                        registerIndex
-                                                        encodedBlock
-                                                        logicalBlockPlan.Offset
-                                                        logicalBlockPlan.Size
-                                                )
+                                                (buildRegisterParameters request uploadSessionId block.BlockIndex encodedBlock block.Offset block.Size)
                                             with
-                                        | Error error -> errors.Add error
+                                        | Error error -> return Some error
                                         | Ok registered ->
                                             // Library supplies the prepared session at Start, distinct from this attempt's generated ID.
                                             let session = registered.ReturnValue.Session
@@ -393,59 +457,65 @@ module ManifestUpload =
                                                 && session.AuthorizedScope = started.AuthorizedScope
                                                 && not (isNull session.ConfirmedBlockUploads)
                                             then
-                                                confirmations <- session.ConfirmedBlockUploads
+                                                confirmations.Enqueue session.ConfirmedBlockUploads
 
-                                registerIndex <- registerIndex + 1
+                                            return None
+                                }
 
-                            // Registration returns a full snapshot. Keep every logical intent, then skip confirmed payloads once per address.
-                            for block in confirmations do
-                                match encodedBlocksByAddress.TryGetValue block.ContentBlockAddress with
-                                | true, encoded when encoded.Payload.LongLength = block.PayloadLength ->
-                                    coveredBlockAddresses.Add block.ContentBlockAddress
-                                    |> ignore
-                                | _ -> ()
-
-                            let mutable index = 0
-                            let mutable uploadedBlockCount = 0
-
-                            while index < encodedBlocks.Count do
-                                let encodedBlock = encodedBlocks[index]
-
-                                if coveredBlockAddresses.Contains encodedBlock.Address then
-                                    ()
-                                else
+                            /// Sends one payload to object storage and asks the server to verify and record it.
+                            let upload (index, encodedBlock: ContentBlockFormat.EncodedContentBlock) =
+                                task {
                                     match!
                                         client.UploadContentBlock (buildUploadUriParameters request uploadSessionId encodedBlock.Address) encodedBlock.Payload
                                         with
-                                    | Error error -> errors.Add error
+                                    | Error error -> return Some error
                                     | Ok placementResult ->
                                         match!
                                             client.ConfirmBlockUploaded
                                                 (buildConfirmParameters request uploadSessionId index encodedBlock.Address placementResult.ReturnValue)
                                             with
-                                        | Error error -> errors.Add error
-                                        | Ok _ -> uploadedBlockCount <- uploadedBlockCount + 1
+                                        | Error error -> return Some error
+                                        | Ok _ -> return None
+                                }
 
-                                index <- index + 1
+                            let blocksToRegister =
+                                plan.Blocks
+                                |> Array.filter (fun block -> not (coveredBlockAddresses.Contains block.Address))
 
-                            if errors.Count > 0 then
-                                return Error errors[0]
-                            else
-                                match! client.FinalizeManifest(buildFinalizeParameters request uploadSessionId manifest) with
-                                | Error error -> return Error error
-                                | Ok _ ->
-                                    return
-                                        Ok(
-                                            GraceReturnValue.Create
-                                                {
-                                                    FileVersion = manifestFileVersion request.FileVersion manifest
-                                                    Manifest = Some manifest
-                                                    UploadSessionId = Some uploadSessionId
-                                                    UploadedBlockCount = uploadedBlockCount
-                                                    UsedManifestUpload = true
-                                                }
-                                                request.CorrelationId
-                                        )
+                            match! sendConcurrently blocksToRegister register with
+                            | Some error -> return Error error
+                            | None ->
+                                // Registration returns a full snapshot. Keep every logical intent, then skip confirmed payloads once per address.
+                                for block in Seq.collect id confirmations do
+                                    match encodedBlocksByAddress.TryGetValue block.ContentBlockAddress with
+                                    | true, encoded when encoded.Payload.LongLength = block.PayloadLength ->
+                                        coveredBlockAddresses.Add block.ContentBlockAddress
+                                        |> ignore
+                                    | _ -> ()
+
+                                let blocksToUpload =
+                                    encodedBlocks.ToArray()
+                                    |> Array.indexed
+                                    |> Array.filter (fun (_, encodedBlock) -> not (coveredBlockAddresses.Contains encodedBlock.Address))
+
+                                match! sendConcurrently blocksToUpload upload with
+                                | Some error -> return Error error
+                                | None ->
+                                    match! client.FinalizeManifest(buildFinalizeParameters request uploadSessionId manifest) with
+                                    | Error error -> return Error error
+                                    | Ok _ ->
+                                        return
+                                            Ok(
+                                                GraceReturnValue.Create
+                                                    {
+                                                        FileVersion = manifestFileVersion request.FileVersion manifest
+                                                        Manifest = Some manifest
+                                                        UploadSessionId = Some uploadSessionId
+                                                        UploadedBlockCount = blocksToUpload.Length
+                                                        UsedManifestUpload = true
+                                                    }
+                                                    request.CorrelationId
+                                            )
                 | _ ->
                     return
                         Ok(
