@@ -209,7 +209,6 @@ type ActorMessageSerializationTests() =
               "IReadOnlyList<ManifestContributionWorkflowEvent>"
               "IReadOnlyList<PolicyAcknowledgement>"
               "IReadOnlyList<PolicySnapshot>"
-              "ObjectStorageProvider"
               "PromotionQueue"
               "ReminderState"
               "ReminderTypes" ]

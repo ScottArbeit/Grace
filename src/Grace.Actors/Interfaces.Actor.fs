@@ -833,9 +833,6 @@ module Interfaces =
         /// between servers.
         abstract member GetExpiryHold: isCheckpoint: bool -> due: Instant -> correlationId: CorrelationId -> Task<Instant option>
 
-        /// Returns the object storage provider for this repository.
-        abstract member GetObjectStorageProvider: correlationId: CorrelationId -> Task<ObjectStorageProvider>
-
         /// Processes commands by checking that they're valid, and then converting them into events.
         abstract member Handle: command: RepositoryCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
 

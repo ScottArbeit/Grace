@@ -810,11 +810,6 @@ module Repository =
                 else
                     RepositoryDto.Default |> returnTask
 
-            /// Returns object storage provider data from the Repository actor state or related storage.
-            member this.GetObjectStorageProvider correlationId =
-                this.correlationId <- correlationId
-                repositoryDto.ObjectStorageProvider |> returnTask
-
             /// Reports whether this Repository actor has persisted state.
             member this.Exists correlationId =
                 this.correlationId <- correlationId
