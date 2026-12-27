@@ -34,14 +34,7 @@ module GlobalLock =
     type GlobalLockActor() =
         inherit Grain()
 
-        static let actorName = ActorName.GlobalLock
-
-        let log = loggerFactory.CreateLogger("GlobalLock.Actor")
-
-        let mutable actorStartTime = Instant.MinValue
-
         let mutable lockState = LockState.Unlocked
-        let mutable instanceName = String.Empty
 
         interface IGlobalLockActor with
             /// Attempts to acquire the global lock for an owner and expiration window.
@@ -50,7 +43,6 @@ module GlobalLock =
                     false |> returnTask
                 else
                     lockState <- { IsLocked = true; LockedBy = Some lockedBy; LockedAt = Some(getCurrentInstant ()) }
-                    instanceName <- lockedBy
                     true |> returnTask
 
             /// Releases the global lock when the caller owns the active lease.
@@ -59,7 +51,6 @@ module GlobalLock =
                 | Some lockedBy ->
                     if lockState.IsLocked && lockedBy = releasedBy then
                         lockState <- LockState.Unlocked
-                        instanceName <- lockedBy
                         Ok() |> returnTask
                     else
                         Error "Not locked by the calling instance."
