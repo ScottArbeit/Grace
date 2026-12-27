@@ -5606,7 +5606,10 @@ module Watch =
 
     /// Keeps the server used for notifications available for the completion report.
     let internal resolveWatchServer () =
-        let server = (ServerAddress.resolveGraceServerUri ()).TrimEnd('/')
+        let server =
+            (ServerAddress.resolveGraceServerUri ())
+                .TrimEnd('/')
+
         server, Uri($"{server}/notifications")
 
     /// Reports the server selected when Watch opened its connection.
@@ -5626,6 +5629,7 @@ module Watch =
     /// Writes the completed Watch result as JSON.
     let private renderJsonResult parseResult server =
         let dto = watchResult server true true "Watch completed because cancellation was requested or the timer stopped."
+
         Ok(GraceReturnValue.Create dto (getCorrelationId parseResult))
         |> renderOutput parseResult
 

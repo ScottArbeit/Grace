@@ -290,14 +290,17 @@ module AuthTests =
                     send (Grace.SDK.Storage.DiscoverContentBlocks(DiscoverContentBlocksParameters()))
 
                     paths.ToArray()
-                    |> should equal
-                        [| "/override/storage/getUploadMetadataForFiles"
-                           "/override/storage/getDownloadUri"
-                           "/override/storage/getUploadUri"
-                           "/override/storage/getDownloadUri"
-                           "/override/storage/getContentBlockUploadUri"
-                           "/override/storage/getContentBlockDownloadUri"
-                           "/override/storage/discoverContentBlocks" |])))
+                    |> should
+                        equal
+                        [|
+                            "/override/storage/getUploadMetadataForFiles"
+                            "/override/storage/getDownloadUri"
+                            "/override/storage/getUploadUri"
+                            "/override/storage/getDownloadUri"
+                            "/override/storage/getContentBlockUploadUri"
+                            "/override/storage/getContentBlockDownloadUri"
+                            "/override/storage/discoverContentBlocks"
+                        |])))
 
     /// Exercises the login discovery step without opening a browser or reading a token store.
     [<TestCase(true)>]
@@ -310,12 +313,19 @@ module AuthTests =
                 let environment = if configured then None else Some uri
 
                 withEnv Constants.EnvironmentVariables.GraceServerUri environment (fun () ->
-                    let result = Auth.tryGetOidcCliConfigFromServer "login" |> fun request -> request.GetAwaiter().GetResult()
-                    paths.ToArray() |> should equal [| "/authenticate/oidc/config" |]
+                    let result =
+                        Auth.tryGetOidcCliConfigFromServer "login"
+                        |> fun request -> request.GetAwaiter().GetResult()
+
+                    paths.ToArray()
+                    |> should equal [| "/authenticate/oidc/config" |]
+
                     Result.isError result |> should equal true
 
                     let config: Auth.OidcCliConfig = { Authority = "issuer"; Audience = "api"; ClientId = "cli"; RedirectPort = 1; Scopes = [] }
-                    Auth.getTokenStoreNamespace config |> should equal $"issuer|api|cli|{uri}")))
+
+                    Auth.getTokenStoreNamespace config
+                    |> should equal $"issuer|api|cli|{uri}")))
 
     /// Checks all three token routes when the environment supplies no server.
     [<Test>]
@@ -330,7 +340,13 @@ module AuthTests =
                     send (Grace.SDK.PersonalAccessToken.Revoke(RevokePersonalAccessTokenParameters()))
 
                     paths.ToArray()
-                    |> should equal [| "/authenticate/token/create"; "/authenticate/token/list"; "/authenticate/token/revoke" |])))
+                    |> should
+                        equal
+                        [|
+                            "/authenticate/token/create"
+                            "/authenticate/token/list"
+                            "/authenticate/token/revoke"
+                        |])))
 
     /// Checks the serialized result after the environment changes during Watch.
     [<TestCase(" https://override.example.test/grace ", "https://override.example.test/grace")>]
@@ -341,12 +357,19 @@ module AuthTests =
 
             withEnv Constants.EnvironmentVariables.GraceServerUri (Some environment) (fun () ->
                 let server, notifications = Watch.resolveWatchServer ()
-                notifications.AbsoluteUri |> should equal $"{expected}/notifications"
+
+                notifications.AbsoluteUri
+                |> should equal $"{expected}/notifications"
 
                 withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
                     let dto = Watch.watchResult server true true "done"
                     use json = JsonDocument.Parse(JsonSerializer.Serialize(dto, Constants.JsonSerializerOptions))
-                    json.RootElement.GetProperty("ServerUri").GetString() |> should equal expected)))
+
+                    json
+                        .RootElement
+                        .GetProperty("ServerUri")
+                        .GetString()
+                    |> should equal expected)))
 
     /// Asserts that auth status json matches the expected contract.
     let private assertAuthStatusJson (output: string) =
