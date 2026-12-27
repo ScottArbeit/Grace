@@ -27,12 +27,12 @@ class PromotionSetApprovalState(str, Enum):
     """
     allowed enum values
     """
-    NOTREQUIRED = 'NotRequired'
-    PENDING = 'Pending'
-    APPROVED = 'Approved'
-    REJECTED = 'Rejected'
-    EXPIRED = 'Expired'
-    STALE = 'Stale'
+    NOTREQUIRED = 'notRequired'
+    PENDING = 'pending'
+    APPROVED = 'approved'
+    REJECTED = 'rejected'
+    EXPIRED = 'expired'
+    STALE = 'stale'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

@@ -586,7 +586,7 @@ module BranchServerTestHelpers =
             Constants.InitialDirectorySize
 
     /// Defines gzip bytes behavior for the surrounding tests used by the server integration branch scenario.
-    let private gzipBytes (bytes: byte array) =
+    let gzipBytes (bytes: byte array) =
         use compressed = new MemoryStream()
         use gzipStream = new GZipStream(compressed, CompressionLevel.SmallestSize, leaveOpen = true)
         gzipStream.Write(bytes, 0, bytes.Length)
@@ -5370,6 +5370,11 @@ type BranchServer() =
                             Grace.CLI.Command.Watch.setGraceStatusForWatchTests statusAfterLocalSave
                             Grace.CLI.Command.Watch.updateGraceStatusDirectoryIds statusAfterLocalSave
 
+                            // This test acts as Watch from here. Watch applies a remote Reference only while it holds the lock for its
+                            // working directory, which is this test's own temporary directory.
+                            let! watchClaim = Grace.CLI.Services.claimGraceWatchInterprocessFile ()
+                            Assert.That(watchClaim.Claimed, Is.True)
+
                             do!
                                 Grace.CLI.Services.updateGraceWatchInterprocessFile
                                     statusAfterLocalSave
@@ -5432,6 +5437,9 @@ type BranchServer() =
 
                             if File.Exists(ipcFilePath) then File.Delete(ipcFilePath)
 
+                            // Watch stops here. It deletes its status before it releases the lock.
+                            Grace.CLI.Services.releaseGraceWatchLock ()
+
                             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
 
                             [|
@@ -5485,6 +5493,7 @@ type BranchServer() =
                             let! referencesAfterCorruptRepair = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{branch.BranchId}"
                             Assert.That(referenceIds referencesAfterCorruptRepair, Is.EqualTo(referenceIds referencesBeforeCorruptRepair))
                         finally
+                            Grace.CLI.Services.releaseGraceWatchLock ()
                             Grace.CLI.Command.Watch.clearPendingWatchWorkForTests ()
                             Grace.CLI.Command.Watch.resetWatchIgnoreSnapshotForWatchTests ()
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)

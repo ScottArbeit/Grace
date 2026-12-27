@@ -452,6 +452,35 @@ type WorkItemAttachmentUnitTests() =
         Assert.That(Grace.Actors.Artifact.hasCurrentWorkItemLink linkedArtifact workItemId earlierSnapshot, Is.True)
         Assert.That(Grace.Actors.Artifact.hasCurrentWorkItemLink linkedArtifact workItemId currentSnapshot, Is.False)
 
+    /// Checks which owned attachments require logical deletion after replaying the original type and spelling.
+    [<Test>]
+    member _.OwnedAttachmentAliasesKeepTheirStoredKindAndMatchTheRemovalType() =
+        let workItemId = artifactId "20000000-0000-0000-0000-000000000001"
+
+        let cases =
+            [
+                "summary", Some ArtifactType.AgentSummary
+                "SuMmArY", Some ArtifactType.AgentSummary
+                "notes", Some ArtifactType.ReviewNotes
+                "NoTeS", Some ArtifactType.ReviewNotes
+                "summary-report", None
+                "mystery", None
+            ]
+
+        for rawType, expected in cases do
+            let artifact =
+                { ArtifactMetadata.Default with
+                    ArtifactId = defaultArtifactId
+                    WorkItemId = Some workItemId
+                    ArtifactType = Artifact.parseArtifactType rawType
+                }
+
+            let created = ArtifactCreated.FromMetadata artifact
+            let replayed = created.ToMetadata()
+            Assert.That(replayed.ArtifactType, Is.EqualTo(ArtifactType.Other rawType))
+            Assert.That(Grace.Actors.Artifact.tryGetOwnedReviewerAttachmentType replayed, Is.EqualTo(expected), rawType)
+            Assert.That(Grace.Actors.Artifact.tryGetOwnedReviewerAttachmentType { replayed with WorkItemId = None }, Is.EqualTo(None: ArtifactType option))
+
     /// Verifies that both canonical and accepted alias reviewer types remain protected from generic unlink.
     [<Test>]
     member _.OwnedReviewerAttachmentDetectionIncludesCanonicalAndAliases() =

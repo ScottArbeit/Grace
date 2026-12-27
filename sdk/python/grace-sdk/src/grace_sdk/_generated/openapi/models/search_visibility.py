@@ -27,8 +27,8 @@ class SearchVisibility(str, Enum):
     """
     allowed enum values
     """
-    VISIBLE = 'Visible'
-    NOTVISIBLE = 'NotVisible'
+    VISIBLE = 'visible'
+    NOTVISIBLE = 'notVisible'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

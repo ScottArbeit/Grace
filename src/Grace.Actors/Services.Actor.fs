@@ -58,7 +58,6 @@ open System
 open Microsoft.Extensions.DependencyInjection
 open System.Runtime.Serialization
 open System.Reflection
-open System.Text.RegularExpressions
 open Microsoft.Azure.Amqp
 open Azure.Core.Amqp
 
@@ -544,40 +543,18 @@ module Services =
         }
         :> Task
 
-    /// Prints a Cosmos DB QueryDefinition with parameters replaced for easier debugging.
-    let printQueryDefinition (queryDefinition: QueryDefinition) =
-        let sb = stringBuilderPool.Get()
-
-        try
-            sb.Append(queryDefinition.QueryText) |> ignore
-
-            queryDefinition.GetQueryParameters()
-            |> Seq.iter (fun struct (name, value: obj) ->
-                match value with
-                | :? int64 as intValue -> sb.Replace(name, $"{intValue}")
-                | :? int as intValue -> sb.Replace(name, $"{intValue}")
-                | :? double as doubleValue -> sb.Replace(name, $"{doubleValue}")
-                | :? bool as boolValue -> sb.Replace(name, $"{boolValue.ToString().ToLower()}")
-                | :? single as floatValue -> sb.Replace(name, $"{floatValue}")
-                | :? Guid as guidValue -> sb.Replace(name, $"\"{guidValue}\"")
-                | _ -> sb.Replace(name, $"\"{value}\"")
-                |> ignore)
-
-            // Replaces any leading spaces or tabs at the start of each line with four spaces (multiline) and then trims leading/trailing whitespace from the entire multi-line string.
-            let trimmedSql =
-                Regex
-                    .Replace(sb.ToString(), @"(?m)^[ \t]+", "    ")
-                    .Trim()
-
-            trimmedSql
-        finally
-            stringBuilderPool.Return sb
-
     /// Custom QueryRequestOptions that requests Index Metrics only in DEBUG build.
     let queryRequestOptions = QueryRequestOptions()
 #if DEBUG
     queryRequestOptions.PopulateIndexMetrics <- true
 #endif
+
+    /// The first page's options for readers that want only the newest qualifying Reference, which is nearly always among
+    /// the first few rows.
+    let private latestReferenceFirstPageOptions =
+        let options = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
+        options.MaxItemCount <- Nullable 10
+        options
 
     /// Copy paging and diagnostics settings and route by the Repository and Reference prefix shared by these queries.
     let internal routeToRepositoryPartition (options: QueryRequestOptions) (repositoryId: RepositoryId) =
@@ -1232,8 +1209,6 @@ module Services =
                             .WithParameter("@grainType", StateName.Owner)
                             .WithParameter("@partitionKey", StateName.Owner)
 
-                    //logToConsole $"QueryDefinition in ownerNameExists:{Environment.NewLine}{printQueryDefinition queryDefinition}"
-
                     let iterator =
                         DefaultRetryPolicy.Execute (fun () ->
                             cosmosContainer.GetItemQueryIterator<OwnerEventValue>(queryDefinition, requestOptions = queryRequestOptions))
@@ -1794,7 +1769,6 @@ module Services =
                                     .WithParameter("@partitionKey", repositoryId)
 
                             use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchIdRecord>(queryDefinition))
-                            //logToConsole $"QueryDefinition in resolveBranchId:{Environment.NewLine}{printQueryDefinition queryDefinition}"
 
                             let! row = firstStoredRow iterator
 
@@ -2802,11 +2776,39 @@ module Services =
             return total, int64 distinct.Count, started, getCurrentInstant ()
         }
 
-    /// Queries every Artifact document in the existing repository partition, including empty State shells.
-    let internal readArtifactSizeFromContainer (container: Container) (scope: UsageScope) cancellationToken =
+    /// Recognizes the item the Orleans Cosmos provider keeps after `ClearStateAsync`: no `State` property, and exactly the
+    /// identity the provider writes for that Artifact. The query has already matched both partition values.
+    /// `providerDocumentId` returns the provider's own document id for an Artifact.
+    let private isClearedArtifactDocument (providerDocumentId: ArtifactId -> string) (document: JsonElement) =
+        /// Requires one top-level string to equal the provider's value exactly.
+        let matches (name: string) (expected: string) =
+            let mutable value = Unchecked.defaultof<JsonElement>
+
+            document.TryGetProperty(name, &value)
+            && value.ValueKind = JsonValueKind.String
+            && String.Equals(value.GetString(), expected, StringComparison.Ordinal)
+
+        let mutable value = Unchecked.defaultof<JsonElement>
+        let mutable artifactId = Guid.Empty
+
+        document.ValueKind = JsonValueKind.Object
+        && not (document.TryGetProperty("State", &value))
+        && document.TryGetProperty("PartitionKey3", &value)
+        && value.ValueKind = JsonValueKind.String
+        && Guid.TryParse(value.GetString(), &artifactId)
+        && artifactId <> Guid.Empty
+        && matches "PartitionKey3" (artifactId.ToString "N")
+        && matches "GrainType" Grace.Actors.Constants.StateName.Artifact
+        && matches "id" (providerDocumentId artifactId)
+
+    /// Queries every Artifact document in the existing repository partition. Records that cleanup cleared hold no events;
+    /// the selected identity tells them from items that are missing their `State`.
+    let internal readArtifactSizeFromContainer (container: Container) providerDocumentId (scope: UsageScope) cancellationToken =
         task {
             let query =
-                QueryDefinition("SELECT c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
+                QueryDefinition(
+                    "SELECT c.id, c.GrainType, c.PartitionKey3, c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
+                )
                     .WithParameter("@grainType", Grace.Actors.Constants.StateName.Artifact)
                     .WithParameter("@partitionKey", string scope.RepositoryId)
 
@@ -2822,7 +2824,11 @@ module Services =
 
                             return
                                 page.Resource
-                                |> Seq.map decodeArtifactSizeDocument
+                                |> Seq.map (fun document ->
+                                    if isClearedArtifactDocument providerDocumentId document then
+                                        Array.empty
+                                    else
+                                        decodeArtifactSizeDocument document)
                                 |> Seq.toArray,
                                 iterator.HasMoreResults
                         })
@@ -2831,18 +2837,19 @@ module Services =
         }
 
     /// Selects actor storage before acquiring a container for retained Artifact declarations.
-    let internal readArtifactSizeWith provider getContainer scope (cancellationToken: CancellationToken) =
+    let internal readArtifactSizeWith provider getContainer providerDocumentId scope (cancellationToken: CancellationToken) =
         task {
             match provider with
             | AzureCosmosDb ->
                 cancellationToken.ThrowIfCancellationRequested()
-                return! readArtifactSizeFromContainer (getContainer ()) scope cancellationToken
+                return! readArtifactSizeFromContainer (getContainer ()) providerDocumentId scope cancellationToken
             | MongoDB
             | Unknown -> return raise (NotSupportedException "Artifact size diagnosis is not supported by the configured actor state storage provider.")
         }
 
     /// Reads retained Artifact declarations through the configured provider until exhaustion, cancellation or failure.
-    let readArtifactSize scope cancellationToken = readArtifactSizeWith actorStateStorageProvider (fun () -> cosmosContainer) scope cancellationToken
+    let readArtifactSize providerDocumentId scope cancellationToken =
+        readArtifactSizeWith actorStateStorageProvider (fun () -> cosmosContainer) providerDocumentId scope cancellationToken
 
     /// Returns root directory version by directory version id data from Services storage or actor state.
     let internal getRootDirectoryVersionByDirectoryVersionId (repositoryId: RepositoryId) (directoryVersionId: DirectoryVersionId) correlationId =
@@ -2974,6 +2981,49 @@ module Services =
             )
 
         referencePageSource iterator (fun () -> readPage iterator)
+
+    /// Opens a newest-first Reference query for a reader that stops once it has its answer. The first page is small. If the
+    /// reader needs more, for example past a long run of deleted Saves, the query continues from the first page's
+    /// continuation token at the default page size, so a long run doesn't cost one request for every ten rows.
+    let internal openLatestReferenceQuery
+        (repositoryId: RepositoryId)
+        (readPage: FeedIterator<ReferenceEventValue> -> Task<FeedResponse<ReferenceEventValue>>)
+        (queryDefinition: QueryDefinition)
+        =
+        let iterator =
+            ref (
+                cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                    queryDefinition,
+                    requestOptions = routeToRepositoryPartition latestReferenceFirstPageOptions repositoryId
+                )
+            )
+
+        let isFirstPage = ref true
+        let firstPageToken = ref String.Empty
+
+        /// Reads the next page, reopening the query at the default page size before the second one.
+        let readNextPage () =
+            task {
+                if isFirstPage.Value then
+                    let! results = readPage iterator.Value
+                    isFirstPage.Value <- false
+                    firstPageToken.Value <- results.ContinuationToken
+                    return results
+                else
+                    if not (String.IsNullOrEmpty firstPageToken.Value) then
+                        iterator.Value <-
+                            cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
+                                queryDefinition,
+                                continuationToken = firstPageToken.Value,
+                                requestOptions = routeToRepositoryPartition queryRequestOptions repositoryId
+                            )
+
+                        firstPageToken.Value <- String.Empty
+
+                    return! readPage iterator.Value
+            }
+
+        { referencePageSource iterator.Value readNextPage with HasMoreResults = fun () -> iterator.Value.HasMoreResults }
 
     /// Reads every page a source has, so a boundary second is never cut short by page size.
     let internal readAllReferencePagesAsync (source: ReferencePageSource) =
@@ -3584,7 +3634,8 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
+                    let! latestReference =
+                        findNewestQualifyingReferenceAsync isNotDeletedReference (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3656,7 +3707,7 @@ module Services =
                                             let! latestReference =
                                                 findNewestQualifyingReferenceAsync
                                                     isNotDeletedReference
-                                                    (openReferenceQuery repositoryId readPage queryDefinition)
+                                                    (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                                             match latestReference with
                                             | Some referenceDto ->
@@ -3812,7 +3863,8 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference = findNewestQualifyingReferenceAsync isNotDeletedReference (openReferenceQuery repositoryId readPage queryDefinition)
+                    let! latestReference =
+                        findNewestQualifyingReferenceAsync isNotDeletedReference (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3875,7 +3927,7 @@ module Services =
                             (fun referenceDto ->
                                 isNotDeletedReference referenceDto
                                 && referenceIsVisible referenceDto)
-                            (openReferenceQuery repositoryId readPage queryDefinition)
+                            (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -4132,6 +4184,53 @@ module Services =
                 .WithParameter("@partitionKey", repositoryId)
 
         queryReferenceDtos repositoryId queryDefinition "getReferencesByDirectoryVersionId" correlationId
+
+    /// Gets a branch's References whose root hashes start with every prefix given, deleted ones included. At least one
+    /// prefix must be given; an empty one doesn't filter. A Reference records the hashes of its root DirectoryVersion, which
+    /// the Reference actor checks when it creates the Reference and which never change, so this finds every Reference whose
+    /// root matches without reading the branch's other References.
+    let getReferencesByRootHashPrefix
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
+        (correlationId: CorrelationId)
+        =
+        let hashFilters =
+            [|
+                "Sha256Hash", "@sha256Hash", string sha256Hash
+                "Blake3Hash", "@blake3Hash", string blake3Hash
+            |]
+            |> Array.filter (fun (_, _, prefix) -> not (String.IsNullOrEmpty prefix))
+
+        if hashFilters.Length = 0 then
+            invalidArg (nameof sha256Hash) "At least one hash prefix is required."
+
+        let hashFilter =
+            hashFilters
+            |> Array.map (fun (property, parameter, _) -> $"STARTSWITH(c.State[0].Event.created.{property}, {parameter}, true)")
+            |> String.concat " AND "
+
+        let scopedDefinition =
+            QueryDefinition(
+                $"""
+                SELECT c.State
+                FROM c
+                WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
+                    AND {hashFilter}
+                    AND c.PartitionKey2 = @grainType
+                    AND c.PartitionKey = @partitionKey
+                """
+            )
+                .WithParameter("@branchId", branchId)
+                .WithParameter("@grainType", StateName.Reference)
+                .WithParameter("@partitionKey", repositoryId)
+
+        let queryDefinition =
+            hashFilters
+            |> Array.fold (fun (definition: QueryDefinition) (_, parameter, prefix) -> definition.WithParameter(parameter, prefix)) scopedDefinition
+
+        queryReferenceDtos repositoryId queryDefinition "getReferencesByRootHashPrefix" correlationId
 
     /// Counts the storage work one request's DirectoryVersion visibility check does, so the request can log it. The
     /// storage helpers below add their queries, pages, rows and request charge; the server adds its actor reads.
@@ -5383,8 +5482,6 @@ module Services =
                             queryDefinition.WithParameter($"@referenceId{i}", $"{referenceId}")
                             |> ignore)
 
-                        //logToConsole $"In getReferencesByReferenceId(): QueryText:{Environment.NewLine}{printQueryDefinition queryDefinition}."
-
                         // Execute the query.
                         let iterator =
                             cosmosContainer.GetItemQueryIterator<ReferenceEventValue>(
@@ -5553,9 +5650,10 @@ module Services =
                     .ToArray()
         }
 
-    /// The Orleans document id includes a prefix. The third key contains the grain GUID.
+    /// The Orleans document id includes a prefix. The third key contains the grain GUID, then '+' and the parent's ID when the
+    /// grain has one.
     let private grainGuid (value: ActorIdValue) =
-        match Guid.TryParse value.id with
+        match Guid.TryParse(value.id.Split('+')[0]) with
         | true, id when id <> Guid.Empty -> Some id
         | _ -> None
 

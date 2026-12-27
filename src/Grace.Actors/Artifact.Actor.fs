@@ -58,20 +58,31 @@ module Artifact =
         && artifact.DeletedAt = Some reminderState.DeletedAt
         && artifact.PhysicalDeletionAt = Some reminderState.PhysicalDeletionAt
 
+    /// Returns the reviewer type used for logical deletion and removal by type without changing the stored Artifact.
+    let internal tryGetOwnedReviewerAttachmentType (artifact: ArtifactMetadata) =
+        if artifact.WorkItemId.IsNone then
+            None
+        else
+            /// Matches the spelling stored in an Other case without rewriting the event.
+            let matches kind name = String.Equals(kind, name, StringComparison.OrdinalIgnoreCase)
+
+            match artifact.ArtifactType with
+            | ArtifactType.AgentSummary
+            | ArtifactType.Prompt
+            | ArtifactType.ReviewNotes -> Some artifact.ArtifactType
+            | ArtifactType.Other kind when
+                matches kind "summary"
+                || matches kind "agentsummary"
+                ->
+                Some ArtifactType.AgentSummary
+            | ArtifactType.Other kind when matches kind "prompt" -> Some ArtifactType.Prompt
+            | ArtifactType.Other kind when matches kind "notes" || matches kind "reviewnotes" -> Some ArtifactType.ReviewNotes
+            | _ -> None
+
     /// Reports whether metadata represents a work-item-owned reviewer attachment governed by the deletion lifecycle.
     let isOwnedReviewerAttachment (artifact: ArtifactMetadata) =
-        artifact.WorkItemId.IsSome
-        && match artifact.ArtifactType with
-           | ArtifactType.AgentSummary
-           | ArtifactType.Prompt
-           | ArtifactType.ReviewNotes -> true
-           | ArtifactType.Other kind ->
-               kind.Equals("summary", StringComparison.OrdinalIgnoreCase)
-               || kind.Equals("agentsummary", StringComparison.OrdinalIgnoreCase)
-               || kind.Equals("prompt", StringComparison.OrdinalIgnoreCase)
-               || kind.Equals("notes", StringComparison.OrdinalIgnoreCase)
-               || kind.Equals("reviewnotes", StringComparison.OrdinalIgnoreCase)
-           | _ -> false
+        tryGetOwnedReviewerAttachmentType artifact
+        |> Option.isSome
 
     /// Revalidates the exact owning WorkItem link from the actor snapshot used at the Artifact mutation boundary.
     let hasCurrentWorkItemLink (artifact: ArtifactMetadata) (workItemId: WorkItemId) (workItem: WorkItemDto) =
@@ -420,11 +431,7 @@ module Artifact =
                                     || artifactCommand.DeletionGeneration = Guid.Empty
                                     || artifactCommand.DeletedAtUnixTimeTicks <= 0L
                                     || artifactCommand.PhysicalDeletionAtUnixTimeTicks < artifactCommand.DeletedAtUnixTimeTicks
-                                    || (match artifact.ArtifactType with
-                                        | ArtifactType.AgentSummary
-                                        | ArtifactType.Prompt
-                                        | ArtifactType.ReviewNotes -> false
-                                        | _ -> true))
+                                    || not (isOwnedReviewerAttachment artifact))
                                 ->
                                 return Error(GraceError.Create "Artifact ownership or delete reason is invalid." eventMetadata.CorrelationId)
                             | command when

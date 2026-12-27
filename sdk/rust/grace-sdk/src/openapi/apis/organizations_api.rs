@@ -20,6 +20,7 @@ use super::{Error, configuration, ContentType};
 #[serde(untagged)]
 pub enum CreateOrganizationError {
     Status400(models::GraceError),
+    Status403(String),
     Status500(models::GraceError),
     UnknownValue(serde_json::Value),
 }
