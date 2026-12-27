@@ -598,6 +598,7 @@ module RebaseTests =
                   "retry-create",
                   "retry-abandon",
                   "retry-abandon-marker",
+                  "retry-abandon-switch",
                   "retry-abandon-race",
                   "saved",
                   "late-edit",
@@ -1310,7 +1311,59 @@ module RebaseTests =
                         Is.True
                     )
 
-                if scenario = "retry-abandon-race" then
+                if scenario = "retry-abandon-switch" then
+                    // A later Switch can select the same DirectoryVersion after the earlier terminal row was superseded.
+                    let target =
+                        WorkingDirectoryUpdateContracts.Target.create
+                            cfg.RepositoryId
+                            cfg.BranchId
+                            merged.DirectoryVersionId
+                            merged.Sha256Hash
+                            merged.Blake3Hash
+                        |> Result.defaultWith failwith
+
+                    let operation =
+                        WorkingDirectoryUpdateContracts.Operation.branchSwitchWithSelection
+                            cfg.BranchId
+                            WorkingDirectoryUpdateContracts.BranchSelection.DirectoryVersion
+                            target
+                        |> Result.defaultWith failwith
+
+                    let switchMarker =
+                        WorkingDirectoryUpdateCoordination.Marker.create scope (WorkingDirectoryUpdateContracts.AttemptToken.create ()) target operation
+                        |> Result.defaultWith failwith
+
+                    Assert.That(switchMarker.OperationId, Is.EqualTo pending.OperationId)
+                    use db = new SqliteConnection($"Data Source={cfg.GraceStatusFile};Pooling=False")
+                    db.Open()
+                    use completion = db.CreateCommand()
+
+                    completion.CommandText <-
+                        if automatic then
+                            "UPDATE working_directory_update_completions SET finalization_state = 'Pending' WHERE operation_value = $id AND finalization_state = 'Terminal';"
+                        else
+                            "DELETE FROM working_directory_update_completions WHERE operation_value = $id AND finalization_state = 'Terminal';"
+
+                    completion.Parameters.AddWithValue("$id", pending.OperationId)
+                    |> ignore
+
+                    Assert.That(completion.ExecuteNonQuery(), Is.EqualTo 1)
+
+                    (WorkingDirectoryUpdateCoordination.Marker.write scope switchMarker)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    let bytesBefore = File.ReadAllBytes markerPath
+                    use recovery = db.CreateCommand()
+                    recovery.CommandText <- "SELECT value FROM meta WHERE key = 'RebaseRecovery';"
+                    let rowBefore = recovery.ExecuteScalar()
+                    Assert.That(rowBefore, Is.Not.Null)
+                    let refused = abandon branch save unavailable missing
+                    Assert.That(Result.isError refused, Is.True, "Abandon accepted an unfinished Switch")
+                    Assert.That(File.ReadAllBytes markerPath, Is.EqualTo bytesBefore)
+                    Assert.That(recovery.ExecuteScalar(), Is.EqualTo rowBefore)
+                    result <- Some refused
+                elif scenario = "retry-abandon-race" then
                     // All reads complete inline until the winner pauses inside its lease.
                     let operations = { capture with ReadGraceStatusWithRevision = fun () -> Task.FromResult(restart, beforeRevision) }
                     let gate = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -1351,7 +1404,8 @@ module RebaseTests =
                 else
                     result <- Some(abandon branch save unavailable missing)
 
-                Assert.That(File.Exists markerPath, Is.False)
+                let preserveMarker = scenario = "retry-abandon-switch"
+                Assert.That(File.Exists markerPath, Is.EqualTo preserveMarker)
                 Assert.That(revision (), Is.EqualTo beforeRevision)
                 Assert.That(saveIds.Count, Is.EqualTo 1)
                 Assert.That(Result.isError (abandon branch save unavailable missing), Is.True)
@@ -1436,6 +1490,12 @@ module RebaseTests =
                 )
 
             match scenario with
+            | "retry-abandon-switch" ->
+                Assert.That(Result.isError outcome, Is.True)
+                Assert.That((disk = beforeRetry), Is.True)
+                Assert.That(final.RootDirectoryId, Is.EqualTo restart.RootDirectoryId)
+                Assert.That(calls, Is.Empty)
+                Assert.That(recorded.Count, Is.EqualTo 1)
             | "retry-abandon"
             | "retry-abandon-marker"
             | "retry-abandon-race" ->

@@ -6269,7 +6269,7 @@ module Branch =
         |> Wdu.Operation.value
 
     /// Only remove the completed operation's own marker while holding the working copy lease.
-    let private cleanRebaseMarker scope branch (applied: Grace.CLI.LocalStateDb.RebaseRecovery) abandoning =
+    let private cleanRebaseMarker dbPath scope branch (applied: Grace.CLI.LocalStateDb.RebaseRecovery) abandoning =
         task {
             let target = rebaseTarget branch applied.Merged
             let operation = rebaseTargetOperation applied.BranchId target
@@ -6277,6 +6277,12 @@ module Branch =
             match! Coordination.Marker.inspect scope target operation with
             | Coordination.Unreadable -> invalidOp "Could not read the completed Rebase marker. Retry Rebase."
             | Coordination.ExactMatch ->
+                // A later Switch to the same DirectoryVersion can reuse this operation ID.
+                if abandoning then
+                    match! Grace.CLI.LocalStateDb.readWorkingDirectoryUpdateCompletion dbPath target operation with
+                    | Some Grace.CLI.LocalStateDb.WorkingDirectoryUpdateCompletion.Terminal -> ()
+                    | _ -> invalidOp "The working copy update has no matching terminal completion. The marker and Rebase recovery were retained."
+
                 match! Coordination.Marker.tryRemoveTerminalEvidenceWithDelete scope applied.OperationId (Wdu.Target.canonical target) File.Delete with
                 | Coordination.ExactMatchCleaned -> ()
                 | Coordination.NoMarker when not abandoning -> ()
@@ -6384,7 +6390,7 @@ module Branch =
                     && saved.Configuration.RepositoryId = branch.RepositoryId
                     && saved.Configuration.BranchId = branch.BranchId
                     ->
-                    do! cleanRebaseMarker scope branch pending true
+                    do! cleanRebaseMarker dbPath scope branch pending true
                     Grace.CLI.LocalStateDb.advanceRebase dbPath pending
                 | _ -> invalidOp "The working copy configuration changed during recovery."
 
@@ -6406,7 +6412,7 @@ module Branch =
                || config.GraceStatusFile <> dbPath then
                 invalidOp "The working directory changed while finishing Rebase."
 
-            do! cleanRebaseMarker scope branch applied false
+            do! cleanRebaseMarker dbPath scope branch applied false
             Grace.CLI.LocalStateDb.advanceRebase dbPath applied
         }
 
