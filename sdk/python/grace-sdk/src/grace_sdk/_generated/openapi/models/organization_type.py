@@ -27,8 +27,8 @@ class OrganizationType(str, Enum):
     """
     allowed enum values
     """
-    PUBLIC = 'Public'
-    PRIVATE = 'Private'
+    PUBLIC = 'public'
+    PRIVATE = 'private'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

@@ -79,7 +79,7 @@
                 summary: Set organization type
                 value:
                   <<: *organizationBaseExample
-                  OrganizationType: Public
+                  OrganizationType: public
       responses:
         '200':
           $ref: './Organization.Components.OpenAPI.yaml#/OrganizationCommandResponse'
@@ -110,7 +110,7 @@
                 summary: Set organization search visibility
                 value:
                   <<: *organizationBaseExample
-                  SearchVisibility: Visible
+                  SearchVisibility: visible
       responses:
         '200':
           $ref: './Organization.Components.OpenAPI.yaml#/OrganizationCommandResponse'

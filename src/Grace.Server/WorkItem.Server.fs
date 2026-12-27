@@ -2799,10 +2799,7 @@ module WorkItem =
                                 let! artifactMetadata = artifactActorProxy.Get correlationId
 
                                 match artifactMetadata with
-                                | Some metadata when
-                                    metadata.ArtifactType = artifactType
-                                    && Grace.Actors.Artifact.isOwnedReviewerAttachment metadata
-                                    ->
+                                | Some metadata when Grace.Actors.Artifact.tryGetOwnedReviewerAttachmentType metadata = Some artifactType ->
                                     ownedAttachmentFound <- true
                                 | Some metadata when metadata.ArtifactType = artifactType -> removableArtifactIds.Add(artifactId)
                                 | _ -> ()
