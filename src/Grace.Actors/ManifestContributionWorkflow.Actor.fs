@@ -542,23 +542,6 @@ module ManifestContributionWorkflow =
                 this.correlationId <- correlationId
                 workflow |> returnTask
 
-            /// Returns pending ranges data from the ManifestContributionWorkflow actor state or related storage.
-            member this.GetPendingRanges correlationId =
-                this.correlationId <- correlationId
-                pendingRanges workflow |> returnTask
-
-            /// Checks whether blocks unsafe deletion is true for the ManifestContributionWorkflow actor state.
-            member this.BlocksUnsafeDeletion range correlationId =
-                this.correlationId <- correlationId
-                blocksUnsafeDeletion workflow range |> returnTask
-
-            /// Returns the persisted ManifestContributionWorkflow event stream for replay or audit.
-            member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
-                (Array.empty<ManifestContributionWorkflowEvent> :> IReadOnlyList<ManifestContributionWorkflowEvent>)
-                |> returnTask
-
             /// Coordinates start logic for the ManifestContributionWorkflow actor.
             member this.Start operationId repositoryId storagePoolId manifestAddress direction ranges counterRevision metadata =
                 task {
