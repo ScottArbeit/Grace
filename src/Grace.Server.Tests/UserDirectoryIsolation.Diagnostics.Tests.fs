@@ -106,6 +106,27 @@ module UserDirectoryIsolationDiagnosticsTests =
 
         let state = Path.Combine(selected, "aspire", "test-runs")
         let logs = Path.Combine(selected, "aspire", "logs", "test-runs")
+        let run = Path.Combine(state, "synthetic")
+
+        let database, managed =
+            Program
+                .GetGraceCacheStoragePaths("synthetic", "unused-db", "unused-root", "unused-local")
+                .ToTuple()
+
+        [
+            "Aspire root", Path.Combine(selected, "aspire"), Program.LocalStateRoot
+            "runs", state, Program.TestRunsRoot
+            "logs", logs, Program.TestRunLogsRoot
+            "run state", run, Program.GetTestRunStateRoot "synthetic"
+            "run logs", Path.Combine(logs, "synthetic"), Program.GetTestRunLogDirectory "synthetic"
+            "address", Path.Combine(run, "grace-server.address"), Program.GetGraceServerListenAddressFile "synthetic"
+            "server temp", Path.Combine(run, "temp"), Program.GetIsolatedRunTempDirectory "synthetic"
+            "cache database", Path.Combine(run, "cache", "cache.db"), database
+            "managed cache", Path.Combine(run, "cache", "managed"), managed
+            "Azurite", Path.Combine(run, "azurite"), Program.GetTestRunAzuriteDirectory "synthetic"
+        ]
+        |> Grace.CLI.Tests.TestUserDirectory.checkRefusals
+
         Assert.That(Program.TestRunsRoot, Is.EqualTo(state))
         Assert.That(Program.TestRunLogsRoot, Is.EqualTo(logs))
         Assert.That(Program.GetTestRunStateRoot "synthetic", Is.EqualTo(Path.Combine(state, "synthetic")))

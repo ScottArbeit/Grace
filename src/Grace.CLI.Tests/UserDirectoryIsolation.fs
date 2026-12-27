@@ -408,23 +408,80 @@ module internal TestUserDirectory =
             outsideReal, verifyInside (Some outsideReal) (read VariableName)
         | _ -> invalidOp "Refusing to run Grace from a test: the test run didn't say which profile it owns."
 
-    /// Checks the paths before NUnit starts a suite or a child enters Main. These getters open no files.
-    let checkPaths (profile: string) (directory: string) =
-        let check name actual expected =
-            if actual <> expected then
+    /// Requires every selected path, including those that the caller could not resolve.
+    let private comparePaths paths observed =
+        for name, expected, _ in paths do
+            if String.IsNullOrWhiteSpace expected
+               || Map.tryFind name observed <> Some expected then
                 invalidOp $"Refusing to run Grace from a test: {name} differs from the selected path."
 
-        check "user directory" (UserConfiguration.getUserGraceDirectory ()) directory
-        check "user configuration" (UserConfiguration.getUserConfigurationPath ()) (Path.Combine(directory, "userconfig.json"))
-        check "history" (Grace.CLI.HistoryStorage.getHistoryFilePath ()) (Path.Combine(directory, "history.jsonl"))
-        check "history lock" (Grace.CLI.HistoryStorage.getHistoryLockPath ()) (Path.Combine(directory, "history.lock"))
-        check "repository search root" (AppContext.GetData RepositorySearch.RootSetting) (box (Path.Combine(profile, "t")))
+    /// Keeps each observed path separate so that a missing reading cannot silently skip a comparison.
+    let private readings paths =
+        paths
+        |> List.map (fun (name, _, actual) -> name, actual)
+        |> Map.ofList
+
+    /// Checks the test host or CLI child before it starts work.
+    let checkPaths paths = comparePaths paths (readings paths)
+
+    /// Compares each path with a fake developer location and with an absent result. Never opens the fake profile.
+    let checkRefusals paths =
+        let fake = Path.Combine(Path.GetTempPath(), $"developer-{Guid.NewGuid():N}", ".grace")
+        let observed = readings paths
+        comparePaths paths observed
+
+        for name, _, _ in paths do
+            for changed in
+                [
+                    Map.add name (Path.Combine(fake, name)) observed
+                    Map.add name null observed
+                    Map.remove name observed
+                ] do
+                let refused =
+                    try
+                        comparePaths paths changed
+                        false
+                    with
+                    | :? InvalidOperationException as ex -> ex.Message.Contains($"{name} differs")
+
+                if not refused then failwith $"Accepted a wrong or missing {name}."
+
+    /// Reads paths without opening a token store, acquiring a lease or starting a command.
+    let cliPaths (profile: string) (directory: string) (temporary: string) =
+        let root = Path.Combine(profile, "t")
+        let cache = Grace.CLI.Command.Auth.tokenCachePath "synthetic"
+
+        let scope =
+            match Grace.CLI.Command.WorkingDirectoryUpdateContracts.LocalRootScope.create root with
+            | Ok value -> Grace.CLI.Command.WorkingDirectoryUpdateContracts.LocalRootScope.value value
+            | Error error -> invalidOp error
+
+        [
+            "user directory", directory, UserConfiguration.getUserGraceDirectory ()
+            "user configuration", Path.Combine(directory, "userconfig.json"), UserConfiguration.getUserConfigurationPath ()
+            "history", Path.Combine(directory, "history.jsonl"), Grace.CLI.HistoryStorage.getHistoryFilePath ()
+            "history lock", Path.Combine(directory, "history.lock"), Grace.CLI.HistoryStorage.getHistoryLockPath ()
+            "auth cache", Path.Combine(directory, "auth", "grace_auth_synthetic.bin"), cache
+            "auth lock", Path.Combine(directory, "auth", "grace_auth_synthetic.bin.lock"), Grace.CLI.Command.Auth.tokenLockPath cache
+            "Connect lease", Path.Combine(directory, "connect", $"{scope}.lease"), Grace.CLI.Command.WorkingDirectoryUpdateCoordination.Lease.connectPath root
+            "repository search root", root, (AppContext.GetData RepositorySearch.RootSetting :?> string)
+            "temporary directory", temporary, Path.TrimEndingDirectorySeparator(Path.GetTempPath())
+            for name in temporaryVariables do
+                name, temporary, Environment.GetEnvironmentVariable name
+        ]
 
     /// Redirects a grace.dll process that a test started.
     let redirectChild () =
         let profile, directory = acceptFromParent realProfile (Environment.GetEnvironmentVariable >> Option.ofObj)
         redirect profile directory
-        checkPaths profile directory
+        let temporary = Environment.GetEnvironmentVariable "TMP"
+        verifyOwned (Some temporary) |> ignore
+
+        if temporary <> temporaryDirectory profile then
+            verifyInside (Some(temporaryDirectory profile)) (Some temporary)
+            |> ignore
+
+        cliPaths profile directory temporary |> checkPaths
 
     /// Creates a new profile, which makes this run its owner. One that already exists is refused, even when another process
     /// creates it at the same moment, because this run would later delete files it didn't create. If a directory in it
@@ -540,10 +597,9 @@ type UserDirectorySetUp() =
         claimed <- Some profile
         ProfileCleanup.record profile "created"
         restoreTemporaryDirectory <- TestUserDirectory.redirectRun profile
-        TestUserDirectory.checkPaths profile (Path.Combine(profile, ".grace"))
 
-        for name in [ "TMP"; "TEMP"; "TMPDIR" ] do
-            Assert.That(Environment.GetEnvironmentVariable name, Is.EqualTo(Path.Combine(profile, "t")))
+        TestUserDirectory.cliPaths profile (Path.Combine(profile, ".grace")) (Path.Combine(profile, "t"))
+        |> TestUserDirectory.checkPaths
 
     /// Removes this run's profile after the last test, unless it may still be needed. Profiles of interrupted runs stay until
     /// someone deletes them, because no test run can tell whether another run's child processes still use one. NUnit calls

@@ -59,6 +59,9 @@ public partial class Program
     /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
     internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
 
+    /// <summary>Returns the host directory mounted as Azurite data for one test run.</summary>
+    internal static string GetTestRunAzuriteDirectory(string runId) => Path.Combine(GetTestRunStateRoot(runId), "azurite");
+
     /// <summary>Holds a folder of Grace.Server logs for each test run.</summary>
     internal static string TestRunLogsRoot => Path.Combine(LocalStateRoot, "logs", "test-runs");
 
@@ -639,7 +642,7 @@ public partial class Program
                         context.EnvironmentVariables[EnvironmentVariables.RedisPort] = endpointUri.Port.ToString();
                     });
                     var azuriteDataPath =
-                        testRunId is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(testRunId), "azurite");
+                        testRunId is null ? Path.Combine(stateRoot, "azurite") : GetTestRunAzuriteDirectory(testRunId);
                     var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
 
                 Directory.CreateDirectory(azuriteDataPath);

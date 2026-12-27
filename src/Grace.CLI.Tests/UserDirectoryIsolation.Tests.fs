@@ -248,6 +248,10 @@ module UserDirectoryIsolationTests =
         let directory = TestUserDirectory.verifyOwned previous
         let profile = Path.GetDirectoryName directory
         let temporary = Path.Combine(profile, "t")
+
+        TestUserDirectory.cliPaths profile directory temporary
+        |> TestUserDirectory.checkRefusals
+
         let child = ProcessStartInfo("not-started")
         child.Environment.Clear()
 

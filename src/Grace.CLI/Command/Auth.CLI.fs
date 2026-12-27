@@ -378,17 +378,26 @@ module Auth =
 
     let private tokenStoreCache = System.Collections.Concurrent.ConcurrentDictionary<string, Task<TokenStore>>()
 
+    /// Resolves the cache file without opening the platform credential store.
+    let internal tokenCachePath (key: string) = Path.Combine(UserConfiguration.getUserGraceDirectory (), "auth", $"grace_auth_{key}.bin")
+
+    /// Names the lock beside the cache file selected by the platform store.
+    let internal tokenLockPath (cachePath: string) = $"{cachePath}.lock"
+
     /// Opens the secure OIDC token store used by interactive CLI authentication.
     let private createTokenStoreAsync (config: OidcCliConfig) =
         task {
-            let cacheRoot = UserConfiguration.getUserGraceDirectory ()
-            let cacheDirectory = Path.Combine(cacheRoot, "auth")
+            let path =
+                getTokenStoreNamespace config
+                |> hashNamespace
+                |> tokenCachePath
+
+            let cacheDirectory = Path.GetDirectoryName path
 
             Directory.CreateDirectory(cacheDirectory)
             |> ignore
 
-            let key = getTokenStoreNamespace config |> hashNamespace
-            let fileName = $"grace_auth_{key}.bin"
+            let fileName = Path.GetFileName path
             let builder = StorageCreationPropertiesBuilder(fileName, cacheDirectory)
 
             if OperatingSystem.IsMacOS() then
@@ -408,7 +417,7 @@ module Auth =
                 {
                     Helper = helper
                     StorageProperties = storageProperties
-                    LockFilePath = $"{storageProperties.CacheFilePath}.lock"
+                    LockFilePath = tokenLockPath storageProperties.CacheFilePath
                     InProcessLock = new SemaphoreSlim(1, 1)
                 }
         }

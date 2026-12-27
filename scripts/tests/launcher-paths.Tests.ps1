@@ -109,6 +109,10 @@ public class Recorder {
     }
     public static int Main(string[] args) {
         string root = Read("CASE_ROOT");
+        using (var self = System.Diagnostics.Process.GetCurrentProcess()) {
+            File.AppendAllText(Path.Combine(root, "recorders"),
+                self.Id + "|" + self.StartTime.ToUniversalTime().Ticks + Environment.NewLine);
+        }
         string line = string.Join(" ", args);
         foreach (string key in new[] { "HOME", "USERPROFILE", "DOTNET_CLI_HOME", "TMP", "TEMP", "TMPDIR",
                 "DOTNET_STARTUP_HOOKS", "GRACE_CLI_TESTS_OWNED_PROFILE", "GRACE_CLI_TESTS_USER_DIRECTORY",
@@ -203,12 +207,36 @@ exit 0
     $child = [Diagnostics.Process]::Start($info)
     if ($interrupt) { [IO.File]::WriteAllText("$root/launcher", "$($child.Id)") }
     $stderr = $child.StandardError.ReadToEndAsync()
-    $output = $child.StandardOutput.ReadToEnd()
-    $child.WaitForExit()
-    $log = $output + $stderr.Result
+    $stdout = $child.StandardOutput.ReadToEndAsync()
+    if (-not $child.WaitForExit(60000)) {
+        $child.Kill($true)
+        [void]$child.WaitForExit(10000)
+        throw "Launcher timed out in $Scenario."
+    }
+    if ($interrupt) {
+        # A reused PID belongs to another process. Never signal a process found through a recorded PID.
+        $recorders = @(Get-Content -LiteralPath "$root/recorders")
+        if (-not $recorders.Count) { throw 'No recorder reported its identity.' }
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        foreach ($entry in $recorders) {
+            if ($entry -notmatch '^([0-9]+)\|([0-9]+)$') { throw 'Invalid recorder identity.' }
+            try { $recorder = [Diagnostics.Process]::GetProcessById([int]$Matches[1]) }
+            catch [ArgumentException] { continue } # The process has already exited.
+            try {
+                if ($recorder.HasExited) { continue }
+                if ($recorder.StartTime.ToUniversalTime().Ticks -ne [long]$Matches[2]) { continue }
+                if (-not $recorder.WaitForExit([Math]::Max(0, 10000 - [int]$deadline.ElapsedMilliseconds))) {
+                    throw "A recorder outlived the interrupted launcher in $Scenario."
+                }
+            } finally { $recorder.Dispose() }
+        }
+    }
+    $output = $stdout.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
+    $log = $output + $stderr.WaitAsync([TimeSpan]::FromSeconds(10)).GetAwaiter().GetResult()
     $calls = @(Get-Content -LiteralPath "$root/calls" -ErrorAction Ignore)
     $dotnet = @(Get-Content -LiteralPath "$root/dotnet" -ErrorAction Ignore)
     if ($interrupt) {
+        if ($recorders.Count -ne $dotnet.Count) { throw 'Missing recorder identity.' }
         if (![IO.File]::Exists("$root/record")) { throw "The recorder did not start. $log" }
         $record = [IO.File]::ReadAllText("$root/record")
         $records = Split-Path $record
