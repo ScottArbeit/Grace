@@ -63,38 +63,8 @@ type ServicesEffectivePromotionTests() =
     let branchId = Guid.Parse("44444444-cccc-4444-8888-444444444444")
     let directoryVersionId = Guid.Parse("55555555-cccc-4444-8888-555555555555")
     let referenceId = Guid.Parse("66666666-cccc-4444-8888-666666666666")
-    let fullSha256Hash = Sha256Hash "abcdef0123456789"
     let prefixSha256Hash = Sha256Hash "abcdef"
-    let blake3Hash = Blake3Hash "root-blake3"
     let correlationId = "services-reference-projection-tests"
-
-    /// Builds root Directory Version With Hashes test data for the server unit services Effective Promotion scenarios in this file.
-    let rootDirectoryVersionWithHashes sha256Hash blake3Hash =
-        DirectoryVersion.CreateWithHashes
-            directoryVersionId
-            ownerId
-            organizationId
-            repositoryId
-            (RelativePath ".")
-            sha256Hash
-            blake3Hash
-            (List<DirectoryVersionId>())
-            (List<FileVersion>())
-            0L
-
-    /// Builds child Directory Version With Hashes test data for the server unit services Effective Promotion scenarios in this file.
-    let childDirectoryVersionWithHashes sha256Hash blake3Hash =
-        DirectoryVersion.CreateWithHashes
-            directoryVersionId
-            ownerId
-            organizationId
-            repositoryId
-            (RelativePath "child")
-            sha256Hash
-            blake3Hash
-            (List<DirectoryVersionId>())
-            (List<FileVersion>())
-            0L
 
     /// Builds legacy Created Reference Event test data for the server unit services Effective Promotion scenarios in this file.
     let legacyCreatedReferenceEvent storedSha256Hash =
