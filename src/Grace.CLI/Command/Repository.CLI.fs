@@ -318,7 +318,12 @@ module Repository =
             /// A supplied ID must identify the same object in the response.
             let returnedId key (requested: string) =
                 match Guid.TryParse(property key) with
-                | true, id when id <> Guid.Empty && (String.IsNullOrEmpty requested || Guid.TryParse(requested) = (true, id)) -> Ok id
+                | true, id when
+                    id <> Guid.Empty
+                    && (String.IsNullOrEmpty requested
+                        || Guid.TryParse(requested) = (true, id))
+                    ->
+                    Ok id
                 | _ -> Error key
 
             /// The server ignores a name supplied alongside an ID.

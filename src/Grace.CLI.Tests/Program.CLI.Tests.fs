@@ -4003,7 +4003,7 @@ module RepositoryCreateConfigurationTests =
             .enhance(nameof RepositoryId, repositoryId)
             .enhance(nameof RepositoryName, "RepoB")
             .enhance(nameof BranchId, branchId)
-            .enhance(nameof BranchName, "main")
+            .enhance (nameof BranchName, "main")
 
     /// Starts in a different Organization under another Owner.
     let private current () =
@@ -4025,14 +4025,21 @@ module RepositoryCreateConfigurationTests =
         let saved = switch (current ()) (request ())
         saved.OwnerId |> should equal ownerId
         saved.OwnerName |> should equal String.Empty
-        saved.OrganizationId |> should equal organizationId
-        saved.OrganizationName |> should equal String.Empty
+
+        saved.OrganizationId
+        |> should equal organizationId
+
+        saved.OrganizationName
+        |> should equal String.Empty
+
         saved.RepositoryId |> should equal repositoryId
         saved.RepositoryName |> should equal "RepoB"
         saved.BranchId |> should equal branchId
         saved.BranchName |> should equal "main"
         saved.DefaultBranchName |> should equal "main"
-        saved.ObjectStorageProvider |> should equal ObjectStorageProvider.AzureBlobStorage
+
+        saved.ObjectStorageProvider
+        |> should equal ObjectStorageProvider.AzureBlobStorage
 
     /// Creating in another Organization can leave the Owner unchanged.
     [<Test>]
@@ -4041,8 +4048,12 @@ module RepositoryCreateConfigurationTests =
         configuration.OwnerId <- ownerId
         let saved = switch configuration (request ())
         saved.OwnerName |> should equal "OwnerA"
-        saved.OrganizationId |> should equal organizationId
-        saved.OrganizationName |> should equal String.Empty
+
+        saved.OrganizationId
+        |> should equal organizationId
+
+        saved.OrganizationName
+        |> should equal String.Empty
 
     /// Names supplied alongside unchanged IDs must not replace the configured names.
     [<Test>]
@@ -4053,8 +4064,13 @@ module RepositoryCreateConfigurationTests =
         let saved = switch configuration (request ())
         saved.OwnerId |> should equal ownerId
         saved.OwnerName |> should equal "OwnerA"
-        saved.OrganizationId |> should equal organizationId
-        saved.OrganizationName |> should equal "OrganizationA"
+
+        saved.OrganizationId
+        |> should equal organizationId
+
+        saved.OrganizationName
+        |> should equal "OrganizationA"
+
         saved.RepositoryId |> should equal repositoryId
         saved.BranchId |> should equal branchId
 
@@ -4066,7 +4082,9 @@ module RepositoryCreateConfigurationTests =
         parameters.OrganizationId <- String.Empty
         let saved = switch (current ()) parameters
         saved.OwnerName |> should equal "OwnerB"
-        saved.OrganizationName |> should equal "OrganizationB"
+
+        saved.OrganizationName
+        |> should equal "OrganizationB"
 
     /// Refuse an incomplete or inconsistent response before touching the shared configuration.
     [<TestCase("OwnerId", "invalid")>]
@@ -4080,10 +4098,11 @@ module RepositoryCreateConfigurationTests =
     [<TestCase("RepositoryName", "")>]
     let ``repository create rejects unusable identities before switching`` (key: string) (value: string) =
         let returned = response ()
+
         if isNull value then
             returned.Properties.Remove(key) |> ignore
         else
-            returned.Properties[key] <- value
+            returned.Properties[ key ] <- value
 
         match Grace.CLI.Command.Repository.saveCreatedRepository false (fun () -> failwith "read") (fun _ -> failwith "write") (request ()) returned with
         | Error message -> message |> should haveSubstring key
