@@ -22,6 +22,7 @@ $parent = & "$PSScriptRoot/../test-directory.ps1" -Path (Split-Path (Split-Path 
 $work = [IO.Path]::Combine($parent, "synthetic-$([guid]::NewGuid().ToString('N'))")
 $bin = Join-Path $work 'bin'
 $failures = [Collections.Generic.List[string]]::new()
+$arm64 = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64
 
 # The git stand-in can change a path after the launcher first checked it.
 $tools = @'
@@ -139,6 +140,7 @@ public class Recorder {
             File.WriteAllText(Path.Combine(bin, "grace.dll"), "");
             if (Read("SCENARIO") != "missing") File.WriteAllText(Path.Combine(bin, "Grace.CLI.Tests.dll"), "");
         } else {
+            File.AppendAllText(Path.Combine(root, "help-hosts"), typeof(Recorder).Assembly.Location + Environment.NewLine);
             if (Read("SCENARIO") == "failed") {
                 Console.WriteLine("Usage:\ngrace [options]");
                 return 23;
@@ -203,6 +205,22 @@ exit 0
     if ($interrupt) { $options += '-ExecutionPolicy', (Get-ExecutionPolicy).ToString() }
     foreach ($arg in $options + '-File' + $command) { $info.ArgumentList.Add($arg) }
     $info.Environment['PATH'] = $bin
+    if ($HelpCheck -and $arm64) {
+        # Give each case its own installation so a missing host cannot fall through to an installed SDK.
+        $sdk = Join-Path $root 'sdk'
+        $x64 = $Scenario -eq 'help-x64' ? $sdk : (Join-Path $sdk 'x64')
+        [void][IO.Directory]::CreateDirectory($x64)
+        Copy-Item -LiteralPath "$bin/git.ps1" -Destination $sdk
+        if ($x64 -ne $sdk) { Copy-Item -LiteralPath "$bin/dotnet.exe" -Destination $sdk }
+        $runtime = Join-Path $x64 'shared/Microsoft.NETCore.App/11.0.1'
+        [void][IO.Directory]::CreateDirectory($runtime)
+        if ($Scenario -ne 'help-no-runtime') { [IO.File]::WriteAllText("$runtime/coreclr.dll", '') }
+        if ($Scenario -ne 'help-no-host') {
+            $source = $Scenario -eq 'help-wrong-host' ? "$bin/dotnet.exe" : "$bin/x64.exe"
+            Copy-Item -LiteralPath $source -Destination "$x64/dotnet.exe"
+        }
+        $info.Environment['PATH'] = $sdk
+    }
     $info.Environment['CASE_ROOT'] = $root
     $info.Environment['SCENARIO'] = $Scenario
     $info.Environment['IGNORE_CTRL_C'] = $IgnoreCtrlC ? '1' : '0'
@@ -282,7 +300,7 @@ exit 0
         }
     } elseif ($HelpCheck) {
         $helps = @($dotnet -match ' --help\|')
-        if ($Scenario -ne 'help') {
+        if ($Scenario -notin 'help', 'help-x64') {
             $expected = $Scenario -eq 'failed' ? 1 : 0
             if ($helps.Count -ne $expected -or $child.ExitCode -eq 0 -or (Test-Path -LiteralPath "$root/output/build-help.json")) {
                 throw "Unexpected help calls or success for $Scenario ($($helps.Count)). $log"
@@ -290,9 +308,15 @@ exit 0
             if ($Scenario -eq 'help-unsafe') {
                 if ($dotnet.Count -or $log -notmatch 'Refusing to run Grace tests') { throw "Did not refuse before building. $log" }
             } elseif ($dotnet.Count -eq 0) { throw "The synthetic build never ran. $log" }
+            if ($Scenario -in 'help-no-host', 'help-wrong-host', 'help-no-runtime' -and $log -notmatch 'x64 dotnet') {
+                throw "The failure did not identify the missing x64 host or runtime. $log"
+            }
             return
         }
         if ($child.ExitCode -ne 0 -or $helps.Count -ne 4) { throw "Expected two levels of help on each revision. $log" }
+        $expectedHost = Join-Path ($arm64 ? $x64 : $bin) 'dotnet.exe'
+        $hosts = @(Get-Content -LiteralPath "$root/help-hosts")
+        if ($hosts.Count -ne 4 -or @($hosts -ne $expectedHost).Count) { throw "Wrong help host. $hosts" }
         $report = Get-Content -LiteralPath "$root/output/build-help.json" -Raw | ConvertFrom-Json
         if ($report.commandsWithHelp -ne 2) { throw "Wrong help count. $log" }
         # On Windows the hook gets the original path from the OS, even with a synthetic USERPROFILE.
@@ -381,17 +405,26 @@ try {
     $process = [Diagnostics.Process]::Start($compiler)
     $process.WaitForExit()
     if ($process.ExitCode) { throw 'Could not compile the stand-in.' }
+    if ($arm64 -and -not $IgnoreCtrlC) {
+        $compiler.ArgumentList.Clear()
+        foreach ($arg in '/nologo', '/platform:x64', "/out:$bin\x64.exe", "$work\Recorder.cs") { $compiler.ArgumentList.Add($arg) }
+        $process = [Diagnostics.Process]::Start($compiler)
+        $process.WaitForExit()
+        if ($process.ExitCode) { throw 'Could not compile the x64 stand-in.' }
+    }
     # The cleanup record nests two GUIDs under a hosted checkout. Allow long paths in the Framework recorder.
     Set-Content -LiteralPath "$bin/dotnet.exe.config" -Value @'
 <configuration><runtime>
   <AppContextSwitchOverrides value="Switch.System.IO.UseLegacyPathHandling=false;Switch.System.IO.BlockLongPaths=false"/>
 </runtime></configuration>
 '@
-    foreach ($case in 'unsafe', 'root', 'results', 'file', 'worktree', 'changed', 'profile', 'home', 'safe', 'success', 'linked-cache', 'replaced',
-        'help', 'help-unsafe', 'missing', 'failed', 'interrupt', 'hosted-interrupt') {
+    $cases = 'unsafe', 'root', 'results', 'file', 'worktree', 'changed', 'profile', 'home', 'safe', 'success', 'linked-cache', 'replaced',
+        'help', 'help-unsafe', 'missing', 'failed', 'interrupt', 'hosted-interrupt'
+    if ($arm64) { $cases += 'help-x64', 'help-no-host', 'help-wrong-host', 'help-no-runtime' }
+    foreach ($case in $cases) {
         if ($IgnoreCtrlC -and $case -notin 'interrupt', 'hosted-interrupt') { continue }
         try {
-            Invoke-Case $case -HelpCheck:($case -in 'help', 'help-unsafe', 'missing', 'failed')
+            Invoke-Case $case -HelpCheck:($case -like 'help*' -or $case -in 'missing', 'failed')
             Write-Host "PASS $case"
         } catch {
             $failures.Add($case)

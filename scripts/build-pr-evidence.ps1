@@ -68,6 +68,39 @@ function Get-BuildError([string]$Path) {
     if ($errors.Count -gt 0) { $errors -replace '\p{Cc}+', ' ' -replace '^(.{300}).+$', '$1...' } else { "The build failed without naming an error." }
 }
 
+# Checks the executable header without starting the candidate host.
+function Test-X64Dotnet([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $image = [Reflection.PortableExecutable.PEReader]::new($stream)
+        try {
+            return !$image.PEHeaders.IsDll -and
+                $image.PEHeaders.CoffHeader.Machine -eq [Reflection.PortableExecutable.Machine]::Amd64
+        } finally { $image.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
+# The build can use native Arm64 dotnet. Help loads Grace.CLI.Tests.dll, whose startup hook requires x64.
+function Get-CliHelpHost {
+    $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
+    if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::Arm64) {
+        return $dotnet
+    }
+
+    try {
+        if (!(Test-X64Dotnet $dotnet)) {
+            $dotnet = Join-Path (Split-Path $dotnet) 'x64/dotnet.exe'
+            if (!(Test-X64Dotnet $dotnet)) { throw 'The alternate host is not an x64 executable.' }
+        }
+        $framework = Join-Path (Split-Path $dotnet) 'shared/Microsoft.NETCore.App'
+        $runtimes = Get-ChildItem -LiteralPath $framework -Directory | Where-Object { [IO.File]::Exists((Join-Path $_.FullName 'coreclr.dll')) }
+        if (!$runtimes) { throw 'The shared runtime is missing.' }
+    } catch {
+        throw "Cannot collect CLI help without an x64 dotnet host and runtime. $($_.Exception.Message)"
+    }
+    return $dotnet
+}
+
 # Builds the CLI with the same startup hook its tests use. The two revisions must not share binaries or profiles.
 function Save-CliHelp([string]$Directory) {
     if (-not (Test-Path -LiteralPath 'src/Grace.CLI.Tests/UserDirectoryIsolation.fs' -PathType Leaf)) {
@@ -100,7 +133,7 @@ function Save-CliHelp([string]$Directory) {
         TEMP = $temporary
         TMPDIR = $temporary
     }
-    $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
+    $dotnet = Get-CliHelpHost
     $commands = @("")
     while ($commands.Count -gt 0) {
         foreach ($path in $temporary, $bin, $Directory) { $null = & $checkDirectory -Path $path -Require Existing }
