@@ -188,9 +188,14 @@ type OperationsStorageChanges(connectionString: string) =
 
             try
                 if not ready then
-                    let authentication = SqlConnectionStringBuilder(connectionString).Authentication
+                    let authentication =
+                        SqlConnectionStringBuilder(
+                            connectionString
+                        )
+                            .Authentication
 
-                    if authentication <> SqlAuthenticationMethod.ActiveDirectoryManagedIdentity then
+                    if authentication
+                       <> SqlAuthenticationMethod.ActiveDirectoryManagedIdentity then
                         do!
                             OperationsUsageSchema(connectionString)
                                 .EnsureCreatedAsync cancellationToken
