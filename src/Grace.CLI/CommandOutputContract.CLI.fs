@@ -664,7 +664,6 @@ module CommandOutputContract =
             "review.checkpoint", typeof<string>
             "review.deepen", typeof<string>
             "review.resolve", typeof<string>
-            "review.inbox", typeof<obj>
             "review.open", typeof<Grace.Types.Review.ReviewNotes option>
             "review.report.export", typeof<Grace.CLI.Common.LocalOutputDto.ReviewReportExportDto>
             "review.report.show", typeof<Grace.SDK.ReviewReportResult>
