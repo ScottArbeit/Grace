@@ -160,7 +160,7 @@ module Services =
     let result500ServerError<'T> = returnResult<'T> StatusCodes.Status500InternalServerError
 
     /// Log a previously unreported 500 using the handler's fixed route and failure description.
-    /// The caller can put arbitrary text in X-Correlation-Id. Only server-generated IDs are safe to print directly.
+    /// Keep ordinary correlation IDs searchable while excluding unrestricted header text from the log.
     let internal logRequestFailure (context: HttpContext) (route: string) (failure: string) =
         task {
             try
@@ -168,17 +168,25 @@ module Services =
                 let id = getCorrelationId context
 
                 let correlation =
-                    if context.Request.Headers.ContainsKey Constants.CorrelationIdHeaderKey then
-                        let digest = Encoding.UTF8.GetBytes id |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString
-                        $"sha256:{digest}"
-                    else
+                    if not (String.IsNullOrEmpty id) && id.Length <= 64 && String.forall (fun c -> Constants.CorrelationIdAlphabet.Contains(c)) id then
                         id
+                    else
+                        "[redacted]"
 
-                // FileLogger and OpenTelemetry include ambient scopes, which can contain the raw request path.
-                // Restore execution context flow on this thread before awaiting the isolated write.
+                // Keep the original span for logging providers without forwarding scopes containing the raw request path.
+                let activity = Activity.Current
+
                 let write =
                     use _flow = System.Threading.ExecutionContext.SuppressFlow()
-                    Task.Run(fun () -> logger.LogError("HTTP 500 at {Route}: {Failure}. CorrelationId: {CorrelationId}", route, failure, correlation))
+
+                    Task.Run(fun () ->
+                        let previous = Activity.Current
+
+                        try
+                            Activity.Current <- activity
+                            logger.LogError("HTTP 500 at {Route}: {Failure}. CorrelationId: {CorrelationId}", route, failure, correlation)
+                        finally
+                            Activity.Current <- previous)
 
                 do! write
             with

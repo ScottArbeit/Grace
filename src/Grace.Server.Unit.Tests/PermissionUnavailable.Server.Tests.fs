@@ -656,20 +656,29 @@ type PermissionUnavailableTests() =
         )
 
     /// Fail before any actor call and check the actual file entry, including any request scopes the logger appends.
-    [<TestCase("/diff/getDiff", false)>]
-    [<TestCase("/owner/listOrganizations", true)>]
-    [<TestCase("/owner/get", false)>]
-    member _.``a failed query logs one correlated Error without request details``(route: string, supplied: bool) =
+    [<TestCase("/diff/getDiff", false, "aB3dE6gH9jK0")>]
+    [<TestCase("/owner/listOrganizations", false, "client-id.1767")>]
+    [<TestCase("/owner/listOrganizations", true, "client-id_1767")>]
+    [<TestCase("/owner/get", true, "owner-query-1767")>]
+    [<TestCase("/owner/get", true, "Bearer private-token")>]
+    member _.``a failed query logs one correlated Error without request details``(route: string, inner: bool, id: string) =
         task {
             use output = new MemoryStream()
             use writer = new StreamWriter(output, UTF8Encoding(false))
             let scopes = LoggerExternalScopeProvider() :> IExternalScopeProvider
             use scope = scopes.Push("private-scope")
+            let mutable expectedActivity: System.Diagnostics.Activity = null
+            let mutable loggedActivity: System.Diagnostics.Activity = null
+
+            /// Inspect the ambient activity when FileLogger writes the entry.
+            let currentScopes () =
+                loggedActivity <- System.Diagnostics.Activity.Current
+                scopes
 
             use factory =
                 { new ILoggerFactory with
                     member _.AddProvider _ = ()
-                    member _.CreateLogger name = Program.FileLogger(name, LogLevel.Error, writer, (fun () -> scopes)) :> ILogger
+                    member _.CreateLogger name = Program.FileLogger(name, LogLevel.Error, writer, currentScopes) :> ILogger
                     member _.Dispose() = ()
                 }
 
@@ -686,23 +695,27 @@ type PermissionUnavailableTests() =
             context.Request.Method <- "POST"
             context.Request.Path <- PathString("/private-path")
             context.Request.ContentType <- "application/json"
-            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes "{")
-            let id = if supplied then "private-header" else "aB3dE6gH9jK0"
+            context.Request.Headers["Authorization"] <- Microsoft.Extensions.Primitives.StringValues("Bearer private-credential")
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes """{"private-body":""")
             context.Items[Constants.CorrelationId] <- id
-            if supplied then context.Request.Headers[Constants.CorrelationIdHeaderKey] <- Microsoft.Extensions.Primitives.StringValues(id)
+            if route <> "/diff/getDiff" then context.Request.Headers[Constants.CorrelationIdHeaderKey] <- Microsoft.Extensions.Primitives.StringValues(id)
+
+            /// Stop inside the shared Owner query processor before it creates an actor proxy.
+            let failValidation (_: Grace.Shared.Parameters.Owner.GetOwnerParameters) =
+                expectedActivity <- System.Diagnostics.Activity.Current
+                raise (InvalidOperationException "private-exception")
 
             let handler: HttpHandler =
-                match route with
-                | "/diff/getDiff" -> Diff.GetDiff
-                | "/owner/listOrganizations" -> Owner.ListOrganizations
-                | _ ->
-                    fun _ context ->
-                        Owner.processQuery
-                            context
-                            (Grace.Shared.Parameters.Owner.GetOwnerParameters())
-                            (fun _ -> raise (InvalidOperationException "private-exception"))
-                            1
-                            (fun _ _ _ -> Task.FromResult "unreachable")
+                fun next context ->
+                    expectedActivity <- System.Diagnostics.Activity.Current
+
+                    if inner then
+                        let query = if route = "/owner/get" then Owner.processQuery else Owner.processRawQuery
+                        query context (Grace.Shared.Parameters.Owner.GetOwnerParameters()) failValidation 1 (fun _ _ _ -> Task.FromResult "unreachable")
+                    elif route = "/diff/getDiff" then
+                        Diff.GetDiff next context
+                    else
+                        Owner.ListOrganizations next context
 
             let! status, body = run handler context
             Assert.That(status, Is.EqualTo 500)
@@ -713,15 +726,12 @@ type PermissionUnavailableTests() =
             Assert.That(entry, Does.Contain "[Error]")
             Assert.That(entry, Does.Contain route)
             Assert.That(entry, Does.Not.Contain "private-")
-            if route = "/owner/get" then Assert.That(entry, Does.Contain "InvalidOperationException")
-
-            let expected =
-                if supplied then
-                    Encoding.UTF8.GetBytes id |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString
-                else
-                    id
-
-            Assert.That(entry, Does.Contain expected)
+            if inner then Assert.That(entry, Does.Contain "InvalidOperationException")
+            let expectedId = if id = "Bearer private-token" then "[redacted]" else id
+            Assert.That(entry, Does.Contain $"CorrelationId: {expectedId}")
+            Assert.That(loggedActivity, Is.Not.Null)
+            Assert.That(loggedActivity.TraceId, Is.EqualTo expectedActivity.TraceId)
+            Assert.That(loggedActivity.SpanId, Is.EqualTo expectedActivity.SpanId)
         }
 
 /// Covers how an exception that escapes a handler is described (Issue #1767). The exception is made up.
