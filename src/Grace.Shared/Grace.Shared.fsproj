@@ -68,7 +68,6 @@
         <Compile Include="Validation\Errors.Validation.fs" />
         <Compile Include="Validation\Common.Validation.fs" />
         <Compile Include="Validation\Utilities.Validation.fs" />
-        <Compile Include="Validation\Connect.Validation.fs" />
         <Compile Include="Validation\Repository.Validation.fs" />
         <Compile Include="Validation\Branch.Validation.fs" />
         <Compile Include="Validation\LibraryNameIdentityTable.Validation.fs" />
