@@ -76,10 +76,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <None Include="Repository.Actor.fs %28ApplyEvent Method%29" />
-    </ItemGroup>
-
-    <ItemGroup>
         <PackageReference Include="Azure.Messaging.ServiceBus" Version="7.21.0" />
         <PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
         <PackageReference Include="Azure.Storage.Blobs.Batch" Version="12.27.2" />
