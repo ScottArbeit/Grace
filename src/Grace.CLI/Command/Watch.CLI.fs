@@ -4563,7 +4563,6 @@ module Watch =
     /// Claims every due candidate, then reconciles IPC from the complete post-claim pending state even when no local work was queued.
     let private processDueLocalObservationCandidates now =
         let scheduler, dueCandidates = dueLocalObservationCandidates now
-        let mutable queuedPendingWork = false
         let mutable claimedCandidate = false
 
         for dueCandidate in dueCandidates do
@@ -4579,49 +4578,30 @@ module Watch =
                     | Some candidate ->
                         claimedCandidate <- true
 
-                        let candidateQueuedWork =
-                            match markerBoundary with
-                            | AmbiguousMarkerBoundary reason ->
-                                recordLocalObservationConfidenceLoss reason
-                                false
-                            | ActiveMarker _ -> false
-                            | NoActiveMarker ->
-                                match candidate.Scope with
-                                | Some scope when not (watchObservationScopeMatchesCurrent scope) ->
-                                    recordLocalObservationConfidenceLoss
-                                        $"raw local observation scope changed before claim for {candidate.FullPath}; incremental work was rejected."
+                        match markerBoundary with
+                        | AmbiguousMarkerBoundary reason -> recordLocalObservationConfidenceLoss reason
+                        | ActiveMarker _ -> ()
+                        | NoActiveMarker ->
+                            match candidate.Scope with
+                            | Some scope when not (watchObservationScopeMatchesCurrent scope) ->
+                                recordLocalObservationConfidenceLoss
+                                    $"raw local observation scope changed before claim for {candidate.FullPath}; incremental work was rejected."
+                            | _ ->
+                                match candidate.Kind with
+                                | CreatedOrChanged ->
+                                    if candidate.RequiresRemovalProof then
+                                        applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
 
-                                    false
-                                | _ ->
-                                    match candidate.Kind with
-                                    | CreatedOrChanged ->
-                                        let removalQueuedWork =
-                                            if candidate.RequiresRemovalProof then
-                                                applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-                                            else
-                                                false
+                                    applyCreatedOrChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
+                                | Changed ->
+                                    if candidate.RequiresRemovalProof then
+                                        applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
 
-                                        let finalQueuedWork = applyCreatedOrChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-
-                                        removalQueuedWork || finalQueuedWork
-                                    | Changed ->
-                                        let removalQueuedWork =
-                                            if candidate.RequiresRemovalProof then
-                                                applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-                                            else
-                                                false
-
-                                        let finalQueuedWork = applyChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-
-                                        removalQueuedWork || finalQueuedWork
-                                    | Deleted -> applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
-
-                        queuedPendingWork <- queuedPendingWork || candidateQueuedWork
+                                    applyChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
+                                | Deleted -> applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
                     | None -> ()
 
-        if claimedCandidate
-           || queuedPendingWork
-           || hasPendingLocalObservationCandidates () then
+        if claimedCandidate || hasPendingLocalObservationCandidates () then
             publishPendingWatchWorkTransitionIfNeeded ()
 
     /// Drains due local candidates at a caller-supplied instant for deterministic Watch tests.
