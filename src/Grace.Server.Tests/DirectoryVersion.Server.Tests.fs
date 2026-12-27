@@ -1422,7 +1422,8 @@ type DirectoryVersionServer() =
                         ]
                         |> List.exists (fun hash -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
 
-                    if visible.Sha256Hash = hidden.Sha256Hash || hasOtherMatch then
+                    if visible.Sha256Hash = hidden.Sha256Hash
+                       || hasOtherMatch then
                         None
                     else
                         Some(visible, hidden, publicRoot, privateRoot, prefix))
