@@ -1181,7 +1181,7 @@ module Repository =
                                         basedOnLatest,
                                         parentName,
                                         ago activity,
-                                        $"[{Colors.Deemphasized}]{instantToLocalTime activity}[/]"
+                                        $"[{Colors.Deemphasized}]{NodaTime.Text.InstantPattern.ExtendedIso.Format activity}[/]"
                                     )
                                     |> ignore
 

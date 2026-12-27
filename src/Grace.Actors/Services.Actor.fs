@@ -4640,10 +4640,31 @@ module Services =
             let resolved = Dictionary<BranchId, BranchDto>()
             let result = List<BranchDto>()
 
+            /// Keep UpdatedAt as the persisted event time so the CLI combines it with the same Reference.
+            let resolveActivity id eventTime =
+                task {
+                    let! visible = resolve id
+
+                    match visible with
+                    | None -> ()
+                    | Some branch ->
+                        let activity = BranchDto.LastActivity(eventTime, branch)
+                        resolved.Add(id, { branch with UpdatedAt = Some eventTime })
+                        pending.Add(activity, id) |> ignore
+                }
+
             for id, time in events do
                 eventTimes.Add(id, time)
-                bounds.Add(id, time)
-                pending.Add(time, id) |> ignore
+
+            // Without a history scan, even the oldest Branch event can have the newest Reference.
+            // Resolve every Branch before returning the first one when the entire set fits.
+            if eventTimes.Count <= maxCount then
+                for KeyValue (id, time) in eventTimes do
+                    do! resolveActivity id time
+            else
+                for KeyValue (id, time) in eventTimes do
+                    bounds.Add(id, time)
+                    pending.Add(time, id) |> ignore
 
             let mutable unreadSecond = Int64.MaxValue
 
@@ -4673,14 +4694,7 @@ module Services =
                     | true, branch -> result.Add branch
                     | _ ->
                         bounds.Remove id |> ignore
-                        let! visible = resolve id
-
-                        match visible with
-                        | None -> ()
-                        | Some branch ->
-                            let activity = BranchDto.LastActivity(eventTimes[id], branch)
-                            resolved.Add(id, branch)
-                            pending.Add(activity, id) |> ignore
+                        do! resolveActivity id eventTimes[id]
 
             return result.ToArray()
         }
@@ -4755,12 +4769,25 @@ module Services =
                 for row in page do
                     events.Add row.Activity
 
+            // The existing bulk reader bounds concurrent actor calls. Visibility checks still run sequentially.
+            let allFit = events.Count <= maxCount
+
+            let! loaded =
+                if allFit then
+                    getPublicBranchDtos repositoryId (events |> Seq.map fst) correlationId
+                else
+                    Task.FromResult Array.empty<BranchDto>
+
+            let byId = loaded.ToDictionary(fun branch -> branch.BranchId)
+
+            // ClearStateAsync can leave a document without a first event. A present but malformed event must still fail.
             let referenceQuery =
                 QueryDefinition(
                     """
                     SELECT c.State[0].Event.created.BranchId AS branchId, [c.State[0].Metadata.Timestamp] AS timestamps
                     FROM c
                     WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey
+                        AND IS_DEFINED(c.State[0])
                     ORDER BY c.State[0].Metadata.Timestamp DESC
                     """
                 )
@@ -4784,8 +4811,12 @@ module Services =
 
             let resolve id =
                 task {
-                    let actor = Branch.CreateActorProxy id repositoryId correlationId
-                    let! branch = actor.Get correlationId
+                    let! branch =
+                        if allFit then
+                            Task.FromResult byId[id]
+                        else
+                            let actor = Branch.CreateActorProxy id repositoryId correlationId
+                            actor.Get correlationId
 
                     if branch.BranchId <> id
                        || branch.RepositoryId <> repositoryId then

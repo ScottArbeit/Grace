@@ -102,12 +102,54 @@ type RecentBranchTests() =
                 let! result = Grace.Actors.Services.selectRecentBranches limit eligible read resolve
                 timer.Stop()
                 Assert.That(result |> Array.map (fun b -> b.BranchId), Is.EqualTo(expected))
+
+                let displayed =
+                    result
+                    |> Array.map (fun b -> BranchDto.LastActivity(defaultArg b.UpdatedAt b.CreatedAt, b))
+
+                let times = dict visible
+
+                Assert.That(
+                    displayed,
+                    Is.EqualTo(
+                        expected
+                        |> Array.map (fun key -> max times[key] (latest key))
+                    )
+                )
+
                 if limit <= 30 then Assert.That(calls.Count, Is.LessThan(60))
                 if limit = 1 then Assert.That(reads, Is.EqualTo(5))
 
                 TestContext.WriteLine(
                     $"pass={pass} limit={limit} deleted={includeDeleted} baselineActors={eligible.Length} actors={calls.Count} pages={reads} rows={pages |> Seq.take reads |> Seq.sumBy Array.length} ms={timer.ElapsedMilliseconds}"
                 )
+        }
+
+    /// All eligible Branches fit, so even a long history on one Branch needs no Repository Reference pages.
+    [<TestCase(30)>]
+    [<TestCase(1000)>]
+    member _.AllFit(count: int) =
+        task {
+            let events = Array.init count (fun i -> Guid(i + 1, 0s, 0s, Array.zeroCreate 8), Instant.FromUnixTimeSeconds(int64 i))
+            let mutable pages = 0
+
+            let read () =
+                pages <- pages + 1
+                Task.FromResult(Array.create 100 (fst events[0], Instant.FromUnixTimeSeconds(5000L)), pages < 100)
+
+            let resolve key =
+                let latest =
+                    if key = fst events[0] then
+                        { ReferenceDto.Default with BranchId = key; ReferenceId = key; CreatedAt = Instant.FromUnixTimeSeconds(5000L) }
+                    else
+                        ReferenceDto.Default
+
+                Task.FromResult(Some { BranchDto.Default with BranchId = key; LatestReference = latest })
+
+            let! result = Grace.Actors.Services.selectRecentBranches 1000 events read resolve
+            TestContext.WriteLine($"eligible={count} limit=1000 pages={pages}")
+            Assert.That(pages, Is.Zero)
+            Assert.That(result |> Array.map (fun b -> b.BranchId), Is.EqualTo(Array.append [| fst events[0] |] (events[1..] |> Array.rev |> Array.map fst)))
         }
 
     /// A failed continuation must not turn a partial second into a successful listing.
@@ -132,6 +174,7 @@ type RecentBranchTests() =
                 1
                 [|
                     key, Instant.FromUnixTimeSeconds(0)
+                    Guid.NewGuid(), Instant.FromUnixTimeSeconds(0)
                 |]
                 read
                 (fun _ -> Task.FromResult None)
