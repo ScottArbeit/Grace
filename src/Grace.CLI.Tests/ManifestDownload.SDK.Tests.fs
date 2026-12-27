@@ -378,6 +378,155 @@ type ManifestDownloadSdkTests() =
                     Assert.That(Array.forall2 (=) downloadedBytes payload, Is.True)
             })
 
+    /// A same-length edit must trigger one repair, even when two entries request the same object. The next read stays local.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.CliRepairsCorruptWholeFileOnce(binary: bool) =
+        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+            task {
+                let payload = [| 65uy; 66uy; 67uy |]
+                let blake3 = if binary then ContentAddress.computeBlake3Hex payload else String.Empty
+
+                let version =
+                    FileVersion.CreateWithHashes "abc" (ManifestDownloadSdkTests.ComputeSha256Hash payload) (Blake3Hash blake3) String.Empty binary 3L
+
+                let file = Services.objectStorageDownloadFileFromLocal (version.ToLocalFileVersion DateTime.UtcNow)
+                let path = file.LocalFileVersion.FullObjectPath
+                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+                File.WriteAllText(path, "XYZ")
+                let calls = ref 0
+
+                /// Stand in for the SDK publishing a completed file.
+                let download _ _ correlationId =
+                    System.Threading.Interlocked.Increment calls |> ignore
+                    File.WriteAllBytes(path, payload)
+                    Task.FromResult(Ok(GraceReturnValue.Create "downloaded" correlationId))
+
+                /// Exercise the same request before and after the repair.
+                let fetch () =
+                    Services.downloadFilesFromObjectStorageWithClients
+                        (fun _ -> failwith "Unexpected manifest request.")
+                        download
+                        (GetDownloadUriParameters())
+                        [| file; file |]
+                        "repair"
+
+                let! first = fetch ()
+                Assert.That(Result.isOk first, Is.True)
+                Assert.That(File.ReadAllBytes path, Is.EqualTo payload)
+                let! second = fetch ()
+                Assert.That(Result.isOk second, Is.True)
+                Assert.That(calls.Value, Is.EqualTo 1)
+            })
+
+    /// A failed repair leaves the old bytes in place. A retry must still use the supplied manifest.
+    [<Test>]
+    member _.CliRetriesCorruptManifestAfterFailedRepair() =
+        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+            task {
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+                let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+                let manifest = ManifestDownloadSdkTests.ManifestFor plan
+                let version = ManifestDownloadSdkTests.CreateManifestFileVersion "retry.bin" payload manifest
+                let file = Services.objectStorageDownloadFileFromFileVersion version
+                let path = file.LocalFileVersion.FullObjectPath
+                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+                File.WriteAllText(path, "partial")
+                let mutable attempts = 0
+
+                /// Fail after writing one byte on the first request.
+                let download (request: ManifestDownload.ManifestDownloadRequest) =
+                    attempts <- attempts + 1
+                    let output = request.OutputStream.Value
+
+                    if attempts = 1 then
+                        output.WriteByte payload[0]
+                        Task.FromResult(Error(GraceError.Create "interrupted" request.CorrelationId))
+                    else
+                        output.Write(payload, 0, payload.Length)
+
+                        let result: ManifestDownload.ManifestDownloadResult =
+                            {
+                                FileVersion = request.FileVersion
+                                Manifest = Some manifest
+                                BytesWritten = payload.LongLength
+                                DownloadedBlockCount = manifest.Blocks.Count
+                                UsedManifestDownload = true
+                            }
+
+                        Task.FromResult(Ok(GraceReturnValue.Create result request.CorrelationId))
+
+                /// Request this manifest without allowing whole-file fallback.
+                let fetch () =
+                    Services.downloadFilesFromObjectStorageWithClients download (fun _ _ _ -> failwith "Unexpected fallback.") (GetDownloadUriParameters()) [| file |] "retry"
+
+                let! failed = fetch ()
+                Assert.That(Result.isError failed, Is.True)
+                Assert.That(File.ReadAllText path, Is.EqualTo "partial")
+                Assert.That(Directory.GetFiles(Path.GetDirectoryName path), Is.EqualTo [| path |])
+                let! repaired = fetch ()
+                Assert.That(Result.isOk repaired, Is.True)
+                Assert.That(File.ReadAllBytes path, Is.EqualTo payload)
+                let! cached = fetch ()
+                Assert.That(Result.isOk cached, Is.True)
+                Assert.That(attempts, Is.EqualTo 2)
+            })
+
+    /// Unsupported providers allow complete cache hits and refuse both missing and corrupt objects without modifying them.
+    [<TestCase("Unknown")>]
+    [<TestCase("AWSS3")>]
+    [<TestCase("GoogleCloudStorage")>]
+    member _.CliNeedsProviderOnlyForTransfers(name: string) =
+        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+            task {
+                Current().ObjectStorageProvider <-
+                    match name with
+                    | "AWSS3" -> ObjectStorageProvider.AWSS3
+                    | "GoogleCloudStorage" -> ObjectStorageProvider.GoogleCloudStorage
+                    | _ -> ObjectStorageProvider.Unknown
+
+                let payload = [| 42uy |]
+                let hash = Blake3Hash(ContentAddress.computeBlake3Hex payload)
+                let version = FileVersion.CreateWithHashes "answer" (ManifestDownloadSdkTests.ComputeSha256Hash payload) hash String.Empty true 1L
+                let file = Services.objectStorageDownloadFileFromFileVersion version
+                let path = file.LocalFileVersion.FullObjectPath
+                let calls = ref 0
+
+                /// No transfer should start, even for a cache miss.
+                let unexpected () =
+                    System.Threading.Interlocked.Increment calls |> ignore
+                    failwith "Unexpected storage call."
+
+                /// Repeat the same request with missing, damaged and complete cache content.
+                let fetch () =
+                    Services.downloadFilesFromObjectStorageWithClients
+                        (fun _ -> unexpected ())
+                        (fun _ _ _ -> unexpected ())
+                        (GetDownloadUriParameters())
+                        [| file |]
+                        "provider"
+
+                /// Require the provider name in the error shown to the caller.
+                let checkFailure result =
+                    match result with
+                    | Ok () -> Assert.Fail "A required transfer succeeded."
+                    | Error (error: string) -> Assert.That(error, Does.Contain name)
+
+                let! missing = fetch ()
+                checkFailure missing
+                Assert.That(File.Exists path, Is.False)
+                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+                File.WriteAllBytes(path, [| 43uy |])
+                let! corrupt = fetch ()
+                checkFailure corrupt
+                Assert.That(File.ReadAllBytes path, Is.EqualTo [| 43uy |])
+                File.WriteAllBytes(path, payload)
+                let! complete = fetch ()
+                Assert.That(Result.isOk complete, Is.True)
+                Assert.That(File.ReadAllBytes path, Is.EqualTo payload)
+                Assert.That(calls.Value, Is.Zero)
+            })
+
     /// Verifies that cli manifest download reports object cache write failures as grace errors.
     [<Test>]
     member _.CliManifestDownloadReportsObjectCacheWriteFailuresAsGraceErrors() =

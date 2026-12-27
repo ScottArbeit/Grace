@@ -522,6 +522,8 @@ module MaintenanceCliTests =
                                     response.Headers[ "ETag" ] <- "\"loopback\""
                                     response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
                                     String.Empty
+                                | None when route.EndsWith("/isEmpty", StringComparison.OrdinalIgnoreCase) ->
+                                    serialize (GraceReturnValue.Create true "loopback")
                                 | None when route.EndsWith("/getUploadMetadataForFiles", StringComparison.OrdinalIgnoreCase) ->
                                     let request =
                                         deserialize<Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters> (
@@ -649,6 +651,64 @@ module MaintenanceCliTests =
             finally
                 stop.Cancel()
                 server.GetAwaiter().GetResult())
+
+    /// Refuse an unsupported upload before writing the index, copying objects or asking storage for upload URLs.
+    [<TestCase("Unknown", "repository")>]
+    [<TestCase("AWSS3", "repository")>]
+    [<TestCase("GoogleCloudStorage", "branch")>]
+    let ``unsupported uploads leave the working files and cache alone`` (provider: string) (command: string) =
+        let requests = ConcurrentQueue<string>()
+
+        /// Record every request, including manifest discovery.
+        let record route =
+            requests.Enqueue route
+            None
+
+        withLoopbackServer record (fun root run ->
+            if command = "branch" then
+                let indexed, output, error = run [ "maintenance"; "update-index" ]
+                Assert.That(indexed, Is.Zero, output + error)
+                requests.Clear()
+                File.WriteAllText(Path.Combine(root, "second.txt"), "changed content")
+
+            let configuration = Current()
+
+            configuration.ObjectStorageProvider <-
+                match provider with
+                | "AWSS3" -> ObjectStorageProvider.AWSS3
+                | "GoogleCloudStorage" -> ObjectStorageProvider.GoogleCloudStorage
+                | _ -> ObjectStorageProvider.Unknown
+
+            saveConfigFile (Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)) configuration
+
+            let arguments =
+                match command with
+                | "repository" -> [ "repository"; "init" ]
+                | _ -> [ "branch"; "save"; "--message"; "changed"; "--output"; "Json" ]
+
+            /// Compare the working files and all object bytes, including any newly created files.
+            let snapshot () =
+                Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+                |> Array.filter (fun path ->
+                    Path.GetDirectoryName path = root
+                    || path.StartsWith(configuration.ObjectDirectory + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                |> Array.sort
+                |> Array.map (fun path -> path, File.ReadAllBytes path)
+
+            let before = snapshot ()
+            let status = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
+            let previousStatus = snapshotFile status
+            let exitCode, output, error = run arguments
+            Assert.That(exitCode, Is.Not.Zero, output + error)
+            Assert.That(output + error, Does.Contain provider)
+            Assert.That(snapshot () = before, Is.True)
+
+            if command <> "branch" then
+                Assert.That(snapshotFile status = previousStatus, Is.True)
+
+            for route in requests do
+                Assert.That(route, Does.Not.StartWith("/storage/").IgnoreCase)
+                Assert.That(route, Does.Not.StartWith("/blobs/").IgnoreCase))
 
     /// Runs the real CLI's update-index against the loopback server and returns its exit code and everything it printed.
     let private runUpdateIndexAgainstLoopback outputMode refuse =
