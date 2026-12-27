@@ -208,8 +208,18 @@ module WorkingDirectoryUpdateWatchTests =
             try
                 if stopDuringRefresh then
                     let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
-                    (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
-                    Assert.That(Services.inspectGraceWatchStatus().Result.WatchIsRunning, Is.True)
+
+                    (Services.updateGraceWatchInterprocessFile prior None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    Assert.That(
+                        Services
+                            .inspectGraceWatchStatus()
+                            .Result
+                            .WatchIsRunning,
+                        Is.True
+                    )
 
                     (Services.updateGraceWatchInterprocessFilePreservingLiveWorkStateAfterInspectionForWatchTests stopWatch merged None)
                         .GetAwaiter()
@@ -217,7 +227,9 @@ module WorkingDirectoryUpdateWatchTests =
 
                     Assert.That(stopped, Is.True)
                 else
-                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None)
+                        .GetAwaiter()
+                        .GetResult()
 
                 Assert.That(File.Exists(ipc), Is.False, "Rebase published a Watch status without a running Watch.")
             finally
@@ -251,8 +263,17 @@ module WorkingDirectoryUpdateWatchTests =
             index[merged.RootDirectoryId] <- mergedRoot
 
             try
-                (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
-                Assert.That(Services.inspectGraceWatchStatus().Result.WatchIsRunning, Is.True)
+                (Services.updateGraceWatchInterprocessFile prior None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                Assert.That(
+                    Services
+                        .inspectGraceWatchStatus()
+                        .Result
+                        .WatchIsRunning,
+                    Is.True
+                )
 
                 (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState { merged with Index = index } None)
                     .GetAwaiter()
@@ -273,18 +294,31 @@ module WorkingDirectoryUpdateWatchTests =
             Assert.That(File.Exists(ipc), Is.False)
 
             try
-                (Services.updateGraceWatchInterprocessFile prior None).GetAwaiter().GetResult()
+                (Services.updateGraceWatchInterprocessFile prior None)
+                    .GetAwaiter()
+                    .GetResult()
+
                 let original = File.ReadAllBytes(ipc)
-                Assert.That(Services.inspectGraceWatchStatus().Result.IsLiveProcess, Is.True)
 
-                for observation in [ WatchSession.Free; WatchSession.Unknown ] do
-                    Services.setWatchLockOperationsForTests
-                        {
-                            Observe = fun _ -> observation
-                            TryTake = fun _ -> None
-                        }
+                Assert.That(
+                    Services
+                        .inspectGraceWatchStatus()
+                        .Result
+                        .IsLiveProcess,
+                    Is.True
+                )
 
-                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
+                for observation in
+                    [
+                        WatchSession.Free
+                        WatchSession.Unknown
+                    ] do
+                    Services.setWatchLockOperationsForTests { Observe = fun _ -> observation; TryTake = fun _ -> None }
+
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None)
+                        .GetAwaiter()
+                        .GetResult()
+
                     Assert.That(File.ReadAllBytes(ipc), Is.EqualTo(original), string observation)
             finally
                 SyntheticWatchLock.install ()
