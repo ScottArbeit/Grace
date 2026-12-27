@@ -769,28 +769,31 @@ module MaintenanceCliTests =
     /// The selected count must stand alone on stdout and match the index that update-index saved.
     [<Test>]
     let ``maintenance update-index with Verbose and select prints only the saved file count`` () =
-        withLoopbackServer ignore (fun _ -> None) (fun _ run ->
-            let exitCode, output, error =
-                run [ "maintenance"
-                      "update-index"
-                      "--output"
-                      "Verbose"
-                      "--select"
-                      "FileCount" ]
+        withLoopbackServer
+            ignore
+            (fun _ -> None)
+            (fun _ run ->
+                let exitCode, output, error =
+                    run [ "maintenance"
+                          "update-index"
+                          "--output"
+                          "Verbose"
+                          "--select"
+                          "FileCount" ]
 
-            Assert.That(exitCode, Is.Zero, error)
-            Assert.That(output.Trim(), Is.EqualTo("3"))
+                Assert.That(exitCode, Is.Zero, error)
+                Assert.That(output.Trim(), Is.EqualTo("3"))
 
-            let statsExitCode, stats, statsError =
-                run [ "maintenance"
-                      "stats"
-                      "--output"
-                      "Json" ]
+                let statsExitCode, stats, statsError =
+                    run [ "maintenance"
+                          "stats"
+                          "--output"
+                          "Json" ]
 
-            Assert.That(statsExitCode, Is.Zero, statsError)
-            use document = assertCleanJsonStdout stats
-            let saved = document.RootElement.GetProperty("ReturnValue")
-            Assert.That(saved.GetProperty("FileCount").GetInt32(), Is.EqualTo(3)))
+                Assert.That(statsExitCode, Is.Zero, statsError)
+                use document = assertCleanJsonStdout stats
+                let saved = document.RootElement.GetProperty("ReturnValue")
+                Assert.That(saved.GetProperty("FileCount").GetInt32(), Is.EqualTo(3)))
 
     /// Without a selection, Verbose still explains how the CLI parsed the command.
     [<Test>]

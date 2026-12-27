@@ -858,7 +858,10 @@ module Common =
 
     /// Prints parsed and resolved values unless stdout is reserved for a JSON selection.
     let printParseResultWithResolvedValues (parseResult: ParseResult) (resolvedGraceIds: GraceIds option) =
-        if not (isNull parseResult) && not (hasSelect parseResult) then
+        if
+            not (isNull parseResult)
+            && not (hasSelect parseResult)
+        then
             let sb = stringBuilderPool.Get()
 
             try
