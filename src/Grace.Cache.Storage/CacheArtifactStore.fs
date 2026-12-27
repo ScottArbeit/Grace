@@ -665,15 +665,18 @@ module CacheArtifactStore =
                     let publish replaceCorrupt final =
                         if not (verifyFile staged.Path tuple) then
                             Rejected "Staged bytes changed after integrity verification."
+                        elif replaceCorrupt then
+                            // GET readers share delete access. Replace keeps their handles on the previous ZIP.
+                            try
+                                File.Replace(staged.Path, final, null)
+                                Filled
+                            with
+                            | :? IOException
+                            | :? UnauthorizedAccessException -> RecoveryRequired "The Cache could not replace the damaged ZIP."
                         else
-                            if replaceCorrupt then
-                                // The exact Complete row stays valid across a single same-root rename.
-                                File.Move(staged.Path, final, true)
-                            else
-                                insertStaging connection tuple staged.OperationIdentity
-                                File.Move(staged.Path, final, false)
-                                markComplete connection tuple staged.OperationIdentity
-
+                            insertStaging connection tuple staged.OperationIdentity
+                            File.Move(staged.Path, final, false)
+                            markComplete connection tuple staged.OperationIdentity
                             Filled
 
                     /// A different publisher may have won while staging. Check changed files before replacing them.
