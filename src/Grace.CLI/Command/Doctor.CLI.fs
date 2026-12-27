@@ -1183,7 +1183,7 @@ module Doctor =
             else
                 match workingTreeScanSummary context with
                 | LibraryCatalogUnavailable ->
-                    warning "working-tree.scan unavailable. Doctor could not read the Repository Library catalog. Check server access and retry with --check working-tree.scan."
+                    warning "working-tree.scan unavailable. Doctor could not read the Repository Library catalog. For authenticated access, set GRACE_TOKEN to a valid personal access token with Repository access. Check server connectivity and retry with --check working-tree.scan."
                 | WorkingTreeScanPrerequisiteSkipped message -> skipped check message
                 | WorkingTreeScanFailed message -> failed message
                 | WorkingTreeScanSummary summary when summary.StartsWith("Working tree matches", StringComparison.Ordinal) -> ok summary

@@ -1565,6 +1565,14 @@ module Services =
         || (existingBlake3Hash <> Blake3Hash String.Empty
             && newFileVersion.Blake3Hash <> existingBlake3Hash)
 
+    /// Switching away can leave an untracked parent on disk solely to hold a nested Library.
+    let private onlyHoldsLibraries comparison (libraries: string array) (entries: seq<FileSystemEntryType * RelativePath>) kind (path: RelativePath) =
+        let parent (candidate: string) = libraries |> Array.exists (fun root -> root.StartsWith(candidate + "/", comparison))
+        kind = FileSystemEntryType.Directory
+        && parent path
+        && not (entries |> Seq.exists (fun (entryKind, child) ->
+            child.StartsWith(path + "/", comparison) && (entryKind.IsFile || not (parent child))))
+
     /// Scans a copied working-tree snapshot using the caller's repository path-identity comparison.
     let scanWorkingTreeForDifferencesReadOnlyWithComparison pathComparison (scanInput: WorkingTreeScanInput) (previousGraceStatus: GraceStatus) =
         task {
@@ -1591,7 +1599,8 @@ module Services =
                     let fileSystemEntryType, relativePath = kvp.Key
 
                     if not (lookupCache.ContainsKey((fileSystemEntryType, relativePath))) then
-                        differences.Add(FileSystemDifference.Create Add fileSystemEntryType relativePath)
+                        if not (onlyHoldsLibraries pathComparison scanInput.Libraries localWriteTimes.Keys fileSystemEntryType relativePath) then
+                            differences.Add(FileSystemDifference.Create Add fileSystemEntryType relativePath)
                     elif fileSystemEntryType.IsFile then
                         let knownLastWriteTimeUtc, knownSize, existingSha256Hash, existingBlake3Hash = lookupCache[(fileSystemEntryType, relativePath)]
 
@@ -1794,6 +1803,8 @@ module Services =
 
                 // Get an indexed lookup dictionary of path -> lastWriteTimeUtc from the working directory.
                 let localWriteTimes = getWorkingDirectoryWriteTimes (DirectoryInfo(Current().RootDirectory))
+                let comparison = if runningOnWindows then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
+                let entries = lazy (localWriteTimes.Keys :> seq<_>)
 
                 // Loop through the working directory list and compare it to the Grace Status index.
                 for kvp in localWriteTimes do
@@ -1804,7 +1815,9 @@ module Services =
                         <| lookupCache.ContainsKey((fileSystemEntryType, relativePath))
                     then
                         // This is new file or directory.
-                        differences.Push(FileSystemDifference.Create Add fileSystemEntryType relativePath)
+                        if libraries.Length = 0 || fileSystemEntryType.IsFile
+                           || not (onlyHoldsLibraries comparison libraries entries.Value fileSystemEntryType relativePath) then
+                            differences.Push(FileSystemDifference.Create Add fileSystemEntryType relativePath)
 
                     // Check for changes
                     if lookupCache.ContainsKey((fileSystemEntryType, relativePath)) then
@@ -1828,7 +1841,6 @@ module Services =
                             | None -> ()
 
                 // Check for deletions
-                let comparison = if runningOnWindows then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
                 for keyValuePair in lookupCache do
                     let (fileSystemEntryType, relativePath) = keyValuePair.Key
 
@@ -1846,6 +1858,38 @@ module Services =
                 lastScanForDifferencesSucceeded <- false
                 reportFileError $"Error scanning the working directory: {ex.Message}" [ $"{ExceptionResponse.Create ex}" ]
                 return List<FileSystemDifference>()
+        }
+
+    /// Remove obsolete Library entries from the next root and SQLite update without reporting disk deletions.
+    let internal changesForStatus (libraries: string array) (previous: GraceStatus) (changes: List<FileSystemDifference>) =
+        if Array.isEmpty libraries then
+            changes
+        else
+            let comparison = if runningOnWindows then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal
+            let owned = libraryOwnsRelativePath comparison libraries
+            let updates = List<FileSystemDifference>(changes |> Seq.filter (fun change -> not (owned change.RelativePath)))
+
+            for directory in previous.Index.Values do
+                if owned directory.RelativePath then
+                    updates.Add(FileSystemDifference.Create Delete FileSystemEntryType.Directory directory.RelativePath)
+
+                // SQLite removes each status_files row by path, independently of its parent row.
+                for file in directory.Files do
+                    if owned file.RelativePath then
+                        updates.Add(FileSystemDifference.Create Delete FileSystemEntryType.File file.RelativePath)
+
+            updates
+
+    /// Prepare changes for a command that builds a new root, including a Save with no ordinary edits.
+    let internal scanForStatusUpdate (previous: GraceStatus) =
+        task {
+            let! libraries = workingTreeLibraries ()
+            let! changes = scanForDifferences previous
+
+            if libraries.Length > 0 && not (wasLastScanForDifferencesSuccessful ()) then
+                invalidOp "Cannot prepare a new root after a failed working-tree scan."
+
+            return changesForStatus libraries previous changes
         }
 
     //let processedThings = ConcurrentQueue<string>()
@@ -4427,6 +4471,24 @@ module Services =
             if inspection.IsUsable then return inspection.Status else return None
         }
 
+    /// A live Watch may still advertise a root from before the Repository added a Library.
+    let internal watchStatusForPublication () =
+        task {
+            match! getGraceWatchStatus () with
+            | None -> return None
+            | Some watch ->
+                let! libraries = workingTreeLibraries ()
+                if Array.isEmpty libraries then
+                    return Some watch
+                else
+                    let! status = readGraceStatusFile ()
+                    let owned = libraryOwnsRelativePath StringComparison.OrdinalIgnoreCase libraries
+                    let stale =
+                        status.Index.Values
+                        |> Seq.exists (fun directory -> owned directory.RelativePath || (directory.Files |> Seq.exists (fun file -> owned file.RelativePath)))
+                    return if stale || status.RootDirectoryId <> watch.RootDirectoryId then None else Some watch
+        }
+
     /// Carries the previous clean root snapshot across the Watch startup claim.
     type GraceWatchInterprocessClaim = { Claimed: bool; RetainedStatus: GraceWatchStatus option }
 
@@ -4712,6 +4774,39 @@ module Services =
                     if owned directory.RelativePath || (directory.Files |> Seq.exists (fun file -> owned file.RelativePath)) then
                         invalidOp "The selected DirectoryVersion contains a Library path."
 
+            // Remove only old Branch content under a retained Library parent. Never recurse into a Library or a link.
+            let tracked =
+                lazy
+                    (previousGraceStatus.Index.Values
+                     |> Seq.collect (fun directory -> directory.Files)
+                     |> Seq.map (fun file -> file.RelativePath)
+                     |> Set.ofSeq)
+
+            let rec removeTrackedContents (directory: DirectoryInfo) =
+                let relative (entry: FileSystemInfo) = Path.GetRelativePath(Current().RootDirectory, entry.FullName) |> normalizeFilePath
+                if not (owned (relative directory)) && isNull directory.LinkTarget && shouldNotIgnoreDirectory directory.FullName then
+                    for child in directory.EnumerateDirectories() do
+                        removeTrackedContents child
+
+                    for file in directory.EnumerateFiles() do
+                        let path = relative file
+                        if not (owned path) && tracked.Value.Contains path && not (shouldIgnoreFile file.FullName) then file.Delete()
+
+                    let path = relative directory
+                    if not (libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap path))
+                       && (previousGraceStatus.Index.Values |> Seq.exists (fun version -> version.RelativePath = path))
+                       && Seq.isEmpty (directory.EnumerateFileSystemInfos()) then
+                        directory.Delete()
+
+            /// Preserve Library parents when the new Branch no longer tracks their ordinary contents.
+            let removeObsoleteDirectory (directory: DirectoryInfo) =
+                let path = Path.GetRelativePath(Current().RootDirectory, directory.FullName) |> normalizeFilePath
+                if not (owned path) && shouldNotIgnoreDirectory directory.FullName then
+                    if libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap path) then
+                        removeTrackedContents directory
+                    else
+                        directory.Delete(true)
+
             // Loop through each new DirectoryVersion.
             for newDirectoryVersionDto in newDirectoryVersionDtos do
                 let newDirectoryVersion = newDirectoryVersionDto.DirectoryVersion
@@ -4830,11 +4925,7 @@ module Services =
 
                     let retained = subdirectoryVersions |> Seq.exists (fun subdirectoryVersion -> subdirectoryVersion.RelativePath = relativeSubdirectoryPath)
 
-                    if not retained
-                       && shouldNotIgnoreDirectory subdirectoryInfo.FullName
-                       && not (libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap relativeSubdirectoryPath)) then
-                        //logToAnsiConsole Colors.Verbose $"Deleting directory {subdirectoryInfo.FullName}."
-                        subdirectoryInfo.Delete(true)
+                    if not retained then removeObsoleteDirectory subdirectoryInfo
 
                 // Delete unnecessary files.
                 // Loop through the actual files on disk.
@@ -5518,9 +5609,9 @@ module Services =
 
         {
             GetBranch = getBranch
-            GetGraceWatchStatus = getGraceWatchStatus
+            GetGraceWatchStatus = watchStatusForPublication
             ReadGraceStatus = readGraceStatusFile
-            ScanForDifferences = scanForDifferences
+            ScanForDifferences = scanForStatusUpdate
             CopyUpdatedFilesToObjectCache =
                 fun differences ->
                     task {

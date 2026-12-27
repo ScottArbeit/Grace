@@ -737,6 +737,7 @@ module BranchCommandTests =
     /// GetVersion names the selected tree, whose first entry is its root, and `unreadableIds`; the recursive read leaves those out and still answers 200, as
     /// the server does for a directory it could not read.
     let private withSwitchLoopback
+        libraries
         (branchAtRead: int -> BranchDto)
         (selectedReference: ReferenceDto)
         (selectedDirectories: LocalDirectoryVersion array)
@@ -895,7 +896,8 @@ module BranchCommandTests =
                                 branchGetCount <- branchGetCount + 1
                                 200, "application/json", envelope (branchAtRead branchGetCount)
                             elif line.Contains("/libraries/catalog/get ") then
-                                200, "application/json", envelope (LibraryCatalogDto.CreateInitial(repositoryId, getCurrentInstant (), "principal"))
+                                let catalog = LibraryCatalogDto.CreateInitial(repositoryId, getCurrentInstant (), "principal")
+                                200, "application/json", envelope { catalog with Libraries = libraries }
                             elif line.Contains("/directory/GetDirectoryVersionsRecursive ") then
                                 let namesSelectedRoot =
                                     Encoding
@@ -963,7 +965,7 @@ module BranchCommandTests =
             server.Wait(TimeSpan.FromSeconds(5.0)) |> ignore
 
     /// Save-enabled switches read the current Branch twice before resolving the selected Branch.
-    let private withSaveSwitchLoopback currentBranch selectedBranch = withSwitchLoopback (fun read -> if read < 3 then currentBranch else selectedBranch)
+    let private withSaveSwitchLoopback currentBranch selectedBranch = withSwitchLoopback Array.empty (fun read -> if read < 3 then currentBranch else selectedBranch)
 
     /// Identifies the platform-specific OIDC discovery request that precedes SDK route calls on Linux.
     let private oidcDiscoveryRequest = "GET /authenticate/oidc/config HTTP/1.1"
@@ -2066,6 +2068,9 @@ module BranchCommandTests =
 
             let onDisk relativePath = Path.Combine(configuration.RootDirectory, relativePath)
 
+            let libraries = [| "kept/library"; "a/b/library" |]
+            let libraryFiles = libraries |> Array.map (fun path -> onDisk (path + "/private.txt"))
+
             /// Switches to one tree with the selector under test, then checks the saved status and the shared file.
             let switchTo destinationId destinationName (tree: LocalDirectoryVersion array) =
                 let sourceId = Current().BranchId
@@ -2114,6 +2119,7 @@ module BranchCommandTests =
                     | _ -> $"{branch.BranchName}"
 
                 withSwitchLoopback
+                    libraries
                     branchAtRead
                     reference
                     tree
@@ -2122,6 +2128,7 @@ module BranchCommandTests =
                     bytes
                     (fun () -> ())
                     (fun serverUri requests _ _ ->
+                        use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
                         Current().ServerUri <- serverUri
                         Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
@@ -2212,14 +2219,25 @@ module BranchCommandTests =
 
                 let edit = [| 9uy; 8uy; 7uy |]
                 if edited then File.WriteAllBytes(onDisk "a/b/c/file.bin", edit)
+                for file in libraryFiles do
+                    Directory.CreateDirectory(Path.GetDirectoryName(file)) |> ignore
+                    File.WriteAllText(file, "Library content")
+
                 let smallerStatus = switchTo otherId otherName smallerTree
+                for file in libraryFiles do
+                    File.ReadAllText(file) |> should equal "Library content"
 
                 if not edited then
-                    Directory.Exists(onDisk "a") |> should equal false
+                    File.Exists(onDisk "a/file.bin") |> should equal false
+                    File.Exists(onDisk "a/b/file.bin") |> should equal false
+                    Directory.Exists(onDisk "a/b/c") |> should equal false
                     if disableSave then writeSwitchWatchSnapshot smallerStatus
 
                     switchTo originalId originalName nestedTree
                     |> ignore
+
+                    for file in libraryFiles do
+                        File.ReadAllText(file) |> should equal "Library content"
 
                 for path in
                     [

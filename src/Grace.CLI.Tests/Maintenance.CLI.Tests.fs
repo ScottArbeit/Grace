@@ -478,7 +478,7 @@ module MaintenanceCliTests =
     /// Grace Server and its object storage and returns the exit code, stdout, and stderr.
     /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
     /// Status 0 loses the connection partway through the answer.
-    let private withLoopbackServer (refuse: string -> (int * string) option) (action: string -> (string list -> int * string * string) -> unit) =
+    let private withCatalogServer catalog observe (refuse: string -> (int * string) option) (action: string -> (string list -> int * string * string) -> unit) =
         withTempRepo (fun root ->
             File.WriteAllText(Path.Combine(root, "second.txt"), "second content")
             File.WriteAllText(Path.Combine(root, "third.txt"), "third content")
@@ -511,6 +511,7 @@ module MaintenanceCliTests =
                             use content = new MemoryStream()
                             do! context.Request.InputStream.CopyToAsync(content)
                             let route = context.Request.Url.AbsolutePath
+                            observe (route.ToLowerInvariant()) (Encoding.UTF8.GetString(content.ToArray()))
 
                             let body =
                                 match refuse route with
@@ -541,12 +542,14 @@ module MaintenanceCliTests =
                                             }: Grace.Shared.Parameters.Storage.UploadMetadata)
 
                                     serialize (GraceReturnValue.Create (List<Grace.Shared.Parameters.Storage.UploadMetadata>(uploads)) "loopback")
+                                | None when route.Equals("/repository/IsEmpty", StringComparison.OrdinalIgnoreCase) ->
+                                    serialize (GraceReturnValue.Create true "loopback")
                                 | None when route.EndsWith("/libraries/catalog/get", StringComparison.OrdinalIgnoreCase) ->
                                     let catalog: Grace.Types.Library.LibraryCatalogDto =
                                         {
                                             RepositoryId = configuration.RepositoryId
                                             Version = Guid.NewGuid()
-                                            Libraries = Array.empty
+                                            Libraries = catalog ()
                                             CreatedAt = getCurrentInstant ()
                                             CreatedBy = "loopback"
                                             PreviousVersion = None
@@ -650,6 +653,60 @@ module MaintenanceCliTests =
             finally
                 stop.Cancel()
                 server.GetAwaiter().GetResult())
+
+    /// Existing upload scenarios have no Libraries.
+    let private withLoopbackServer refuse action = withCatalogServer (fun () -> Array.empty) (fun _ _ -> ()) refuse action
+
+    /// Inspect the exact root offered for publication, even when the only change is Library ownership.
+    [<TestCase("save", false)>]
+    [<TestCase("commit", true)>]
+    [<TestCase("init", false)>]
+    let ``commands publish ordinary files without stale Library children`` (verb: string, edit: bool) =
+        let mutable libraries = Array.empty<string>
+        let requests = ConcurrentQueue<string * string>()
+        let endpoint = if verb = "commit" then "/branch/commit" else "/branch/save"
+        let refuse (route: string) = if route.ToLowerInvariant() = endpoint then Some(400, "publication inspected") else None
+
+        withCatalogServer (fun () -> libraries) (fun route body -> requests.Enqueue((route, body))) refuse (fun root run ->
+            let library = Directory.CreateDirectory(Path.Combine(root, "library"))
+            let file = Path.Combine(library.FullName, "private.txt")
+            File.WriteAllText(file, "original")
+            if verb <> "init" then
+                let code, output, _ = run [ "maintenance"; "update-index" ]
+                Assert.That(code, Is.Zero, output)
+                let previous = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
+                Assert.That(previous.Index.Values |> Seq.exists (fun directory -> directory.RelativePath = "library"), Is.True)
+
+            libraries <- [| "library" |]
+            File.WriteAllText(file, "local Library edit")
+            if verb <> "init" then
+                let code, output, _ = run [ "maintenance"; "scan"; "--output"; "Json" ]
+                Assert.That(code, Is.Zero, output)
+                use json = JsonDocument.Parse output
+                Assert.That(json.RootElement.GetProperty("ReturnValue").GetProperty("DifferenceCount").GetInt32(), Is.Zero)
+
+            if edit then File.WriteAllText(Path.Combine(root, "second.txt"), "ordinary edit")
+            requests.Clear()
+            let args = if verb = "init" then [ "repository"; "init" ] else [ "branch"; verb; "--message"; "catalog" ]
+            let code, output, error = run (args @ [ "--output"; "Json" ])
+            Assert.That(code, Is.Not.Zero)
+            Assert.That(output + error, Does.Contain "publication inspected")
+            let submitted =
+                requests
+                |> Seq.filter (fun (route, _) -> route = endpoint)
+                |> Seq.exactlyOne
+                |> snd
+                |> deserialize<Grace.Shared.Parameters.Branch.CreateReferenceParameters>
+            let versions =
+                requests
+                |> Seq.filter (fun (route, _) -> route = "/directory/savedirectoryversions")
+                |> Seq.collect (fun (_, body) -> (deserialize<Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters> body).DirectoryVersions)
+                |> Seq.toArray
+            let published = versions |> Array.find (fun version -> version.DirectoryVersionId = submitted.DirectoryVersionId)
+            Assert.That(published.Directories, Is.Empty)
+            Assert.That(published.Files |> Seq.map (fun item -> item.RelativePath), Does.Contain "second.txt")
+            Assert.That(requests |> Seq.exists (fun (_, body) -> body.Contains("private.txt")), Is.False)
+            Assert.That(File.ReadAllText(file), Is.EqualTo "local Library edit"))
 
     /// Runs the real CLI's update-index against the loopback server and returns its exit code and everything it printed.
     let private runUpdateIndexAgainstLoopback outputMode refuse =

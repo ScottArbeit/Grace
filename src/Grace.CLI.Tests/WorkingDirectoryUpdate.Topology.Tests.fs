@@ -287,6 +287,23 @@ module WorkingDirectoryUpdateTopologyTests =
             | WorkingDirectoryUpdate.Topology.Planned result -> WorkingDirectoryUpdate.Topology.Plan.actions result |> should be Empty
             | WorkingDirectoryUpdate.Topology.Rejected _ -> Assert.Fail("Stale Library entries must not block switching."))
 
+    /// A retained ancestor protects only its Library subtree when a Branch drops the other files.
+    [<Test>]
+    let ``ordinary switch removes obsolete siblings beneath a Library parent`` () =
+        withTempRepo (fun root _ ->
+            use _policy = Services.beginLibraryPolicy [| "a/b/library" |]
+            let library = Directory.CreateDirectory(Path.Combine(root, "a", "b", "library"))
+            let path = Path.Combine(library.FullName, "local.txt")
+            File.WriteAllText(path, "unchanged")
+            let old = Path.Combine(root, "a", "b", "old.txt")
+            File.WriteAllBytes(old, [| 1uy |])
+            let previous = status [] [ trackedFile "a/b/old.txt" [| 1uy |] ]
+            let empty = status [] []
+            let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = empty.Index[empty.RootDirectoryId].ToDirectoryVersion }
+            (Services.updateWorkingDirectory previous empty [| dto |] ReferenceId.Empty "switch").GetAwaiter().GetResult()
+            File.Exists(old) |> should equal false
+            File.ReadAllText(path) |> should equal "unchanged")
+
     /// Even an absent Library directory belongs to the Repository's catalog.
     [<Test>]
     let ``switch cannot create missing Library paths`` () =

@@ -1759,7 +1759,7 @@ module Branch =
                                     let mutable localUploadOutcome: DirectoryVersionUploadOutcome option = None
                                     let mutable localDifferences = List<FileSystemDifference>()
 
-                                    match! getGraceWatchStatus () with
+                                    match! watchStatusForPublication () with
                                     | Some graceWatchStatus ->
                                         t0.Value <- 100.0
                                         t1.Value <- 100.0
@@ -1778,7 +1778,7 @@ module Branch =
                                         t0.Value <- 100.0
 
                                         t1.StartTask() // Scan for differences.
-                                        let! differences = scanForDifferences previousGraceStatus
+                                        let! differences = scanForStatusUpdate previousGraceStatus
                                         localDifferences <- differences
                                         //logToAnsiConsole Colors.Verbose $"differences: {serialize differences}"
                                         stopOnFileErrors ()
@@ -4449,7 +4449,7 @@ module Branch =
 
                             let! differences =
                                 if currentBranch.SaveEnabled then
-                                    scanForDifferences newGraceStatus
+                                    scanForStatusUpdate newGraceStatus
                                 else
                                     List<FileSystemDifference>() |> returnTask
 

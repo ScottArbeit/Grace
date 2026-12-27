@@ -425,7 +425,7 @@ module Diff =
                                         task {
                                             t0.StartTask()
 
-                                            match! getGraceWatchStatus () with
+                                            match! watchStatusForPublication () with
                                             | Some graceWatchStatus ->
                                                 t0.Value <- 100.0
                                                 t1.Value <- 100.0
@@ -438,7 +438,7 @@ module Diff =
                                                 let! previousGraceStatus = readGraceStatusFile ()
                                                 t0.Value <- 100.0
                                                 t1.StartTask()
-                                                let! differences = scanForDifferences previousGraceStatus
+                                                let! differences = scanForStatusUpdate previousGraceStatus
                                                 stopOnFileErrors fileErrors
                                                 let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
                                                 stopOnFileErrors fileErrors
@@ -817,7 +817,7 @@ module Diff =
                                         let mutable rootDirectorySha256Hash = Sha256Hash String.Empty
 
                                         // Watch supplies the current root. Otherwise scan the working copy before comparing.
-                                        match! getGraceWatchStatus () with
+                                        match! watchStatusForPublication () with
                                         | Some graceWatchStatus ->
                                             t0.Value <- 100.0
                                             t1.Value <- 100.0
@@ -831,7 +831,7 @@ module Diff =
                                             let! previousGraceStatus = readGraceStatusFile ()
                                             t0.Value <- 100.0
                                             t1.StartTask()
-                                            let! differences = scanForDifferences previousGraceStatus
+                                            let! differences = scanForStatusUpdate previousGraceStatus
                                             stopOnFileErrors fileErrors
                                             let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
                                             stopOnFileErrors fileErrors

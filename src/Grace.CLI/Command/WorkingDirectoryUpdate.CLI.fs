@@ -331,7 +331,7 @@ module internal WorkingDirectoryUpdate =
 
         /// Finds the first descendant that is not tracked, a leftover temporary file or, for a retry, an exact entry that the recorded operation already wrote.
         let private firstUnsafeDescendant
-            classifierInput
+            (classifierInput: Services.RepositoryPathClassifierInput)
             files
             directories
             (leftovers: Dictionary<string, RelativePath>)
@@ -339,6 +339,7 @@ module internal WorkingDirectoryUpdate =
             localRoot
             rootDirectory
             =
+            let owned = Services.libraryOwnsRelativePath classifierInput.PathComparison classifierInput.Libraries
             let rec visit fullPath =
                 let children =
                     DirectoryInfo(fullPath).GetFileSystemInfos()
@@ -358,6 +359,14 @@ module internal WorkingDirectoryUpdate =
                     let childKind = if child :? DirectoryInfo then Directory else File
 
                     match localClassification classifierInput files directories child.FullName childRelative childKind with
+                    | Error _ when owned childRelative -> ()
+                    | Error value when
+                        value.Classification = Untracked
+                        && childKind = Directory
+                        && isNull child.LinkTarget
+                        && (classifierInput.Libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap childRelative))
+                        ->
+                        conflict <- visit child.FullName
                     | Error _ when leftovers.ContainsKey(pathKey childRelative) -> ()
                     | Error rejection when
                         rejection.Classification <> Untracked
@@ -454,6 +463,12 @@ module internal WorkingDirectoryUpdate =
                             | Directory ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath targetDirectory Directory with
                                 | Error value when
+                                    value.Classification = Untracked
+                                    && isNull (DirectoryInfo(fullPath).LinkTarget)
+                                    && (scanInput.Libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap targetDirectory))
+                                    ->
+                                    rejection <- firstUnsafeDescendant fullPath
+                                | Error value when
                                     allowTargetReplacement
                                     && value.Classification = Untracked
                                     ->
@@ -473,7 +488,11 @@ module internal WorkingDirectoryUpdate =
 
                         match fullPathUnderRoot scanInput.RootDirectory targetPath with
                         | Error value -> rejection <- Some value
-                        | Ok _ when owned targetPath -> rejection <- Some { Path = targetPath; Classification = Ignored }
+                        | Ok fullPath when
+                            owned targetPath
+                            || (Directory.Exists(fullPath) && (scanInput.Libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap targetPath)))
+                            ->
+                            rejection <- Some { Path = targetPath; Classification = Ignored }
                         | Ok fullPath ->
                             match actualKind fullPath with
                             | Missing when isDeletedByUser (trackedFiles.ContainsKey(pathKey targetPath)) ->

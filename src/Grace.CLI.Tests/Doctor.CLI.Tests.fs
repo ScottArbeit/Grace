@@ -2455,6 +2455,7 @@ module DoctorCliTests =
                             let scan = report.Checks |> Array.find (fun check -> check.Id = "working-tree.scan")
                             scan.Status |> should equal "Warning"
                             scan.Summary |> should contain "Library catalog"
+                            scan.Summary |> should contain "GRACE_TOKEN"
                             report.Status |> should equal "Warning"
                             scans |> should equal 0))))
 
