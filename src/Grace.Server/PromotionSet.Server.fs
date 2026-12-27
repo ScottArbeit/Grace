@@ -929,7 +929,6 @@ module PromotionSet =
                     |]
 
                 let promotionSetId = Guid.Parse(parameters.PromotionSetId)
-                let correlationId = getCorrelationId context
 
                 // Event metadata names an identity without a name claim, such as a personal access token, "http".
                 let callerUserId =

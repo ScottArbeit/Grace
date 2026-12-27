@@ -2301,7 +2301,6 @@ module Branch =
 
                 let! parameters = context |> parse<AssignParameters>
                 context.Items.Add("Command", nameof Assign)
-                context.Items[ "AssignParameters" ] <- parameters
 
                 context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
                 |> ignore
