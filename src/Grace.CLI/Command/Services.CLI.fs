@@ -1317,6 +1317,13 @@ module Services =
     /// Checks whether a repository directory remains eligible for Grace indexing.
     let shouldNotIgnoreDirectory (directoryPath: string) = not <| shouldIgnoreDirectory directoryPath
 
+    /// Watch needs the exact path to retry a failed working-file read without retrying unrelated I/O failures.
+    type internal WorkingFileReadException(path: string, cause: exn) =
+        inherit IOException($"Error reading {path}: {cause.Message}", cause)
+
+        /// The working file Watch should queue for upload.
+        member _.FilePath = path
+
     /// Reads an eligible file. A failed read must never produce a partial DirectoryVersion.
     let private readRequiredFileVersion (fileInfo: FileInfo) =
         task {
@@ -1348,6 +1355,8 @@ module Services =
                         true
                         lastWriteTimeUtc
             with
+            | :? IOException as ex -> return raise (WorkingFileReadException(fileInfo.FullName, ex))
+            | :? UnauthorizedAccessException as ex -> return raise (WorkingFileReadException(fileInfo.FullName, ex))
             | ex -> return raise (IOException($"Error reading {fileInfo.FullName}: {ex.Message}", ex))
         }
 
@@ -5175,7 +5184,7 @@ module Services =
         Path.GetFullPath(Path.Combine(tempDirectory.FullName, $"{Path.GetRandomFileName()}.gracetmp"))
 
     /// Copies a file to the Object Directory, and returns a new FileVersion. The SHA-256 hash is computed and included in the object file name.
-    let copyToObjectDirectory (filePath: FilePath) : Task<FileVersion option> =
+    let private copyToObjectDirectoryCore required (filePath: FilePath) : Task<FileVersion option> =
         task {
             try
                 if File.Exists(filePath) then
@@ -5254,12 +5263,14 @@ module Services =
                             File.Delete(tempFilePath)
                             let objectFilePathInfo = FileInfo(objectFilePath)
                             return Some(createFileVersion objectFilePathInfo)
-                //return result
                 else
+                    // Exists also returns false on access errors. Ask the filesystem for the reason before reporting a missing file.
+                    if required then File.GetAttributes(filePath) |> ignore
                     let message = $"File {filePath} does not exist."
                     reportFileError message [ message ]
                     return None
             with
+            | ex when required -> return raise (IOException($"Error copying {filePath}: {ex.Message}", ex))
             | ex ->
                 reportFileError
                     $"Error copying {filePath}: {ex.Message}"
@@ -5270,7 +5281,10 @@ module Services =
                 return None
         }
 
-    /// Coordinates copy updated files to object cache core behavior for this CLI command path.
+    /// Optional cache fills report errors and let the caller decide whether the content is still needed.
+    let copyToObjectDirectory filePath = copyToObjectDirectoryCore false filePath
+
+    /// A command must copy every changed file before it can publish the new root.
     let private copyUpdatedFilesToObjectCacheCore (progressTask: ProgressTask option) (differences: List<FileSystemDifference>) =
         task {
             // Get the list of files that have been added or changed.
@@ -5307,7 +5321,7 @@ module Services =
                         ValueTask(
                             task {
                                 //logToAnsiConsole Colors.Verbose $"In Services.CLI.copyToObjectDirectory: Copying {relativePath} to object storage."
-                                match! copyToObjectDirectory (Path.Combine(Current().RootDirectory, relativePath)) with
+                                match! copyToObjectDirectoryCore true (Path.Combine(Current().RootDirectory, relativePath)) with
                                 | Some fileVersion -> newFileVersions.Enqueue(fileVersion.ToLocalFileVersion(DateTime.UtcNow))
                                 //logToAnsiConsole Colors.Verbose $"Copied {fileVersion.RelativePath} to {fileVersion.GetObjectFileName} in object storage."
                                 | None -> raise (IOException($"Could not copy {relativePath} to the object cache."))

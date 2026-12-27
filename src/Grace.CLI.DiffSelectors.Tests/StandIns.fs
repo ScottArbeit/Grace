@@ -169,15 +169,10 @@ module Services =
     /// Supply a stable request identifier.
     let getCorrelationId _ = "selectors"
 
-    let mutable private fileErrors: System.Collections.Concurrent.ConcurrentQueue<string> option = None
-
-    /// Route synthetic read errors to the current comparison until it finishes.
-    let collectFileErrors errors =
-        let previous = fileErrors
-        fileErrors <- Some errors
-
+    /// Scan failures fault the task directly. This comparison has no other file diagnostics.
+    let collectFileErrors (_: System.Collections.Concurrent.ConcurrentQueue<string>) =
         { new System.IDisposable with
-            member _.Dispose() = fileErrors <- previous
+            member _.Dispose() = ()
         }
 
     /// Supply the current root only when the synthetic Watch is running.
@@ -205,10 +200,9 @@ module Services =
         if watchRunning then unexpected ()
 
         if rejectRead then
-            fileErrors
-            |> Option.iter (fun errors -> errors.Enqueue "Unreadable edit")
-
-        Task.FromResult(Option.defaultWith unexpected editPending)
+            Task.FromException<bool>(System.IO.IOException("Unreadable edit"))
+        else
+            Task.FromResult(Option.defaultWith unexpected editPending)
 
     /// Supply a changed file without using an object cache.
     let copyUpdatedFilesToObjectCache _ changed =
