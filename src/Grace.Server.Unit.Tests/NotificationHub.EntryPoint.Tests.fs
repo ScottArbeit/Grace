@@ -316,7 +316,17 @@ type NotificationHubEntryPointTests() =
                     Assert.That(readerRefusal, Is.EqualTo(None))
                     Assert.That(noGrantRefusal, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
                     Assert.That(server.Members(repositoryGroupKey repositoryId), Is.EqualTo([ "reader" ]))
-                    Assert.That(server.Received "reader", Is.EqualTo([ "NotifyAutomationEvent"; $"NotifyLibraryCatalogChanged/{repositoryId}" ]))
+
+                    Assert.That(
+                        server.Received "reader",
+                        Is.EqualTo(
+                            [
+                                "NotifyAutomationEvent"
+                                $"NotifyLibraryCatalogChanged/{repositoryId}"
+                            ]
+                        )
+                    )
+
                     Assert.That(server.Received "no-grant", Is.Empty))
             )
         }

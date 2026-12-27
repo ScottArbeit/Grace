@@ -105,8 +105,7 @@ module internal LibraryWatch =
         let mutable pending = 0
 
         /// Ignore notifications for other Repositories.
-        member _.Changed(id: Guid) =
-            if id = repositoryId then Interlocked.Exchange(&pending, 1) |> ignore
+        member _.Changed(id: Guid) = if id = repositoryId then Interlocked.Exchange(&pending, 1) |> ignore
 
         /// A catalog change may have occurred while the connection was down.
         member _.Reconnected() = Interlocked.Exchange(&pending, 1) |> ignore

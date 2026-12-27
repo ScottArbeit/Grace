@@ -354,7 +354,10 @@ module Library =
                     with
                 | Ok result ->
                     let clients () =
-                        context.RequestServices.GetRequiredService<IHubContext<Notification.NotificationHub, Notification.IGraceClientConnection>>().Clients
+                        context
+                            .RequestServices
+                            .GetRequiredService<IHubContext<Notification.NotificationHub, Notification.IGraceClientConnection>>()
+                            .Clients
 
                     do! Notification.notifyLibraryCatalogChanged clients ids.RepositoryId result.Outcome
                     return! ok context result

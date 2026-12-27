@@ -242,7 +242,7 @@ module LibraryWatchTests =
             let timer = ports configuration (fun () -> now) calls (fun () -> Task.FromResult remote) (fun () -> Task.CompletedTask)
             let mutable state = LibraryWatch.initialState now empty
 
-            for second in 0 .. 125 do
+            for second in 0..125 do
                 now <- DateTime.UnixEpoch.AddSeconds(float second)
                 if second = 61 then remote <- empty
                 let! next = LibraryWatch.tick timer CancellationToken.None false false state
@@ -641,8 +641,7 @@ module LibraryWatchTests =
             let now = DateTime.UtcNow
             let changed = catalog configuration.RepositoryId [| "Library"; "Added" |]
 
-            let tickPorts =
-                ports configuration (fun () -> now.AddSeconds(60.0)) calls (fun () -> Task.FromResult changed) (fun () -> Task.CompletedTask)
+            let tickPorts = ports configuration (fun () -> now.AddSeconds(60.0)) calls (fun () -> Task.FromResult changed) (fun () -> Task.CompletedTask)
 
             let! next = LibraryWatch.tick tickPorts CancellationToken.None false false (LibraryWatch.initialState now startup)
             Assert.That(next.Catalog, Is.EqualTo(changed))

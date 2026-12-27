@@ -10564,8 +10564,7 @@ module Watch =
 
                     let catalogRefresh = LibraryWatch.CatalogRefresh(operationalConfiguration.RepositoryId)
 
-                    use notifyLibraryCatalog =
-                        signalRConnection.On<RepositoryId>("NotifyLibraryCatalogChanged", fun id -> catalogRefresh.Changed(id))
+                    use notifyLibraryCatalog = signalRConnection.On<RepositoryId>("NotifyLibraryCatalogChanged", (fun id -> catalogRefresh.Changed(id)))
 
                     use notifyLibraryContent =
                         signalRConnection.On<Grace.Types.Library.LibraryContentAvailable>(

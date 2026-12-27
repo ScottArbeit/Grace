@@ -933,7 +933,10 @@ module Notification =
         task {
             if outcome = OutcomeKind.Accepted then
                 try
-                    do! clients().Group(repositoryGroupKey repositoryId).NotifyLibraryCatalogChanged(repositoryId)
+                    do!
+                        clients()
+                            .Group(repositoryGroupKey repositoryId)
+                            .NotifyLibraryCatalogChanged(repositoryId)
                 with
                 | ex -> log.LogWarning(ex, "Library catalog notification failed for RepositoryId {RepositoryId}.", repositoryId)
         }
