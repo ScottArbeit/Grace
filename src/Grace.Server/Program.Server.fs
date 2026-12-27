@@ -578,7 +578,7 @@ module Program =
 
                 siloBuilder.Services.AddKeyedSingleton<IGrainStorage>(
                     GraceDiffStorage,
-                    Func<IServiceProvider, obj, IGrainStorage>(fun _ name -> DiffBlobGrainStorage(string name, Context.blobServiceClient, diffContainerName))
+                    Func<IServiceProvider, obj, IGrainStorage>(fun _ _ -> DiffBlobGrainStorage(Context.blobServiceClient, diffContainerName))
                 )
                 |> ignore
 
