@@ -6273,8 +6273,7 @@ module BranchDeleteCascadeStorage =
 
 /// Drives the real Branch grain's logical delete through its child-branch cascade, and the subscriber's Reference
 /// cascade that its LogicalDeleted event starts (#1405). Branches and References are real grains over stored documents.
-/// The Branch grain and the subscriber list children and References through a recording Cosmos container that reads
-/// those same documents, so a delete that committed shows in the next listing.
+/// The coordinator reads the same Branch documents the actors write. A recording container lists References.
 [<NonParallelizable>]
 type BranchDeleteReferenceCascadeTests() =
     let repositoryId = Guid.Parse("11111111-1158-4000-8000-0000000000c1")
@@ -6348,7 +6347,7 @@ type BranchDeleteReferenceCascadeTests() =
                     .State[0]
             ]
 
-    /// Whether a stored history has more logical deletes than undeletes, as the child-branch query's filter counts them.
+    /// Whether a stored history has more logical deletes than undeletes.
     let isLogicallyDeleted (branchEvents: BranchEvent list) =
         let count predicate =
             branchEvents
@@ -6377,11 +6376,8 @@ type BranchDeleteReferenceCascadeTests() =
 
         System.Text.Json.JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, JsonSerializerOptions)
 
-    /// Answers the queries a Branch grain or the subscriber sends, from the stored documents. A Reference query returns
-    /// the queried branch's References of the queried types, newest first, each as `listed` gives its row. The
-    /// child-branch query returns the children that aren't logically deleted. Every other query returns nothing.
+    /// Return the stored References matching this Branch and the requested types, newest first.
     let answer
-        (branches: (BranchId * StoredGrainDocument<List<BranchEvent>>) list)
         (references: (ReferenceDto * StoredGrainDocument<List<ReferenceEvent>>) list)
         (listed: ReferenceDto -> StoredGrainDocument<List<ReferenceEvent>> -> obj)
         (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition)
@@ -6413,24 +6409,6 @@ type BranchDeleteReferenceCascadeTests() =
                            |> List.contains (Grace.Shared.Utilities.getDiscriminatedUnionCaseName referenceDto.ReferenceType)))
                 |> List.sortByDescending (fun (referenceDto, _) -> referenceDto.CreatedAt)
                 |> List.map (fun (referenceDto, document) -> listed referenceDto document)
-                |> List.toArray
-            ]
-        | Some grainType when grainType = Grace.Actors.Constants.StateName.Branch ->
-            [
-                branches
-                |> List.filter (fun (_, document) ->
-                    let events = BranchDeleteCascadeStorage.storedEvents document
-
-                    let parentBranchId =
-                        events
-                        |> List.tryPick (fun branchEvent ->
-                            match branchEvent.Event with
-                            | BranchEventType.Created (_, _, parentBranchId, _, _, _, _, _, _, _, _) -> Some $"{parentBranchId}"
-                            | _ -> None)
-
-                    parentBranchId = parameter "@parentBranchId"
-                    && not (isLogicallyDeleted events))
-                |> List.map (fun (branchId, _) -> box (Grace.Actors.Services.BranchIdValue(branchId = branchId)))
                 |> List.toArray
             ]
         | _ -> [ Array.empty<obj> ]
@@ -6520,9 +6498,21 @@ type BranchDeleteReferenceCascadeTests() =
 
                 grain
 
+            let root = BranchDeleteCascadeStorage.storedDocument<BranchEvent> [ branchCreated mainBranchId "main" DefaultParentBranchId ]
+            let find id = if id = mainBranchId then root else branches |> List.find (fst >> (=) id) |> snd
+            let store = BranchTestStore.create find (List.map fst branches)
+            let coordinator = lazy (
+                let grain = Grace.Actors.BranchRelationships.Coordinator(store)
+                let id = GrainId.Create(GrainType.Create("coordinator"), GrainIdKeyExtensions.CreateGuidKey(repositoryId))
+                ActorTestHarness.attachGrain grain id factory.Value ignore
+                grain)
+
             factory.Value <-
                 ActorTestHarness.grainFactory (fun grainInterface key ->
-                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                    if grainInterface = typeof<Grace.Actors.BranchRelationships.ICoordinator> then
+                        box coordinator.Value
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor>
+                         || grainInterface = typeof<Grace.Actors.BranchRelationships.IStep> then
                         box (activateBranch (unbox<Guid> key))
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
                         box (activateReference (unbox<Guid> key))
@@ -6543,7 +6533,7 @@ type BranchDeleteReferenceCascadeTests() =
                 | Some (_, row) -> row
                 | None -> box (referenceRow document)
 
-            let container = Grace.Server.Unit.Tests.RecordingReferenceContainer(answer branches references listed)
+            let container = Grace.Server.Unit.Tests.RecordingReferenceContainer(answer references listed)
             let previousProvider = Grace.Actors.Context.actorStateStorageProvider
             let previousContainer = Grace.Actors.Context.cosmosContainer
             let answers = List<Result<string, string>>()
@@ -6588,6 +6578,7 @@ type BranchDeleteReferenceCascadeTests() =
                     ActorTestHarness.withActorContext factory.Value (fun () ->
                         task {
                             for step in steps do
+                                RequestContext.Set(nameof RepositoryId, repositoryId)
                                 match step with
                                 | BranchDeleteCascadeStorage.Command (branchId, command, correlationId) ->
                                     let grain = activateBranch branchId
@@ -7306,7 +7297,7 @@ type BranchDeleteReferenceCascadeTests() =
             Assert.Multiple(
                 Action (fun () ->
                     match deletes.Answers[0] with
-                    | Error message -> Assert.That(message, Does.Contain($"{childBranchId}"))
+                    | Error message -> Assert.That(message, Does.Not.Contain($"{childBranchId}"))
                     | Ok _ -> Assert.Fail("The forced parent delete succeeded while its child's delete failed.")
 
                     Assert.That(deletes.Answers[1], Is.EqualTo(answeredOk))

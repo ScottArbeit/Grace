@@ -139,11 +139,20 @@ type RepositoryCreateRetryTests() =
                         else
                             answer
 
+                    let branchGrains = ConcurrentDictionary<Guid, obj>()
+                    let branchFor key =
+                        branchGrains.GetOrAdd(key, fun id -> activate "branch" id (Grace.Actors.Branch.BranchActor(branch.Activate())))
+
                     let resolve (kind: Type) (key: Guid) =
                         if kind = typeof<IRepositoryActor> then
                             activate "repository" key (Grace.Actors.Repository.RepositoryActor(repository.Activate(), factory.Value))
+                        elif kind = typeof<Grace.Actors.BranchRelationships.ICoordinator> then
+                            let store = BranchTestStore.create (fun _ -> branch) []
+                            activate "coordinator" key (Grace.Actors.BranchRelationships.Coordinator(store))
+                        elif kind = typeof<Grace.Actors.BranchRelationships.IStep> then
+                            branchFor key
                         elif kind = typeof<IBranchActor> then
-                            let grain = activate "branch" key (Grace.Actors.Branch.BranchActor(branch.Activate()))
+                            let grain = branchFor key
                             box (ActorTestHarness.dispatchProxy<IBranchActor> (recording grain))
                         elif kind = typeof<IDirectoryVersionActor> then
                             let grain =

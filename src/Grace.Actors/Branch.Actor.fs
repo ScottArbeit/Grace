@@ -881,13 +881,10 @@ module Branch =
         if branchEvent.Metadata.Properties.ContainsKey(nameof ReferenceId) then
             returnValue.Properties.Add(nameof ReferenceId, Guid.Parse(branchEvent.Metadata.Properties[nameof ReferenceId]))
 
-        if branchEvent.Metadata.Properties.ContainsKey("ChildBranchResults") then
-            returnValue.Properties.Add("ChildBranchResults", branchEvent.Metadata.Properties["ChildBranchResults"])
-
         returnValue
 
-    /// A Branch rebuild can wait for the same PromotionSet that needs to read the last Promotion or mark the Branch
-    /// for recomputation. Admit those two calls while the rebuild is suspended (Issue #1342 and Issue #34).
+    /// A rebuild may wait on a PromotionSet that reads or marks this Branch. Structural requests only forward
+    /// to the Repository coordinator. Its versioned steps still require exclusive Branch turns.
     [<Orleans.Concurrency.MayInterleave("MayInterleaveWhileBusy")>]
     type BranchActor([<PersistentState(StateName.Branch, Constants.GraceActorStorage)>] state: IPersistentState<List<BranchEvent>>) =
         inherit Grain()
@@ -897,6 +894,36 @@ module Branch =
         let log = loggerFactory.CreateLogger("Branch.Actor")
 
         let mutable branchDto: BranchDto = BranchDto.Default
+
+        let mutable uncertainWrite = false
+        let forwarding = Dictionary<Guid, CancellationTokenSource>()
+        let forwardingKey = "BranchForwardingId"
+
+        /// Retirement holds queued steps until running requests return. Release unrelated forwarders so the
+        /// coordinator can reach the next activation. The RPC itself keeps its original condition and runs to completion.
+        let releaseForwarders () =
+            let current = RequestContext.Get forwardingKey
+            for KeyValue (id, waiter) in forwarding |> Seq.toArray do
+                if not (Object.Equals(current, id)) then waiter.Cancel()
+
+        /// Tag this call chain so a step retiring its own activation can still return its actual result.
+        let forward correlation (send: unit -> Task<Result<'T, GraceError>>) =
+            task {
+                let id = Guid.NewGuid()
+                use waiter = new CancellationTokenSource()
+                let previous = RequestContext.Get forwardingKey
+                forwarding.Add(id, waiter)
+                try
+                    RequestContext.Set(forwardingKey, id)
+                    try
+                        return! (send ()).WaitAsync(waiter.Token)
+                    with :? OperationCanceledException when waiter.IsCancellationRequested ->
+                        return Error(BranchRelationships.retry correlation)
+                finally
+                    forwarding.Remove id |> ignore
+                    if isNull previous then RequestContext.Remove forwardingKey |> ignore
+                    else RequestContext.Set(forwardingKey, previous)
+            }
 
         let mutable currentCommand = String.Empty
 
@@ -1063,23 +1090,24 @@ module Branch =
                     branchDto <- branchDtoWithLatestReferences
             }
 
-        /// Only the recompute flag and the read of the installed Promotion can bypass a suspended Branch request.
+        /// Preserve the PromotionSet callbacks and admit only forwarding calls alongside them.
         static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
-            if request.GetInterfaceType() <> typeof<IBranchActor> then
-                false
-            else
-                let methodName = request.GetMethod().Name
-
-                methodName = nameof Unchecked.defaultof<IBranchActor>.MarkForRecompute
-                || methodName = nameof
-                                    Unchecked.defaultof<IBranchActor>
-                                        .GetLatestPromotion
+            match request.GetMethod().Name with
+            | "GetLatestPromotion"
+            | "MarkForRecompute" -> request.GetInterfaceType() = typeof<IBranchActor>
+            | "ReceiveReminderAsync" -> true
+            | "Handle"
+            | "HandleWithDirectoryPermissions" when request.GetInterfaceType() = typeof<IBranchActor> ->
+                BranchRelationships.structural (request.GetArgument(0) :?> BranchCommand)
+            | _ -> false
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
-        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
+        member private this.DeactivateActorOnIdle() =
+            releaseForwarders ()
+            this.DeactivateOnIdle()
 
         /// Release the stored and current names before erasing the history needed to retry a failed clear.
         member private this.EraseBranch correlationId =
@@ -1111,7 +1139,9 @@ module Branch =
                         memoryCache.RemoveDeletedBranchIdEntry branchId
                         // Storage may have committed even if the reply failed. Reload before answering another lookup.
                         try
+                            uncertainWrite <- true
                             do! state.ClearStateAsync()
+                            uncertainWrite <- false
                         finally
                             this.DeactivateActorOnIdle()
                     })
@@ -1238,9 +1268,27 @@ module Branch =
                     // Physical deletion already cleared storage. Publish the event without recreating the record.
                     if branchEvent.Event <> PhysicalDeleted
                        && shouldPersistAndPublishBranchEvent branchEvent.Event then
-                        match! persistBranchEventWithDurableRecovery state branchEvent with
+                        let! outcome =
+                            task {
+                                match branchEvent.Event with
+                                | Created _ | ParentBranchUpdated _ | LogicalDeleted _ | Undeleted ->
+                                    state.State.Add branchEvent
+                                    uncertainWrite <- true
+                                    try
+                                        do! state.WriteStateAsync()
+                                        uncertainWrite <- false
+                                        return Persisted
+                                    with ex ->
+                                        this.DeactivateActorOnIdle()
+                                        return raise ex
+                                | _ ->
+                                    return! persistBranchEventWithDurableRecovery state branchEvent
+                            }
+                        match outcome with
                         | Persisted -> ()
                         | FailedRecovered writeError ->
+                            // RetireOnFailedSave has already requested deactivation even when the reload succeeded.
+                            releaseForwarders ()
                             branchDto <-
                                 state.State
                                 |> Seq.fold (fun durableBranch branchEvent -> durableBranch |> BranchDto.UpdateDto branchEvent) BranchDto.Default
@@ -1328,6 +1376,11 @@ module Branch =
 
             /// Receives a Grace reminder.
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
+                let coordinator = orleansClient.GetGrain<BranchRelationships.ICoordinator>(getRepositoryId ())
+                forward reminder.CorrelationId (fun () -> coordinator.Remind(this.GetPrimaryKey(), reminder))
+
+        /// Recheck deletion and outstanding References before clearing the validated version.
+        member private this.ProcessReminder(reminder: ReminderDto) =
                 this.correlationId <- reminder.CorrelationId
 
                 task {
@@ -1440,41 +1493,8 @@ module Branch =
             && String.Equals(branchDto.BranchName, name, StringComparison.OrdinalIgnoreCase)
             && branchDto.Ownership = ResourceOwnership.RepositoryOwned
 
-        interface IBranchActor with
-            /// Recheck after the Repository resolves the name a second time.
-            member this.IsPublicDefault ownerId organizationId repositoryId name =
-                Task.FromResult(
-                    branchDto.Visibility = ResourceVisibility.Public
-                    && this.MatchesDefault(ownerId, organizationId, repositoryId, name)
-                )
-
-            /// Returns the persisted Branch event stream for replay or audit.
-            member this.GetEvents correlationId =
-                task {
-                    this.correlationId <- correlationId
-                    return state.State :> IReadOnlyList<BranchEvent>
-                }
-
-            /// Reports whether this Branch actor has persisted state.
-            member this.Exists correlationId =
-                this.correlationId <- correlationId
-                branchDto.UpdatedAt.IsSome |> returnTask
-
-            /// Reports whether this Branch actor state is marked logically deleted.
-            member this.IsDeleted correlationId =
-                this.correlationId <- correlationId
-                branchDto.DeletedAt.IsSome |> returnTask
-
-            /// Routes a public actor command to the domain operation that validates and persists it.
-            member this.Handle command metadata =
-                (this :> IBranchActor)
-                    .HandleWithDirectoryPermissions
-                    command
-                    metadata
-                    None
-
-            /// The server supplies the caller's current paths separately from persisted event metadata.
-            member this.HandleWithDirectoryPermissions command metadata permissions =
+        /// Validate and apply one command in an exclusive Branch turn.
+        member private this.RunCommand (command: BranchCommand) (metadata: EventMetadata) permissions =
                 /// Checks whether command validation succeeded before emitting the domain event.
                 let isValid (command: BranchCommand) (metadata: EventMetadata) referenceDisposition =
                     task {
@@ -2116,194 +2136,60 @@ module Branch =
                                         | Error error -> return Error error
                                     | RemoveReference referenceId -> return Ok(ReferenceRemoved referenceId)
                                     | DeleteLogical (force, deleteReason, reassignChildBranches, newParentBranchId) ->
-                                        // Check for child branches
-                                        let! childBranches =
-                                            getChildBranches branchDto.RepositoryId branchDto.BranchId Int32.MaxValue false metadata.CorrelationId
+                                        /// Reads branch logical-delete retention days from event metadata when the caller supplied it.
+                                        let tryGetLogicalDeleteDaysFromMetadata () =
+                                            match metadata.Properties.TryGetValue("RepositoryLogicalDeleteDays") with
+                                            | true, value ->
+                                                let mutable parsed = 0.0f
 
-                                        if childBranches.Length > 0
-                                           && not reassignChildBranches
-                                           && not force then
-                                            // Cannot delete branch with children without reassigning or forcing deletion
-                                            return
-                                                Error(
-                                                    GraceError.Create
-                                                        (BranchError.getErrorMessage BranchError.CannotDeleteBranchesWithChildrenWithoutReassigningChildren)
-                                                        metadata.CorrelationId
-                                                )
-                                        else
-                                            // Track results for child branch operations
-                                            let childBranchResults = System.Collections.Concurrent.ConcurrentBag<string>()
-                                            let failedChildBranchIds = System.Collections.Concurrent.ConcurrentBag<BranchId>()
+                                                if Single.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, &parsed) then
+                                                    Some parsed
+                                                else
+                                                    None
+                                            | _ -> None
 
-                                            // If force is set and there are child branches, delete them recursively
-                                            if force && childBranches.Length > 0 then
-                                                do!
-                                                    Parallel.ForEachAsync(
-                                                        childBranches,
-                                                        Constants.ParallelOptions,
-                                                        (fun childBranch ct ->
-                                                            ValueTask(
-                                                                task {
-                                                                    let childBranchActorProxy =
-                                                                        Branch.CreateActorProxy
-                                                                            childBranch.BranchId
-                                                                            branchDto.RepositoryId
-                                                                            metadata.CorrelationId
+                                        let! logicalDeleteDays =
+                                            match tryGetLogicalDeleteDaysFromMetadata () with
+                                            | Some days -> Task.FromResult days
+                                            | None ->
+                                                task {
+                                                    let repositoryActorProxy = Repository.CreateActorProxy branchDto.RepositoryId metadata.CorrelationId
 
-                                                                    let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
+                                                    let! repositoryDto = repositoryActorProxy.Get(metadata.CorrelationId)
+                                                    return repositoryDto.LogicalDeleteDays
+                                                }
 
-                                                                    // Recursively delete child branch with force
-                                                                    match!
-                                                                        childBranchActorProxy.Handle
-                                                                            (DeleteLogical(
-                                                                                true,
-                                                                                $"Parent branch {branchDto.BranchName} is being deleted.",
-                                                                                false,
-                                                                                None
-                                                                            ))
-                                                                            childMetadata
-                                                                        with
-                                                                    | Ok _ -> childBranchResults.Add($"Deleted child branch: {childBranch.BranchName}")
-                                                                    | Error error ->
-                                                                        log.LogError(
-                                                                            "{CurrentInstant}: Error deleting child branch {ChildBranchId}: {Error}",
-                                                                            getCurrentInstantExtended (),
-                                                                            childBranch.BranchId,
-                                                                            error
-                                                                        )
+                                        // The References react to the stored and published LogicalDeleted event
+                                        // (#1405): the subscriber deletes them. The event names this branch and
+                                        // carries the retention each Reference delete uses, so a redelivery after
+                                        // this branch is erased still deletes them with the same retention.
+                                        metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
+                                        metadata.Properties[ nameof BranchName ] <- $"{branchDto.BranchName}"
 
-                                                                        childBranchResults.Add($"Failed to delete child branch: {childBranch.BranchName}")
-                                                                        failedChildBranchIds.Add childBranch.BranchId
-                                                                }
-                                                                :> Task
-                                                            ))
-                                                    )
+                                        metadata.Properties[ "RepositoryLogicalDeleteDays" ] <-
+                                            logicalDeleteDays.ToString("R", CultureInfo.InvariantCulture)
 
-                                            // getChildBranches finds children by the parent they were created under, and
-                                            // returns each one's current state. A child an earlier attempt of this delete
-                                            // already moved names its new parent now, so it stays where it was moved.
-                                            let childBranchesToReassign =
-                                                childBranches
-                                                |> Array.filter (fun childBranch -> childBranch.ParentBranchId = branchDto.BranchId)
+                                        // Stored before the event, so a reminder exists for every stored deletion.
+                                        // One whose event was never stored, or was undone, erases nothing.
+                                        let (physicalDeletionReminderState: PhysicalDeletionReminderState) =
+                                            {
+                                                RepositoryId = branchDto.RepositoryId
+                                                BranchId = branchDto.BranchId
+                                                BranchName = branchDto.BranchName
+                                                ParentBranchId = branchDto.ParentBranchId
+                                                DeleteReason = deleteReason
+                                                CorrelationId = metadata.CorrelationId
+                                            }
 
-                                            if reassignChildBranches
-                                               && childBranchesToReassign.Length > 0
-                                               && failedChildBranchIds.IsEmpty then
-                                                let targetParentBranchId =
-                                                    match newParentBranchId with
-                                                    | Some id -> id
-                                                    | None -> branchDto.ParentBranchId // Use the deleted branch's parent
+                                        do!
+                                            (this :> IGraceReminderWithGuidKey)
+                                                .ScheduleReminderAsync
+                                                ReminderTypes.PhysicalDeletion
+                                                (Duration.FromDays(float logicalDeleteDays))
+                                                (ReminderState.BranchPhysicalDeletion physicalDeletionReminderState)
+                                                metadata.CorrelationId
 
-                                                // Reassign the child branches still under this branch to the new parent
-                                                do!
-                                                    Parallel.ForEachAsync(
-                                                        childBranchesToReassign,
-                                                        Constants.ParallelOptions,
-                                                        (fun childBranch ct ->
-                                                            ValueTask(
-                                                                task {
-                                                                    let childBranchActorProxy =
-                                                                        Branch.CreateActorProxy
-                                                                            childBranch.BranchId
-                                                                            branchDto.RepositoryId
-                                                                            metadata.CorrelationId
-
-                                                                    let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
-
-                                                                    match! childBranchActorProxy.Handle (UpdateParentBranch targetParentBranchId) childMetadata
-                                                                        with
-                                                                    | Ok _ -> childBranchResults.Add($"Reassigned child branch: {childBranch.BranchName}")
-                                                                    | Error error ->
-                                                                        log.LogError(
-                                                                            "{CurrentInstant}: Error updating parent branch for child {ChildBranchId}: {Error}",
-                                                                            getCurrentInstantExtended (),
-                                                                            childBranch.BranchId,
-                                                                            error
-                                                                        )
-
-                                                                        childBranchResults.Add($"Failed to reassign child branch: {childBranch.BranchName}")
-                                                                        failedChildBranchIds.Add childBranch.BranchId
-                                                                }
-                                                                :> Task
-                                                            ))
-                                                    )
-
-                                            // Every child is deleted (forced) or moved (reassigned) before its parent is deleted.
-                                            // While a child fails, the parent stays, with its References and that child, so the
-                                            // request can be retried. Children already deleted or moved stay that way.
-                                            if not failedChildBranchIds.IsEmpty then
-                                                return
-                                                    Error(
-                                                        (GraceError.Create
-                                                            (BranchError.getErrorMessage BranchError.FailedWhileApplyingEvent)
-                                                            metadata.CorrelationId)
-                                                            .enhance(nameof RepositoryId, branchDto.RepositoryId)
-                                                            .enhance(nameof BranchId, branchDto.BranchId)
-                                                            .enhance("FailedChildBranchIds", String.Join(",", failedChildBranchIds))
-                                                            .enhance ("IsRetryable", "true")
-                                                    )
-                                            else
-                                                // No child failed, so the deletion proceeds.
-                                                /// Reads branch logical-delete retention days from event metadata when the caller supplied it.
-                                                let tryGetLogicalDeleteDaysFromMetadata () =
-                                                    match metadata.Properties.TryGetValue("RepositoryLogicalDeleteDays") with
-                                                    | true, value ->
-                                                        let mutable parsed = 0.0f
-
-                                                        if Single.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, &parsed) then
-                                                            Some parsed
-                                                        else
-                                                            None
-                                                    | _ -> None
-
-                                                let! logicalDeleteDays =
-                                                    match tryGetLogicalDeleteDaysFromMetadata () with
-                                                    | Some days -> Task.FromResult days
-                                                    | None ->
-                                                        task {
-                                                            let repositoryActorProxy = Repository.CreateActorProxy branchDto.RepositoryId metadata.CorrelationId
-
-                                                            let! repositoryDto = repositoryActorProxy.Get(metadata.CorrelationId)
-                                                            return repositoryDto.LogicalDeleteDays
-                                                        }
-
-                                                // The References react to the stored and published LogicalDeleted event
-                                                // (#1405): the subscriber deletes them. The event names this branch and
-                                                // carries the retention each Reference delete uses, so a redelivery after
-                                                // this branch is erased still deletes them with the same retention.
-                                                metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
-                                                metadata.Properties[ nameof BranchName ] <- $"{branchDto.BranchName}"
-
-                                                metadata.Properties[ "RepositoryLogicalDeleteDays" ] <-
-                                                    logicalDeleteDays.ToString("R", CultureInfo.InvariantCulture)
-
-                                                // Stored before the event, so a reminder exists for every stored deletion.
-                                                // One whose event was never stored, or was undone, erases nothing.
-                                                let (physicalDeletionReminderState: PhysicalDeletionReminderState) =
-                                                    {
-                                                        RepositoryId = branchDto.RepositoryId
-                                                        BranchId = branchDto.BranchId
-                                                        BranchName = branchDto.BranchName
-                                                        ParentBranchId = branchDto.ParentBranchId
-                                                        DeleteReason = deleteReason
-                                                        CorrelationId = metadata.CorrelationId
-                                                    }
-
-                                                do!
-                                                    (this :> IGraceReminderWithGuidKey)
-                                                        .ScheduleReminderAsync
-                                                        ReminderTypes.PhysicalDeletion
-                                                        (Duration.FromDays(float logicalDeleteDays))
-                                                        (ReminderState.BranchPhysicalDeletion physicalDeletionReminderState)
-                                                        metadata.CorrelationId
-
-                                                // Add child branch results to metadata for output
-                                                if childBranchResults.Count > 0 then
-                                                    metadata.Properties[ "ChildBranchResults" ] <-
-                                                        childBranchResults.ToArray()
-                                                        |> String.concat Environment.NewLine
-
-                                                return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
+                                        return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
                                     | DeletePhysical ->
                                         do! this.EraseBranch metadata.CorrelationId
                                         return Ok PhysicalDeleted
@@ -2383,6 +2269,79 @@ module Branch =
                     | Ok command -> return! processCommand command metadata referenceDisposition
                     | Error error -> return Error error
                 }
+
+        /// An earlier plan may never adopt a newer activation version, even after a timeout.
+        member private this.MatchesVersion(repository, version) =
+            uncertainWrite <- false
+            let matches =
+                repository = getRepositoryId ()
+                && state.Etag = version
+                && (not state.RecordExists || (branchDto.RepositoryId = repository && branchDto.BranchId = this.GetPrimaryKey()))
+            if not matches then this.DeactivateActorOnIdle()
+            matches
+
+        interface BranchRelationships.IStep with
+            /// Apply just this step. Descendant work stays in the Repository coordinator.
+            member this.Apply(repository, version, command, metadata, permissions) =
+                task {
+                    BranchRelationships.require (BranchRelationships.structural command)
+                    if this.MatchesVersion(repository, version) then
+                        let! result = this.RunCommand command metadata permissions
+                        return result, uncertainWrite
+                    else
+                        return Error(BranchRelationships.retry metadata.CorrelationId), false
+                }
+
+            /// A stale reminder must pass both the version check and the original deletion checks.
+            member this.ClearDeleted(repository, version, reminder) =
+                task {
+                    if this.MatchesVersion(repository, version) then
+                        let! result = this.ProcessReminder reminder
+                        return result, uncertainWrite
+                    else
+                        return Error(BranchRelationships.retry reminder.CorrelationId), false
+                }
+
+        interface IBranchActor with
+            /// Recheck after the Repository resolves the name a second time.
+            member this.IsPublicDefault ownerId organizationId repositoryId name =
+                Task.FromResult(
+                    branchDto.Visibility = ResourceVisibility.Public
+                    && this.MatchesDefault(ownerId, organizationId, repositoryId, name)
+                )
+
+            /// Returns the persisted Branch event stream for replay or audit.
+            member this.GetEvents correlationId =
+                task {
+                    this.correlationId <- correlationId
+                    return state.State :> IReadOnlyList<BranchEvent>
+                }
+
+            /// Reports whether this Branch actor has persisted state.
+            member this.Exists correlationId =
+                this.correlationId <- correlationId
+                branchDto.UpdatedAt.IsSome |> returnTask
+
+            /// Reports whether this Branch actor state is marked logically deleted.
+            member this.IsDeleted correlationId =
+                this.correlationId <- correlationId
+                branchDto.DeletedAt.IsSome |> returnTask
+
+            /// Routes a public actor command to the domain operation that validates and persists it.
+            member this.Handle command metadata =
+                (this :> IBranchActor)
+                    .HandleWithDirectoryPermissions
+                    command
+                    metadata
+                    None
+
+            /// The server supplies the caller's current paths separately from persisted event metadata.
+            member this.HandleWithDirectoryPermissions command metadata permissions =
+                if BranchRelationships.structural command then
+                    let coordinator = orleansClient.GetGrain<BranchRelationships.ICoordinator>(getRepositoryId ())
+                    forward metadata.CorrelationId (fun () -> coordinator.Change(this.GetPrimaryKey(), command, metadata, permissions))
+                else
+                    this.RunCommand command metadata permissions
 
             /// Returns the current Branch actor state snapshot.
             member this.Get correlationId =
