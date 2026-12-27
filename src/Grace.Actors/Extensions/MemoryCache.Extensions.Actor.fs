@@ -235,9 +235,6 @@ module MemoryCache =
             use newCacheEntry = this.CreateEntry("ThreadCounts", Value = threadInfo, AbsoluteExpiration = DateTimeOffset.UtcNow.AddSeconds 6)
             ()
 
-        /// Check if we have an entry in MemoryCache for the current ThreadCount.
-        member this.GetThreadCountEntry() = this.GetFromCache<string> "ThreadCounts"
-
 
     /// Orders publishing a Repository's deleted state in this process's cache against forgetting it (#1220). A lookup
     ///   reads the generation before it asks the Repository actor, and publishes the answer only if no Forget ran since,
