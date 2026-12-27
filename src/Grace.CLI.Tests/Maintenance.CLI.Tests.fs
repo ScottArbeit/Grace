@@ -725,7 +725,10 @@ module MaintenanceCliTests =
 
                 let args =
                     if verb = "init" then
-                        [ "repository"; "init" ]
+                        [ "repository"
+                          "init"
+                          "--directory"
+                          root ]
                     else
                         [
                             "branch"
