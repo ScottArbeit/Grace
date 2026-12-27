@@ -124,6 +124,14 @@ module internal DirectoryVersionWrite =
             else
                 $"{description}. That's too many for one directory"
 
+    /// The error properties describe the previous state. Match the exact diagnostic for this attempted Create.
+    let isSizeError (attempted: DirectoryVersion) (error: GraceError) =
+        match error.Properties.TryGetValue(nameof DirectoryVersionEventType) with
+        | true, eventType when string eventType = getDiscriminatedUnionFullName (Created attempted) ->
+            error.Exception.IsDefault()
+            && error.Error = sizeMessage attempted
+        | _ -> false
+
     /// Preserve the properties of the current DTO even when the attempted event failed.
     let error (current: DirectoryVersion) (directoryVersionEvent: DirectoryVersionEvent) ex =
         let graceError =

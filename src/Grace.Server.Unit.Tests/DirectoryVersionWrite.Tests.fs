@@ -58,6 +58,29 @@ type DirectoryVersionWriteTests() =
     let wrapped ex = capture (fun () -> WrappedException.CreateAndRethrow ex)
     let error event ex = DirectoryVersionWrite.error current { Event = event; Metadata = EventMetadata.New "synthetic" "test" } ex
 
+    /// Return the actor's missing-child result without starting a silo.
+    let missingChildren (parent: DirectoryVersion) : GraceResult<string> =
+        match (Grace.Actors.DirectoryVersion.collectChildDirectoryVersionsForValidation (fun _ -> Task.FromResult None) "synthetic" parent)
+            .GetAwaiter()
+            .GetResult()
+            with
+        | Ok _ -> failwith "Expected a missing child."
+        | Error failure -> Error failure
+
+    /// Use the attempted IDs, since the actor's error describes its previous state.
+    let batchFailure (entries: (DirectoryVersion * GraceResult<string>) list) =
+        let ids =
+            entries
+            |> Seq.map (fun (version, _) -> version.DirectoryVersionId)
+
+        let results =
+            entries
+            |> Seq.map (fun (version, result) -> Some version, result)
+
+        match Grace.Server.DirectoryVersion.combineSaveDirectoryVersionsResults "synthetic" ids results with
+        | Ok _ -> failwith "The rejected save must fail."
+        | Error failure -> failure
+
     /// The message uses the attempted event. The four properties still describe the current actor state and event.
     [<TestCase(5000, "Directory 'thousands' has 5,000 files. That's too many for one directory")>]
     [<TestCase(1, "Directory 'thousands' has 1 file and is too large to save")>]
@@ -99,6 +122,63 @@ type DirectoryVersionWriteTests() =
         let event = Created version
         let result = error event (rejected event ignore raw |> wrapped)
         Assert.That(result.Error, Is.EqualTo("Directory 'media' has 2 files and is too large to save"))
+
+    /// Only the oversized child explains why both ancestors failed.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.``an oversized child explains its missing parent and root``(jsonProperties: bool) =
+        let child = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = "src/thousands")
+        child.Files.AddRange(Seq.replicate 5000 (FileVersion()))
+        let parent = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = "src")
+        parent.Directories.Add(child.DirectoryVersionId)
+        let root = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = ".")
+        root.Directories.Add(parent.DirectoryVersionId)
+        let event = Created child
+        let rejection = error event (rejected event ignore raw |> wrapped)
+
+        if jsonProperties then
+            let key = nameof DirectoryVersionEventType
+            rejection.Properties[ key ] <- System.Text.Json.JsonSerializer.SerializeToElement(rejection.Properties[key])
+
+        let result =
+            batchFailure [ child, Error rejection
+                           parent, missingChildren parent
+                           root, missingChildren root ]
+
+        Assert.That(result.Error, Does.Contain("Directory 'src/thousands' has 5,000 files. That's too many for one directory"))
+        Assert.That(result.Error, Does.Not.Contain("DirectoryVersion"))
+        Assert.That(result.CorrelationId, Is.EqualTo("synthetic"))
+        Assert.That(MissingDirectoryVersions.get result, Is.Empty)
+
+    /// An unrelated write failure and a missing child outside the request still need attention.
+    [<Test>]
+    member _.``a size rejection leaves independent failures and recovery IDs intact``() =
+        let child = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = "media")
+        child.Files.Add(FileVersion())
+        let event = Created child
+        let rejection = error event (rejected event ignore raw |> wrapped)
+        let other = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = "other")
+        let unrelated = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = "unrelated")
+        unrelated.Directories.Add(other.DirectoryVersionId)
+        let dependent = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = "dependent")
+        dependent.Directories.Add(child.DirectoryVersionId)
+        let mixed = DirectoryVersion(DirectoryVersionId = Guid.NewGuid(), RelativePath = "mixed")
+        let absent = Guid.NewGuid()
+        mixed.Directories.AddRange([ child.DirectoryVersionId; absent ])
+
+        let result =
+            batchFailure [ child, Error rejection
+                           other, Error(GraceError.Create "unrelated failure" "synthetic")
+                           unrelated, missingChildren unrelated
+                           dependent, missingChildren dependent
+                           mixed, missingChildren mixed ]
+
+        Assert.That(result.Error, Does.Contain(rejection.Error))
+        Assert.That(result.Error, Does.Contain("unrelated failure"))
+        Assert.That(result.Error, Does.Contain("DirectoryVersion 'unrelated'"))
+        Assert.That(result.Error, Does.Contain("DirectoryVersion 'mixed'"))
+        Assert.That(result.Error, Does.Not.Contain("DirectoryVersion 'dependent'"))
+        Assert.That(MissingDirectoryVersions.get result, Is.EqualTo<Guid>([| absent |]))
 
     /// Non-size failures must still pass through the existing exception response.
     [<Test>]
