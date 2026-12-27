@@ -5,7 +5,8 @@ Checks the hosted and help launchers with only recording stand-ins on PATH.
 .DESCRIPTION
 Every checkout, temporary directory and junction belongs to this script. The Windows framework compiler builds a
 stand-in named dotnet.exe. It records its settings and never loads an assembly. Only the success case runs a
-stand-in test launcher that writes a synthetic TRX.
+stand-in test launcher that writes a synthetic TRX. The interruption cases use the real launcher and a recorder
+that sends Ctrl+C only on a private console shared with the test's own pwsh.
 Pass -ScriptsUnderTest to check another revision's launchers.
 #>
 [CmdletBinding()]
@@ -57,6 +58,8 @@ elseif ($args -contains 'add') {
     Set-Content -LiteralPath "$checkout/scripts/dotnet-test.ps1" -Value 'throw "Unexpected test attempt"'
     if ($env:SCENARIO -eq 'success') {
         Copy-Item -LiteralPath "$env:CASE_ROOT/write-trx.ps1" -Destination "$checkout/scripts/dotnet-test.ps1"
+    } elseif ($env:SCENARIO -eq 'hosted-interrupt') {
+        Get-ChildItem -LiteralPath "$env:CASE_ROOT/scripts" -File | Copy-Item -Destination "$checkout/scripts"
     } elseif ($env:SCENARIO -eq 'linked-cache') {
         Set-Content -LiteralPath "$env:CASE_ROOT/other/keep" -Value 'outside'
         New-Item -ItemType Junction -Path "$packages/linked" -Target "$env:CASE_ROOT/other" | Out-Null
@@ -77,8 +80,33 @@ exit 0
 $program = @'
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 public class Recorder {
+    [DllImport("kernel32.dll")] static extern uint GetConsoleProcessList([Out] uint[] ids, uint size);
+    [DllImport("kernel32.dll")] static extern bool GenerateConsoleCtrlEvent(uint signal, uint group);
     static string Read(string name) { return Environment.GetEnvironmentVariable(name); }
+    // Interrupt after selection, with and without a profile on disk. Never signal the caller's console.
+    static int Interrupt(string root) {
+        string temp = Read("TMP");
+        if (!temp.StartsWith(root + @"\", StringComparison.OrdinalIgnoreCase)) return 20;
+        string records = Path.Combine(temp, "grace-tests-cleanup-" + Guid.ParseExact(Read("GRACE_TEST_CLEANUP_ID"), "N").ToString("N"));
+        string name = "grace-tests-user-" + Guid.NewGuid().ToString("N");
+        Directory.CreateDirectory(@"\\?\" + records);
+        string record = Path.Combine(records, name);
+        File.WriteAllText(@"\\?\" + record, "selected\n");
+        if (Read("SCENARIO") == "interrupt") {
+            Directory.CreateDirectory(@"\\?\" + Path.Combine(temp, name));
+            File.AppendAllText(@"\\?\" + record, "created\n");
+        }
+        File.WriteAllText(Path.Combine(root, "record"), record);
+        uint launcher = uint.Parse(File.ReadAllText(Path.Combine(root, "launcher")));
+        uint self = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+        uint[] ids = new uint[2];
+        if (GetConsoleProcessList(ids, 2) != 2 || Array.IndexOf(ids, launcher) < 0 || Array.IndexOf(ids, self) < 0) return 21;
+        if (!GenerateConsoleCtrlEvent(0, 0)) return 22;
+        System.Threading.Thread.Sleep(10000);
+        return 23;
+    }
     public static int Main(string[] args) {
         string root = Read("CASE_ROOT");
         string line = string.Join(" ", args);
@@ -87,10 +115,11 @@ public class Recorder {
                 "GRACE_CLI_TESTS_REAL_PROFILE" }) line += "|" + Read(key);
         File.AppendAllText(Path.Combine(root, "dotnet"), line + "|" + Environment.CurrentDirectory + Environment.NewLine);
         if (!Directory.Exists(Read("TMP"))) return 17;
+        if (args[0] == "test") return Interrupt(root);
         if (args[0] == "build") {
             if (args[1].Contains("Grace.Server.Tests")) {
                 File.WriteAllText(Path.Combine(root, "build-certificate-setting"), Read("DOTNET_GENERATE_ASPNET_CERTIFICATE"));
-                return Read("SCENARIO") == "success" ? 0 : 19;
+                return Read("SCENARIO") == "success" || Read("SCENARIO") == "hosted-interrupt" ? 0 : 19;
             }
             int output = Array.IndexOf(args, "--output");
             string bin = output < 0 ? Path.Combine(root, args[1], "bin/Release/net11.0") : args[output + 1];
@@ -136,13 +165,27 @@ exit 0
         'results' { New-Item -ItemType Junction -Path "$hosted/results" -Target $other -Force | Out-Null }
         'file' { Set-Content -LiteralPath $hosted -Value 'leave alone' }
     }
+    $interrupt = $Scenario -in 'interrupt', 'hosted-interrupt'
+    if ($interrupt) {
+        $null = [IO.Directory]::CreateDirectory("$root/scripts")
+        foreach ($name in 'dotnet-test.ps1', 'test-directory.ps1') {
+            Copy-Item -LiteralPath "$scripts/$name" -Destination "$root/scripts/$name"
+        }
+        # Also allow -ScriptsUnderTest to check a revision that predates interruption reporting.
+        if ([IO.File]::Exists("$scripts/report-test-interruption.ps1")) {
+            Copy-Item -LiteralPath "$scripts/report-test-interruption.ps1" -Destination $root
+            Copy-Item -LiteralPath "$scripts/report-test-interruption.ps1" -Destination "$root/scripts"
+        }
+    }
     $info = [Diagnostics.ProcessStartInfo]::new("$PSHOME/pwsh.exe")
+    $info.CreateNoWindow = $interrupt
     $info.WorkingDirectory = $root
     $info.RedirectStandardError = $info.RedirectStandardOutput = $true
     $command = if ($HelpCheck) {
         'build-pr-evidence.ps1', '-Check', 'help', '-Base', 'base', '-Head', 'head', '-OutputDirectory', "$root/output"
-    } else { 'validate-windows-hosted.ps1', '-Sha', ('a' * 40) }
-    if (-not $HelpCheck -and $Scenario -ne 'success') { $command += '-KeepWorktree' }
+    } elseif ($Scenario -eq 'interrupt') { 'scripts/dotnet-test.ps1', 'example.fsproj' }
+    else { 'validate-windows-hosted.ps1', '-Sha', ('a' * 40) }
+    if (-not $HelpCheck -and -not $interrupt -and $Scenario -ne 'success') { $command += '-KeepWorktree' }
     foreach ($arg in @('-NoProfile', '-NonInteractive', '-File') + $command) { $info.ArgumentList.Add($arg) }
     $info.Environment['PATH'] = $bin
     $info.Environment['CASE_ROOT'] = $root
@@ -153,13 +196,28 @@ exit 0
     foreach ($name in 'TMP', 'TEMP', 'TMPDIR') { $info.Environment[$name] = $temp }
     foreach ($name in 'HOME', 'USERPROFILE', 'DOTNET_CLI_HOME') { $info.Environment[$name] = "$root/caller" }
     $child = [Diagnostics.Process]::Start($info)
+    if ($interrupt) { [IO.File]::WriteAllText("$root/launcher", "$($child.Id)") }
     $stderr = $child.StandardError.ReadToEndAsync()
     $output = $child.StandardOutput.ReadToEnd()
     $child.WaitForExit()
     $log = $output + $stderr.Result
     $calls = @(Get-Content -LiteralPath "$root/calls" -ErrorAction Ignore)
     $dotnet = @(Get-Content -LiteralPath "$root/dotnet" -ErrorAction Ignore)
-    if ($HelpCheck) {
+    if ($interrupt) {
+        if (![IO.File]::Exists("$root/record")) { throw "The recorder did not start. $log" }
+        $record = [IO.File]::ReadAllText("$root/record")
+        $records = Split-Path $record
+        $profilePath = Join-Path (Split-Path $records) (Split-Path $record -Leaf)
+        $expected = $Scenario -eq 'interrupt' ? "selected`ncreated`n" : "selected`n"
+        if (-not $record.StartsWith("$root\") -or [IO.File]::ReadAllText($record) -cne $expected -or
+            [IO.Directory]::Exists($profilePath) -ne ($Scenario -eq 'interrupt')) { throw "Lost interruption evidence. $log" }
+        if ($child.ExitCode -ne 130 -or $stderr.Result -notmatch 'interrupted' -or -not $stderr.Result.Contains($records) -or
+            $log -match 'Test user directory cleanup:') { throw "Expected interruption and records path, exit $($child.ExitCode). $log" }
+        if ($Scenario -eq 'hosted-interrupt' -and ($calls -match 'worktree remove|state=(success|failure)' -or
+            @($calls -match 'state=error').Count -ne 1 -or [IO.Directory]::Exists($dotnet[0].Split('|')[1]))) {
+            throw "Expected one error status, retained worktree and removed home. $log"
+        }
+    } elseif ($HelpCheck) {
         $helps = @($dotnet -match ' --help\|')
         if ($Scenario -ne 'help') {
             $expected = $Scenario -eq 'failed' ? 1 : 0
@@ -260,8 +318,14 @@ try {
     $process = [Diagnostics.Process]::Start($compiler)
     $process.WaitForExit()
     if ($process.ExitCode) { throw 'Could not compile the stand-in.' }
+    # The cleanup record nests two GUIDs under a hosted checkout. Allow long paths in the Framework recorder.
+    Set-Content -LiteralPath "$bin/dotnet.exe.config" -Value @'
+<configuration><runtime>
+  <AppContextSwitchOverrides value="Switch.System.IO.UseLegacyPathHandling=false;Switch.System.IO.BlockLongPaths=false"/>
+</runtime></configuration>
+'@
     foreach ($case in 'unsafe', 'root', 'results', 'file', 'worktree', 'changed', 'profile', 'home', 'safe', 'success', 'linked-cache', 'replaced',
-        'help', 'help-unsafe', 'missing', 'failed') {
+        'help', 'help-unsafe', 'missing', 'failed', 'interrupt', 'hosted-interrupt') {
         try {
             Invoke-Case $case -HelpCheck:($case -in 'help', 'help-unsafe', 'missing', 'failed')
             Write-Host "PASS $case"

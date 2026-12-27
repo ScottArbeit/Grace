@@ -11,7 +11,7 @@ The script resolves the commit (a pull request's head, or a SHA), builds it in a
 binaries are reused, runs the LibrarySynchronizationWindowsServerTests fixture, prints the SHA, every test name, and
 the counts, and posts a windows-hosted status on that SHA. Any failed or skipped test, or no tests at all, posts
 failure. The worktree, which also holds the tests' temp files, is removed afterward, unless the tests kept their user
-directory in it or the script can't tell; the TRX file is kept and its path printed.
+directory in it, the script can't tell, or Ctrl+C interrupted the tests. The TRX file is kept and its path printed.
 
 Before starting Git or any other program, the script checks both run paths and gives child processes a fresh home and
 temporary directory under the results directory. It removes that home, including NuGet's package copies, even with
@@ -209,6 +209,7 @@ try {
     $trxName = "{0}-{1}.trx" -f $commitSha.Substring(0, 12), $stamp
     $trxPath = Join-Path $resultsDirectory $trxName
     $finalStatusPosted = $false
+    $testing = $false
     $startTime = Get-Date
 
     Write-Host ("Validating {0} {1} on {2}" -f $label, $commitSha, $repository)
@@ -239,9 +240,11 @@ try {
         Assert-RegularFile $launcher
         Assert-RegularFile $project
         $null = & $checkDirectory -Path $trxPath -Require New
+        $testing = $true
         & $launcher $project --configuration Release --no-build --filter $testFilter `
             --logger "trx;LogFileName=$trxName" --results-directory $resultsDirectory | Out-Host
         $testExit = $LASTEXITCODE
+        $testing = $false
 
         Assert-RunDirectories
         try {
@@ -282,8 +285,10 @@ try {
 
         throw
     } finally {
+        $interrupted = -not $finalStatusPosted
         if ($createdWorktree) { Assert-RunDirectories }
-        if ($createdWorktree -and ($KeepWorktree -or (Test-KeptUserDirectory $worktree))) {
+        # The launcher may have recorded selection before the test process created a profile.
+        if ($createdWorktree -and ($KeepWorktree -or ($testing -and $interrupted) -or (Test-KeptUserDirectory $worktree))) {
             Write-Host "Kept worktree: $worktree"
         } elseif ($createdWorktree) {
             # Only Git should remove the checkout we successfully registered. Never prune other registrations.
@@ -298,7 +303,8 @@ try {
         }
 
         # Reached only when the run was stopped (Ctrl+C) before any final status was posted.
-        if (-not $finalStatusPosted) {
+        if ($interrupted) {
+            & "$PSScriptRoot/report-test-interruption.ps1" "Windows hosted validation interrupted. Results directory: $resultsDirectory"
             try {
                 Set-CommitStatus $repository $commitSha "error" "Stopped before the hosted tests finished."
             } catch {

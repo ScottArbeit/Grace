@@ -18,7 +18,8 @@ On Windows the directory is removed when dotnet returns, unless a test run kept 
 
 When dotnet returns, this script also prints one "Test user directory cleanup" line for each of those user directories: removed,
 kept, missing or unknown, and why. It compares what the test process recorded with what is on disk. The lines never change the
-exit code. If this script itself is stopped, it prints none, and the records stay in the temporary directory.
+exit code. If Ctrl+C interrupts the launcher during dotnet test, it reports where to look for records, skips cleanup
+and requests exit code 130 for pwsh -File. A forced process kill can leave records without a message.
 
 .EXAMPLE
 pwsh ./scripts/dotnet-test.ps1 src/Grace.CLI.Tests/Grace.CLI.Tests.fsproj -c Release --no-build --filter "Name~Watch"
@@ -130,10 +131,17 @@ $settings = @{
 
 $previous = @{}
 foreach ($name in $settings.Keys) { $previous[$name] = [Environment]::GetEnvironmentVariable($name) }
+$running = $false
 try {
     foreach ($name in $settings.Keys) { [Environment]::SetEnvironmentVariable($name, $settings[$name]) }
+    $running = $true
     & dotnet test @arguments
     $exitCode = $LASTEXITCODE
+    $running = $false
+} catch {
+    # A launch error reaches catch. Ctrl+C skips it and goes straight to finally.
+    $running = $false
+    throw
 } finally {
     # Remove a variable that was absent: PowerShell passes $null to a .NET string as "", which would set it empty.
     foreach ($name in $previous.Keys) {
@@ -142,6 +150,9 @@ try {
         } else {
             [Environment]::SetEnvironmentVariable($name, $previous[$name])
         }
+    }
+    if ($running) {
+        & "$PSScriptRoot/report-test-interruption.ps1" "Test run interrupted. Cleanup was skipped. Check for records in '$records'."
     }
 }
 
