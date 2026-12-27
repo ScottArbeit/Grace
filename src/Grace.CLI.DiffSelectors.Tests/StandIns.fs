@@ -35,6 +35,7 @@ module Synthetic =
     let mutable statusRoot = recordedRootId
     let mutable latestSave = Some recordedRootId
     let mutable rejectLookup = false
+    let mutable rejectCapture = false
     let mutable rejectSave = false
     let mutable rejectRead = false
     let mutable editPending: bool option = None
@@ -310,12 +311,14 @@ module Common =
 
     /// Record the envelope handed to the JSON renderer without loading the CLI.
     let renderOutput _ (result: GraceResult<'T>) =
-        if not jsonOutput then failwith "Unexpected structured output."
-
         match result with
         | Ok value ->
+            if not jsonOutput then failwith "Unexpected structured output."
             AnsiConsole.WriteLine(Grace.Shared.Utilities.serialize value)
             0
+        | Error error when not jsonOutput ->
+            AnsiConsole.WriteLine error.Error
+            -1
         | Error error ->
             AnsiConsole.WriteLine(Grace.Shared.Utilities.serialize error)
             -1
@@ -329,7 +332,11 @@ open System.Threading.Tasks
 module internal WorkingDirectoryUpdateCoordination =
     /// The selector tests have exclusive use of their in-memory state.
     module Lease =
-        /// Model a successful capture without acquiring a file lease.
+        /// A refused lease never invokes the working copy comparison.
         let withCapture (_: CorrelationId) (work: unit -> Task<Result<'T, GraceError>>) =
             Grace.SDK.Synthetic.recordWorkingTreeAccess ()
-            work ()
+
+            if Grace.SDK.Synthetic.rejectCapture then
+                Task.FromResult(Error(GraceError.Create "capture refused" "selectors"))
+            else
+                work ()

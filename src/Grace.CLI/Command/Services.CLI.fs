@@ -4849,8 +4849,8 @@ module Services =
         && referenceDto.Sha256Hash = rootDirectorySha256Hash
         && localUnknownOrSameBlake3MatchesTrusted referenceDto.Blake3Hash rootDirectoryBlake3Hash
 
-    /// Tries to map find reference for root and returns a GraceError instead of throwing on unsupported input.
-    let private tryFindReferenceForRoot rootDirectoryId rootDirectorySha256Hash rootDirectoryBlake3Hash (branchDto: BranchDto) =
+    /// Finds a Reference on this Branch that already records the complete local root.
+    let internal tryFindReferenceForRoot rootDirectoryId rootDirectorySha256Hash rootDirectoryBlake3Hash (branchDto: BranchDto) =
         [
             branchDto.LatestReference
             branchDto.LatestSave

@@ -98,10 +98,38 @@ module Selectors =
             watchRunning <- true
             editPending <- None
             rejectLookup <- false
+            rejectCapture <- false
             rejectSave <- false
             rejectRead <- false
             latestSave <- Some recordedRootId
             statusRoot <- recordedRootId
+
+    /// An interrupted Rebase must stop Diff before the previous Save lookup or any upload.
+    [<TestCase("save", true)>]
+    [<TestCase("save", false)>]
+    [<TestCase("sha", false)>]
+    [<TestCase("directoryid", false)>]
+    let ``refused capture leaves the working copy and previous Save alone`` (verb: string, json: bool) =
+        withoutWatch true (fun () ->
+            rejectCapture <- true
+
+            let arguments =
+                match verb with
+                | "sha" -> twoHashes[0..2]
+                | "directoryid" -> oneId
+                | _ -> [| verb |]
+
+            let code, output = runWithOutput json false arguments
+            Assert.That(code, Is.EqualTo(-1), output)
+            Assert.That(requests, Is.Empty)
+            Assert.That(editPending, Is.EqualTo(Some true))
+
+            if json then
+                use document = System.Text.Json.JsonDocument.Parse output
+                let error = document.RootElement.GetProperty("Error")
+                Assert.That(error.GetString(), Is.EqualTo("capture refused"))
+            else
+                Assert.That(output, Does.Contain "capture refused"))
 
     /// The first comparison shows the edit, then the new Save becomes the baseline.
     [<TestCase(false)>]
@@ -289,7 +317,11 @@ module Selectors =
 
     /// The hashes must stay in the order the caller supplied.
     [<Test>]
-    let ``two SHA-256 hashes compare the named versions`` () = expectDiff twoHashes (BySha(firstHash, secondHash))
+    let ``two SHA-256 hashes compare the named versions`` () =
+        withoutWatch true (fun () ->
+            rejectCapture <- true
+            expectDiff twoHashes (BySha(firstHash, secondHash))
+            Assert.That(workingTreeAccesses, Is.Zero))
 
     /// BLAKE3 has its own SDK operation.
     [<Test>]

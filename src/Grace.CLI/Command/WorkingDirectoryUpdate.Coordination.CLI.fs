@@ -2,7 +2,9 @@ namespace Grace.CLI.Command
 
 open Grace.CLI
 open Grace.Shared.Client
+open Grace.Shared.Client.Configuration
 open Grace.Shared.Constants
+open Grace.Types.Common
 open System
 open System.Globalization
 open System.IO
@@ -114,8 +116,8 @@ module internal WorkingDirectoryUpdateCoordination =
         value.StartsWith("sha256:", StringComparison.Ordinal)
         && Sha256FullHashRegex.IsMatch(value.Substring("sha256:".Length))
 
-    /// Validates the exact canonical target encoding retained in a marker without exposing a mutable target object.
-    let private isCanonicalTarget (repositoryId: string) (branchId: string) (target: string) =
+    /// Reads the saved root ID only after checking the complete marker encoding and scope.
+    let private tryTargetRoot (repositoryId: string) (branchId: string) (target: string) =
         let lines = target.Split('\n', StringSplitOptions.None)
 
         /// Decodes one named canonical target field only when its Base64 spelling round-trips exactly.
@@ -148,12 +150,12 @@ module internal WorkingDirectoryUpdateCoordination =
            || lines[0]
               <> "grace.working-directory-update.target.v1"
            || lines[6] <> String.Empty then
-            false
+            None
         else
             match tryDecode 1 "repository", tryDecode 2 "branch", tryDecode 3 "root-directory-version", tryDecode 4 "sha256", tryDecode 5 "blake3" with
             | Some targetRepositoryId, Some targetBranchId, Some rootDirectoryVersionId, Some sha256Hash, Some blake3Hash ->
                 match Guid.TryParseExact(targetRepositoryId, "N"), Guid.TryParseExact(targetBranchId, "N"), Guid.TryParseExact(rootDirectoryVersionId, "N") with
-                | (true, parsedRepositoryId), (true, parsedBranchId), (true, parsedRootDirectoryVersionId) ->
+                | (true, parsedRepositoryId), (true, parsedBranchId), (true, parsedRootDirectoryVersionId) when
                     parsedRepositoryId <> Guid.Empty
                     && parsedBranchId <> Guid.Empty
                     && parsedRootDirectoryVersionId <> Guid.Empty
@@ -161,8 +163,10 @@ module internal WorkingDirectoryUpdateCoordination =
                     && targetBranchId = branchId
                     && Sha256FullHashRegex.IsMatch(sha256Hash)
                     && Blake3FullHashRegex.IsMatch(blake3Hash)
-                | _ -> false
-            | _ -> false
+                    ->
+                    Some parsedRootDirectoryVersionId
+                | _ -> None
+            | _ -> None
 
     /// Parses a marker only when every schema field and scope fact is complete and known.
     let private tryReadMarkerDocument (scope: Scope) (content: string) =
@@ -216,19 +220,19 @@ module internal WorkingDirectoryUpdateCoordination =
                 && isAttemptToken attemptToken
                 && isKnownCallerKind callerKind
                 && isOperationId operationId
-                && isCanonicalTarget repositoryId branchId target
                 ->
                 match Guid.TryParseExact(repositoryId, "N"),
                       Guid.TryParseExact(branchId, "N"),
+                      tryTargetRoot repositoryId branchId target,
                       DateTimeOffset.TryParse(startedUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
                     with
-                | (true, markerRepositoryId), (true, markerBranchId), (true, _) when
+                | (true, markerRepositoryId), (true, markerBranchId), Some rootId, (true, _) when
                     markerRepositoryId <> Guid.Empty
                     && markerBranchId <> Guid.Empty
                     && markerRepositoryId = scopeRepositoryId scope
                     && localRootScope = scopeValue scope
                     ->
-                    Ok
+                    Ok(
                         {
                             SchemaVersion = schemaVersion
                             AttemptToken = attemptToken
@@ -240,7 +244,9 @@ module internal WorkingDirectoryUpdateCoordination =
                             LocalRootScope = localRootScope
                             StartedUtc = startedUtc
                             ProcessId = processId
-                        }
+                        },
+                        rootId
+                    )
                 | _ -> Error "Marker repository, branch, timestamp, or scope is not valid for this update."
             | _ -> Error "Marker does not match the supported Working Directory Update schema."
         with
@@ -327,8 +333,59 @@ module internal WorkingDirectoryUpdateCoordination =
         /// Releases the held operating-system handle without deleting durable coordination evidence.
         let dispose (lease: Lease) = (lease :> IDisposable).Dispose()
 
+        /// Serialize working-tree capture and publication of a Rebase plan across processes.
+        let acquireWorkingTree () =
+            let config = Current()
+
+            let scope =
+                Scope.create config.RepositoryId config.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            acquire scope CancellationToken.None
+
+        /// A stopped Rebase releases its handle but leaves its unfinished Save in SQLite.
+        let tryAcquireCapture () =
+            task {
+                let! lease = acquireWorkingTree ()
+                let mutable handedOff = false
+
+                try
+                    if LocalStateDb.rebaseSavePending (Current().GraceStatusFile) then
+                        return None
+                    else
+                        handedOff <- true
+                        return Some lease
+                finally
+                    if not handedOff then dispose lease
+            }
+
+        /// Explain why a command cannot create a new Save yet.
+        let captureError correlationId =
+            GraceError.Create "Rebase has not finished saving the merged files. Retry Rebase before saving other changes." correlationId
+
+        /// Hold the lease from before the first scan through the Save and its local status write.
+        let withCapture correlationId (work: unit -> Task<Result<'a, GraceError>>) =
+            task {
+                match! tryAcquireCapture () with
+                | None -> return Error(captureError correlationId)
+                | Some lease ->
+                    use _capture = lease
+                    return! work ()
+            }
+
     /// Supplies versioned marker serialization, inspection, and exact-token cleanup.
     module Marker =
+        /// Before capturing working files, distinguish a missing marker from an unreadable or invalid one.
+        let readForCapture scope =
+            try
+                File.ReadAllText(Scope.markerPath scope)
+                |> tryReadMarkerDocument scope
+                |> Result.defaultWith invalidOp
+                |> Some
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> None
+
         /// Reads exact logical evidence only from a current, structurally valid marker in this scope.
         let readEvidence scope =
             task {
@@ -339,7 +396,7 @@ module internal WorkingDirectoryUpdateCoordination =
                 else
                     try
                         match tryReadMarkerDocument scope (File.ReadAllText(path)) with
-                        | Ok marker ->
+                        | Ok (marker, _) ->
                             return
                                 Some
                                     {
@@ -440,7 +497,7 @@ module internal WorkingDirectoryUpdateCoordination =
                             let content = File.ReadAllText(path)
 
                             match tryReadMarkerDocument scope content with
-                            | Ok marker when
+                            | Ok (marker, _) when
                                 marker.OperationId = WorkingDirectoryUpdate.Operation.value operation
                                 && marker.Target = WorkingDirectoryUpdate.Target.canonical expectedTarget
                                 && marker.CallerKind = (WorkingDirectoryUpdate.Operation.callerKind operation
@@ -466,7 +523,7 @@ module internal WorkingDirectoryUpdateCoordination =
                         let content = File.ReadAllText(path)
 
                         match tryReadMarkerDocument scope content with
-                        | Ok marker when marker.AttemptToken = WorkingDirectoryUpdate.AttemptToken.value attemptToken ->
+                        | Ok (marker, _) when marker.AttemptToken = WorkingDirectoryUpdate.AttemptToken.value attemptToken ->
                             try
                                 deleteMarker path
                                 return ExactMatchCleaned

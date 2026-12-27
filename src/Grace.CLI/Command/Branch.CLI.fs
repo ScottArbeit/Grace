@@ -1575,6 +1575,11 @@ module Branch =
             | Error error -> return Error error
         }
 
+    module Coordination = WorkingDirectoryUpdateCoordination
+
+    /// Save and Watch share the same admission check as commands that create an implicit Save.
+    let internal tryAcquireWorkingTreeCapture = Coordination.Lease.tryAcquireCapture
+
     /// Saves the working directory's changes and creates one Reference from them. Every output mode runs these same steps.
     /// Normal and Verbose print progress and errors about single files as they happen. The other modes print only their
     /// result, so there an error about a single file stops the save before it creates a Reference.
@@ -1589,6 +1594,12 @@ module Branch =
 
                 match (validateIncomingParameters, referenceMessage) with
                 | Ok _, Ok referenceMessage ->
+                    let! capture = tryAcquireWorkingTreeCapture ()
+
+                    use _lease =
+                        capture
+                        |> Option.defaultWith (fun () -> raise (SaveStopped(Coordination.Lease.captureError (getCorrelationId parseResult))))
+
                     let! graceIds = getDirectoryWriteIds parseResult
 
                     let! libraries =
@@ -2416,6 +2427,12 @@ module Branch =
 
             AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {annotation.Spans.Length} annotation spans.[/]")
 
+    /// Annotating a named Reference never captures the working tree.
+    let internal resolveAnnotateReferenceWith (resolve: BranchAnnotateTargetReferenceResolver) id correlationId =
+        match id with
+        | Some _ -> resolve id correlationId
+        | None -> Coordination.Lease.withCapture correlationId (fun () -> resolve None correlationId)
+
     /// Runs the annotate handler flow with an injected service function so tests can exercise the command without the real SDK call.
     let internal annotateHandlerWith
         (annotateCommand: BranchAnnotateCommand)
@@ -2508,7 +2525,10 @@ module Branch =
                     if parseResult |> verbose then printParseResult parseResult
 
                     let! result =
-                        annotateHandlerWith (fun parameters -> Branch.Annotate parameters) resolveCliCurrentStateTargetReferenceForBranchAnnotate parseResult
+                        annotateHandlerWith
+                            (fun parameters -> Branch.Annotate parameters)
+                            (resolveAnnotateReferenceWith resolveCliCurrentStateTargetReferenceForBranchAnnotate)
+                            parseResult
 
                     let rendered = result |> renderOutput parseResult
 
@@ -3627,6 +3647,13 @@ module Branch =
                         if markerCreatedByThisInvocation then
                             deleteBranchSwitchUpdateMarkerIfOwned updateMarkerFileName markerText
         }
+
+    /// Release the Save lease before Switch asks WorkingDirectoryUpdate for its own lease.
+    let internal runSwitchSave enabled correlationId capture =
+        if enabled then
+            Coordination.Lease.withCapture correlationId capture
+        else
+            capture ()
 
     /// Defines the action-boundary operations used to exercise built Reference-only switch routing without a server.
     type internal SwitchTestOperations =
@@ -5246,17 +5273,28 @@ module Branch =
                     /// Continues with the Branch already read under the workflow lease.
                     let continueSwitch (progressTasks: ProgressTask array) state =
                         task {
+                            let correlationId = getCorrelationId parseResult
+
+                            /// Check before reading files and keep the lease until the pre-switch Save is recorded.
+                            let saveCurrent ((_, _, _, current: BranchDto) as state) =
+                                runSwitchSave current.SaveEnabled correlationId (fun () ->
+                                    readGraceStatusFile progressTasks[1] state
+                                    >>=! scanForDifferences progressTasks[2]
+                                    >>=! getNewGraceStatusAndDirectoryVersions progressTasks[3]
+                                    >>=! uploadChangedFilesToObjectStorage progressTasks[4]
+                                    >>=! uploadNewDirectoryVersions progressTasks[5]
+                                    >>=! createSaveReference progressTasks[6]
+                                    >>=! sealSaveAdmission progressTasks[6])
+
+                            /// The selected Branch can have a different Save setting.
+                            let saveSelected ((_, _, _, selected: BranchDto, _) as state) =
+                                runSwitchSave selected.SaveEnabled correlationId (fun () -> createSaveReference progressTasks[9] state)
+
                             let! result =
-                                readGraceStatusFile progressTasks[1] state
-                                >>=! scanForDifferences progressTasks[2]
-                                >>=! getNewGraceStatusAndDirectoryVersions progressTasks[3]
-                                >>=! uploadChangedFilesToObjectStorage progressTasks[4]
-                                >>=! uploadNewDirectoryVersions progressTasks[5]
-                                >>=! createSaveReference progressTasks[6]
-                                >>=! sealSaveAdmission progressTasks[6]
+                                saveCurrent state
                                 >>=! getVersionToSwitchTo progressTasks[7]
                                 >>=! updateWorkingDirectory progressTasks[8]
-                                >>=! createSaveReference progressTasks[9]
+                                >>=! saveSelected
 
                             match result with
                             | Ok _ -> return 0
@@ -5600,413 +5638,826 @@ module Branch =
                                     }
             }
 
-    /// Routes the rebase command from parsed options through validation, the SDK call, and result rendering.
+    module Wdu = WorkingDirectoryUpdateContracts
+
+    /// Stops at the first failed SDK operation. The shared caller reports the original message.
+    let private rebaseValue (result: Result<'a, GraceError>) =
+        result
+        |> Result.defaultWith (fun error -> invalidOp error.Error)
+
+    /// Requires a complete, rooted tree before interpreting an absent path as a deletion.
+    let private rebaseTree rootId sha256 blake3 (directories: DirectoryVersion array) =
+        let tree =
+            directories
+            |> Seq.map (fun dv -> dv.ToLocalDirectoryVersion DateTime.UtcNow)
+            |> selectedReferenceTargetStatus GraceStatus.Default
+            |> Result.defaultWith invalidOp
+
+        if tree.Index.Count <> directories.Length
+           || tree.RootDirectoryId <> rootId
+           || tree.RootDirectorySha256Hash <> sha256
+           || (not (String.IsNullOrEmpty blake3)
+               && tree.RootDirectoryBlake3Hash <> blake3) then
+            invalidOp "The DirectoryVersion tree does not match the requested Reference."
+
+        Grace.CLI.LocalStateDb.validateCompleteStatusTree tree
+        |> Result.defaultWith invalidOp
+
+        tree
+
+    /// Indexes the complete file set. Rebase compares membership, independent of the order of a server diff.
+    let private rebaseFiles (status: GraceStatus) =
+        status.Index.Values
+        |> Seq.collect (fun directory -> directory.Files)
+        |> Seq.map (fun file -> file.RelativePath, file)
+        |> Map.ofSeq
+
+    /// Compares both presence and content, including two deletions of the same file.
+    let private sameRebaseFile left right =
+        match left, right with
+        | None, None -> true
+        | Some a, Some b -> fileContentHashesMatch a b
+        | _ -> false
+
+    /// Applies only parent changes to the captured Branch, rebuilding affected directories from leaves to root.
+    let private mergeRebaseTrees retryRootId (basis: GraceStatus) (parent: GraceStatus) (child: GraceStatus) (metadata: DirectoryVersion array) =
+        let original = rebaseFiles basis
+        let incoming = rebaseFiles parent
+        let local = rebaseFiles child
+        let mutable files = local
+        let conflict path = invalidOp $"Rebase conflict at '{path}'."
+
+        for path in Set.union (Set.ofSeq original.Keys) (Set.ofSeq incoming.Keys) do
+            let old = original.TryFind path
+            let theirs = incoming.TryFind path
+            let ours = local.TryFind path
+
+            if
+                not
+                    (
+                        sameRebaseFile old theirs
+                        || sameRebaseFile theirs ours
+                    )
+            then
+                if not (sameRebaseFile old ours) then conflict path
+                files <- files.Change(path, (fun _ -> theirs))
+
+        let paths (tree: GraceStatus) =
+            tree.Index.Values
+            |> Seq.map (fun dv -> dv.RelativePath)
+            |> Set.ofSeq
+
+        let previous = paths basis
+        let promoted = paths parent
+        let retained = Set.difference (paths child) (Set.difference previous promoted)
+
+        /// Keep the full path to each surviving file, even if the other Branch removed its last old sibling.
+        let rec includeParents directories path =
+            match getParentPath path with
+            | Some parent when not (Set.contains parent directories) -> includeParents (Set.add parent directories) parent
+            | _ -> directories
+
+        let required = Seq.fold includeParents Set.empty files.Keys
+
+        let directories =
+            Set.unionMany [ retained
+                            Set.difference promoted previous
+                            required ]
+
+        let children = Dictionary<string, List<DirectoryVersionId>>()
+        let members = Dictionary<string, List<LocalFileVersion>>()
+
+        for path in directories do
+            if files.ContainsKey path then conflict path
+            children[path] <- List()
+            members[path] <- List()
+
+        let parentPath path =
+            match getParentPath path with
+            | Some directory when directories.Contains directory -> directory
+            | _ -> conflict path
+
+        for KeyValue (path, file) in files do
+            members[ parentPath path ].Add file
+
+        let root = getRootDirectoryVersion child
+
+        let existing =
+            child.Index.Values
+            |> Seq.map (fun dv -> dv.RelativePath, dv)
+            |> Map.ofSeq
+
+        let merged = ResizeArray<LocalDirectoryVersion>()
+        let changed = ResizeArray<LocalDirectoryVersion>()
+
+        for path in
+            directories
+            |> Seq.sortByDescending (fun path -> if path = Constants.RootDirectoryPath then 0 else path.Length) do
+            let entries = members[path]
+
+            let directory =
+                match existing.TryFind path with
+                | Some current when
+                    Set.ofSeq current.Directories = Set.ofSeq children[path]
+                    && current.Files.Count = entries.Count
+                    && current.Files
+                       |> Seq.forall (fun file -> sameRebaseFile (Some file) (files.TryFind file.RelativePath))
+                    ->
+                    current
+                | _ ->
+                    let id =
+                        match retryRootId with
+                        | Some id when path = Constants.RootDirectoryPath -> id
+                        | _ -> Guid.NewGuid()
+
+                    let next =
+                        LocalDirectoryVersion.CreateWithHashes
+                            id
+                            root.OwnerId
+                            root.OrganizationId
+                            root.RepositoryId
+                            path
+                            (Sha256Hash String.Empty)
+                            (Blake3Hash String.Empty)
+                            children[path]
+                            entries
+                            (getLocalDirectorySize entries)
+                            DateTime.UtcNow
+
+                    changed.Add next
+                    next
+
+            merged.Add directory
+
+            if path <> Constants.RootDirectoryPath then
+                children[parentPath path]
+                    .Add directory.DirectoryVersionId
+
+        let uploads = applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions Array.empty metadata changed
+
+        let status =
+            selectedReferenceTargetStatus child merged
+            |> Result.defaultWith invalidOp
+
+        Grace.CLI.LocalStateDb.validateCompleteStatusTree status
+        |> Result.defaultWith invalidOp
+
+        status, uploads
+
+    /// Reconstruct the exact target, even when the local status has since advanced.
+    let private rebaseTarget (branch: BranchDto) (merged: GraceStatus) =
+        Wdu.Target.create branch.RepositoryId branch.BranchId merged.RootDirectoryId merged.RootDirectorySha256Hash merged.RootDirectoryBlake3Hash
+        |> Result.defaultWith invalidOp
+
+    /// Seals the exact local revision and delegates all working-file writes and removals to WorkingDirectoryUpdate.
+    let private applyRebase injection (branch: BranchDto) (pending: Grace.CLI.LocalStateDb.RebaseRecovery) fresh correlationId =
+        task {
+            let accepted = pending.Accepted
+            let revision = pending.Revision
+            let merged = pending.Merged
+            let config = Current()
+            let selection = Wdu.BranchSelection.DirectoryVersion
+
+            let phase =
+                Wdu.AcceptedBranchPhase.noSave accepted revision branch.BranchId
+                |> Result.defaultWith invalidOp
+
+            let target = rebaseTarget branch merged
+
+            let current = rebaseFiles accepted
+            let sources = Dictionary<string, string>(StringComparer.Ordinal)
+
+            let entries =
+                seq {
+                    for directory in merged.Index.Values do
+                        if directory.RelativePath
+                           <> Constants.RootDirectoryPath then
+                            yield Wdu.PreparedManifestEntry.Directory directory.RelativePath
+
+                        for file in directory.Files do
+                            sources.Add(
+                                file.RelativePath,
+                                // Application publishes all objects before the first mutation. Retry from those bytes,
+                                // leaving later working edits out of the original merged Save.
+                                if sameRebaseFile (current.TryFind file.RelativePath) (Some file)
+                                   && (fresh || not (File.Exists file.FullObjectPath)) then
+                                    file.FullName
+                                else
+                                    file.FullObjectPath
+                            )
+
+                            yield Wdu.PreparedManifestEntry.File(file.RelativePath, file.Sha256Hash, file.Blake3Hash)
+                }
+
+            let manifest =
+                Wdu.PreparedManifest.create entries
+                |> Result.defaultWith invalidOp
+
+            let graph =
+                Wdu.ResolvedTargetGraph.create phase selection target merged (merged.Index.Values |> Seq.toArray) manifest
+                |> Result.defaultWith invalidOp
+
+            let! prepared = Wdu.PreparedContent.create manifest (new BranchSwitchPreparedReader(sources)) CancellationToken.None
+
+            let! outcome =
+                task {
+                    match prepared with
+                    | Error error ->
+                        return
+                            Wdu.Outcome.Rejected(
+                                Wdu.Failure.create error
+                                |> Result.defaultWith invalidOp
+                            )
+                    | Ok content ->
+                        let! result = WorkingDirectoryUpdate.run phase selection graph content correlationId CancellationToken.None injection
+                        return WorkingDirectoryUpdate.projectRunOutcome result
+                }
+
+            match outcome with
+            | Wdu.Outcome.Updated _ -> ()
+            | Wdu.Outcome.Unchanged _ ->
+                match Grace.CLI.LocalStateDb.readRebaseRecovery config.GraceStatusFile with
+                | Some actual when not actual.Applied -> Grace.CLI.LocalStateDb.confirmUnchangedRebase config.GraceStatusFile pending
+                | _ -> ()
+            | Wdu.Outcome.Rejected failure ->
+                // Only the initial refusal can abandon the plan. A retry may already own partial writes.
+                if fresh then
+                    let scope =
+                        Coordination.Scope.create branch.RepositoryId config.RootDirectory
+                        |> Result.defaultWith invalidOp
+
+                    use! lease = Coordination.Lease.acquire scope CancellationToken.None
+
+                    if (Coordination.Marker.readForCapture scope).IsNone then
+                        Grace.CLI.LocalStateDb.cancelUnstartedRebase config.GraceStatusFile pending
+
+                invalidOp (Wdu.Failure.reason failure)
+            | Wdu.Outcome.UpdateIncomplete failure
+            | Wdu.Outcome.FinalizationIncomplete (_, failure) -> invalidOp (Wdu.Failure.reason failure)
+        }
+
+    /// Reads disk even when Watch has a snapshot. Delay the local status write until conflict checks have passed.
+    let private captureRebase (operations: CliCurrentStateCaptureOperations) branch (current: GraceStatus) correlationId =
+        task {
+            let cfg = Current()
+
+            let input: WorkingTreeScanInput =
+                {
+                    RootDirectory = cfg.RootDirectory
+                    GraceDirectory = cfg.GraceDirectory
+                    GraceStatusFile = cfg.GraceStatusFile
+                    DirectoryIgnoreEntries = cfg.GraceDirectoryIgnoreEntries
+                    FileIgnoreEntries = cfg.GraceFileIgnoreEntries
+                    Libraries = currentLibraries ()
+                }
+
+            // Compare the bytes even when a local editor preserved the recorded write time.
+            let scanIndex = GraceIndex()
+
+            for directory in current.Index.Values do
+                scanIndex[directory.DirectoryVersionId] <- directory.ToDirectoryVersion.ToLocalDirectoryVersion DateTime.MinValue
+
+            let! scan = scanWorkingTreeForDifferencesReadOnly input { current with Index = scanIndex }
+            let differences = scan |> Result.defaultWith invalidOp
+            let mutable pending = None
+            let errors = ConcurrentQueue<string>()
+            use _collect = collectFileErrors errors
+            /// Stop before uploading a partial capture when a file could not be read.
+            let checkFiles () = if not errors.IsEmpty then invalidOp (String.Join(Environment.NewLine, errors))
+
+            let capture =
+                { operations with
+                    GetBranch = fun () -> Task.FromResult(Ok(GraceReturnValue.Create branch correlationId))
+                    GetGraceWatchStatus = fun () -> Task.FromResult None
+                    ReadGraceStatus = fun () -> Task.FromResult current
+                    ScanForDifferences = fun _ -> Task.FromResult differences
+                    CopyUpdatedFilesToObjectCache =
+                        fun changes ->
+                            task {
+                                let! copied = operations.CopyUpdatedFilesToObjectCache changes
+                                checkFiles ()
+                                return copied
+                            }
+                    BuildUpdatedGraceStatus =
+                        fun previous changes ->
+                            task {
+                                let! updated = operations.BuildUpdatedGraceStatus previous changes
+                                checkFiles ()
+                                return updated
+                            }
+                    ApplyGraceStatusIncremental =
+                        fun status directories changes ->
+                            pending <- Some(status, directories, changes)
+                            Task.FromResult()
+                }
+
+            let! saved = resolveCliCurrentStateTargetReference capture None "Save before rebase." correlationId
+            let saved = rebaseValue saved
+
+            let accepted =
+                match pending with
+                | Some (status, _, _) -> status
+                | None -> current
+
+            if accepted.RootDirectoryId <> saved.RootDirectoryId then
+                invalidOp "The captured Save does not match local status."
+
+            Grace.CLI.LocalStateDb.validateCompleteStatusTree accepted
+            |> Result.defaultWith invalidOp
+
+            return accepted, pending
+        }
+
+    /// A partial update is not a new edit. Only resume from the child root already saved before application.
+    let private interruptedRebase (branch: BranchDto) (current: GraceStatus) =
+        task {
+            let config = Current()
+
+            let scope =
+                Coordination.Scope.create branch.RepositoryId config.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            match Coordination.Marker.readForCapture scope with
+            | None -> return None
+            | Some (marker, rootId) ->
+                let! completed = Grace.CLI.LocalStateDb.hasTerminalWorkingDirectoryUpdateEvidence config.GraceStatusFile marker.OperationId marker.Target
+
+                if completed then
+                    return None
+                else
+                    if (tryFindReferenceForRoot current.RootDirectoryId current.RootDirectorySha256Hash current.RootDirectoryBlake3Hash branch)
+                        .IsNone then
+                        invalidOp "Cannot resume Rebase without a saved Reference for the current local status."
+
+                    return Some(scope, rootId)
+        }
+
+    /// Match both recomputed hashes and the exact operation before adopting the saved root.
+    let private resumeRebaseTree (branch: BranchDto) scope (expected: GraceStatus) changedChildren readTree =
+        task {
+            let rootId = expected.RootDirectoryId
+            let sha256 = expected.RootDirectorySha256Hash
+            let blake3 = expected.RootDirectoryBlake3Hash
+
+            let target =
+                Wdu.Target.create branch.RepositoryId branch.BranchId rootId sha256 blake3
+                |> Result.defaultWith invalidOp
+
+            let operation =
+                Wdu.Operation.branchSwitchWithSelection branch.BranchId Wdu.BranchSelection.DirectoryVersion target
+                |> Result.defaultWith invalidOp
+
+            let! inspection = Coordination.Marker.inspect scope target operation
+
+            if inspection
+               <> Coordination.MarkerInspection.ExactMatch then
+                invalidOp "The interrupted Working Directory Update does not match this Rebase."
+
+            // A root awaiting its first Save may not yet be visible. Only a rebuilt descendant needs
+            // IDs beyond the marker and the saved child tree. Never commit freshly allocated substitutes.
+            if changedChildren then
+                let! saved = readTree rootId
+                return rebaseTree rootId sha256 blake3 (rebaseValue saved)
+            else
+                return expected
+        }
+
+    /// Bind the local plan to the same Branch operation that WorkingDirectoryUpdate verifies under its lease.
+    let private rebaseTargetOperation branchId target =
+        Wdu.Operation.branchSwitchWithSelection branchId Wdu.BranchSelection.DirectoryVersion target
+        |> Result.defaultWith invalidOp
+
+    /// Derive the SQLite identity from the marker operation.
+    let private rebaseOperation (branch: BranchDto) (merged: GraceStatus) =
+        rebaseTarget branch merged
+        |> rebaseTargetOperation branch.BranchId
+        |> Wdu.Operation.value
+
+    /// Retire only this committed Branch marker. Keep the SQLite receipt if cleanup needs another attempt.
+    let private completeLocalRebase dbPath branch (applied: Grace.CLI.LocalStateDb.RebaseRecovery) =
+        task {
+            let config = Current()
+
+            let scope =
+                Coordination.Scope.create applied.RepositoryId config.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            if Coordination.Scope.value scope <> applied.Scope
+               || config.GraceStatusFile <> dbPath then
+                invalidOp "The working directory changed while finishing Rebase."
+
+            use! _lease = Coordination.Lease.acquire scope CancellationToken.None
+            let target = rebaseTarget branch applied.Merged
+            let operation = rebaseTargetOperation applied.BranchId target
+
+            match! Coordination.Marker.inspect scope target operation with
+            | Coordination.Unreadable -> invalidOp "Could not read the completed Rebase marker. Retry Rebase."
+            | Coordination.ExactMatch ->
+                match! Coordination.Marker.tryRemoveTerminalEvidenceWithDelete scope applied.OperationId (Wdu.Target.canonical target) File.Delete with
+                | Coordination.ExactMatchCleaned
+                | Coordination.NoMarker -> ()
+                | _ -> invalidOp "Could not remove the completed Rebase marker. Retry Rebase."
+            | _ -> ()
+
+            Grace.CLI.LocalStateDb.advanceRebase dbPath applied
+        }
+
+    /// Finish the saved operation even if the parent has since received a different Promotion.
+    let private finishRebase
+        injection
+        fresh
+        laterSave
+        (branch: BranchDto)
+        (pending: Grace.CLI.LocalStateDb.RebaseRecovery)
+        (saveMerged: ReferenceId -> LocalDirectoryVersion -> string -> Task<Result<ReferenceId, GraceError>>)
+        (record: ReferenceId -> ReferenceId -> Task<Result<unit, GraceError>>)
+        correlationId
+        =
+        task {
+            let dbPath = (Current()).GraceStatusFile
+
+            if not pending.Applied then
+                do! applyRebase injection branch pending fresh correlationId
+
+            let applied =
+                Grace.CLI.LocalStateDb.readRebaseRecovery dbPath
+                |> Option.defaultWith (fun () -> invalidOp "The pending Rebase changed during application.")
+
+            if not applied.Applied
+               || applied.ReferenceId <> pending.ReferenceId
+               || applied.OperationId <> pending.OperationId then
+                invalidOp "The pending Rebase does not match the committed local status."
+
+            if not applied.Saved then
+                do!
+                    task {
+                        use! _lease = Coordination.Lease.acquireWorkingTree ()
+                        let! revision = Grace.CLI.LocalStateDb.readLocalStatusRevisionReadOnly dbPath
+
+                        if revision = applied.Revision then
+                            do! updateGraceWatchInterprocessFilePreservingLiveWorkState applied.Merged None
+                    }
+
+                let root = getRootDirectoryVersion applied.Merged
+
+                let alreadySaved =
+                    [
+                        branch.LatestSave
+                        branch.LatestReference
+                    ]
+                    |> List.exists (fun r ->
+                        r.ReferenceId = applied.SaveId
+                        && r.BranchId = branch.BranchId
+                        && r.DirectoryId = root.DirectoryVersionId
+                        && r.Sha256Hash = root.Sha256Hash
+                        && r.Blake3Hash = root.Blake3Hash)
+
+                if not alreadySaved && not laterSave then
+                    let! saved = saveMerged applied.SaveId root applied.SaveMessage
+
+                    match saved with
+                    | Error error -> invalidOp $"The working directory was updated, but the Save after rebase failed. {error.Error}"
+                    | Ok _ -> ()
+
+                Grace.CLI.LocalStateDb.advanceRebase dbPath applied
+
+            if branch.BasedOn.ReferenceId <> applied.PromotionId then
+                let! recorded = record applied.ReferenceId applied.PromotionId
+
+                match recorded with
+                | Error error -> invalidOp $"The updated files were saved, but recording the Rebase failed. {error.Error}"
+                | Ok () -> ()
+
+            do! completeLocalRebase dbPath branch { applied with Saved = true }
+            return Ok()
+        }
+
+    /// Shared by manual and automatic Rebase. Stage incoming objects before creating any Reference, then
+    /// save local edits before applying the parent and advance BasedOn only after the merged Save succeeds.
+    let internal rebaseWithInjection
+        injection
+        (operations: CliCurrentStateCaptureOperations)
+        (readTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>)
+        (download: FileVersion array -> Task<Result<unit, string>>)
+        saveMerged
+        record
+        referenceId
+        (branch: BranchDto)
+        (parent: BranchDto)
+        (initial: GraceStatus)
+        correlationId
+        =
+        task {
+            try
+                if not branch.SaveEnabled then
+                    invalidOp "Rebase requires a Branch that allows Saves."
+
+                let config = Current()
+
+                if config.BranchId <> branch.BranchId
+                   || config.RepositoryId <> branch.RepositoryId then
+                    invalidOp "The configured Branch changed before Rebase."
+
+                let! current, revision = operations.ReadGraceStatusWithRevision()
+
+                if not (WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches initial current) then
+                    invalidOp "Local status changed before Rebase."
+
+                Grace.CLI.LocalStateDb.validateCompleteStatusTree current
+                |> Result.defaultWith invalidOp
+
+                let scope =
+                    Coordination.Scope.create branch.RepositoryId config.RootDirectory
+                    |> Result.defaultWith invalidOp
+                    |> Coordination.Scope.value
+
+                match Grace.CLI.LocalStateDb.readRebaseRecovery config.GraceStatusFile with
+                | Some pending ->
+                    if pending.Scope <> scope
+                       || pending.RepositoryId <> branch.RepositoryId
+                       || pending.BranchId <> branch.BranchId
+                       || pending.ParentBranchId <> parent.BranchId
+                       || pending.ParentBranchId <> branch.ParentBranchId
+                       || pending.ReferenceId = Guid.Empty
+                       || pending.SaveId = Guid.Empty
+                       || pending.PromotionId = Guid.Empty
+                       || (pending.Saved && not pending.Applied)
+                       || (pending.BasedOnId <> branch.BasedOn.ReferenceId
+                           && not (
+                               pending.Saved
+                               && branch.BasedOn.ReferenceId = pending.PromotionId
+                           ))
+                       || pending.OperationId
+                          <> rebaseOperation branch pending.Merged then
+                        invalidOp "The unfinished Rebase does not match the current Branch and working directory."
+
+                    let expected = if pending.Applied then pending.Merged else pending.Accepted
+
+                    if
+                        not (Grace.CLI.LocalStateDb.rebaseRevisionMatches pending revision)
+                        || (revision = pending.Revision
+                            && not (WorkingDirectoryUpdate.LocalApplication.statusFingerprintMatches expected current))
+                    then
+                        invalidOp "Local status changed after the interrupted Rebase."
+
+                    if not pending.Applied
+                       && (tryFindReferenceForRoot current.RootDirectoryId current.RootDirectorySha256Hash current.RootDirectoryBlake3Hash branch)
+                           .IsNone then
+                        invalidOp "Cannot resume Rebase without a saved Reference for the current local status."
+
+                    Grace.CLI.LocalStateDb.validateCompleteStatusTree pending.Merged
+                    |> Result.defaultWith invalidOp
+
+                    // A previous Watch could save later work before the merged Save was acknowledged.
+                    // A revision alone is insufficient. Require the Branch's Save to name this exact later root.
+                    let saved = branch.LatestSave
+
+                    let laterSave =
+                        pending.Applied
+                        && revision > pending.Revision
+                        && saved.ReferenceId <> Guid.Empty
+                        && saved.ReferenceId <> pending.SaveId
+                        && saved.ReferenceType = ReferenceType.Save
+                        && saved.BranchId = branch.BranchId
+                        && saved.DirectoryId
+                           <> pending.Accepted.RootDirectoryId
+                        && saved.DirectoryId
+                           <> pending.Merged.RootDirectoryId
+                        && saved.DirectoryId = current.RootDirectoryId
+                        && saved.Sha256Hash = current.RootDirectorySha256Hash
+                        && saved.Blake3Hash = current.RootDirectoryBlake3Hash
+
+                    return! finishRebase injection false laterSave branch pending saveMerged record correlationId
+                | None ->
+                    let promotion = parent.LatestPromotion
+                    let! baseResult = readTree branch.BasedOn.DirectoryId
+                    let basis = rebaseTree branch.BasedOn.DirectoryId branch.BasedOn.Sha256Hash branch.BasedOn.Blake3Hash (rebaseValue baseResult)
+                    let! parentResult = readTree promotion.DirectoryId
+                    let parentDirectories = rebaseValue parentResult
+                    let incoming = rebaseTree promotion.DirectoryId promotion.Sha256Hash promotion.Blake3Hash parentDirectories
+                    let original = rebaseFiles basis
+
+                    let changed =
+                        parentDirectories
+                        |> Array.collect (fun dv -> dv.Files.ToArray())
+                        |> Array.filter (fun file -> not (sameRebaseFile (original.TryFind file.RelativePath) (Some(file.ToLocalFileVersion DateTime.UtcNow))))
+
+                    if changed.Length > 0 then
+                        let! downloaded = download changed
+                        downloaded |> Result.defaultWith invalidOp
+
+                    let! interrupted = interruptedRebase branch current
+
+                    let! accepted, pending =
+                        match interrupted with
+                        | None -> captureRebase operations branch current correlationId
+                        | Some _ -> Task.FromResult(current, None)
+
+                    let! childResult = readTree accepted.RootDirectoryId
+                    let childDirectories = rebaseValue childResult
+
+                    rebaseTree accepted.RootDirectoryId accepted.RootDirectorySha256Hash accepted.RootDirectoryBlake3Hash childDirectories
+                    |> ignore
+
+                    let expected, uploads =
+                        mergeRebaseTrees (Option.map snd interrupted) basis incoming accepted (Array.append parentDirectories childDirectories)
+
+                    let! merged =
+                        task {
+                            match interrupted with
+                            | Some (scope, _) ->
+                                let changedChildren =
+                                    uploads
+                                    |> Seq.exists (fun dv -> dv.RelativePath <> Constants.RootDirectoryPath)
+
+                                return! resumeRebaseTree branch scope expected changedChildren readTree
+                            | None ->
+                                if uploads.Count > 0 then
+                                    let! uploaded = operations.UploadDirectoryVersions uploads
+                                    rebaseValue uploaded
+
+                                return expected
+                        }
+
+                    let recovery: Grace.CLI.LocalStateDb.RebaseRecovery =
+                        {
+                            Scope = scope
+                            RepositoryId = branch.RepositoryId
+                            BranchId = branch.BranchId
+                            ParentBranchId = parent.BranchId
+                            BasedOnId = branch.BasedOn.ReferenceId
+                            PromotionId = promotion.ReferenceId
+                            ReferenceId = referenceId
+                            SaveId = Guid.NewGuid()
+                            SaveMessage = $"Save after rebase from {parent.BranchName}; {getShortSha256Hash promotion.Sha256Hash} - {promotion.ReferenceText}."
+                            OperationId = rebaseOperation branch merged
+                            Prior = current
+                            Accepted = accepted
+                            Merged = merged
+                            Revision = revision
+                            Applied = false
+                            Saved = false
+                        }
+
+                    let dirs, diffs =
+                        match pending with
+                        | Some (_, dirs, diffs) -> dirs, diffs
+                        | None -> Seq.empty, Seq.empty
+
+                    let! acceptedRevision =
+                        task {
+                            use! _lease = Coordination.Lease.acquireWorkingTree ()
+                            return! Grace.CLI.LocalStateDb.beginRebase config.GraceStatusFile recovery dirs diffs
+                        }
+
+                    return! finishRebase injection interrupted.IsNone false branch { recovery with Revision = acceptedRevision } saveMerged record correlationId
+            with
+            | ex -> return Error ex.Message
+        }
+
+    /// Uses normal working directory effects for manual and automatic Rebase.
+    let internal rebaseWith = rebaseWithInjection WorkingDirectoryUpdate.BranchDirectoryVersion.none
+
+    /// Binds the shared workflow to the configured Branch and the parent Promotion selected for this operation.
     let rebaseHandler (graceIds: GraceIds) (graceStatus: GraceStatus) (referenceId: ReferenceId) =
         task {
-            // --------------------------------------------------------------------------------------------------------------------------------------
-            // Algorithm:
-            //
-            // Get a diff between the promotion from the parent branch that the current branch is based on, and the latest promotion from the parent branch.
-            //   These are the changes that we expect to apply to the current branch.
-            //
-            // Get a diff between the latest reference on this branch and the promotion that it's based on from the parent branch.
-            //   This will be what's changed in the current branch since it was last rebased.
-            //
-            // If a file has changed in the first diff, but not in the second diff, cool, we can automatically copy them.
-            // If a file has changed in the second diff, but not in the first diff, cool, we can keep those changes.
-            // If a file has changed in both, we have a promotion conflict, so we'll call an LLM to suggest a resolution.
-            //
-            // Then we call Branch.Rebase() to actually record the update.
-            // --------------------------------------------------------------------------------------------------------------------------------------
+            let correlationId = graceIds.CorrelationId
+            let owner = graceIds.OwnerIdString
+            let organization = graceIds.OrganizationIdString
+            let repository = graceIds.RepositoryIdString
+            let branchId = graceIds.BranchIdString
 
-            logToAnsiConsole Colors.Verbose $"In Branch.CLI.rebaseHandler: GraceIds:{Environment.NewLine}{serialize graceIds}"
-
-            // First, get the current branchDto so we have the latest promotion that it's based on.
-            let branchGetParameters =
+            let parameters =
                 GetBranchParameters(
-                    OwnerId = graceIds.OwnerIdString,
+                    OwnerId = owner,
                     OwnerName = graceIds.OwnerName,
-                    OrganizationId = graceIds.OrganizationIdString,
+                    OrganizationId = organization,
                     OrganizationName = graceIds.OrganizationName,
-                    RepositoryId = graceIds.RepositoryIdString,
+                    RepositoryId = repository,
                     RepositoryName = graceIds.RepositoryName,
-                    BranchId = graceIds.BranchIdString,
+                    BranchId = branchId,
                     BranchName = graceIds.BranchName,
-                    CorrelationId = graceIds.CorrelationId
+                    CorrelationId = correlationId
                 )
 
-            match! Branch.Get(branchGetParameters) with
-            | Ok returnValue ->
-                let branchDto = returnValue.ReturnValue
+            try
+                let! branchResult = Branch.Get parameters
+                let branch = (rebaseValue branchResult).ReturnValue
+                let! parentResult = Branch.GetParentBranch parameters
+                let parent = (rebaseValue parentResult).ReturnValue
+                let promotion = parent.LatestPromotion
 
-                // Now, get the parent branch information so we have its latest promotion.
-                match! Branch.GetParentBranch(branchGetParameters) with
-                | Ok returnValue ->
-                    let parentBranchDto = returnValue.ReturnValue
+                if branch.BasedOn.ReferenceId = promotion.ReferenceId
+                   && (Grace.CLI.LocalStateDb.readRebaseRecovery (Current().GraceStatusFile))
+                       .IsNone then
+                    AnsiConsole.MarkupLine("The current branch is already based on the latest promotion in the parent branch.")
+                    AnsiConsole.MarkupLine("Run `grace status` to see more.")
+                    return 0
+                else
+                    let! libraries =
+                        getCurrentLibraries owner graceIds.OwnerName organization graceIds.OrganizationName repository graceIds.RepositoryName correlationId
 
-                    if branchDto.BasedOn.ReferenceId = parentBranchDto.LatestPromotion.ReferenceId then
-                        AnsiConsole.MarkupLine("The current branch is already based on the latest promotion in the parent branch.")
+                    use _libraryPolicy = beginLibraryPolicy libraries
 
-                        AnsiConsole.MarkupLine("Run `grace status` to see more.")
-                        return 0
-                    else
-                        // Now, get ReferenceDtos for current.BasedOn and parent.LatestPromotion so we have their DirectoryId's.
-                        let latestCommit = branchDto.LatestCommit
-                        let parentLatestPromotion = parentBranchDto.LatestPromotion
-                        let basedOn = branchDto.BasedOn
-
-                        // Get the latest reference from the current branch.
-                        let getReferencesParameters =
-                            Parameters.Branch.GetReferencesParameters(
-                                OwnerId = graceIds.OwnerIdString,
-                                OrganizationId = graceIds.OrganizationIdString,
-                                RepositoryId = graceIds.RepositoryIdString,
-                                BranchId = graceIds.BranchIdString,
+                    let! references =
+                        Branch.GetReferences(
+                            GetReferencesParameters(
+                                OwnerId = owner,
+                                OrganizationId = organization,
+                                RepositoryId = repository,
+                                BranchId = branchId,
                                 MaxCount = 1,
-                                CorrelationId = graceIds.CorrelationId
+                                CorrelationId = correlationId
                             )
-                        //logToAnsiConsole Colors.Verbose $"getReferencesParameters: {getReferencesParameters |> serialize)}"
-                        match! Branch.GetReferences(getReferencesParameters) with
-                        | Ok returnValue ->
-                            let latestReference =
-                                if returnValue.ReturnValue.Count() > 0 then
-                                    returnValue.ReturnValue.First()
-                                else
-                                    ReferenceDto.Default
-                            //logToAnsiConsole Colors.Verbose $"latestReference: {serialize latestReference}"
-                            // Now we have all of the references we need, so we have DirectoryId's to do diffs with.
+                        )
 
-                            let! (diffs, errors) =
-                                task {
-                                    if basedOn.DirectoryId <> DirectoryVersionId.Empty then
-                                        // First diff: parent promotion that current branch is based on vs. parent's latest promotion.
-                                        let diffParameters =
-                                            Parameters.Diff.GetDiffParameters(
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                RepositoryId = $"{branchDto.RepositoryId}",
-                                                DirectoryVersionId1 = basedOn.DirectoryId,
-                                                DirectoryVersionId2 = parentLatestPromotion.DirectoryId,
-                                                CorrelationId = graceIds.CorrelationId
-                                            )
-                                        //logToAnsiConsole Colors.Verbose $"First diff: {Markup.Escape(serialize diffParameters)}"
-                                        let! firstDiff = Diff.GetDiff(diffParameters)
+                    let latest =
+                        (rebaseValue references).ReturnValue
+                        |> Array.tryHead
+                        |> Option.defaultValue branch.LatestReference
 
-                                        // Second diff: latest reference on current branch vs. parent promotion that current branch is based on.
-                                        let diffParameters =
-                                            Parameters.Diff.GetDiffParameters(
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                RepositoryId = $"{branchDto.RepositoryId}",
-                                                DirectoryVersionId1 = latestReference.DirectoryId,
-                                                DirectoryVersionId2 = basedOn.DirectoryId,
-                                                CorrelationId = graceIds.CorrelationId
-                                            )
-                                        //logToAnsiConsole Colors.Verbose $"Second diff: {Markup.Escape(serialize diffParameters)}"
-                                        let! secondDiff = Diff.GetDiff(diffParameters)
+                    /// Stages only changed parent files, preserving their manifest metadata.
+                    let download files =
+                        let request =
+                            Storage.GetDownloadUriParameters(
+                                OwnerId = owner,
+                                OrganizationId = organization,
+                                RepositoryId = repository,
+                                ReferenceId = promotion.ReferenceId,
+                                CorrelationId = correlationId
+                            )
 
-                                        let returnValue =
-                                            Result.partition [ firstDiff
-                                                               secondDiff ]
+                        downloadFileVersionsFromObjectStorage request files correlationId
 
-                                        return returnValue
-                                    else
-                                        // This should only happen when first creating a repository, when main has no promotions.
-                                        // Only one diff possible: latest reference on current branch vs. parent's latest promotion.
-                                        let diffParameters =
-                                            Parameters.Diff.GetDiffParameters(
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                RepositoryId = $"{branchDto.RepositoryId}",
-                                                DirectoryVersionId1 = latestReference.DirectoryId,
-                                                DirectoryVersionId2 = parentLatestPromotion.DirectoryId,
-                                                CorrelationId = graceIds.CorrelationId
-                                            )
-                                        //logToAnsiConsole Colors.Verbose $"Initial diff: {Markup.Escape(serialize diffParameters)}"
-                                        let! diff = Diff.GetDiff(diffParameters)
-                                        let returnValue = Result.partition [ diff ]
-                                        return returnValue
-                                }
-
-                            // So, right now, if repo just created, and BasedOn is empty, we'll have a single diff.
-                            // That fails a few lines below here.
-                            // Have to decide what to do in this case.
-
-                            if errors.Count() = 0 then
-                                // Yay! We have our two diffs.
-                                let diff1 = diffs[0].ReturnValue
-                                let diff2 = diffs[1].ReturnValue
-
-                                let filesToDownload = List<FileSystemDifference>()
-
-                                // Identify which files have been changed in the first diff, but not in the second diff.
-                                //   We can just download and copy these files into place in the working directory.
-                                for fileDifference in diff1.Differences do
-                                    if not
-                                       <| diff2.Differences.Any(fun d -> d.RelativePath = fileDifference.RelativePath) then
-                                        // Copy different file version into place - similar to how we do it for switch
-                                        filesToDownload.Add(fileDifference)
-
-                                let getParentLatestPromotionDirectoryParameters =
-                                    Parameters.DirectoryVersion.GetParameters(
-                                        OwnerId = $"{branchDto.OwnerId}",
-                                        OrganizationId = $"{branchDto.OrganizationId}",
-                                        RepositoryId = $"{branchDto.RepositoryId}",
-                                        DirectoryVersionId = $"{parentLatestPromotion.DirectoryId}",
-                                        CorrelationId = graceIds.CorrelationId
+                    /// Advances BasedOn after the merged Save has succeeded.
+                    let record rebaseId promotionId =
+                        task {
+                            let! result =
+                                Branch.Rebase(
+                                    RebaseParameters(
+                                        OwnerId = owner,
+                                        OrganizationId = organization,
+                                        RepositoryId = repository,
+                                        BranchId = branchId,
+                                        ReferenceId = rebaseId,
+                                        BasedOn = promotionId,
+                                        CorrelationId = correlationId
                                     )
+                                )
 
-                                let getLatestReferenceDirectoryParameters =
-                                    Parameters.DirectoryVersion.GetParameters(
-                                        OwnerId = $"{branchDto.OwnerId}",
-                                        OrganizationId = $"{branchDto.OrganizationId}",
-                                        RepositoryId = $"{branchDto.RepositoryId}",
-                                        DirectoryVersionId = $"{latestReference.DirectoryId}",
-                                        CorrelationId = graceIds.CorrelationId
+                            return Result.map ignore result
+                        }
+
+                    /// Records either Save with its own identity and both hashes.
+                    let save id (root: LocalDirectoryVersion) message =
+                        task {
+                            let! result =
+                                Branch.Save(
+                                    CreateReferenceParameters(
+                                        OwnerId = owner,
+                                        OrganizationId = organization,
+                                        RepositoryId = repository,
+                                        BranchId = branchId,
+                                        ReferenceId = id,
+                                        Sha256Hash = root.Sha256Hash,
+                                        Blake3Hash = root.Blake3Hash,
+                                        DirectoryVersionId = root.DirectoryVersionId,
+                                        Message = message,
+                                        CorrelationId = correlationId
                                     )
+                                )
 
-                                // Get the directory versions for the parent promotion that we're rebasing on, and the latest reference.
-                                let! d1 = DirectoryVersion.GetDirectoryVersionsRecursive(getParentLatestPromotionDirectoryParameters)
+                            return Result.map (fun _ -> id) result
+                        }
 
-                                let! d2 = DirectoryVersion.GetDirectoryVersionsRecursive(getLatestReferenceDirectoryParameters)
+                    let operations =
+                        { defaultCliCurrentStateCaptureOperations correlationId with
+                            CreateSaveReference = fun root message -> save (Guid.NewGuid()) root message
+                        }
 
-                                /// Indexes directory-version file entries by repository-relative path for switch/rebase comparisons.
-                                let createFileVersionLookupDictionary (directoryVersionDtos: IEnumerable<DirectoryVersionDto>) =
-                                    let lookup = Dictionary<RelativePath, LocalFileVersion>(StringComparer.OrdinalIgnoreCase)
+                    let! result =
+                        rebaseWith
+                            operations
+                            (fun id -> getSavedDirectoryVersionsForRootDirectory id correlationId)
+                            download
+                            save
+                            record
+                            referenceId
+                            { branch with LatestReference = latest }
+                            parent
+                            graceStatus
+                            correlationId
 
-                                    directoryVersionDtos
-                                    |> Seq.map (fun dv -> dv.DirectoryVersion)
-                                    |> Seq.map (fun dv -> dv.ToLocalDirectoryVersion(dv.CreatedAt.ToDateTimeUtc()))
-                                    |> Seq.map (fun dv -> dv.Files)
-                                    |> Seq.concat
-                                    |> Seq.iter (fun file ->
-                                        //logToConsole $"In Branch.CLI.createFileVersionLookupDictionary: Adding to lookup: {file.RelativePath}."
-                                        lookup.TryAdd(file.RelativePath, file) |> ignore)
-
-                                    //lookup.GetAlternateLookup()
-                                    lookup
-
-                                let (directories, errors) = Result.partition [ d1; d2 ]
-
-                                if errors.Count() = 0 then
-                                    let parentLatestPromotionDirectoryVersions = directories[0].ReturnValue
-                                    let latestReferenceDirectoryVersions = directories[1].ReturnValue
-
-                                    let parentLatestPromotionLookup = createFileVersionLookupDictionary parentLatestPromotionDirectoryVersions
-
-                                    let latestReferenceLookup = createFileVersionLookupDictionary latestReferenceDirectoryVersions
-
-                                    // Get the specific FileVersions for those files from the contents of the parent's latest promotion.
-                                    let fileVersionsToDownload =
-                                        filesToDownload
-                                        |> Seq.where (fun fileToDownload -> parentLatestPromotionLookup.ContainsKey($"{fileToDownload.RelativePath}"))
-                                        |> Seq.map (fun fileToDownload -> parentLatestPromotionLookup[$"{fileToDownload.RelativePath}"])
-                                    //logToAnsiConsole Colors.Verbose $"fileVersionsToDownload: {fileVersionsToDownload.Count()}"
-                                    //for f in fileVersionsToDownload do
-                                    //    logToAnsiConsole Colors.Verbose  $"relativePath: {f.RelativePath}"
-
-                                    // Download those FileVersions from object storage, and copy them into the working directory.
-                                    let getDownloadUriParameters =
-                                        Storage.GetDownloadUriParameters(
-                                            OwnerId = graceIds.OwnerIdString,
-                                            OrganizationId = graceIds.OrganizationIdString,
-                                            RepositoryId = graceIds.RepositoryIdString,
-                                            ReferenceId = parentLatestPromotion.ReferenceId,
-                                            CorrelationId = graceIds.CorrelationId
-                                        )
-
-                                    match! downloadFilesFromObjectStorage getDownloadUriParameters fileVersionsToDownload graceIds.CorrelationId with
-                                    | Error error ->
-                                        // Rebase hasn't applied the parent's changes, updated Grace Status or created a Reference, so the user can run it again.
-                                        logToAnsiConsole Colors.Error error
-                                        return -1
-                                    | Ok _ ->
-                                        //logToAnsiConsole Colors.Verbose $"Succeeded in downloadFilesFromObjectStorage."
-                                        fileVersionsToDownload
-                                        |> Seq.iter (fun file ->
-                                            // Delete the existing file in the working directory.
-                                            File.Delete(file.FullName)
-                                            // Copy the version from the object cache to the working directory.
-                                            File.Copy(file.FullObjectPath, file.FullName))
-
-                                        //logToAnsiConsole Colors.Verbose $"Copied files into place."
-
-                                        // If a file has changed in the second diff, but not in the first diff, cool, we can keep those changes, nothing to be done.
-
-                                        // If a file has changed in both, we have to check the two diffs at the line-level to see if there are any conflicts.
-                                        let mutable potentialPromotionConflicts = false
-
-                                        for diff1Difference in diff1.Differences do
-                                            let diff2DifferenceQuery =
-                                                diff2.Differences.Where (fun d ->
-                                                    d.RelativePath = diff1Difference.RelativePath
-                                                    && d.FileSystemEntryType = FileSystemEntryType.File
-                                                    && d.DifferenceType = DifferenceType.Change)
-
-                                            if diff2DifferenceQuery.Count() = 1 then
-                                                // We have a file that's changed in both diffs.
-                                                let diff2Difference = diff2DifferenceQuery.First()
-
-                                                // Check the paired file hashes; if they're identical, ignore the file.
-                                                //let fileVersion1 = parentLatestPromotionLookup[$"{diff1Difference.RelativePath}"]
-                                                let fileVersion1 =
-                                                    parentLatestPromotionLookup.FirstOrDefault(fun kvp -> kvp.Key = $"{diff1Difference.RelativePath}")
-                                                //let fileVersion2 = latestReferenceLookup[$"{diff2Difference.RelativePath}"]
-                                                let fileVersion2 = latestReferenceLookup.FirstOrDefault(fun kvp -> kvp.Key = $"{diff2Difference.RelativePath}")
-
-                                                if not (fileContentHashesMatch fileVersion1.Value fileVersion2.Value) then
-                                                    // Compare them at a line level; if there are no overlapping lines, we can just modify the working-directory version.
-                                                    // ...
-                                                    // For now, we're just going to show a message.
-                                                    AnsiConsole.MarkupLine(
-                                                        $"[{Colors.Important}]Potential promotion conflict: file {diff1Difference.RelativePath} has been changed in both the latest promotion, and in the current branch.[/]"
-                                                    )
-
-                                                    AnsiConsole.MarkupLine(
-                                                        $"[{Colors.Important}]fileVersion1.Sha256Hash: {fileVersion1.Value.Sha256Hash}; fileVersion1.LastWriteTimeUTC: {fileVersion1.Value.LastWriteTimeUtc}.[/]"
-                                                    )
-
-                                                    AnsiConsole.MarkupLine(
-                                                        $"[{Colors.Important}]fileVersion2.Sha256Hash: {fileVersion2.Value.Sha256Hash}; fileVersion2.LastWriteTimeUTC: {fileVersion2.Value.LastWriteTimeUtc}.[/]"
-                                                    )
-
-                                                    potentialPromotionConflicts <- true
-
-                                        /// Create new directory versions and updates Grace Status with them.
-                                        let getNewGraceStatusAndDirectoryVersions
-                                            (
-                                                showOutput,
-                                                graceStatus,
-                                                currentBranch: BranchDto,
-                                                differences: IEnumerable<FileSystemDifference>
-                                            )
-                                            =
-                                            task {
-                                                if differences.Count() > 0 then
-                                                    let! (updatedGraceStatus, newDirectoryVersions) =
-                                                        getNewGraceStatusAndDirectoryVersions graceStatus differences
-
-                                                    return Ok(updatedGraceStatus, newDirectoryVersions)
-                                                else
-                                                    return Ok(graceStatus, List<LocalDirectoryVersion>())
-                                            }
-
-                                        /// Upload new DirectoryVersion records to the server.
-                                        let uploadNewDirectoryVersions (currentBranch: BranchDto) (newDirectoryVersions: List<LocalDirectoryVersion>) =
-                                            task {
-                                                if currentBranch.SaveEnabled
-                                                   && newDirectoryVersions.Any() then
-                                                    let saveParameters = SaveDirectoryVersionsParameters(BranchId = string currentBranch.BranchId)
-                                                    saveParameters.OwnerId <- graceIds.OwnerIdString
-                                                    saveParameters.OrganizationId <- graceIds.OrganizationIdString
-                                                    saveParameters.RepositoryId <- graceIds.RepositoryIdString
-                                                    saveParameters.CorrelationId <- graceIds.CorrelationId
-
-                                                    saveParameters.DirectoryVersions <-
-                                                        newDirectoryVersions
-                                                            .Select(fun dv -> dv.ToDirectoryVersion)
-                                                            .ToList()
-
-                                                    match! DirectoryVersion.SaveDirectoryVersions saveParameters with
-                                                    | Ok returnValue -> return Ok()
-                                                    | Error error -> return Error error
-                                                else
-                                                    return Ok()
-                                            }
-
-                                        if not <| potentialPromotionConflicts then
-                                            // Yay! No promotion conflicts.
-                                            let mutable newGraceStatus = graceStatus
-
-                                            // Update the GraceStatus file with the new file versions (and therefore new LocalDirectoryVersion's) we just put in place.
-                                            // filesToDownload is, conveniently, the list of files we're changing in the rebase.
-                                            match! getNewGraceStatusAndDirectoryVersions (true, graceStatus, branchDto, filesToDownload) with
-                                            | Ok (updatedGraceStatus, newDirectoryVersions) ->
-                                                // Ensure that previous DirectoryVersions for a given path are deleted from GraceStatus.
-                                                newDirectoryVersions
-                                                |> Seq.iter (fun localDirectoryVersion ->
-                                                    let directoryVersionsWithSameRelativePath =
-                                                        updatedGraceStatus.Index.Values.Where(fun dv -> dv.RelativePath = localDirectoryVersion.RelativePath)
-
-                                                    if directoryVersionsWithSameRelativePath.Count() > 1 then
-                                                        // Delete all but the most recent DirectoryVersion for this path.
-                                                        directoryVersionsWithSameRelativePath
-                                                        |> Seq.where (fun dv ->
-                                                            dv.DirectoryVersionId
-                                                            <> localDirectoryVersion.DirectoryVersionId)
-                                                        |> Seq.iter (fun dv ->
-                                                            let mutable localDirectoryVersion = LocalDirectoryVersion.Default
-
-                                                            updatedGraceStatus.Index.Remove(dv.DirectoryVersionId, &localDirectoryVersion)
-                                                            |> ignore))
-
-                                                let! result = uploadNewDirectoryVersions branchDto newDirectoryVersions
-                                                do! writeGraceStatusFile updatedGraceStatus
-                                                do! updateGraceWatchInterprocessFilePreservingLiveWorkState updatedGraceStatus None
-                                                newGraceStatus <- updatedGraceStatus
-
-                                            | Error error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-
-                                            // Create a save reference to mark the state of the branch after rebase.
-                                            let rootDirectoryVersion = getRootDirectoryVersion newGraceStatus
-
-                                            let saveReferenceParameters =
-                                                Parameters.Branch.CreateReferenceParameters(
-                                                    OwnerId = graceIds.OwnerIdString,
-                                                    OrganizationId = graceIds.OrganizationIdString,
-                                                    RepositoryId = graceIds.RepositoryIdString,
-                                                    BranchId = graceIds.BranchIdString,
-                                                    ReferenceId = ReferenceId.NewGuid(),
-                                                    Sha256Hash = rootDirectoryVersion.Sha256Hash,
-                                                    Blake3Hash = rootDirectoryVersion.Blake3Hash,
-                                                    DirectoryVersionId = rootDirectoryVersion.DirectoryVersionId,
-                                                    Message =
-                                                        $"Save after rebase from {parentBranchDto.BranchName}; {getShortSha256Hash parentLatestPromotion.Sha256Hash} - {parentLatestPromotion.ReferenceText}."
-                                                )
-
-                                            match! Branch.Save(saveReferenceParameters) with
-                                            | Ok returnValue ->
-                                                // Add a rebase event to the branch.
-                                                let rebaseParameters =
-                                                    Parameters.Branch.RebaseParameters(
-                                                        OwnerId = graceIds.OwnerIdString,
-                                                        OrganizationId = graceIds.OrganizationIdString,
-                                                        RepositoryId = graceIds.RepositoryIdString,
-                                                        BranchId = graceIds.BranchIdString,
-                                                        ReferenceId = referenceId,
-                                                        BasedOn = parentLatestPromotion.ReferenceId
-                                                    )
-
-                                                match! Branch.Rebase(rebaseParameters) with
-                                                | Ok returnValue ->
-                                                    AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")
-                                                    return 0
-                                                | Error error ->
-                                                    logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                                                    return -1
-                                            | Error error ->
-                                                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                                                return -1
-                                        else
-                                            AnsiConsole.MarkupLine(
-                                                $"[{Colors.Highlighted}]A potential promotion conflict was detected. Rebase not successful.[/]"
-                                            )
-
-                                            return -1
-                                else
-                                    logToAnsiConsole Colors.Error (Markup.Escape($"{errors.First()}"))
-                                    return -1
-                            else
-                                logToAnsiConsole Colors.Error (Markup.Escape($"{errors.First()}"))
-                                return -1
-                        | Error error ->
-                            logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                            return -1
-                | Error error ->
-                    logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                    return -1
-            | Error error ->
-                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                    match result with
+                    | Ok () ->
+                        AnsiConsole.MarkupLine($"[{Colors.Important}]Rebase succeeded.[/]")
+                        return 0
+                    | Error error ->
+                        logToAnsiConsole Colors.Error error
+                        return -1
+            with
+            | ex ->
+                logToAnsiConsole Colors.Error ex.Message
                 return -1
         }
 

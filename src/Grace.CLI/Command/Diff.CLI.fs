@@ -348,6 +348,14 @@ module Diff =
         /// Stores a parsed command value for handler execution.
         member val public BranchName = BranchName String.Empty with get, set
 
+    /// Reference, SHA and single-ID comparisons can scan the working tree and create an implicit Save.
+    let internal runWorkingTreeDiff correlationId (run: unit -> Task<'a>) =
+        WorkingDirectoryUpdateCoordination.Lease.withCapture correlationId (fun () ->
+            task {
+                let! result = run ()
+                return Ok result
+            })
+
     /// Stop a JSON Reference comparison or single-ID capture if a failed read would leave a file out.
     let private stopOnFileErrors (fileErrors: ConcurrentQueue<string>) =
         if not fileErrors.IsEmpty then
@@ -392,7 +400,7 @@ module Diff =
                     let fileErrors = ConcurrentQueue<string>()
                     use _fileErrors = if jsonOutput then collectFileErrors fileErrors else null
 
-                    do!
+                    let compareWorkingTree () =
                         (progressForOutput parseResult)
                             .Columns(progressColumns)
                             .StartAsync(fun progressContext ->
@@ -658,18 +666,21 @@ module Diff =
                                 //AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
                                 })
 
-                    match firstError.Value, fetchedDiff.Value with
-                    | Some error, _ when jsonOutput ->
-                        return
-                            (Error error: GraceResult<DiffDto>)
-                            |> renderOutput parseResult
-                    | Some _, _ -> return 1
-                    | None, Some returnValue when jsonOutput -> return Ok returnValue |> renderOutput parseResult
-                    | None, returnValue ->
-                        returnValue
-                        |> Option.iter (fun returnValue -> printDiffResults returnValue.ReturnValue)
+                    match! runWorkingTreeDiff (getCorrelationId parseResult) compareWorkingTree with
+                    | Error error -> return (Error error) |> renderOutput parseResult
+                    | Ok () ->
+                        match firstError.Value, fetchedDiff.Value with
+                        | Some error, _ when jsonOutput ->
+                            return
+                                (Error error: GraceResult<DiffDto>)
+                                |> renderOutput parseResult
+                        | Some _, _ -> return 1
+                        | None, Some returnValue when jsonOutput -> return Ok returnValue |> renderOutput parseResult
+                        | None, returnValue ->
+                            returnValue
+                            |> Option.iter (fun returnValue -> printDiffResults returnValue.ReturnValue)
 
-                        return 0
+                            return 0
                 else
                     // Minimal and Silent do not run the diff.
                     return 0
@@ -738,7 +749,12 @@ module Diff =
         hasOutput parseResult
         && isNull (parseResult.GetResult(Options.directoryVersionId2))
 
-    /// A single DirectoryVersionId and a SHA-256 comparison use the same working copy.
+    /// A second hash makes the comparison read-only even while Rebase blocks capture.
+    let internal shaUsesWorkingTree (parseResult: ParseResult) =
+        hasOutput parseResult
+        && isNull (parseResult.GetResult(Options.sha256Hash2))
+
+    /// A single DirectoryVersionId and a single SHA-256 hash use the same working copy.
     module private WorkingTreeDiff =
         /// Select the SDK request after the working copy is ready.
         type Comparison =
@@ -761,24 +777,48 @@ module Diff =
                 )
             )
 
-        /// Two explicit IDs bypass the working tree, including write Branch resolution and capture.
+        /// Compare the requested hash with another explicit hash or the captured root.
+        let private compareHashes (parseResult: ParseResult) (graceIds: GraceIds) secondHash =
+            Diff.GetDiffBySha256Hash(
+                GetDiffBySha256HashParameters(
+                    OwnerId = graceIds.OwnerIdString,
+                    OwnerName = graceIds.OwnerName,
+                    OrganizationId = graceIds.OrganizationIdString,
+                    OrganizationName = graceIds.OrganizationName,
+                    RepositoryId = graceIds.RepositoryIdString,
+                    RepositoryName = graceIds.RepositoryName,
+                    Sha256Hash1 = parseResult.GetValue(Options.sha256Hash1),
+                    Sha256Hash2 = secondHash,
+                    CorrelationId = graceIds.CorrelationId
+                )
+            )
+
+        /// Explicit pairs bypass write Branch resolution and capture.
         let run (parseResult: ParseResult) comparison =
             task {
                 if parseResult |> verbose then printParseResult parseResult
 
                 match Validations.CommonValidations parseResult with
                 | Error error -> return (Error error) |> renderOutput parseResult
-                | Ok _ when comparison = ById && not (hasOutput parseResult) -> return 0
+                | Ok _ when not (hasOutput parseResult) -> return 0
                 | Ok _ when
-                    comparison = ById
-                    && not (directoryIdUsesWorkingTree parseResult)
+                    (comparison = ById && not (directoryIdUsesWorkingTree parseResult))
+                    || (comparison = BySha && not (shaUsesWorkingTree parseResult))
                     ->
-                    let secondId = parseResult.GetValue(Options.directoryVersionId2)
+                    let graceIds = getNormalizedIdsAndNames parseResult
 
-                    match! compareIds parseResult (getNormalizedIdsAndNames parseResult) secondId with
+                    let! result =
+                        match comparison with
+                        | ById -> compareIds parseResult graceIds (parseResult.GetValue(Options.directoryVersionId2))
+                        | BySha -> compareHashes parseResult graceIds (parseResult.GetValue(Options.sha256Hash2))
+
+                    match result with
                     | Ok value ->
                         printDiffResults value.ReturnValue
                         return 0
+                    | Error error when comparison = BySha ->
+                        logToAnsiConsole Colors.Error $"Failed to get diff by sha256 hash. {error}"
+                        return 1
                     | Error error ->
                         logToAnsiConsole Colors.Error $"Error submitting diff: {error.Error}"
                         return 1
@@ -793,7 +833,7 @@ module Diff =
                         // The diff is printed after the progress display closes.
                         let fetchedDiff = ref None
 
-                        do!
+                        let compareWorkingTree () =
                             progress
                                 .Columns(progressColumns)
                                 .StartAsync(fun progressContext ->
@@ -934,26 +974,7 @@ module Diff =
                                         let! result =
                                             match comparison with
                                             | ById -> compareIds parseResult graceIds rootDirectoryId
-                                            | BySha ->
-                                                let sha256Hash2 =
-                                                    if parseResult.GetResult(Options.sha256Hash2) = null then
-                                                        rootDirectorySha256Hash
-                                                    else
-                                                        parseResult.GetValue(Options.sha256Hash2)
-
-                                                Diff.GetDiffBySha256Hash(
-                                                    GetDiffBySha256HashParameters(
-                                                        OwnerId = graceIds.OwnerIdString,
-                                                        OwnerName = graceIds.OwnerName,
-                                                        OrganizationId = graceIds.OrganizationIdString,
-                                                        OrganizationName = graceIds.OrganizationName,
-                                                        RepositoryId = graceIds.RepositoryIdString,
-                                                        RepositoryName = graceIds.RepositoryName,
-                                                        Sha256Hash1 = parseResult.GetValue(Options.sha256Hash1),
-                                                        Sha256Hash2 = sha256Hash2,
-                                                        CorrelationId = graceIds.CorrelationId
-                                                    )
-                                                )
+                                            | BySha -> compareHashes parseResult graceIds rootDirectorySha256Hash
 
                                         match result with
                                         | Ok returnValue -> fetchedDiff.Value <- Some returnValue.ReturnValue
@@ -963,11 +984,14 @@ module Diff =
                                         t6.Value <- 100.0
                                     })
 
-                        match fetchedDiff.Value with
-                        | Some diff ->
-                            printDiffResults diff
-                            return 0
-                        | None -> return 1
+                        match! runWorkingTreeDiff (getCorrelationId parseResult) compareWorkingTree with
+                        | Error error -> return (Error error) |> renderOutput parseResult
+                        | Ok () ->
+                            match fetchedDiff.Value with
+                            | Some diff ->
+                                printDiffResults diff
+                                return 0
+                            | None -> return 1
                     else
                         return 0
             }
