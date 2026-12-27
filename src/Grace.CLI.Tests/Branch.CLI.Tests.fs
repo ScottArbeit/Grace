@@ -1824,6 +1824,32 @@ module BranchCommandTests =
             finally
                 Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
 
+    /// Publish the clean tree Watch last observed for the Branch and saved configuration in effect now.
+    let private writeSwitchWatchSnapshot (status: GraceStatus) =
+        let current = Current()
+
+        let snapshot =
+            { GraceWatchStatus.Default with
+                UpdatedAt = getCurrentInstant ()
+                RepositoryId = current.RepositoryId
+                RepositoryName = current.RepositoryName
+                BranchId = current.BranchId
+                BranchName = current.BranchName
+                ConfigurationVersionId = current.ConfigurationVersionId
+                RootDirectory = current.RootDirectory
+                RootDirectoryId = status.RootDirectoryId
+                RootDirectorySha256Hash = status.RootDirectorySha256Hash
+                RootDirectoryBlake3Hash = status.RootDirectoryBlake3Hash
+                DirectoryIds = HashSet<DirectoryVersionId>(status.Index.Keys)
+            }
+
+        let path = Services.IpcFileName()
+
+        Directory.CreateDirectory(Path.GetDirectoryName(path))
+        |> ignore
+
+        File.WriteAllText(path, serialize snapshot)
+
     /// Checks both directions on disk and in SQLite. A switch that loses Save must protect edits just like a switch that started without Save.
     [<TestCase("--blake3-hash", false, false)>]
     [<TestCase("--reference-id", false, false)>]
@@ -2002,6 +2028,10 @@ module BranchCommandTests =
                 File.ReadAllBytes(onDisk "kept/shared/file.bin")
                 |> should equal bytes
 
+                savedStatus
+
+            let watchPath = Services.IpcFileName()
+
             try
                 for file in
                     nestedTree
@@ -2019,13 +2049,20 @@ module BranchCommandTests =
                 LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile initialStatus
                 |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
+                // Save starts enabled, so Switch checks Watch before it can see the second Branch response.
+                // Edit after the snapshot so the working-tree check must catch the change itself.
+                if disableSave then writeSwitchWatchSnapshot initialStatus
+
                 let edit = [| 9uy; 8uy; 7uy |]
                 if edited then File.WriteAllBytes(onDisk "a/b/c/file.bin", edit)
-                switchTo otherId otherName smallerTree
+                let smallerStatus = switchTo otherId otherName smallerTree
 
                 if not edited then
                     Directory.Exists(onDisk "a") |> should equal false
+                    if disableSave then writeSwitchWatchSnapshot smallerStatus
+
                     switchTo originalId originalName nestedTree
+                    |> ignore
 
                 for path in
                     [
@@ -2036,7 +2073,8 @@ module BranchCommandTests =
                     File.ReadAllBytes(onDisk path)
                     |> should equal (if edited && path = "a/b/c/file.bin" then edit else bytes)
             finally
-                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri))
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalServerUri)
+                if disableSave then File.Delete(watchPath))
 
     /// Proves a post-Save local-status drift aborts the public Reference command before it mutates the selected target.
     [<Test>]
