@@ -10518,9 +10518,10 @@ module Watch =
                                         task {
                                             let referenceId = ReferenceId.NewGuid()
 
-                                            let! _ = Branch.rebaseHandler (parseResult |> getNormalizedIdsAndNames) currentStatus referenceId
+                                            let! result = Branch.rebaseHandler (parseResult |> getNormalizedIdsAndNames) currentStatus referenceId
 
-                                            ()
+                                            if result <> 0 then
+                                                logToAnsiConsole Colors.Error "Automatic rebase failed. Watch will continue without retrying this notification."
                                         })
                                     envelope)
                                 :> Task

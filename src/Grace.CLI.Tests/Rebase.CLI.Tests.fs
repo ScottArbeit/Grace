@@ -297,7 +297,7 @@ module RebaseTests =
                 }
 
             let branch = ref childBranch
-            let latestReference = createReference beforeRoot
+            let latestReference = { createReference beforeRoot with BranchId = childBranch.BranchId; ReferenceType = ReferenceType.Save }
             let requests = ConcurrentQueue<string>()
 
             /// Serializes one successful SDK response.
@@ -306,6 +306,8 @@ module RebaseTests =
             /// Answers one request. A saved Rebase moves the branch, as it does on the real server.
             let answer (route: string) (body: string) =
                 match route.ToLowerInvariant() with
+                | "/libraries/catalog/get" ->
+                    HttpStatusCode.OK, envelope (Grace.Types.Library.LibraryCatalogDto.CreateInitial(configuration.RepositoryId, getCurrentInstant (), "test"))
                 | "/branch/get" -> HttpStatusCode.OK, envelope branch.Value
                 | "/branch/getparentbranch" -> HttpStatusCode.OK, envelope parent
                 | "/branch/getreferences" -> HttpStatusCode.OK, envelope [| latestReference |]
@@ -490,3 +492,372 @@ module RebaseTests =
 
                     Assert.That(running.Value, Is.Zero, "Downloads were still running when the result was returned.")
                     Assert.That(started.Value, Is.LessThan files.Length, "Every remaining download still started after the failure.")))
+
+    /// Runs only the shared logic with synthetic Branches, an isolated database and in-memory SDK calls.
+    [<Test>]
+    let ``Rebase preserves unsaved work and applies only parent changes``
+        ([<Values(false, true)>] automatic: bool)
+        ([<Values("clean",
+                  "delete",
+                  "older-parent",
+                  "overlap",
+                  "indexed",
+                  "untracked",
+                  "disjoint",
+                  "save-disabled",
+                  "save-error",
+                  "download-error",
+                  "conflict",
+                  "upload-error",
+                  "merged-save-error",
+                  "record-error",
+                  "delete-change",
+                  "change-delete",
+                  "add-add",
+                  "nested",
+                  "saved",
+                  "late-edit",
+                  "partial-tree")>] scenario: string)
+        =
+        let root = Path.Combine(Path.GetTempPath(), $"rebase-local-{Guid.NewGuid():N}")
+        let original = Environment.CurrentDirectory
+        let previous = Services.parseResult
+
+        try
+            let grace = Path.Combine(root, Constants.GraceConfigDirectory)
+            Directory.CreateDirectory grace |> ignore
+            Environment.CurrentDirectory <- root
+
+            Services.parseResult <-
+                System
+                    .CommandLine
+                    .RootCommand()
+                    .Parse(Array.empty<string>)
+
+            let config = GraceConfiguration()
+            config.RootDirectory <- root
+            config.OwnerId <- Guid.NewGuid()
+            config.OrganizationId <- Guid.NewGuid()
+            config.RepositoryId <- Guid.NewGuid()
+            config.BranchId <- Guid.NewGuid()
+            config.BranchName <- "child"
+            config.RepositoryName <- "synthetic"
+            saveConfigFile (Path.Combine(grace, Constants.GraceConfigFileName)) config
+            resetConfiguration ()
+            let cfg = Current()
+            let bytes (text: string) = Encoding.UTF8.GetBytes text
+            let draft = bytes "my draft"
+
+            let originalFiles =
+                Map.ofList [ "a.txt", bytes "old"
+                             "b.txt", bytes "base" ]
+
+            let added = scenario = "untracked" || scenario = "add-add"
+            let starting = if added then originalFiles.Remove "a.txt" else originalFiles
+
+            let child =
+                match scenario with
+                | "conflict"
+                | "saved" -> starting.Add("b.txt", bytes "child")
+                | "delete-change"
+                | "add-add" -> starting.Add("a.txt", bytes "child")
+                | "change-delete" -> starting.Remove "a.txt"
+                | _ -> starting
+
+            let working =
+                match scenario with
+                | "disjoint" -> child.Add("b.txt", draft)
+                | "indexed"
+                | "overlap"
+                | "untracked"
+                | "save-disabled"
+                | "save-error"
+                | "download-error" -> child.Add("a.txt", draft)
+                | "conflict" -> child.Add("draft.txt", draft)
+                | _ -> child
+
+            let parent =
+                match scenario with
+                | "delete"
+                | "older-parent"
+                | "delete-change" -> starting.Remove "a.txt"
+                | "conflict" ->
+                    starting
+                        .Add("a.txt", bytes "parent")
+                        .Add("b.txt", bytes "parent b")
+                | _ -> starting.Add("a.txt", bytes "parent")
+
+            working
+            |> Map.iter (fun name data -> File.WriteAllBytes(Path.Combine(root, name), data))
+
+            let latest = createRoot cfg child
+            let before = if scenario = "indexed" then createRoot cfg working else latest
+            let based = if child = starting then latest else createRoot cfg starting
+            let after = createRoot cfg parent
+            let trees = Dictionary<Guid, DirectoryVersion>()
+
+            for tree in [ latest; before; based; after ] do
+                trees[tree.DirectoryVersionId] <- tree.ToDirectoryVersion
+
+            if scenario = "older-parent" then
+                trees[after.DirectoryVersionId].CreatedAt <- based.ToDirectoryVersion.CreatedAt
+                                                             - NodaTime.Duration.FromDays(1)
+
+            if scenario = "partial-tree" then
+                trees[after.DirectoryVersionId]
+                    .Directories.Add(Guid.NewGuid())
+
+            if scenario = "nested" then
+                let nested = createRoot cfg (Map.ofList [ "new/c.txt", bytes "nested" ])
+                nested.RelativePath <- RelativePath "new"
+                after.Directories.Add nested.DirectoryVersionId
+                let enriched = Services.applyUploadedFileVersionsToDirectoryVersions Array.empty [ nested; after ]
+
+                for dv in enriched do
+                    trees[dv.DirectoryVersionId] <- dv
+
+            let index = GraceIndex()
+            index[before.DirectoryVersionId] <- before
+
+            let initial =
+                { GraceStatus.Default with
+                    Index = index
+                    RootDirectoryId = before.DirectoryVersionId
+                    RootDirectorySha256Hash = before.Sha256Hash
+                    RootDirectoryBlake3Hash = before.Blake3Hash
+                }
+
+            (Services.writeGraceStatusFile initial)
+                .GetAwaiter()
+                .GetResult()
+
+            /// Identifies the exact tree named by a synthetic Reference.
+            let reference (tree: LocalDirectoryVersion) =
+                { ReferenceDto.Default with
+                    BranchId = cfg.BranchId
+                    ReferenceId = Guid.NewGuid()
+                    DirectoryId = tree.DirectoryVersionId
+                    Sha256Hash = tree.Sha256Hash
+                    Blake3Hash = tree.Blake3Hash
+                }
+
+            let parentBranch = { BranchDto.Default with BranchId = Guid.NewGuid(); BranchName = BranchName "parent"; LatestPromotion = reference after }
+
+            let branch =
+                { BranchDto.Default with
+                    BranchId = cfg.BranchId
+                    RepositoryId = cfg.RepositoryId
+                    OwnerId = cfg.OwnerId
+                    OrganizationId = cfg.OrganizationId
+                    ParentBranchId = parentBranch.BranchId
+                    LatestReference = reference latest
+                    BasedOn = reference based
+                    SaveEnabled = (scenario <> "save-disabled")
+                }
+
+            let calls = ResizeArray<string>()
+            let saves = ResizeArray<DirectoryVersion>()
+            let fail reason = GraceError.Create reason "test"
+
+            /// Returns only the descendants reachable from this synthetic root.
+            let rec tree id =
+                seq {
+                    match trees.TryGetValue id with
+                    | true, dv ->
+                        yield dv
+
+                        for childId in dv.Directories do
+                            yield! tree childId
+                    | _ -> ()
+                }
+
+            let read id = Task.FromResult(Ok(tree id |> Seq.toArray))
+
+            let capture =
+                { Services.defaultCliCurrentStateCaptureOperations "test" with
+                    GetBranch = fun () -> Task.FromResult(Ok(GraceReturnValue.Create branch "test"))
+                    GetGraceWatchStatus = fun () -> failwith "Must scan disk"
+                    GetSavedDirectoryVersions = fun status -> read status.RootDirectoryId
+                    GetDirectoryVersion = fun _ -> failwith "Unexpected recovery"
+                    UploadFileVersions =
+                        fun files ->
+                            Task.FromResult(
+                                Ok(
+                                    files
+                                    |> Seq.map (fun f -> f.ToFileVersion)
+                                    |> Seq.toArray
+                                )
+                            )
+                    UploadDirectoryVersions =
+                        fun directories ->
+                            calls.Add "upload"
+
+                            for dv in directories do
+                                trees[dv.DirectoryVersionId] <- dv
+
+                            if scenario = "late-edit" then File.WriteAllText("a.txt", "late edit")
+                            Task.FromResult(if scenario = "upload-error" then Error(fail "upload failed") else Ok())
+                    CreateSaveReference =
+                        fun dv _ ->
+                            calls.Add "save"
+                            saves.Add trees[dv.DirectoryVersionId]
+
+                            Task.FromResult(
+                                if scenario = "save-error"
+                                   || scenario = "merged-save-error" then
+                                    Error(fail "save failed")
+                                else
+                                    Ok(Guid.NewGuid())
+                            )
+                }
+
+            /// Writes synthetic objects without a transport.
+            let download (files: FileVersion array) =
+                calls.Add "download"
+
+                for file in files do
+                    let path = Services.getLocalObjectCachePathForFileVersion file
+
+                    Directory.CreateDirectory(Path.GetDirectoryName path)
+                    |> ignore
+
+                    File.WriteAllBytes(
+                        path,
+                        if file.RelativePath = "new/c.txt" then
+                            bytes "nested"
+                        else
+                            parent[file.RelativePath]
+                    )
+
+                Task.FromResult(if scenario = "download-error" then Error "download a.txt failed" else Ok())
+
+            /// Records attempts to change BasedOn.
+            let record () =
+                calls.Add "rebase"
+                Task.FromResult(if scenario = "record-error" then Error(fail "record failed") else Ok())
+
+            let mutable result = None
+
+            /// Captures the shared result even when Watch discards the return value.
+            let run status =
+                task {
+                    let! outcome = Branch.rebaseWith capture read download record branch parentBranch status "test"
+                    result <- Some outcome
+                }
+
+            if automatic then
+                let json =
+                    System.Text.Json.JsonSerializer.Serialize(
+                        {| targetBranchId = string parentBranch.BranchId; terminalPromotionReferenceId = string parentBranch.LatestPromotion.ReferenceId |}
+                    )
+
+                let event =
+                    Grace.Types.Automation.AutomationEventEnvelope.Create
+                        Grace.Types.Automation.AutomationEventType.PromotionSetApplied
+                        (getCurrentInstant ())
+                        "test"
+                        cfg.OwnerId
+                        cfg.OrganizationId
+                        cfg.RepositoryId
+                        (string parentBranch.BranchId)
+                        json
+
+                let old = Watch.signalRBranchSubscriptionForWatchTests ()
+
+                try
+                    Watch.setSignalRBranchSubscriptionForWatchTests cfg.BranchId parentBranch.BranchId
+
+                    (Watch.handleSignalRAutomationEventForWatchTests Services.readGraceStatusFile run event)
+                        .GetAwaiter()
+                        .GetResult()
+                finally
+                    Watch.setSignalRBranchSubscriptionForWatchTests old.BranchId old.ParentBranchId
+            else
+                (run initial).GetAwaiter().GetResult()
+
+            let outcome = Option.get result
+
+            let final =
+                (Services.readGraceStatusFile ())
+                    .GetAwaiter()
+                    .GetResult()
+
+            let disk = readWorkingFiles root
+            TestContext.Out.WriteLine(sprintf "%A %A" outcome (calls.ToArray()))
+
+            /// Verifies the first Save points to the unsaved bytes, independent of later working files.
+            let checkDraft () =
+                let expected = Convert.ToHexStringLower(SHA256.HashData draft)
+
+                Assert.That(
+                    saves[0].Files
+                    |> Seq.exists (fun f -> string f.Sha256Hash = expected),
+                    Is.True,
+                    "Save must contain the draft"
+                )
+
+            match scenario with
+            | "clean"
+            | "delete"
+            | "older-parent"
+            | "nested"
+            | "disjoint"
+            | "saved" ->
+                Assert.That(outcome, Is.EqualTo(Ok(): Result<unit, string>))
+
+                let expected =
+                    if scenario = "disjoint" || scenario = "saved" then
+                        parent.Add("b.txt", working["b.txt"])
+                    else
+                        parent
+
+                Assert.That((disk = expected), Is.True, "Working bytes")
+
+                if scenario = "nested" then
+                    Assert.That(File.ReadAllText("new/c.txt"), Is.EqualTo "nested")
+
+                if scenario = "disjoint" then
+                    Assert.That(saves.Count, Is.EqualTo 2)
+                    checkDraft ()
+                else
+                    Assert.That(saves.Count, Is.EqualTo 1)
+
+                Assert.That(calls[calls.Count - 1], Is.EqualTo "rebase")
+                Assert.That(saves[saves.Count - 1].DirectoryVersionId, Is.EqualTo final.RootDirectoryId)
+                Assert.That((Services.scanForDifferences final).Result, Is.Empty)
+                Assert.That(Services.wasLastScanForDifferencesSuccessful (), Is.True)
+            | _ ->
+                let error =
+                    match outcome with
+                    | Error e -> e
+                    | Ok () -> failwith "Rebase should have stopped"
+
+                if scenario <> "record-error" then
+                    Assert.That(calls.Contains "rebase", Is.False)
+
+                match scenario with
+                | "late-edit" -> Assert.That(File.ReadAllText("a.txt"), Is.EqualTo "late edit")
+                | "record-error" -> Assert.That(error, Does.Contain "record failed")
+                | "merged-save-error" -> Assert.That(error, Does.Contain "save failed")
+                | _ ->
+                    Assert.That((disk = working), Is.True, "Working bytes must survive")
+                    Assert.That(final.RootDirectoryId, Is.EqualTo initial.RootDirectoryId)
+
+                    match scenario with
+                    | "save-disabled" -> Assert.That(calls, Is.Empty)
+                    | "save-error" -> Assert.That(error, Does.Contain "save failed")
+                    | "upload-error" -> Assert.That(error, Does.Contain "upload failed")
+                    | "partial-tree" -> Assert.That(saves, Is.Empty)
+                    | "download-error" ->
+                        Assert.That(error, Does.Contain "a.txt")
+                        Assert.That(saves, Is.Empty)
+                    | _ ->
+                        Assert.That(error, Does.Contain("conflict").IgnoreCase)
+                        Assert.That(error, Does.Contain(if scenario = "conflict" then "b.txt" else "a.txt"))
+                        if working <> child then checkDraft ()
+        finally
+            Services.parseResult <- previous
+            Environment.CurrentDirectory <- original
+            resetConfiguration ()
+            SqliteConnection.ClearAllPools()
+            if Directory.Exists root then Directory.Delete(root, true)
