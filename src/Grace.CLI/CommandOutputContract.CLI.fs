@@ -514,7 +514,7 @@ module CommandOutputContract =
             "admin.reminder.reschedule", typeof<string>
             "admin.reminder.update-time", typeof<string>
             "agent.add-summary", cliLocalResultType "Grace.CLI.Command.AgentCommand+AddSummaryResult"
-            "agent.bootstrap", typeof<Grace.Types.Automation.AgentSessionOperationResult>
+            "agent.bootstrap", typeof<Grace.CLI.Command.AgentGuide.BootstrapResult>
             "agent.work.start", typeof<Grace.Types.Automation.AgentSessionOperationResult>
             "agent.work.status", typeof<Grace.Types.Automation.AgentSessionOperationResult>
             "agent.work.stop", typeof<Grace.Types.Automation.AgentSessionOperationResult>
