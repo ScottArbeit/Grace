@@ -790,6 +790,33 @@ module UserDirectoryIsolationTests =
 
         Assert.That(calls, Is.Empty)
 
+    /// Checks the two Doctor results and says whether the malformed file was the one the test wrote.
+    let private foundMalformedConfig (configPath: string) (report: System.Text.Json.JsonElement) =
+        let checks = report.GetProperty("ReturnValue").GetProperty("Checks")
+        Assert.That(checks.GetArrayLength(), Is.EqualTo(2))
+        Assert.That(checks[ 0 ].GetProperty("Id").GetString(), Is.EqualTo("user-config.file.discover"))
+        Assert.That(checks[ 0 ].GetProperty("Status").GetString(), Is.EqualTo("Ok"))
+        Assert.That(checks[ 1 ].GetProperty("Id").GetString(), Is.EqualTo("user-config.file.parse"))
+        Assert.That(checks[ 1 ].GetProperty("Status").GetString(), Is.EqualTo("Failed"))
+        Assert.That(checks[ 1 ].GetProperty("Summary").GetString(), Does.StartWith("Could not parse user configuration:"))
+        checks[ 0 ].GetProperty("Summary").GetString() = $"Found user configuration at {configPath}."
+
+    /// A parse failure from another directory must not pass. Neither path is opened and no child starts.
+    [<Test>]
+    let ``Doctor reporting another malformed user configuration does not establish isolation`` () =
+        let root = TestUserDirectory.verifyOwned UserConfiguration.userGraceDirectoryOverride
+        let expected = Path.Combine(root, "first", "userconfig.json")
+        let other = Path.Combine(root, "second", "userconfig.json")
+
+        let checks =
+            [|
+                {| Id = "user-config.file.discover"; Status = "Ok"; Summary = $"Found user configuration at {other}." |}
+                {| Id = "user-config.file.parse"; Status = "Failed"; Summary = "Could not parse user configuration: invalid JSON" |}
+            |]
+
+        let report = System.Text.Json.JsonSerializer.SerializeToElement({| ReturnValue = {| Checks = checks |} |})
+        Assert.That(foundMalformedConfig expected report, Is.False)
+
     /// Verifies a separate CLI process reads the test's user configuration. The command is read-only, so if isolation
     /// ever breaks, this test fails without changing the developer's files.
     [<Test>]
@@ -800,7 +827,8 @@ module UserDirectoryIsolationTests =
 
         try
             TestUserDirectory.using root (fun () ->
-                File.WriteAllText(Path.Combine(root, "userconfig.json"), "{ synthetic malformed configuration")
+                let configPath = Path.Combine(root, "userconfig.json")
+                File.WriteAllText(configPath, "{ synthetic malformed configuration")
 
                 let startInfo =
                     ProcessStartInfo("dotnet", WorkingDirectory = root, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
@@ -811,6 +839,8 @@ module UserDirectoryIsolationTests =
                         "--output"
                         "Json"
                         "doctor"
+                        "--check"
+                        "user-config.file.discover"
                         "--check"
                         "user-config.file.parse"
                     ] do
@@ -825,6 +855,8 @@ module UserDirectoryIsolationTests =
                     cli.Kill(true)
                     Assert.Fail("grace doctor did not exit within 60 seconds.")
 
-                Assert.That(output.Result, Does.Contain("Could not parse"), error.Result))
+                Assert.That(cli.ExitCode, Is.EqualTo(1), error.Result)
+                use document = System.Text.Json.JsonDocument.Parse(output.Result)
+                Assert.That(foundMalformedConfig configPath document.RootElement, Is.True, "The child did not find the test's userconfig.json."))
         finally
             Directory.Delete(root, true)
