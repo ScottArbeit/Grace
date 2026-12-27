@@ -415,6 +415,171 @@ type NotificationServerTests() =
         |> Seq.map (fun matched -> matched.Value)
         |> Seq.toList
 
+    /// Replays an Apply after all its Promotions are visible. Each step adds one file and shares the same timestamp.
+    [<TestCase(10)>]
+    [<TestCase(50)>]
+    member _.PromotionDiffUsesEachStepsOwnPredecessor(stepCount: int) =
+        task {
+            let promotionSetId = Guid.NewGuid()
+            let createdAt = Instant.FromUtc(2026, 12, 26, 10, 0)
+
+            // Step zero is the Branch's previous terminal Promotion. The ReferenceIds sort out of step order.
+            let promotions =
+                Array.init (stepCount + 1) (fun step ->
+                    { ReferenceDto.Default with
+                        ReferenceId = Guid((step * 17) % 53 + 1, 0s, 0s, Array.zeroCreate<byte> 8)
+                        DirectoryId = Guid.NewGuid()
+                        ReferenceType = ReferenceType.Promotion
+                        CreatedAt = if step = 0 then createdAt.Minus(Duration.FromMinutes(1L)) else createdAt
+                    })
+
+            let byId =
+                promotions
+                |> Array.map (fun p -> p.ReferenceId, p)
+                |> dict
+
+            let files =
+                promotions
+                |> Array.mapi (fun step p -> p.DirectoryId, Set.ofList [ 1..step ])
+                |> dict
+
+            let reads = ResizeArray<ReferenceId>()
+            let diffs = ResizeArray<DirectoryVersionId * DirectoryVersionId>()
+
+            /// Records one Reference.Get per call, regardless of whether its actor would already be active.
+            let readReference id =
+                reads.Add id
+                Task.FromResult byId[id]
+
+            /// Records the ordered roots sent to the Diff actor.
+            let compareVersions before after =
+                diffs.Add(before, after)
+                Task.FromResult()
+
+            for step in stepCount .. -1 .. 1 do
+                let links =
+                    [
+                        ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        if step = stepCount then ReferenceLinkType.PromotionSetTerminal promotionSetId
+                        ReferenceLinkType.BasedOn promotions[step - 1].ReferenceId
+                    ]
+
+                do! Subscriber.preparePromotionDiff readReference compareVersions promotions[step].DirectoryId links
+
+            TestContext.Out.WriteLine($"Steps {stepCount}, predecessor reads {reads.Count}, comparisons {diffs.Count}")
+            Assert.That(diffs, Has.Count.EqualTo(stepCount))
+            Assert.That(reads, Has.Count.EqualTo(stepCount))
+
+            for index in 0 .. stepCount - 1 do
+                let step = stepCount - index
+                let before, after = diffs[index]
+                Assert.That(diffs[index], Is.EqualTo((promotions[step - 1].DirectoryId, promotions[step].DirectoryId)))
+                Assert.That(reads[index], Is.EqualTo(promotions[step - 1].ReferenceId))
+                Assert.That(Set.difference files[after] files[before], Is.EqualTo(Set.singleton step))
+        }
+
+    /// A Branch's first Promotion needs neither a predecessor read nor a diff, even on delayed delivery.
+    [<Test>]
+    member _.PromotionDiffSkipsFirstPromotion() =
+        task {
+            /// Any lookup would spend a read without a linked Reference.
+            let noRead _ = failwith "The first Promotion has no predecessor to read."
+
+            /// A later Promotion must never supply a comparison for the first one.
+            let noDiff _ _ = failwith "The first Promotion has no previous version to compare."
+
+            do! Subscriber.preparePromotionDiff noRead noDiff (Guid.NewGuid()) []
+
+            do!
+                Subscriber.preparePromotionDiff
+                    noRead
+                    noDiff
+                    (Guid.NewGuid())
+                    [
+                        ReferenceLinkType.IncludedInPromotionSet(Guid.NewGuid())
+                    ]
+
+            do!
+                Subscriber.preparePromotionDiff
+                    noRead
+                    noDiff
+                    (Guid.NewGuid())
+                    [
+                        ReferenceLinkType.BasedOn ReferenceId.Empty
+                    ]
+        }
+
+    /// Assign has an earlier Promotion but no BasedOn link. A later Promote can still name the assigned Promotion as its base.
+    [<Test>]
+    member _.PromotionDiffSkipsAssignButUsesItAsALinkedPredecessor() =
+        task {
+            let branchId = Guid.NewGuid()
+            let history = Dictionary<ReferenceId, ReferenceDto>()
+            let reads = ResizeArray<ReferenceId>()
+            let diffs = ResizeArray<DirectoryVersionId * DirectoryVersionId>()
+
+            /// Makes each Promotion available to the subscriber as soon as it is created.
+            let recordPromotion links =
+                let promotion =
+                    { ReferenceDto.Default with
+                        BranchId = branchId
+                        ReferenceId = Guid.NewGuid()
+                        ReferenceType = ReferenceType.Promotion
+                        DirectoryId = Guid.NewGuid()
+                        Links = links
+                    }
+
+                history.Add(promotion.ReferenceId, promotion)
+                promotion
+
+            /// Records lookups even if the requested Promotion is already in memory.
+            let readReference id =
+                reads.Add id
+                Task.FromResult history[id]
+
+            /// Records the ordered roots without starting a Diff actor.
+            let compareVersions before after =
+                diffs.Add(before, after)
+                Task.FromResult()
+
+            let initial = recordPromotion (Grace.Actors.Branch.promotionLinks ReferenceId.Empty)
+            do! Subscriber.preparePromotionDiff readReference compareVersions initial.DirectoryId initial.Links
+            Assert.That(reads, Is.Empty, "Initial Promotion")
+            Assert.That(diffs, Is.Empty, "Initial Promotion")
+
+            let assigned = recordPromotion List.empty
+            do! Subscriber.preparePromotionDiff readReference compareVersions assigned.DirectoryId assigned.Links
+            Assert.That(reads, Is.Empty, "Assign must not look up the earlier Promotion.")
+            Assert.That(diffs, Is.Empty, "Assign must not prepare a diff against the earlier Promotion.")
+
+            let next = recordPromotion (Grace.Actors.Branch.promotionLinks assigned.ReferenceId)
+            do! Subscriber.preparePromotionDiff readReference compareVersions next.DirectoryId next.Links
+            Assert.That(reads, Is.EqualTo([ assigned.ReferenceId ]))
+
+            Assert.That(diffs, Has.Count.EqualTo(1))
+            Assert.That(diffs[0], Is.EqualTo((assigned.DirectoryId, next.DirectoryId)))
+        }
+
+    /// The linked Reference must supply the previous Promotion's root before the server asks for a diff.
+    [<Test>]
+    member _.PromotionDiffSkipsUnavailablePredecessor() =
+        task {
+            let id = Guid.NewGuid()
+            let previous = { ReferenceDto.Default with ReferenceId = id; ReferenceType = ReferenceType.Promotion; DirectoryId = Guid.NewGuid() }
+
+            /// These reads supply no usable predecessor.
+            let noDiff _ _ = failwith "Only the linked Promotion can supply the previous root."
+
+            for result in
+                [
+                    ReferenceDto.Default
+                    { previous with ReferenceId = Guid.NewGuid() }
+                    { previous with ReferenceType = ReferenceType.Save }
+                    { previous with DirectoryId = DirectoryVersionId.Empty }
+                ] do
+                do! Subscriber.preparePromotionDiff (fun _ -> Task.FromResult result) noDiff (Guid.NewGuid()) [ ReferenceLinkType.BasedOn id ]
+        }
+
     /// Verifies that branch Name Glob Matching Is Case Insensitive And Supports Wildcard.
     [<TestCase("main", "main", true)>]
     [<TestCase("MAIN", "main", true)>]
