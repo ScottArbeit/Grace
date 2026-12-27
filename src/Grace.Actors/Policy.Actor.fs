@@ -136,10 +136,6 @@ module Policy =
                     return Error graceError
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Policy actor state.
-            member this.GetRepositoryId correlationId = repositoryId |> returnTask
-
         interface IPolicyActor with
             /// Returns current data from the Policy actor state or related storage.
             member this.GetCurrent correlationId =

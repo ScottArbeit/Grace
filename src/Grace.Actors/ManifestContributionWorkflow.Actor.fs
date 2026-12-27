@@ -521,12 +521,6 @@ module ManifestContributionWorkflow =
                     | None -> Ok()
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this ManifestContributionWorkflow actor state.
-            member this.GetRepositoryId correlationId =
-                this.correlationId <- correlationId
-                workflow.RepositoryId |> returnTask
-
         interface IManifestContributionWorkflowActor with
             /// Reports whether this ManifestContributionWorkflow actor has persisted state.
             member this.Exists correlationId =

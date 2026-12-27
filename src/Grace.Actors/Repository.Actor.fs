@@ -544,10 +544,6 @@ module Repository =
         member private this.HasLiveBranch(correlationId: CorrelationId) =
             repositoryHasLiveBranch repositoryDto.OwnerId repositoryDto.OrganizationId repositoryDto.RepositoryId correlationId
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Repository actor state.
-            member this.GetRepositoryId correlationId = repositoryDto.RepositoryId |> returnTask
-
         interface IGraceReminderWithGuidKey with
             /// Schedules a Grace reminder.
             member this.ScheduleReminderAsync reminderType delay state correlationId =

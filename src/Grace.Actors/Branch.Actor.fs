@@ -1425,10 +1425,6 @@ module Branch =
                             )
                 }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Branch actor state.
-            member this.GetRepositoryId correlationId = branchDto.RepositoryId |> returnTask
-
         /// A scoped name lookup may still point to a deleted or replaced Branch.
         member private this.MatchesDefault(ownerId, organizationId, repositoryId, name) =
             branchDto.UpdatedAt.IsSome

@@ -243,12 +243,6 @@ module WorkItem =
                     return Error graceError
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this WorkItem actor state.
-            member this.GetRepositoryId correlationId =
-                workItemProjection.Current.WorkItem.RepositoryId
-                |> returnTask
-
         interface IWorkItemActor with
             /// Reports whether this WorkItem actor has persisted state.
             member this.Exists correlationId =

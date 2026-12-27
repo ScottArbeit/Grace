@@ -41,7 +41,6 @@
         <Compile Include="OwnerName.Actor.fs" />
         <Compile Include="Organization.Actor.fs" />
         <Compile Include="OrganizationName.Actor.fs" />
-        <Compile Include="NamedSection.Actor.fs" />
         <Compile Include="ManifestContributionAccounting.Actor.fs" />
         <Compile Include="DedupeIndex.Actor.fs" />
         <Compile Include="NormalFileMaterialization.Actor.fs" />
