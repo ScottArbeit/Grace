@@ -6,6 +6,8 @@
 		<LangVersion>preview</LangVersion>
 		<IsPackable>false</IsPackable>
 		<GenerateProgramFile>false</GenerateProgramFile>
+		<!-- Tests launch grace.dll from this output. Inheriting ASP.NET Core from Grace.Cache omits DLLs the CLI needs. -->
+		<DisableTransitiveFrameworkReferences>true</DisableTransitiveFrameworkReferences>
 		<AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
 		<SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
 	</PropertyGroup>
