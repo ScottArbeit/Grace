@@ -25266,6 +25266,7 @@ module WatchTests =
                 |> fun work -> work.GetAwaiter().GetResult()
                 |> Option.get
 
+            let previousBoundary = boundary ()
             let retry = scenario = "missing" || scenario = "corrupt"
 
             if retry then
@@ -25285,6 +25286,14 @@ module WatchTests =
             Assert.That(calls.ToArray(), Is.EqualTo(Array.create expectedCalls payload.ReferenceId))
             Assert.That(File.ReadAllText path, Is.EqualTo "incoming")
             Assert.That(File.ReadAllText cache, Is.EqualTo "incoming")
+
+            // Applying the files records terminal completion. Replay acknowledges the event in a separate step.
+            Assert.That(boundary (), Is.EqualTo previousBoundary)
+
+            Watch.acknowledgeCurrentBranchReferenceReplayCursorForWatchTests previousBoundary (Some payload) "next-cursor" CancellationToken.None
+            |> fun work -> work.GetAwaiter().GetResult()
+            |> ignore
+
             Assert.That((boundary ()).DirectoryId, Is.EqualTo remote.DirectoryVersionId)
             Assert.That((boundary ()).EventCursor, Is.EqualTo "next-cursor"))
 

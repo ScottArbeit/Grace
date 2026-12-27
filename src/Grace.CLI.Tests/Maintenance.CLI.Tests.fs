@@ -683,7 +683,13 @@ module MaintenanceCliTests =
 
             let arguments =
                 match command with
-                | "repository" -> [ "repository"; "init" ]
+                | "repository" ->
+                    [
+                        "repository"
+                        "init"
+                        "--directory"
+                        root
+                    ]
                 | _ ->
                     [
                         "branch"
