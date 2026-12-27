@@ -724,6 +724,33 @@ module MaintenanceCliTests =
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Not.Contain("failed to upload"))
 
+    /// Model a running Watch that last published the indexed tree and has not observed the edits yet.
+    let private withSwitchWatchSnapshot action =
+        let current = Current()
+
+        let status =
+            (LocalStateDb.readCompleteStatusSnapshotReadOnly current.GraceStatusFile current.OwnerId current.OrganizationId current.RepositoryId)
+                .GetAwaiter()
+                .GetResult()
+            |> Result.defaultWith failwith
+
+        let ipc = Services.IpcFileName()
+        let directory = Path.GetDirectoryName(ipc)
+        let lockPath = Path.Combine(directory, Constants.WatchLockFileName)
+        let createdDirectory = not (Directory.Exists(directory))
+        Assert.That(File.Exists(ipc), Is.False, ipc)
+        Assert.That(File.Exists(lockPath), Is.False, lockPath)
+        Directory.CreateDirectory(directory) |> ignore
+
+        try
+            use _watchLock = new FileStream(lockPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)
+            BranchCommandTests.writeSwitchWatchSnapshot status
+            action ()
+        finally
+            File.Delete(ipc)
+            File.Delete(lockPath)
+            if createdDirectory then Directory.Delete(directory)
+
     /// A changed file in a subdirectory must stop the command before any upload, Reference, status replacement or switch.
     [<TestCase("branch commit --message test")>]
     [<TestCase("branch save --message test")>]
@@ -768,7 +795,11 @@ module MaintenanceCliTests =
 
             let code, stdout, stderr =
                 use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
-                run (command.Split(' ') |> Array.toList)
+                let arguments = command.Split(' ') |> Array.toList
+
+                match arguments with
+                | "branch" :: "switch" :: _ -> withSwitchWatchSnapshot (fun () -> run arguments)
+                | _ -> run arguments
 
             Assert.That(code, Is.Not.Zero, stdout)
 
