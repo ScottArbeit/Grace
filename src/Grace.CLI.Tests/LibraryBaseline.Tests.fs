@@ -73,6 +73,72 @@ module LibraryBaselineParentTests =
         refuse parent link
         refuse root link
 
+/// Exercises the three synchronization parent walks with in-memory entries only.
+module LibrarySynchronizationParentTests =
+
+    /// A Library under an ordinary parent is usable. A file or junction in its place must stop the walk.
+    let private checkParents (copy: string) check =
+        let drive = if OperatingSystem.IsWindows() then @"Q:\" else "/"
+        let root = Path.Combine(drive, copy)
+        let configuration = GraceConfiguration(RootDirectory = root)
+        let parent = Path.Combine(root, "team")
+        let library = Path.Combine(parent, "Library")
+
+        /// Only the synthetic working root, parent and Library exist.
+        let run obstruction kind =
+            let entries =
+                Map [ root, FileAttributes.Directory
+                      parent, FileAttributes.Directory
+                      library, FileAttributes.Directory ]
+                |> Map.add obstruction kind
+
+            /// Models a regular file blocking the Library path.
+            let fileExists path = Map.tryFind path entries = Some FileAttributes.Normal
+
+            /// A directory link exists but must fail the subsequent attribute check.
+            let directoryExists path =
+                Map.containsKey path entries
+                && not (fileExists path)
+
+            check configuration library fileExists directoryExists (fun path -> entries[path])
+
+        /// An obstructed path must cause the walk to refuse the operation.
+        let refuse obstruction kind =
+            Assert.Throws<InvalidOperationException>(Action(fun () -> run obstruction kind))
+            |> ignore
+
+        let link =
+            FileAttributes.Directory
+            ||| FileAttributes.ReparsePoint
+
+        run parent FileAttributes.Directory
+        refuse parent FileAttributes.Normal
+        refuse parent link
+
+        // The drive root itself must still be checked before the walk reaches its null parent.
+        if root = drive then refuse root link
+
+    /// Adoption checks the existing parents of a newly added Library.
+    [<TestCase("")>]
+    [<TestCase("copy")>]
+    let ``Library adoption stops at the working root`` (copy: string) =
+        checkParents copy (fun configuration _ fileExists directoryExists attributes ->
+            LibrarySynchronization.requireOrdinaryAncestryWith fileExists directoryExists attributes configuration "team/Library")
+
+    /// Rename checks the parents of the materialized source file.
+    [<TestCase("")>]
+    [<TestCase("copy")>]
+    let ``Library rename stops at the working root`` (copy: string) =
+        checkParents copy (fun configuration library _ directoryExists attributes ->
+            LibrarySynchronization.requireRenameParentsWith directoryExists attributes configuration (Path.Combine(library, "before.bin")))
+
+    /// Publication rechecks the parents of the incoming file.
+    [<TestCase("")>]
+    [<TestCase("copy")>]
+    let ``Library publication stops at the working root`` (copy: string) =
+        checkParents copy (fun configuration library _ directoryExists attributes ->
+            LibrarySynchronization.requirePublicationParentsWith directoryExists attributes configuration (Path.Combine(library, "after.bin")))
+
 /// Exercises production baseline orchestration against real SQLite and Windows filesystem effects.
 /// Uses real SQLite and Windows publication plus controlled remote DTO responses. Keep its transaction interruptions
 /// and partial-installation capture controls distinct from the actual hosted CLI scenario in
