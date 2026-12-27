@@ -1836,7 +1836,14 @@ module WatchTests =
             activateWatchIgnoreSnapshot ()
             Watch.setLocalObservationCandidateSchedulingForWatchTests true
             let marker = Services.updateInProgressFileName ()
-            let library = Directory.CreateDirectory(Path.Combine(root, "Library")).FullName
+
+            let library =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, "Library")
+                    )
+                    .FullName
+
             let created = Path.Combine(library, "created.txt")
             let changed = Path.Combine(library, "changed.txt")
             let deleted = Path.Combine(library, "deleted.txt")
@@ -1848,7 +1855,10 @@ module WatchTests =
             try
                 if useMarker then
                     Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
-                    Directory.CreateDirectory(Path.GetDirectoryName(marker)) |> ignore
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(marker))
+                    |> ignore
+
                     File.WriteAllText(marker, "update")
                 else
                     Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.Suspended
@@ -1864,7 +1874,13 @@ module WatchTests =
 
                 Watch.libraryObservedPathsForWatchTests ()
                 |> Array.sort
-                |> should equal (Array.sort [| created; changed; deleted; movedIn; movedOut |])
+                |> should
+                    equal
+                    (Array.sort [| created
+                                   changed
+                                   deleted
+                                   movedIn
+                                   movedOut |])
 
                 Watch.localObservationCandidateSnapshotForWatchTests ()
                 |> should equal Array.empty<Watch.WatchObservationCandidate>

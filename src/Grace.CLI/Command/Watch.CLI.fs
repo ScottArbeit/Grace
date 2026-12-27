@@ -8452,7 +8452,9 @@ module Watch =
            && updateNotInProgress () then
             let seenAt = DateTime.UtcNow
             if not oldLibrary then admitRawLocalObservation Deleted args.OldFullPath seenAt
-            if not newLibrary then admitRawLocalObservation CreatedOrChanged args.FullPath seenAt
+
+            if not newLibrary then
+                admitRawLocalObservation CreatedOrChanged args.FullPath seenAt
 
     /// A watcher error can drop local edits under Library roots as well as version-controlled paths.
     let OnError (args: ErrorEventArgs) =

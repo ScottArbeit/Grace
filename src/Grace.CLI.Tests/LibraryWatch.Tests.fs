@@ -114,8 +114,7 @@ module LibraryLockRetryTests =
     /// A deferred name needs another capture even if a different file is still locked.
     [<Test>]
     let ``a deferred name prevents lock backoff`` () =
-        let capture: LibrarySynchronization.CaptureOutcome =
-            { Captured = false; DeferredName = true; LockedPaths = [ "Library/held.txt" ] }
+        let capture: LibrarySynchronization.CaptureOutcome = { Captured = false; DeferredName = true; LockedPaths = [ "Library/held.txt" ] }
 
         Assert.That(LibrarySynchronization.watchRetryPaths true 0 capture, Is.Empty)
 
@@ -267,7 +266,7 @@ module LibraryWatchTests =
             let! configuration, populated = workingCopy participation
             let empty = catalog configuration.RepositoryId [||]
             let mutable woke = false
-            let refresh = LibraryWatch.CatalogRefresh(configuration.RepositoryId, fun () -> woke <- true)
+            let refresh = LibraryWatch.CatalogRefresh(configuration.RepositoryId, (fun () -> woke <- true))
             let calls = Calls()
             let mutable registrations = 0
             let mutable now = DateTime.UnixEpoch
@@ -361,8 +360,9 @@ module LibraryWatchTests =
             let mutable state = LibraryWatch.initialState now startup
             let runs = List<int>()
 
-            for second in 0 .. 72 do
+            for second in 0..72 do
                 now <- DateTime.UnixEpoch.AddSeconds(float second)
+
                 let status =
                     match second with
                     | 2 -> { current with PendingOperationCount = 1 }
