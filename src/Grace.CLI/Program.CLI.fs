@@ -309,6 +309,20 @@ module GraceCommand =
             0
         | None -> writeIntrospectionError parseResult $"Command '{identity.CommandId}' does not have CLI output contract metadata."
 
+    /// The parser resolves response files and bundled options. Keep the text check for malformed input,
+    /// --select and exceptions raised before parsing finishes.
+    let internal requestsJsonErrors (args: string array) (parseResult: ParseResult) =
+        if ArgumentText.requestsJson args then
+            true
+        elif isNull parseResult then
+            false
+        else
+            match parseResult.GetResult(OptionName.Output) with
+            | null -> false
+            | output ->
+                output.Tokens
+                |> Seq.exists (fun token -> token.Value.Equals("Json", StringComparison.OrdinalIgnoreCase))
+
     /// Writes json parse error data through the CLI output contract.
     let private writeJsonParseError (parseResult: ParseResult) =
         let message =
@@ -1472,7 +1486,7 @@ module GraceCommand =
                         Services.parseResult <- parseResult
 
                         if parseResult.Errors.Count > 0
-                           && ArgumentText.requestsJson argvToParse then
+                           && requestsJsonErrors argvToParse parseResult then
                             returnValue <- writeJsonParseError parseResult
                             raise (IntrospectionExit returnValue)
 
@@ -1780,7 +1794,7 @@ module GraceCommand =
                 with
                 | IntrospectionExit exitCode -> return exitCode
                 | ex ->
-                    if ArgumentText.requestsJson argvNormalized then
+                    if requestsJsonErrors argvNormalized parseResult then
                         returnValue <- writeJsonException parseResult ex
                     else
                         AnsiConsole.WriteException ex
