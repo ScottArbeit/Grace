@@ -14,8 +14,11 @@ open System.Threading.Tasks
 /// Version-control work runs on the same tick whatever happens here. Only cancellation of Watch itself propagates.
 module internal LibraryWatch =
 
-    /// The ordinary interval between Library pulls, and between catalog refreshes, while nothing is failing.
+    /// The ordinary interval between Library content pulls.
     let pullInterval = TimeSpan.FromSeconds 5.0
+
+    /// Recover missed Repository notifications even when Library sync is disabled or paused.
+    let private catalogInterval = TimeSpan.FromSeconds 60.0
 
     /// Spaces retries after consecutive failures: 5 seconds, doubling each time, capped at 5 minutes.
     let retryDelay consecutiveFailures =
@@ -97,6 +100,24 @@ module internal LibraryWatch =
             MayHaveFailures: Set<SyncFailureSource>
         }
 
+    /// Coalesce hints for this Watch connection. Only the timer reads the catalog and updates exclusions.
+    type CatalogRefresh(repositoryId: Guid) =
+        let mutable pending = 0
+
+        /// Ignore notifications for other Repositories.
+        member _.Changed(id: Guid) =
+            if id = repositoryId then Interlocked.Exchange(&pending, 1) |> ignore
+
+        /// A catalog change may have occurred while the connection was down.
+        member _.Reconnected() = Interlocked.Exchange(&pending, 1) |> ignore
+
+        /// Consume the request before the read so a change during the read schedules another refresh.
+        member _.BeforeTick(state: State) =
+            if Interlocked.Exchange(&pending, 0) = 1 then
+                { state with NextCatalogRefresh = DateTime.MinValue }
+            else
+                state
+
     /// Match the Windows observation queue even when the spellings differ in case.
     let private noLocks = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase)
 
@@ -108,7 +129,7 @@ module internal LibraryWatch =
             SyncFailures = 0
             LockedPaths = noLocks
             LockAttempts = 0
-            NextCatalogRefresh = now + pullInterval
+            NextCatalogRefresh = now + catalogInterval
             CatalogFailures = 0
             MayHaveFailures =
                 Set.ofList [ SyncFailureSource.Watch
@@ -251,7 +272,7 @@ module internal LibraryWatch =
                         clearIfNeeded
                             ports
                             SyncFailureSource.Catalog
-                            { state with Catalog = catalog; CatalogFailures = 0; NextCatalogRefresh = ports.Now() + pullInterval }
+                            { state with Catalog = catalog; CatalogFailures = 0; NextCatalogRefresh = ports.Now() + catalogInterval }
                 with
                 | ex when not (isStopping cancellationToken ex) ->
                     let failure =

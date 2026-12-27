@@ -88,6 +88,7 @@ type NotificationServerTests() =
                 member _.RegisterLibraryContent _ = Task.CompletedTask
                 member _.NotifyRepository(_, _) = Task.CompletedTask
                 member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
+                member _.NotifyLibraryCatalogChanged _ = Task.CompletedTask
 
                 member _.NotifyParentBranchUpdated(repositoryId, branchId) =
                     parentUpdates.Add(repositoryId, branchId)
@@ -252,6 +253,8 @@ type NotificationServerTests() =
                         observedPayloads.Add payload
                         Task.CompletedTask
 
+                member _.NotifyLibraryCatalogChanged _ = Task.CompletedTask
+
                 member _.NotifyCurrentBranchReference _ = Task.CompletedTask
                 member _.NotifyParentBranchUpdated(_, _) = Task.CompletedTask
                 member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask
@@ -378,6 +381,7 @@ type NotificationServerTests() =
                 member _.RegisterLibraryContent _ = Task.CompletedTask
                 member _.NotifyRepository(_, _) = Task.CompletedTask
                 member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
+                member _.NotifyLibraryCatalogChanged _ = Task.CompletedTask
                 member _.NotifyCurrentBranchReference _ = Task.CompletedTask
                 member _.NotifyParentBranchUpdated(_, _) = Task.CompletedTask
                 member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask

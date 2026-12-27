@@ -10562,6 +10562,11 @@ module Watch =
                             Log = fun message -> logToAnsiConsole Colors.Error message
                         }
 
+                    let catalogRefresh = LibraryWatch.CatalogRefresh(operationalConfiguration.RepositoryId)
+
+                    use notifyLibraryCatalog =
+                        signalRConnection.On<RepositoryId>("NotifyLibraryCatalogChanged", fun id -> catalogRefresh.Changed(id))
+
                     use notifyLibraryContent =
                         signalRConnection.On<Grace.Types.Library.LibraryContentAvailable>(
                             "NotifyLibraryContentAvailable",
@@ -10686,8 +10691,13 @@ module Watch =
                             let! _ =
                                 completeSignalRReconnectWithReplay
                                     (fun () ->
-                                        refreshSignalRSubscriptionsForActiveConnection (fun () ->
-                                            registerCurrentSignalRParentBranch signalRConnection cancellationToken))
+                                        let registered =
+                                            refreshSignalRSubscriptionsForActiveConnection (fun () ->
+                                                registerCurrentSignalRParentBranch signalRConnection cancellationToken)
+
+                                        // Cover the gap before group registration, even if registration failed.
+                                        catalogRefresh.Reconnected()
+                                        registered)
                                     (fun () -> replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken))
 
                             ()
@@ -10774,7 +10784,8 @@ module Watch =
                         let libraryWoke = takeLibraryWake ()
                         let previousLibraryCatalog = libraryWatchState.Catalog
 
-                        let! nextLibraryWatchState = LibraryWatch.tick libraryWatchPorts cancellationToken observedLibraryPaths libraryWoke libraryWatchState
+                        let! nextLibraryWatchState =
+                            LibraryWatch.tick libraryWatchPorts cancellationToken observedLibraryPaths libraryWoke (catalogRefresh.BeforeTick libraryWatchState)
 
                         libraryWatchState <- nextLibraryWatchState
 

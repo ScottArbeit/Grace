@@ -15,6 +15,7 @@ open Grace.Types.UploadSession
 open Grace.Types.Usage
 open Grace.Types.Authorization
 open Microsoft.AspNetCore.Http
+open Microsoft.AspNetCore.SignalR
 open Microsoft.Extensions.DependencyInjection
 open NodaTime
 open System
@@ -351,7 +352,12 @@ module Library =
                            outgoingSystemEmpty
                            correlationId
                     with
-                | Ok result -> return! ok context result
+                | Ok result ->
+                    let clients () =
+                        context.RequestServices.GetRequiredService<IHubContext<Notification.NotificationHub, Notification.IGraceClientConnection>>().Clients
+
+                    do! Notification.notifyLibraryCatalogChanged clients ids.RepositoryId result.Outcome
+                    return! ok context result
                 | Error reason -> return! refusal context reason
             }
 
