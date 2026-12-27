@@ -317,8 +317,8 @@ module Access =
         |> Seq.map (fun permission -> $"{permission.Claim}:{permission.DirectoryPermission}")
         |> String.concat ", "
 
-    /// Renders assignments results only when the selected output mode includes human-readable console text.
-    let private renderAssignments (parseResult: ParseResult) (assignments: RoleAssignment list) =
+    /// Prints the principal, role and source as literal text in the role assignment table.
+    let internal renderAssignments (parseResult: ParseResult) (assignments: RoleAssignment list) =
         if parseResult |> hasOutput then
             if Seq.isEmpty assignments then
                 logToAnsiConsole Colors.Highlighted "No role assignments found."
@@ -347,10 +347,10 @@ module Access =
                             $"{assignment.Source} ({sourceDetail})"
 
                     table.AddRow(
-                        $"[{Colors.Deemphasized}]{principalText}[/]",
+                        $"[{Colors.Deemphasized}]{Markup.Escape(principalText)}[/]",
                         formatScope assignment.Scope,
-                        assignment.RoleId,
-                        sourceText,
+                        Markup.Escape(assignment.RoleId),
+                        Markup.Escape(sourceText),
                         formatInstantExtended assignment.CreatedAt
                     )
                     |> ignore
