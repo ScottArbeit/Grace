@@ -740,9 +740,6 @@ module Common =
     /// Centralizes shared CLI set progress task value behavior used across command modules.
     let setProgressTaskValue showOutput (value: float) (t: ProgressTask) = if showOutput then t.Value <- value
 
-    /// Centralizes shared CLI increment progress task value behavior used across command modules.
-    let incrementProgressTaskValue showOutput (value: float) (t: ProgressTask) = if showOutput then t.Increment(value)
-
     let emptyTask = ProgressTask(0, "Empty progress task", 0.0, autoStart = false)
 
     /// Rewrites "[" to "[[" and "]" to "]]".
