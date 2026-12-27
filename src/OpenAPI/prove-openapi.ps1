@@ -1975,10 +1975,12 @@ function Test-OpenApiSharedContractDetails {
             "$($requiredHashContract.Schema) must expose $($requiredHashContract.Property) in the public OpenAPI schema."
     }
 
-    Assert-OperationTextMatches `
-        ([pscustomobject]@{ OperationText = $sharedText }) `
-        "(?s)DirectoryVersion:\s*.*?Sha256Hash:\s*.*?\`$ref:\s*'#/components/schemas/Sha256Hash'" `
-        'Persisted DirectoryVersion.Sha256Hash must stay a strict full SHA-256 hash.'
+    # Read only this property's own lines. A search of the whole file also matches Sha256Hash fields in later schemas.
+    $directorySha256Block = Get-OpenApiSchemaPropertyBlock $sharedText 'DirectoryVersion' 'Sha256Hash'
+    if ($null -eq $directorySha256Block -or
+        ($directorySha256Block.Lines -join "`n") -notmatch "(?m)^\s+\`$ref:\s*'#/components/schemas/Sha256Hash'\s*$") {
+        Add-Failure 'Persisted DirectoryVersion.Sha256Hash must stay a strict full SHA-256 hash.'
+    }
 
     $directoryComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Directory.Components.OpenAPI.yaml') -Raw
     $branchComponentsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Branch.Components.OpenAPI.yaml') -Raw
@@ -2038,7 +2040,7 @@ function Test-OpenApiSharedContractDetails {
     }
 
     $directoryPathsText = Get-Content -LiteralPath (Join-Path $OpenApiRoot 'Directory.Paths.OpenAPI.yaml') -Raw
-    Assert-TextContains $directoryPathsText 'Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d' `
+    Assert-TextContains $directoryPathsText 'Blake3Hash: 918972940279a5282dc1c1fe6ce304f5affe9ede65f177936c9df2d7e4f30bb9' `
         'Directory create/save examples must show BLAKE3 alongside SHA-256.'
 
     Assert-TextContains $sharedText 'distinct from the X-Correlation-Id transport header' 'Body CorrelationId must be documented as distinct from the transport header.'

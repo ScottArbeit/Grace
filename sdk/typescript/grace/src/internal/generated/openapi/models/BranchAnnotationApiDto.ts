@@ -20,6 +20,13 @@ import {
     AnnotationLineToJSON,
     AnnotationLineToJSONTyped,
 } from './AnnotationLine.js';
+import type { ReferenceTypeName } from './ReferenceTypeName.js';
+import {
+    ReferenceTypeNameFromJSON,
+    ReferenceTypeNameFromJSONTyped,
+    ReferenceTypeNameToJSON,
+    ReferenceTypeNameToJSONTyped,
+} from './ReferenceTypeName.js';
 import type { AnnotationLineRange } from './AnnotationLineRange.js';
 import {
     AnnotationLineRangeFromJSON,
@@ -41,13 +48,6 @@ import {
     AnnotationSourceRowToJSON,
     AnnotationSourceRowToJSONTyped,
 } from './AnnotationSourceRow.js';
-import type { ReferenceType } from './ReferenceType.js';
-import {
-    ReferenceTypeFromJSON,
-    ReferenceTypeFromJSONTyped,
-    ReferenceTypeToJSON,
-    ReferenceTypeToJSONTyped,
-} from './ReferenceType.js';
 import type { AnnotationSourceReference } from './AnnotationSourceReference.js';
 import {
     AnnotationSourceReferenceFromJSON,
@@ -95,10 +95,10 @@ export interface BranchAnnotationApiDto {
     Path: string;
     /**
      *
-     * @type {Array<ReferenceType>}
+     * @type {Array<ReferenceTypeName>}
      * @memberof BranchAnnotationApiDto
      */
-    ReferenceTypeFilter: Array<ReferenceType>;
+    ReferenceTypeFilter: Array<ReferenceTypeName>;
     /**
      *
      * @type {number}
@@ -176,7 +176,7 @@ export function BranchAnnotationApiDtoFromJSONTyped(json: any, ignoreDiscriminat
         'RequestedLineRange': AnnotationLineRangeFromJSON(json['RequestedLineRange']),
         'TargetReferenceId': json['TargetReferenceId'],
         'Path': json['Path'],
-        'ReferenceTypeFilter': ((json['ReferenceTypeFilter'] as Array<any>).map(ReferenceTypeFromJSON)),
+        'ReferenceTypeFilter': ((json['ReferenceTypeFilter'] as Array<any>).map(ReferenceTypeNameFromJSON)),
         'MaxReferences': json['MaxReferences'],
         'IncludeLineText': json['IncludeLineText'],
         'Lines': ((json['Lines'] as Array<any>).map(AnnotationLineFromJSON)),
@@ -202,7 +202,7 @@ export function BranchAnnotationApiDtoToJSONTyped(value?: BranchAnnotationApiDto
         'RequestedLineRange': AnnotationLineRangeToJSON(value['RequestedLineRange']),
         'TargetReferenceId': value['TargetReferenceId'],
         'Path': value['Path'],
-        'ReferenceTypeFilter': ((value['ReferenceTypeFilter'] as Array<any>).map(ReferenceTypeToJSON)),
+        'ReferenceTypeFilter': ((value['ReferenceTypeFilter'] as Array<any>).map(ReferenceTypeNameToJSON)),
         'MaxReferences': value['MaxReferences'],
         'IncludeLineText': value['IncludeLineText'],
         'Lines': ((value['Lines'] as Array<any>).map(AnnotationLineToJSON)),

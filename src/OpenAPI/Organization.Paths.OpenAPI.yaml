@@ -25,6 +25,8 @@
           $ref: './Organization.Components.OpenAPI.yaml#/OrganizationCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -77,7 +79,7 @@
                 summary: Set organization type
                 value:
                   <<: *organizationBaseExample
-                  OrganizationType: Public
+                  OrganizationType: public
       responses:
         '200':
           $ref: './Organization.Components.OpenAPI.yaml#/OrganizationCommandResponse'
@@ -108,7 +110,7 @@
                 summary: Set organization search visibility
                 value:
                   <<: *organizationBaseExample
-                  SearchVisibility: Visible
+                  SearchVisibility: visible
       responses:
         '200':
           $ref: './Organization.Components.OpenAPI.yaml#/OrganizationCommandResponse'

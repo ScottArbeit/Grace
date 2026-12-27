@@ -351,10 +351,6 @@ type ManifestContributionWorkflowActorTests() =
     let startWithRanges direction ranges =
         ManifestContributionWorkflowCommand.Start("workflow-start", repositoryId, storagePoolId, manifestAddress, direction, ranges, 1L)
 
-    /// Builds start With Operation test data for the server unit manifest Contribution Workflow Actor scenarios in this file.
-    let startWithOperation operationId direction ranges =
-        ManifestContributionWorkflowCommand.Start(operationId, repositoryId, storagePoolId, manifestAddress, direction, ranges, 1L)
-
     /// Builds a start command carrying the counter revision that orders contribution cycles.
     let startWithOperationAtRevision operationId direction ranges counterRevision =
         ManifestContributionWorkflowCommand.Start(operationId, repositoryId, storagePoolId, manifestAddress, direction, ranges, counterRevision)

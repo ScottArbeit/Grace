@@ -122,9 +122,9 @@
           Class: OwnerDto
           OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
           OwnerName: alice
-          OwnerType: Public
+          OwnerType: public
           Description: Source control owner for Alice's projects.
-          SearchVisibility: Visible
+          SearchVisibility: visible
           CreatedAt: '2026-06-04T18:15:00Z'
           DeleteReason: ''
         EventTime: '2026-06-04T18:15:00Z'

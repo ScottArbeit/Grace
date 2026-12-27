@@ -119,7 +119,7 @@ public sealed class CacheFillCoordinatorTests
         Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
     }
 
-    /// <summary>Confirms a second distinct fill receives typed backpressure rather than entering a queue.</summary>
+    /// <summary>Confirms a second distinct download receives typed backpressure rather than entering a queue.</summary>
     [Test]
     public async Task DistinctFillBeyondCapacityReturnsTypedBackpressure()
     {
@@ -127,12 +127,15 @@ public sealed class CacheFillCoordinatorTests
         var leader = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "opaque-permit");
         await fixture.Handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
+        fixture.Handler.RepositoryId = "5019a12e-8ff2-4f2b-a14a-0400ba875f19";
+        fixture.Handler.DirectoryVersionId = "f184f58f-f30e-4d42-886f-95383b63f952";
         var rejected = await fixture.Coordinator.Fill(
-            "5019a12e-8ff2-4f2b-a14a-0400ba875f19",
-            "f184f58f-f30e-4d42-886f-95383b63f952",
+            fixture.Handler.RepositoryId,
+            fixture.Handler.DirectoryVersionId,
             "other-permit");
 
         Assert.That(rejected.IsError && rejected.ErrorValue.IsCapacityExceeded, Is.True);
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(1));
         fixture.Handler.ReleaseSource.TrySetResult();
         Assert.That((await leader).IsOk, Is.True);
     }
@@ -187,8 +190,8 @@ internal sealed class FillCoordinatorFixture : IDisposable
         Coordinator = coordinator;
     }
 
-    internal string RepositoryId { get; } = "4cb5fa2c-a145-4c6b-98d7-ee2274230f3e";
-    internal string DirectoryVersionId { get; } = "70c90fec-e491-456a-a8e5-971db046ec17";
+    internal string RepositoryId => Handler.RepositoryId;
+    internal string DirectoryVersionId => Handler.DirectoryVersionId;
     internal FillHttpHandler Handler { get; }
     internal CacheFillCoordinator Coordinator { get; }
     internal string FinalPath => Directory.GetFiles(Path.Combine(root, "managed", "artifacts")).Single();
@@ -230,6 +233,10 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
     internal bool WrongHash { get; set; }
     internal bool FailSource { get; set; }
 
+    // The artifact that the next redeemed permit authorizes.
+    internal string RepositoryId { get; set; } = "4cb5fa2c-a145-4c6b-98d7-ee2274230f3e";
+    internal string DirectoryVersionId { get; set; } = "70c90fec-e491-456a-a8e5-971db046ec17";
+
     internal int RedemptionCount => redemptionCount;
     internal int SourceCount => sourceCount;
     internal TaskCompletionSource SourceStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -245,8 +252,8 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
                 {
                   "returnValue": {
                     "artifact": {
-                      "repositoryId": "4cb5fa2c-a145-4c6b-98d7-ee2274230f3e",
-                      "directoryVersionId": "70c90fec-e491-456a-a8e5-971db046ec17",
+                      "repositoryId": "{{RepositoryId}}",
+                      "directoryVersionId": "{{DirectoryVersionId}}",
                       "blake3Hash": "{{blake3}}"
                     },
                     "sourceUri": "http://source/artifact.zip",

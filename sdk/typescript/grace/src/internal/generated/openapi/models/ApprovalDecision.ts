@@ -18,8 +18,8 @@
  * @export
  */
 export const ApprovalDecision = {
-    Approve: 'Approve',
-    Reject: 'Reject'
+    Approve: 'approve',
+    Reject: 'reject'
 } as const;
 export type ApprovalDecision = typeof ApprovalDecision[keyof typeof ApprovalDecision];
 

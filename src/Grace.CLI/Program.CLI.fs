@@ -1316,6 +1316,7 @@ module GraceCommand =
         && not (Command.Watch.isCheckRequested parseResult)
 
     /// Check the canonical command before loading configuration. Some Diff commands create a Save.
+    /// `grace config write` is not listed, because it checks the directory that --directory names instead of the current one.
     let private changesWorkingDirectory (parseResult: ParseResult) =
         let identity = commandIdentityFromCommandResult parseResult.CommandResult
 
@@ -1326,7 +1327,6 @@ module GraceCommand =
         | "repository.create"
         | "branch.create" -> not (getValueByName<bool> parseResult OptionName.DoNotSwitch)
         | "connect"
-        | "config.write"
         | "owner.set-name"
         | "repository.init"
         | "branch.switch"
@@ -1352,6 +1352,18 @@ module GraceCommand =
         | "library.sync.pause"
         | "library.sync.resume" -> true
         | _ -> false
+
+    /// Checks if this is `grace config write --overwrite` in a directory whose configuration can't be read.
+    /// The command refuses to overwrite that file and says why, so it must run without the configuration being loaded first.
+    let private isConfigOverwriteOfUnreadableConfiguration (parseResult: ParseResult) =
+        let identity = commandIdentityFromCommandResult parseResult.CommandResult
+
+        identity.CommandId = "config.write"
+        && parseResult.Errors.Count = 0
+        && getValueByName<bool> parseResult OptionName.Overwrite
+        && (match tryInspectCurrentDirectoryConfiguration () with
+            | Error (ConfigurationFileMalformed _) -> true
+            | _ -> false)
 
     /// Checks if the command is a `grace config` command.
     let isGraceConfig (parseResult: ParseResult) =
@@ -1491,8 +1503,12 @@ module GraceCommand =
 
                     let argvToParse = if args.Length = 0 then [| helpOptions[0] |] else argvNormalized
 
-                    // Build only the requested top-level command's subtree; unrecognized input gets the full tree.
-                    let rootCommand = buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
+                    // Build only the requested top-level command's subtree; unrecognized input gets the full tree. Reporting the
+                    // version needs no commands at all.
+                    let rootCommand =
+                        match argvToParse with
+                        | [| "--version" |] -> createRootCommand []
+                        | _ -> buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
 
                     let parsed, expandedArgv = parseWithExpandedArguments rootCommand argvToParse
                     parseResult <- parsed
@@ -1668,7 +1684,14 @@ module GraceCommand =
                             || parseResult |> isGraceUpdate then
                         let invokedReturnValue = parseResult.Invoke()
                         returnValue <- invokedReturnValue
-                    else if configurationFileExists () then
+                    else if
+                        configurationFileExists ()
+                        && not
+                            (
+                                parseResult
+                                |> isConfigOverwriteOfUnreadableConfiguration
+                            )
+                    then
                         match tryGetJsonConfigurationError parseResult with
                         | Some error ->
                             Common.writeJsonErrorStdout error
@@ -1752,7 +1775,7 @@ module GraceCommand =
 
                                     AnsiConsole.WriteLine()
                     else
-                        // We don't have a config file, so write an error message and exit.
+                        // No config file was loaded. Run the commands that work without one. For any other command, write an error message and exit.
                         let comparison =
                             if isCaseInsensitive then
                                 StringComparison.InvariantCultureIgnoreCase
@@ -1868,10 +1891,11 @@ module GraceCommand =
                             source = resolveInvocationSource parseResult
                         }
 
-                // If this was foreground grace watch, delete the inter-process communication file.
+                // If this was foreground grace watch, delete the inter-process communication file, then release the Watch lock.
                 if not <| isNull (parseResult)
                    && parseResult |> isGraceWatchForeground then
                     deleteGraceWatchIpcFileIfOwned ()
+                    releaseGraceWatchLock ()
         })
             .Result
 
