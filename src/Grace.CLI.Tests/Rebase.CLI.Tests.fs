@@ -597,6 +597,8 @@ module RebaseTests =
                   "retry-reparented-new-base",
                   "retry-create",
                   "retry-abandon",
+                  "retry-abandon-marker",
+                  "retry-abandon-race",
                   "saved",
                   "late-edit",
                   "partial-tree")>] scenario: string)
@@ -630,6 +632,11 @@ module RebaseTests =
             let bytes (text: string) = Encoding.UTF8.GetBytes text
             let draft = bytes "my draft"
             let interrupted = scenario.StartsWith("retry", StringComparison.Ordinal)
+            let abandoning = scenario.StartsWith("retry-abandon", StringComparison.Ordinal)
+
+            let leaveMarker =
+                scenario = "retry-marker"
+                || scenario = "retry-abandon-marker"
 
             let saveFailure =
                 scenario = "retry-save"
@@ -644,7 +651,7 @@ module RebaseTests =
 
             let recordFailure =
                 scenario = "retry-record"
-                || scenario = "retry-abandon"
+                || abandoning
                 || scenario = "retry-advanced-record"
                 || scenario = "retry-lost-record"
 
@@ -966,7 +973,7 @@ module RebaseTests =
                     { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
                         ThrowAt =
                             fun point ->
-                                if scenario = "retry-marker"
+                                if leaveMarker
                                    && point = WorkingDirectoryUpdate.BranchDirectoryVersion.AfterCommit then
                                     raise (IOException "interrupted before marker cleanup")
 
@@ -1052,7 +1059,7 @@ module RebaseTests =
 
                     if
                         scenario.StartsWith("retry-advanced", StringComparison.Ordinal)
-                        || (scenario = "retry-abandon" && automatic)
+                        || (abandoning && automatic)
                     then
                         let later =
                             createRoot
@@ -1202,7 +1209,7 @@ module RebaseTests =
             let firstMarker = marker ()
 
             if interrupted then
-                Assert.That(firstMarker.IsSome, Is.EqualTo(not afterCommit || scenario = "retry-marker"))
+                Assert.That(firstMarker.IsSome, Is.EqualTo(not afterCommit || leaveMarker))
 
             let mutable tick = Task.FromResult(())
             let mutable ranDuringRebase = false
@@ -1218,7 +1225,7 @@ module RebaseTests =
                     result <- Some outcome
                 }
 
-            if scenario = "retry-abandon" then
+            if abandoning then
                 let pending =
                     LocalStateDb.readRebaseRecovery cfg.GraceStatusFile
                     |> Option.get
@@ -1248,6 +1255,8 @@ module RebaseTests =
                 let missing = ReferenceDto.Default
                 let unavailable = Ok missing
                 let changed = { branch with BasedOn = parentBranch.LatestPromotion }
+                let markerPath = WorkingDirectoryUpdateCoordination.Scope.markerPath scope
+                let beforeMarker = if leaveMarker then Some(File.ReadAllText markerPath) else None
 
                 for attempt in
                     [
@@ -1262,13 +1271,89 @@ module RebaseTests =
                     ] do
                     Assert.That(Result.isError (attempt ()), Is.True)
 
+                    beforeMarker
+                    |> Option.iter (fun content -> Assert.That(File.ReadAllText markerPath, Is.EqualTo content))
+
                     Assert.That(
                         (LocalStateDb.readRebaseRecovery cfg.GraceStatusFile)
                             .IsSome,
                         Is.True
                     )
 
-                result <- Some(abandon branch save unavailable missing)
+                let revision () =
+                    (LocalStateDb.readLocalStatusRevisionReadOnly cfg.GraceStatusFile)
+                        .Result
+
+                let beforeRevision = revision ()
+
+                if leaveMarker then
+                    let originalMarker = File.ReadAllText markerPath
+                    let different = originalMarker.Replace(pending.OperationId, "sha256:" + String.replicate 64 "a")
+                    Assert.That(different, Is.Not.EqualTo originalMarker)
+
+                    for content in [ different; "{" ] do
+                        File.WriteAllText(markerPath, content)
+                        Assert.That(Result.isError (abandon branch save unavailable missing), Is.True)
+                        Assert.That(File.ReadAllText markerPath, Is.EqualTo content)
+
+                    File.WriteAllText(markerPath, originalMarker)
+
+                    do
+                        use locked = File.Open(markerPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                        Assert.That(Result.isError (abandon branch save unavailable missing), Is.True)
+
+                    Assert.That(File.ReadAllText markerPath, Is.EqualTo originalMarker)
+
+                    Assert.That(
+                        (LocalStateDb.readRebaseRecovery cfg.GraceStatusFile)
+                            .IsSome,
+                        Is.True
+                    )
+
+                if scenario = "retry-abandon-race" then
+                    // All reads complete inline until the winner pauses inside its lease.
+                    let operations = { capture with ReadGraceStatusWithRevision = fun () -> Task.FromResult(restart, beforeRevision) }
+                    let gate = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    let mutable submissions = 0
+                    let mutable lookups = 0
+
+                    let retry () =
+                        let submit _ _ =
+                            task {
+                                submissions <- submissions + 1
+                                do! gate.Task
+                                return Ok()
+                            }
+
+                        Branch.rebaseWith operations read download saveMerged submit (Guid.NewGuid()) branch parentBranch restart "test"
+
+                    let cancel () =
+                        let lookup id =
+                            task {
+                                lookups <- lookups + 1
+                                do! gate.Task
+                                return Ok(if id = pending.SaveId then save else missing)
+                            }
+
+                        Branch.abandonRebaseWith (fun () -> Task.FromResult(Ok branch)) lookup
+
+                    let first, second = if automatic then retry (), cancel () else cancel (), retry ()
+                    let blocked = not second.IsCompleted
+                    let counts = submissions, lookups
+                    gate.SetResult()
+                    Assert.That(Task.WaitAll([| first :> Task; second :> Task |], TimeSpan.FromSeconds 10.), Is.True)
+                    Assert.That(blocked, Is.True)
+                    Assert.That(counts, Is.EqualTo(if automatic then (1, 0) else (0, 1)))
+                    Assert.That(Result.isError second.Result, Is.True)
+                    Assert.That(submissions, Is.EqualTo(if automatic then 1 else 0))
+                    Assert.That(lookups, Is.EqualTo(if automatic then 0 else 3))
+                    result <- Some first.Result
+                else
+                    result <- Some(abandon branch save unavailable missing)
+
+                Assert.That(File.Exists markerPath, Is.False)
+                Assert.That(revision (), Is.EqualTo beforeRevision)
+                Assert.That(saveIds.Count, Is.EqualTo 1)
                 Assert.That(Result.isError (abandon branch save unavailable missing), Is.True)
             elif automatic then
                 let json =
@@ -1351,7 +1436,9 @@ module RebaseTests =
                 )
 
             match scenario with
-            | "retry-abandon" ->
+            | "retry-abandon"
+            | "retry-abandon-marker"
+            | "retry-abandon-race" ->
                 Assert.That(outcome, Is.EqualTo(Ok(): Result<unit, string>))
                 Assert.That((disk = beforeRetry), Is.True)
                 Assert.That(final.RootDirectoryId, Is.EqualTo restart.RootDirectoryId)

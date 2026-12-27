@@ -6268,6 +6268,27 @@ module Branch =
         |> rebaseTargetOperation branch.BranchId
         |> Wdu.Operation.value
 
+    /// Only remove the completed operation's own marker while holding the working copy lease.
+    let private cleanRebaseMarker scope branch (applied: Grace.CLI.LocalStateDb.RebaseRecovery) abandoning =
+        task {
+            let target = rebaseTarget branch applied.Merged
+            let operation = rebaseTargetOperation applied.BranchId target
+
+            match! Coordination.Marker.inspect scope target operation with
+            | Coordination.Unreadable -> invalidOp "Could not read the completed Rebase marker. Retry Rebase."
+            | Coordination.ExactMatch ->
+                match! Coordination.Marker.tryRemoveTerminalEvidenceWithDelete scope applied.OperationId (Wdu.Target.canonical target) File.Delete with
+                | Coordination.ExactMatchCleaned -> ()
+                | Coordination.NoMarker when not abandoning -> ()
+                | _ -> invalidOp "Could not remove the completed Rebase marker. Retry Rebase."
+            | Coordination.Missing when abandoning ->
+                // File.Exists can also return false for an inaccessible path. Require a confirmed absence.
+                if (Coordination.Marker.readForCapture scope).IsSome then
+                    invalidOp "The working copy marker changed. Recovery was retained."
+            | _ when abandoning -> invalidOp "The working copy marker does not match this completed Rebase. Recovery was retained."
+            | _ -> ()
+        }
+
     /// Only the user can confirm permanent loss. A failed request is never evidence of an unreadable Promotion.
     let internal abandonRebaseWith
         (readBranch: unit -> Task<Result<BranchDto, GraceError>>)
@@ -6283,10 +6304,7 @@ module Branch =
                     Coordination.Scope.create config.RepositoryId config.RootDirectory
                     |> Result.defaultWith invalidOp
 
-                if
-                    not (File.Exists dbPath)
-                    || (Coordination.Marker.readForCapture scope).IsSome
-                then
+                if not (File.Exists dbPath) then
                     invalidOp "Cannot abandon Rebase without a local database and a completed working copy update."
 
                 let pending =
@@ -6366,6 +6384,7 @@ module Branch =
                     && saved.Configuration.RepositoryId = branch.RepositoryId
                     && saved.Configuration.BranchId = branch.BranchId
                     ->
+                    do! cleanRebaseMarker scope branch pending true
                     Grace.CLI.LocalStateDb.advanceRebase dbPath pending
                 | _ -> invalidOp "The working copy configuration changed during recovery."
 
@@ -6387,18 +6406,7 @@ module Branch =
                || config.GraceStatusFile <> dbPath then
                 invalidOp "The working directory changed while finishing Rebase."
 
-            let target = rebaseTarget branch applied.Merged
-            let operation = rebaseTargetOperation applied.BranchId target
-
-            match! Coordination.Marker.inspect scope target operation with
-            | Coordination.Unreadable -> invalidOp "Could not read the completed Rebase marker. Retry Rebase."
-            | Coordination.ExactMatch ->
-                match! Coordination.Marker.tryRemoveTerminalEvidenceWithDelete scope applied.OperationId (Wdu.Target.canonical target) File.Delete with
-                | Coordination.ExactMatchCleaned
-                | Coordination.NoMarker -> ()
-                | _ -> invalidOp "Could not remove the completed Rebase marker. Retry Rebase."
-            | _ -> ()
-
+            do! cleanRebaseMarker scope branch applied false
             Grace.CLI.LocalStateDb.advanceRebase dbPath applied
         }
 
@@ -6480,7 +6488,9 @@ module Branch =
                 let! recorded = record applied.ReferenceId applied.PromotionId
 
                 match recorded with
-                | Error error -> invalidOp $"The updated files were saved, but recording the Rebase failed. {error.Error}"
+                | Error error ->
+                    invalidOp
+                        $"The updated files were saved, but recording the Rebase failed. {error.Error} Retry Rebase. Only if the original Promotion is permanently unreadable, use 'grace branch rebase --abandon' to keep the files and Save without advancing BasedOn."
                 | Ok () -> ()
 
             do! completeLocalRebase dbPath branch { applied with Saved = true }
