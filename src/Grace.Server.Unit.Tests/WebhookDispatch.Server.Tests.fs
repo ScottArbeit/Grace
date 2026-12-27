@@ -266,6 +266,12 @@ module private WebhookDispatchTestHelpers =
     /// Returns the rules as saved now.
     let currentRules () = savedRules.Values |> Seq.toArray
 
+    /// Reads the Repository again for each waiting delivery.
+    let readRules repositoryId _ =
+        currentRules ()
+        |> Array.filter (fun rule -> rule.Scope.RepositoryId = repositoryId)
+        |> Task.FromResult
+
     /// Forgets every rule and delivery.
     let clear () =
         savedRules.Clear()
@@ -280,6 +286,7 @@ module private WebhookDispatchTestHelpers =
     /// Builds dispatch test data for the server unit webhook Dispatch scenarios in this file.
     let dispatch transport graceEvent =
         WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+            None
             logger
             configuration
             hostEnvironment
@@ -293,6 +300,7 @@ module private WebhookDispatchTestHelpers =
     /// Builds dispatch test data with a current source visibility decision for stale-projection assertions.
     let dispatchWithCurrentVisibility currentSourceAllowsProjection transport graceEvent =
         WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+            None
             logger
             configuration
             hostEnvironment
@@ -873,6 +881,7 @@ type WebhookDispatchUnitTests() =
 
             let! retryResult =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -976,6 +985,7 @@ type WebhookDispatchUnitTests() =
                     task {
                         let! _ =
                             WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                                None
                                 WebhookDispatchTestHelpers.logger
                                 WebhookDispatchTestHelpers.configuration
                                 WebhookDispatchTestHelpers.hostEnvironment
@@ -1003,9 +1013,9 @@ type WebhookDispatchUnitTests() =
             Assert.That(deliveries[0].AttemptCount, Is.EqualTo(1))
         }
 
-    /// Verifies that scheduled Retry Uses Original Rule Snapshot After Rule Url And Signing Update.
+    /// A waiting delivery uses the URL and signing key saved after the first attempt.
     [<Test>]
-    member _.ScheduledRetryUsesOriginalRuleSnapshotAfterRuleUrlAndSigningUpdate() =
+    member _.ScheduledRetryUsesCurrentUrlAndSigningKey() =
         task {
             let ownerId = Guid.NewGuid()
             let organizationId = Guid.NewGuid()
@@ -1050,6 +1060,7 @@ type WebhookDispatchUnitTests() =
 
             let! retryResult =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1061,13 +1072,14 @@ type WebhookDispatchUnitTests() =
 
             Assert.That(retryResult.DeliveredCount, Is.EqualTo(1))
             Assert.That(transport.Requests, Has.Length.EqualTo(2))
-            Assert.That(transport.Requests[1].Url.AbsoluteUri, Is.EqualTo("https://8.8.8.8/original?token=original-secret"))
-            Assert.That(transport.Requests[1].Headers["x-grace-webhook-signature-key-id"], Is.EqualTo("original-secret-version"))
+            Assert.That(transport.Requests[1].Url.AbsoluteUri, Is.EqualTo(updatedRule.Url.Url))
+            Assert.That(transport.Requests[1].Headers["x-grace-webhook-signature-key-id"], Is.EqualTo(updatedRule.SigningSecretVersion))
         }
 
-    /// Verifies that scheduled Retry Uses Original Rule Snapshot After Live Rule Is Disabled Or Deleted.
-    [<Test>]
-    member _.ScheduledRetryUsesOriginalRuleSnapshotAfterLiveRuleIsDisabledOrDeleted() =
+    /// Either status stops the very next retry without another HTTP request.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    member _.ScheduledRetryStopsWhenRuleIsDisabledOrDeleted(deleted: bool) =
         task {
             let ownerId = Guid.NewGuid()
             let organizationId = Guid.NewGuid()
@@ -1100,11 +1112,13 @@ type WebhookDispatchUnitTests() =
             Assert.That(result.FailedCount, Is.EqualTo(1))
             let firstDelivery = (WebhookStore.listDeliveries originalRule.Scope originalRule.WebhookRuleId true)[0]
 
-            WebhookDispatchTestHelpers.saveRule { originalRule with Status = WebhookRuleStatus.Disabled }
+            let status = if deleted then WebhookRuleStatus.Deleted else WebhookRuleStatus.Disabled
+            WebhookDispatchTestHelpers.saveRule { originalRule with Status = status }
             |> ignore
 
             let! disabledRetryResult =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1114,30 +1128,91 @@ type WebhookDispatchUnitTests() =
                     10
                     CancellationToken.None
 
-            Assert.That(disabledRetryResult.RescheduledCount, Is.EqualTo(1))
-            let secondDelivery = (WebhookStore.listDeliveries originalRule.Scope originalRule.WebhookRuleId true)[0]
-            Assert.That(secondDelivery.Status, Is.EqualTo(WebhookDeliveryStatus.RetryScheduled))
-            Assert.That(secondDelivery.AttemptCount, Is.EqualTo(2))
+            Assert.That(disabledRetryResult.FailedCount, Is.EqualTo(1))
+            Assert.That(transport.Requests, Has.Length.EqualTo(1))
+            Assert.That(WebhookStore.listScheduledRetries Instant.MaxValue 10, Is.Empty)
+        }
 
-            WebhookDispatchTestHelpers.saveRule { originalRule with Status = WebhookRuleStatus.Deleted }
-            |> ignore
+    /// Losing process memory and failing to read the rule must leave one queued retry with its original body.
+    [<Test>]
+    member _.QueuedRetrySurvivesRestartAndFailedRuleRead() =
+        task {
+            let repositoryId = Guid.NewGuid()
+            let branch = Guid.NewGuid()
+            let rule = WebhookDispatchTestHelpers.rule (Guid.NewGuid()) (Guid.NewGuid()) (Guid.NewGuid()) repositoryId (Some branch)
+            let event = WebhookDispatchTestHelpers.appliedEvent rule.Scope.OwnerId rule.Scope.OrganizationId repositoryId branch (Guid.NewGuid()) (Guid.NewGuid())
+            let transport = WebhookDispatchTestHelpers.RecordingTransport([ TransientFailure(Some 503, "busy") ])
+            let pending = Queue<byte array>()
+            let queue: RetryQueue =
+                {
+                    Schedule =
+                        fun body _ _ ->
+                            pending.Enqueue body
+                            Task.CompletedTask
+                    Receive =
+                        fun _ ->
+                            task {
+                                /// Simulate peek-lock settlement separately from reading.
+                                let complete () =
+                                    pending.Dequeue() |> ignore
+                                    Task.CompletedTask
 
-            let! deletedRetryResult =
-                WebhookDispatch.processScheduledRetriesAsync
+                                return if pending.Count = 0 then None else Some(pending.Peek(), complete)
+                            }
+                }
+
+            let! _ =
+                dispatchCommittedEventAsyncWithCurrentVisibility
+                    (Some queue)
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
                     transport
                     WebhookDispatchTestHelpers.sourceVisible
-                    (secondDelivery.NextAttemptAt.Value.Plus(Duration.FromSeconds(1.0)))
-                    10
+                    (Some true)
+                    [| rule |]
+                    event
                     CancellationToken.None
 
-            Assert.That(deletedRetryResult.DeliveredCount, Is.EqualTo(1))
-            Assert.That(transport.Requests, Has.Length.EqualTo(3))
-            Assert.That(transport.Requests[1].Url.AbsoluteUri, Is.EqualTo(originalRule.Url.Url))
-            Assert.That(transport.Requests[2].Url.AbsoluteUri, Is.EqualTo(originalRule.Url.Url))
+            Assert.That(pending.Count, Is.EqualTo(1))
+            WebhookStore.clearForTests ()
+
+            /// Run one pass with a replacement rule reader after each simulated restart.
+            let drain read =
+                drainQueueOnceAsync
+                    queue
+                    read
+                    WebhookDispatchTestHelpers.logger
+                    WebhookDispatchTestHelpers.configuration
+                    WebhookDispatchTestHelpers.hostEnvironment
+                    transport
+                    WebhookDispatchTestHelpers.sourceVisible
+                    1
+                    CancellationToken.None
+
+            let! deferred = drain (fun _ _ -> Task.FromException<WebhookRule array>(TimeoutException()))
+            Assert.That(deferred.SkippedCount, Is.EqualTo(1))
+            Assert.That(transport.Requests, Has.Length.EqualTo(1))
+            Assert.That(pending.Count, Is.EqualTo(1))
+            WebhookStore.clearForTests ()
+            let updated = { rule with SigningSecretVersion = "rotated" }
+            WebhookDispatchTestHelpers.saveRule updated |> ignore
+            let! sent = drain WebhookDispatchTestHelpers.readRules
+            Assert.That(sent.DeliveredCount, Is.EqualTo(1))
+            Assert.That(pending.Count, Is.Zero)
+            Assert.That(transport.Requests[1].DeliveryId, Is.EqualTo(transport.Requests[0].DeliveryId))
+            Assert.That(transport.Requests[1].PayloadJson, Is.EqualTo(transport.Requests[0].PayloadJson))
+            Assert.That(transport.Requests[1].Headers["x-grace-webhook-signature-key-id"], Is.EqualTo("rotated"))
         }
+
+    /// A large body must survive compression byte for byte.
+    [<Test>]
+    member _.LargeRetryBodyRoundTrips() =
+        let body = String('x', 300000)
+        let retry = { Delivery = WebhookDelivery.Default; Scope = WebhookScope.Default; PayloadJson = body }
+        let encoded = encodeRetry retry
+        Assert.That(encoded.Length, Is.LessThan(256 * 1024))
+        Assert.That((decodeRetry encoded).PayloadJson, Is.EqualTo(body))
 
     /// Verifies that drain Scheduled Retries Once Processes Due Retry Batch.
     [<Test>]
@@ -1180,6 +1255,7 @@ type WebhookDispatchUnitTests() =
 
             let! retryResult =
                 WebhookDispatch.drainScheduledRetriesOnceAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1234,6 +1310,7 @@ type WebhookDispatchUnitTests() =
 
             let! retryResult =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1300,6 +1377,7 @@ type WebhookDispatchUnitTests() =
                     task {
                         let! _ =
                             WebhookDispatch.processScheduledRetriesAsync
+                                WebhookDispatchTestHelpers.readRules
                                 WebhookDispatchTestHelpers.logger
                                 WebhookDispatchTestHelpers.configuration
                                 WebhookDispatchTestHelpers.hostEnvironment
@@ -1397,6 +1475,7 @@ type WebhookDispatchUnitTests() =
                     task {
                         let! _ =
                             WebhookDispatch.processScheduledRetriesAsync
+                                WebhookDispatchTestHelpers.readRules
                                 WebhookDispatchTestHelpers.logger
                                 WebhookDispatchTestHelpers.configuration
                                 WebhookDispatchTestHelpers.hostEnvironment
@@ -1475,6 +1554,7 @@ type WebhookDispatchUnitTests() =
 
             let! retryResult =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1646,6 +1726,7 @@ type WebhookDispatchUnitTests() =
 
             let firstDrainTask =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1671,6 +1752,7 @@ type WebhookDispatchUnitTests() =
 
                     let secondDrainTask =
                         WebhookDispatch.processScheduledRetriesAsync
+                            WebhookDispatchTestHelpers.readRules
                             WebhookDispatchTestHelpers.logger
                             WebhookDispatchTestHelpers.configuration
                             WebhookDispatchTestHelpers.hostEnvironment
@@ -1779,6 +1861,7 @@ type WebhookDispatchUnitTests() =
 
             let! result =
                 WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                    None
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1840,6 +1923,7 @@ type WebhookDispatchUnitTests() =
 
             let! retryResult =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1904,6 +1988,7 @@ type WebhookDispatchUnitTests() =
 
             let! result =
                 WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                    None
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1945,6 +2030,7 @@ type WebhookDispatchUnitTests() =
 
             let! retried =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -1996,6 +2082,7 @@ type WebhookDispatchUnitTests() =
 
             let! skipped =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -2009,6 +2096,7 @@ type WebhookDispatchUnitTests() =
 
             let! notYetDue =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -2020,6 +2108,7 @@ type WebhookDispatchUnitTests() =
 
             let! delivered =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -2082,6 +2171,7 @@ type WebhookDispatchUnitTests() =
                     try
                         let! _ =
                             WebhookDispatch.processScheduledRetriesAsync
+                                WebhookDispatchTestHelpers.readRules
                                 WebhookDispatchTestHelpers.logger
                                 WebhookDispatchTestHelpers.configuration
                                 WebhookDispatchTestHelpers.hostEnvironment
@@ -2119,6 +2209,7 @@ type WebhookDispatchUnitTests() =
             // The claim was released: an ordinary pass at the same due time delivers the retry.
             let! delivered =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -2220,6 +2311,7 @@ type WebhookDispatchUnitTests() =
 
             let drainOnce recheck =
                 WebhookDispatch.drainScheduledRetriesOnceAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -2287,6 +2379,7 @@ type WebhookDispatchUnitTests() =
             while recoveredDelivered < batchSize && passes < 3 do
                 let! recovered =
                     WebhookDispatch.processScheduledRetriesAsync
+                        WebhookDispatchTestHelpers.readRules
                         WebhookDispatchTestHelpers.logger
                         WebhookDispatchTestHelpers.configuration
                         WebhookDispatchTestHelpers.hostEnvironment
@@ -2372,6 +2465,7 @@ type WebhookDispatchUnitTests() =
 
             let dispatchWithRecheck graceEvent =
                 WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                    None
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -2393,6 +2487,7 @@ type WebhookDispatchUnitTests() =
 
             let! retried =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -2420,6 +2515,7 @@ type WebhookDispatchUnitTests() =
 
             let! failedRead =
                 WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                    None
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment
@@ -2537,6 +2633,7 @@ type WebhookDispatchUnitTests() =
 
                 let! _ =
                     WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
+                        None
                         WebhookDispatchTestHelpers.logger
                         WebhookDispatchTestHelpers.configuration
                         WebhookDispatchTestHelpers.hostEnvironment
@@ -2590,6 +2687,7 @@ type WebhookDispatchUnitTests() =
 
             let! retried =
                 WebhookDispatch.processScheduledRetriesAsync
+                    WebhookDispatchTestHelpers.readRules
                     WebhookDispatchTestHelpers.logger
                     WebhookDispatchTestHelpers.configuration
                     WebhookDispatchTestHelpers.hostEnvironment

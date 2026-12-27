@@ -77,6 +77,17 @@ module WebhookStore =
         else
             false
 
+    /// A different server can finish queued work. Do not leave a stale waiting row on the sender.
+    let forgetLocalDelivery (delivery: WebhookDeliveryDto) =
+        deliveries.TryRemove(delivery.WebhookDeliveryId) |> ignore
+        deliveryPayloads.TryRemove(delivery.WebhookDeliveryId) |> ignore
+        deliveryRuleSnapshots.TryRemove(delivery.WebhookDeliveryId) |> ignore
+
+    /// Remove the failed enqueue before allowing a replay to claim the same rule and event.
+    let releaseUnscheduledDelivery (delivery: WebhookDeliveryDto) =
+        forgetLocalDelivery delivery
+        deliveryDedupeIndex.TryRemove(deliveryDedupeKey delivery.WebhookRuleId delivery.DedupeKey) |> ignore
+
     /// Coordinates add delivery payload processing for Grace Server.
     let addDeliveryPayload webhookDeliveryId payloadJson =
         deliveryPayloads[webhookDeliveryId] <- payloadJson

@@ -2401,6 +2401,7 @@ module Application =
                 .AddHostedService<ReminderService>()
                 .AddHostedService<Notification.Subscriber.GraceEventSubscriptionService>()
                 .AddSingleton<WebhookDispatch.IOutboundWebhookTransport, WebhookDispatch.HttpOutboundWebhookTransport>()
+                .AddSingleton<WebhookDispatch.RetryQueueConnection>()
                 .AddHostedService<WebhookRetryHostedService>()
                 .AddHttpLogging()
                 .AddOrleans(fun siloBuilder ->

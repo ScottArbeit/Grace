@@ -1,5 +1,6 @@
 namespace Grace.Server
 
+open Azure.Messaging.ServiceBus
 open Grace.Server.Security
 open Grace.Shared.Utilities
 open Grace.Types
@@ -396,6 +397,102 @@ module WebhookDispatch =
         )
         :> IReadOnlyDictionary<string, string>
 
+    /// Only waiting work crosses processes. Resolve the destination and signing key again at delivery time.
+    type WaitingRetry = { Delivery: WebhookDelivery; Scope: WebhookScope; PayloadJson: string }
+
+    /// Receive holds the message until the caller completes it after sending or scheduling its replacement.
+    type RetryQueue =
+        {
+            Schedule: byte array -> Instant -> CancellationToken -> Task
+            Receive: CancellationToken -> Task<(byte array * (unit -> Task)) option>
+        }
+
+    /// Compress the whole message, including JSON escaping and delivery metadata.
+    let encodeRetry (retry: WaitingRetry) =
+        use output = new IO.MemoryStream()
+        do
+            use compressor = new IO.Compression.BrotliStream(output, IO.Compression.CompressionLevel.Fastest, true)
+            let bytes = Encoding.UTF8.GetBytes(serialize retry)
+            compressor.Write(bytes, 0, bytes.Length)
+
+        output.ToArray()
+
+    /// Restore the exact payload string that was signed on the original attempt.
+    let decodeRetry (body: byte array) =
+        use input = new IO.MemoryStream(body)
+        use decoder = new IO.Compression.BrotliStream(input, IO.Compression.CompressionMode.Decompress)
+        use reader = new IO.StreamReader(decoder, Encoding.UTF8)
+        deserialize<WaitingRetry> (reader.ReadToEnd())
+
+    /// Use the configured Service Bus namespace only when an existing retry queue is named.
+    type RetryQueueConnection(configuration: IConfiguration) =
+        let name = configuration["grace:webhooks:retryProcessor:queueName"]
+
+        let client =
+            lazy
+                match ApplicationContext.pubSubSettings.AzureServiceBus with
+                | Some settings when settings.UseManagedIdentity ->
+                    let endpoint =
+                        if String.IsNullOrWhiteSpace settings.FullyQualifiedNamespace then
+                            Grace.Shared.AzureEnvironment.tryGetServiceBusFullyQualifiedNamespace ()
+                            |> Option.defaultWith (fun () -> invalidOp "Missing Service Bus namespace for webhook retries.")
+                        else
+                            settings.FullyQualifiedNamespace
+
+                    new ServiceBusClient(endpoint, Azure.Identity.DefaultAzureCredential())
+                | Some settings -> new ServiceBusClient(settings.ConnectionString)
+                | None -> invalidOp "Missing Service Bus settings for webhook retries."
+
+        let sender = lazy (client.Value.CreateSender name)
+        let receiver = lazy (client.Value.CreateReceiver name)
+
+        /// Let the SDK account for AMQP headers before sending a scheduled message.
+        let schedule (body: byte array) (due: Instant) (token: CancellationToken) =
+            task {
+                let message = ServiceBusMessage(BinaryData(body), ScheduledEnqueueTime = due.ToDateTimeOffset())
+                use! batch = sender.Value.CreateMessageBatchAsync(token)
+
+                if not (batch.TryAddMessage message) then
+                    invalidOp "Compressed webhook retry exceeds the Service Bus message limit."
+
+                do! sender.Value.SendMessagesAsync(batch, token)
+            }
+            :> Task
+
+        /// Take one lock at a time so later messages do not wait under lock during outbound HTTP.
+        let receive (token: CancellationToken) =
+            task {
+                let! message = receiver.Value.ReceiveMessageAsync(TimeSpan.FromSeconds(1.0), token)
+
+                if isNull message then
+                    return None
+                else
+                    /// Settle only this locked message.
+                    let complete () = receiver.Value.CompleteMessageAsync(message, token)
+                    return Some(message.Body.ToArray(), complete)
+            }
+
+        /// Unconfigured servers keep their existing local retry loop.
+        member _.Queue =
+            if String.IsNullOrWhiteSpace name then None else Some { Schedule = schedule; Receive = receive }
+
+        interface IAsyncDisposable with
+            member _.DisposeAsync() =
+                if client.IsValueCreated then client.Value.DisposeAsync() else ValueTask()
+
+    /// Queue failures must reach the event subscriber so it can retry the event.
+    exception RetryScheduleFailed of exn
+
+    /// Exclude previous error text from the message. Only waiting deliveries need another send.
+    let private scheduleRetry (queue: RetryQueue option) scope payload (delivery: WebhookDelivery) token =
+        task {
+            match queue, delivery.NextAttemptAt with
+            | Some broker, Some due when delivery.Status = WebhookDeliveryStatus.RetryScheduled ->
+                let retry = { Delivery = { delivery with LastError = None }; Scope = scope; PayloadJson = payload }
+                do! broker.Schedule (encodeRetry retry) due token
+            | _ -> ()
+        }
+
     /// Implements retry delay seconds for the server request pipeline.
     let private retryDelaySeconds attemptCount (policy: WebhookRetryPolicy) =
         if policy.InitialDelaySeconds <= 0 then
@@ -565,9 +662,6 @@ module WebhookDispatch =
                     Status = status
                 }
 
-            WebhookStore.upsertDelivery updatedDelivery
-            |> ignore
-
             return updatedDelivery
         }
 
@@ -575,6 +669,7 @@ module WebhookDispatch =
     /// claimed, so a source hidden or deleted after the event committed leaves no delivery record and sends nothing. A
     /// recheck that cannot run is not a missing source: the delivery is claimed and scheduled for retry without an attempt.
     let private deliverRule
+        queue
         (logger: ILogger)
         (configuration: IConfiguration)
         (hostEnvironment: IHostEnvironment)
@@ -620,6 +715,20 @@ module WebhookDispatch =
                 WebhookStore.addDeliveryRuleSnapshot delivery.WebhookDeliveryId rule
                 |> ignore
 
+                /// Release the local dedupe claim if the subscriber must replay this event.
+                let publish updated =
+                    task {
+                        try
+                            do! scheduleRetry queue rule.Scope payloadJson updated cancellationToken
+                            if queue.IsSome && updated.Status = WebhookDeliveryStatus.RetryScheduled then
+                                WebhookStore.forgetLocalDelivery updated
+                            else
+                                WebhookStore.upsertDelivery updated |> ignore
+                        with ex ->
+                            WebhookStore.releaseUnscheduledDelivery delivery
+                            return raise (RetryScheduleFailed ex)
+                    }
+
                 match sourceDecision with
                 | Error ex ->
                     // Unavailable is not missing: schedule the delivery without an attempt, so the retry pass rechecks
@@ -631,7 +740,7 @@ module WebhookDispatch =
                         delivery.EventName
                     )
 
-                    WebhookStore.upsertDelivery
+                    let waiting =
                         { delivery with
                             Status = WebhookDeliveryStatus.RetryScheduled
                             NextAttemptAt =
@@ -641,8 +750,8 @@ module WebhookDispatch =
                                 )
                             LastError = Option.Some(trimError "The delivery source could not be checked; the delivery is scheduled for retry.")
                         }
-                    |> ignore
 
+                    do! publish waiting
                     return SourceCheckDeferred
                 | Ok _ ->
                     match validateDeliveryUrl hostEnvironment configuration rule with
@@ -652,11 +761,14 @@ module WebhookDispatch =
                     | Ok validatedUrl ->
                         let! currentDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
 
+                        do! publish currentDelivery
+
                         match currentDelivery.Status with
                         | WebhookDeliveryStatus.Succeeded -> return AttemptSucceeded
+                        | WebhookDeliveryStatus.RetryScheduled -> return AttemptFailed
                         | _ ->
                             logger.LogWarning(
-                                "Webhook delivery {WebhookDeliveryId} for {EventName} finished with {WebhookDeliveryStatus}.",
+                                "Abandoned webhook delivery {WebhookDeliveryId} for {EventName} with {WebhookDeliveryStatus}.",
                                 currentDelivery.WebhookDeliveryId,
                                 currentDelivery.EventName,
                                 currentDelivery.Status
@@ -682,12 +794,120 @@ module WebhookDispatch =
 
         static member Empty = { ProcessedCount = 0; DeliveredCount = 0; FailedCount = 0; RescheduledCount = 0; SkippedCount = 0 }
 
+    /// Check the rule and source for each attempt. A failed read leaves the attempt count unchanged.
+    let private retryOne
+        (readRules: RepositoryId -> CorrelationId -> Task<WebhookRule array>)
+        (logger: ILogger)
+        configuration
+        hostEnvironment
+        transport
+        (recheckSource: DeliverySourceRecheck)
+        (dueAt: Instant)
+        (retry: WaitingRetry)
+        (token: CancellationToken)
+        =
+        task {
+            let delivery = retry.Delivery
+
+            /// Stop without saving an outbound error or a destination in the queue.
+            let stop reason =
+                { delivery with Status = WebhookDeliveryStatus.DeadLettered; NextAttemptAt = None; LastError = Some reason }
+
+            /// Move unavailable work behind the rest of the current batch.
+            let defer (seconds: int) (reason: string) =
+                let delayed = (getCurrentInstant ()).Plus(Duration.FromSeconds(float seconds))
+                let next = if delayed > dueAt then delayed else dueAt.Plus(Duration.Epsilon)
+                logger.LogWarning("Deferring webhook delivery {WebhookDeliveryId} until {NextAttemptAt}. {Reason}", delivery.WebhookDeliveryId, next, reason)
+                { delivery with NextAttemptAt = Some next; LastError = Some reason }
+
+            let! current =
+                task {
+                    try
+                        let! rules = readRules retry.Scope.RepositoryId (generateCorrelationId ())
+                        return Ok(Array.tryFind (fun rule -> rule.WebhookRuleId = delivery.WebhookRuleId) rules)
+                    with _ ->
+                        return Error ()
+                }
+
+            token.ThrowIfCancellationRequested()
+
+            match current with
+            | Error _ -> return defer WebhookRetryPolicy.Default.InitialDelaySeconds "The webhook rules could not be read."
+            | Ok None -> return stop "The webhook rule no longer exists."
+            | Ok (Some rule) when
+                rule.Status <> WebhookRuleStatus.Enabled
+                || rule.Scope <> retry.Scope
+                || rule.EventName <> delivery.EventName
+                || rule.EventVersion <> delivery.EventVersion
+                || delivery.AttemptCount >= rule.RetryPolicy.MaxAttempts ->
+                return stop "The current webhook rule no longer allows this attempt."
+            | Ok (Some rule) ->
+                let! visible =
+                    task {
+                        try
+                            let! allowed = recheckSource delivery.EventName retry.PayloadJson
+                            return Some allowed
+                        with _ ->
+                            return None
+                    }
+
+                token.ThrowIfCancellationRequested()
+
+                match visible with
+                | None ->
+                    let delay = retryDelaySeconds (max 1 delivery.AttemptCount) rule.RetryPolicy
+                    return defer delay "The delivery source could not be checked; the delivery is scheduled for retry."
+                | Some false -> return stop "Retry stopped because the delivery source is no longer available."
+                | Some true ->
+                    match validateDeliveryUrl hostEnvironment configuration rule with
+                    | Error failure -> return stop (trimError $"Outbound URL rejected: {failure}")
+                    | Ok url -> return! sendDeliveryAttempt logger transport rule url retry.PayloadJson delivery token
+        }
+
+    /// Report terminal failures without persisting a completed message.
+    let private countRetry (logger: ILogger) (result: ScheduledRetryResult) (before: WebhookDelivery) (after: WebhookDelivery) =
+        let processed = result.ProcessedCount + 1
+
+        match after.Status with
+        | WebhookDeliveryStatus.Succeeded -> { result with ProcessedCount = processed; DeliveredCount = result.DeliveredCount + 1 }
+        | WebhookDeliveryStatus.RetryScheduled when before.AttemptCount = after.AttemptCount ->
+            { result with SkippedCount = result.SkippedCount + 1 }
+        | WebhookDeliveryStatus.RetryScheduled -> { result with ProcessedCount = processed; RescheduledCount = result.RescheduledCount + 1 }
+        | _ ->
+            logger.LogWarning("Abandoned webhook delivery {WebhookDeliveryId} after {AttemptCount} attempts.", after.WebhookDeliveryId, after.AttemptCount)
+            { result with ProcessedCount = processed; FailedCount = result.FailedCount + 1 }
+
+    /// Complete only after a replacement is accepted. A failed send to the queue leaves the original under lock.
+    let drainQueueOnceAsync (queue: RetryQueue) readRules logger configuration hostEnvironment transport recheckSource maxDeliveries (token: CancellationToken) =
+        task {
+            let mutable result = ScheduledRetryResult.Empty
+            let mutable remaining = maxDeliveries
+
+            while remaining > 0 do
+                token.ThrowIfCancellationRequested()
+                let! message = queue.Receive token
+
+                match message with
+                | None -> remaining <- 0
+                | Some (body, complete) ->
+                    token.ThrowIfCancellationRequested()
+                    let retry = decodeRetry body
+                    let! updated = retryOne readRules logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) retry token
+                    do! scheduleRetry (Some queue) retry.Scope retry.PayloadJson updated token
+                    result <- countRetry logger result retry.Delivery updated
+                    do! complete ()
+                    remaining <- remaining - 1
+
+            return result
+        }
+
     /// Attempts up to `maxDeliveries` due scheduled retries, oldest first. Each retry rechecks its source first: a
     /// hidden, deleted or unestablished source dead-letters the delivery without an outbound attempt. A recheck that
     /// cannot run defers the retry past `dueAt` by its existing retry delay, without consuming an attempt or sending,
     /// so unavailable sources cannot hold every pass's batch and later due retries still proceed. Cancellation, including
     /// a recheck that fails after cancellation arrived, propagates without changing the retry.
     let processScheduledRetriesAsync
+        readRules
         (logger: ILogger)
         (configuration: IConfiguration)
         (hostEnvironment: IHostEnvironment)
@@ -714,84 +934,21 @@ module WebhookDispatch =
                     try
                         match WebhookStore.tryGetDeliveryRuleSnapshot delivery.WebhookDeliveryId, WebhookStore.tryGetDeliveryPayload delivery.WebhookDeliveryId
                             with
-                        | Some rule, Some payloadJson ->
-                            let! sourceDecision =
-                                task {
-                                    try
-                                        let! sourceAllowsDelivery = recheckSource delivery.EventName payloadJson
-                                        return Ok sourceAllowsDelivery
-                                    with
-                                    | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
-                                    // A read that fails after cancellation arrived is a cancellation, not an unavailable
-                                    // source, so the pass stops without deferring or otherwise changing the retry.
-                                    | _ when cancellationToken.IsCancellationRequested -> return raise (OperationCanceledException(cancellationToken))
-                                    | ex -> return Error ex
-                                }
-
-                            match sourceDecision with
-                            | Error ex ->
-                                // Unavailable is not missing, and it is not an attempt. Move the retry behind this pass by
-                                // the delay its attempts so far already earned, so oldest-first selection reaches later due
-                                // retries instead of choosing the same unavailable rows on every pass.
-                                let delayedAt =
-                                    getCurrentInstant()
-                                        .Plus(Duration.FromSeconds(float (retryDelaySeconds (max 1 delivery.AttemptCount) rule.RetryPolicy)))
-
-                                let deferredUntil = if delayedAt > dueAt then delayedAt else dueAt.Plus(Duration.Epsilon)
-
-                                logger.LogWarning(
-                                    ex,
-                                    "Could not recheck the source of webhook delivery {WebhookDeliveryId}; the retry is deferred to {NextAttemptAt}.",
-                                    delivery.WebhookDeliveryId,
-                                    deferredUntil
-                                )
-
-                                WebhookStore.upsertDelivery
-                                    { delivery with
-                                        NextAttemptAt = Option.Some deferredUntil
-                                        LastError = Option.Some(trimError "The delivery source could not be checked; the delivery is scheduled for retry.")
-                                    }
-                                |> ignore
-
-                                result <- { result with SkippedCount = result.SkippedCount + 1 }
-                            | Ok false ->
-                                WebhookStore.upsertDelivery
-                                    { delivery with
-                                        Status = WebhookDeliveryStatus.DeadLettered
-                                        NextAttemptAt = Option.None
-                                        LastError = Some(trimError "Retry stopped because the delivery source is no longer available.")
-                                    }
-                                |> ignore
-
-                                result <- { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
-                            | Ok true ->
-                                match validateDeliveryUrl hostEnvironment configuration rule with
-                                | Error failure ->
-                                    recordValidationFailure logger rule delivery failure
-
-                                    result <- { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
-                                | Ok validatedUrl ->
-                                    let! updatedDelivery = sendDeliveryAttempt logger transport rule validatedUrl payloadJson delivery cancellationToken
-
-                                    result <-
-                                        match updatedDelivery.Status with
-                                        | WebhookDeliveryStatus.Succeeded ->
-                                            { result with ProcessedCount = result.ProcessedCount + 1; DeliveredCount = result.DeliveredCount + 1 }
-                                        | WebhookDeliveryStatus.RetryScheduled ->
-                                            { result with ProcessedCount = result.ProcessedCount + 1; RescheduledCount = result.RescheduledCount + 1 }
-                                        | _ -> { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
+                        | Some original, Some payloadJson ->
+                            let retry = { Delivery = delivery; Scope = original.Scope; PayloadJson = payloadJson }
+                            let! updated = retryOne readRules logger configuration hostEnvironment transport recheckSource dueAt retry cancellationToken
+                            WebhookStore.upsertDelivery updated |> ignore
+                            result <- countRetry logger result delivery updated
                         | _ ->
-                            WebhookStore.upsertDelivery
+                            let stopped =
                                 { delivery with
                                     Status = WebhookDeliveryStatus.DeadLettered
-                                    LastAttemptAt = Some(getCurrentInstant ())
-                                    LastError =
-                                        Some(trimError "Retry delivery could not be processed because its rule snapshot or payload is no longer available.")
-                                    NextAttemptAt = Option.None
+                                    NextAttemptAt = None
+                                    LastError = Some "Missing retry scope or payload."
                                 }
-                            |> ignore
 
-                            result <- { result with ProcessedCount = result.ProcessedCount + 1; FailedCount = result.FailedCount + 1 }
+                            WebhookStore.upsertDelivery stopped |> ignore
+                            result <- countRetry logger result delivery stopped
                     finally
                         WebhookStore.releaseScheduledRetryClaim delivery.WebhookDeliveryId
 
@@ -817,6 +974,7 @@ module WebhookDispatch =
     /// Dispatches a committed event to every enabled rule in `savedRules` that matches it. The event-level current-source
     /// read gates the whole dispatch, and `recheckSource` runs again for each rule just before its initial delivery.
     let dispatchCommittedEventAsyncWithCurrentVisibility
+        queue
         (logger: ILogger)
         (configuration: IConfiguration)
         (hostEnvironment: IHostEnvironment)
@@ -844,6 +1002,7 @@ module WebhookDispatch =
 
                         let! result =
                             deliverRule
+                                queue
                                 logger
                                 configuration
                                 hostEnvironment
@@ -873,6 +1032,7 @@ module WebhookDispatch =
                         }
             with
             | :? OperationCanceledException as ex when cancellationToken.IsCancellationRequested -> return raise ex
+            | RetryScheduleFailed ex -> return raise ex
             | ex ->
                 logger.LogError(ex, "Webhook dispatch failed after source event commit; source workflow will not be blocked.")
                 return DispatchResult.Empty
@@ -880,6 +1040,7 @@ module WebhookDispatch =
 
     /// Runs one pass over scheduled retries that are due now, rechecking each delivery's source first.
     let drainScheduledRetriesOnceAsync
+        readRules
         (logger: ILogger)
         (configuration: IConfiguration)
         (hostEnvironment: IHostEnvironment)
@@ -888,7 +1049,7 @@ module WebhookDispatch =
         maxDeliveries
         (cancellationToken: CancellationToken)
         =
-        processScheduledRetriesAsync logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) maxDeliveries cancellationToken
+        processScheduledRetriesAsync readRules logger configuration hostEnvironment transport recheckSource (getCurrentInstant ()) maxDeliveries cancellationToken
 
 /// Represents webhook retry hosted service used by Grace Server APIs and background services.
 type WebhookRetryHostedService
@@ -896,7 +1057,8 @@ type WebhookRetryHostedService
         logger: ILogger<WebhookRetryHostedService>,
         configuration: IConfiguration,
         hostEnvironment: IHostEnvironment,
-        transport: WebhookDispatch.IOutboundWebhookTransport
+        transport: WebhookDispatch.IOutboundWebhookTransport,
+        connection: WebhookDispatch.RetryQueueConnection
     ) =
     inherit BackgroundService()
 
@@ -911,7 +1073,13 @@ type WebhookRetryHostedService
 
     /// Internal entry point used by tests to execute one webhook dispatch pass with supplied dependencies.
     member internal _.DrainOnceAsync(cancellationToken: CancellationToken) =
-        WebhookDispatch.drainScheduledRetriesOnceAsync
+        let drain =
+            match connection.Queue with
+            | Some queue -> WebhookDispatch.drainQueueOnceAsync queue
+            | None -> WebhookDispatch.drainScheduledRetriesOnceAsync
+
+        drain
+            WebhookCommon.readSavedRules
             logger
             configuration
             hostEnvironment
