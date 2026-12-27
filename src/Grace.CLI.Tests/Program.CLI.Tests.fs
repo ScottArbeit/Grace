@@ -1691,6 +1691,32 @@ module HelpDoesNotReadConfigTests =
             details |> should contain message
             details |> should contain "docs/[id]/part%231"
 
+    /// The SDK supplies either a serialized ExceptionResponse or its formatted text. Verbose also prints the original input.
+    [<TestCase("Normal", true)>]
+    [<TestCase("Minimal", false)>]
+    [<TestCase("Verbose", true)>]
+    [<TestCase("Verbose", false)>]
+    let ``renderOutput preserves literal percent escapes in exception messages and stack traces`` (mode: string, serialized: bool) =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; mode |])
+        let message = "Message: Cannot read [id]/my%20file\n\nStack trace:\n   at Sample.Read() in my%20file:line 7\n"
+        let response: ExceptionResponse = { ``exception`` = message; innerException = "Missing part%2F2" }
+        let formatted = $"Exception: {message}\n\nInner exception: {response.innerException}\n"
+        let input = if serialized then serialize response else formatted
+        let error = GraceError.Create input "corr-stack"
+
+        let output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 160
+
+                Common.renderOutput parseResult (Error error)
+                |> should equal -1)
+
+        let text = Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+        let expected = if mode = "Verbose" then $"{formatted}\n\n{input}" else formatted
+
+        text.ReplaceLineEndings("\n").TrimEnd()
+        |> should equal (expected.ReplaceLineEndings("\n").TrimEnd())
+
     /// Verifies that render output json success writes one stdout document and no stderr.
     [<Test>]
     let ``renderOutput json success writes one stdout document and no stderr`` () =

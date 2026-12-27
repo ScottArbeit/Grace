@@ -1173,15 +1173,15 @@ module Common =
 
             let hasStackTrace = error.Error.Contains("Stack trace")
 
+            // The SDK supplies JSON or plain text. Percent escapes in either form belong to the message.
             let errorText =
                 if hasStackTrace then
                     try
                         let exceptionResponse = deserialize<ExceptionResponse> error.Error
-                        Uri.UnescapeDataString($"{exceptionResponse}")
+                        $"{exceptionResponse}"
                     with
-                    | ex -> Uri.UnescapeDataString(error.Error)
+                    | _ -> error.Error
                 else
-                    // Ordinary errors can contain literal percent signs in file names and encoded URLs.
                     error.Error
 
             match outputFormat with
@@ -1195,7 +1195,7 @@ module Common =
 
                 let verboseJson =
                     if hasStackTrace then
-                        Uri.UnescapeDataString(error.Error)
+                        error.Error
                     else
                         let sanitizedError = { error with Properties = sanitizeLifecyclePropertiesForHumanOutput error.Properties }
                         serialize sanitizedError
