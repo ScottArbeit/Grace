@@ -769,7 +769,10 @@ module Diff =
                 match Validations.CommonValidations parseResult with
                 | Error error -> return (Error error) |> renderOutput parseResult
                 | Ok _ when comparison = ById && not (hasOutput parseResult) -> return 0
-                | Ok _ when comparison = ById && not (directoryIdUsesWorkingTree parseResult) ->
+                | Ok _ when
+                    comparison = ById
+                    && not (directoryIdUsesWorkingTree parseResult)
+                    ->
                     let secondId = parseResult.GetValue(Options.directoryVersionId2)
 
                     match! compareIds parseResult (getNormalizedIdsAndNames parseResult) secondId with

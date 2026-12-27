@@ -183,6 +183,7 @@ module Services =
     /// Supply the current root only when the synthetic Watch is running.
     let getGraceWatchStatus () =
         recordWorkingTreeAccess ()
+
         Task.FromResult(
             if watchRunning then
                 Some {| RootDirectoryId = rootId; RootDirectorySha256Hash = rootHash; DirectoryIds = HashSet [ rootId ] |}
