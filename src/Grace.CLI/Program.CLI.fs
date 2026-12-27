@@ -1370,13 +1370,6 @@ module GraceCommand =
             | Error (ConfigurationFileMalformed _) -> true
             | _ -> false)
 
-    /// Checks if the command is a `grace config` command.
-    let isGraceConfig (parseResult: ParseResult) =
-        if not <| isNull parseResult.CommandResult.Parent then
-            if parseResult.CommandResult.Parent.GetValue("config") then true else false
-        else
-            false
-
     /// Canonicalizes documented output values before parser validation on platforms with case-insensitive CLI policy.
     let internal normalizeOutputArguments (args: string array) (isCaseInsensitive: bool) =
         let normalizedArgs = args |> Array.copy

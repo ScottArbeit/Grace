@@ -558,15 +558,6 @@ module Branch =
     /// Coordinates value or empty behavior for this CLI command path.
     let private valueOrEmpty (value: string) = if String.IsNullOrWhiteSpace(value) then String.Empty else value
 
-    /// Coordinates guid to string behavior for this CLI command path.
-    let private guidToString (value: Guid) = if value = Guid.Empty then String.Empty else $"{value}"
-
-    /// Coordinates fallback string behavior for this CLI command path.
-    let private fallbackString hasValue supplied fallbackValue = if hasValue then supplied |> valueOrEmpty else fallbackValue |> valueOrEmpty
-
-    /// Coordinates fallback guid string behavior for this CLI command path.
-    let private fallbackGuidString hasValue supplied fallbackValue = if hasValue then supplied |> valueOrEmpty else fallbackValue |> guidToString
-
     /// Checks whether switch hash locator evidence is true for the parsed command input.
     let internal switchHashLocatorEvidence (sha256Hash: string) (blake3Hash: string) =
         if not <| String.IsNullOrEmpty(sha256Hash) then sha256Hash, blake3Hash
