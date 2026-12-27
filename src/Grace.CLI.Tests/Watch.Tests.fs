@@ -1398,9 +1398,6 @@ module WatchTests =
                     recordRetainedUpload filePath
                     Task.FromResult(())
 
-                /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-                let updateGraceStatus status _ = Task.FromResult(Some status)
-
                 /// Fails the test if healthy directory processing attempts a repository scan instead of its bounded observation seam.
                 let scanForDifferences _ : Task<List<FileSystemDifference>> =
                     raise (InvalidOperationException("Healthy directory processing must not scan for differences."))
@@ -1420,7 +1417,6 @@ module WatchTests =
                         readStatus
                         readStatus
                         upload
-                        updateGraceStatus
                         scanForDifferences
                         updateGraceStatusFromDifferences
                         applyIncremental
@@ -2804,7 +2800,6 @@ module WatchTests =
                 (fun _ _ ->
                     uploadCalls <- uploadCalls + 1
                     Task.FromResult(()))
-                (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                 (fun _ -> Task.FromResult(List<FileSystemDifference>()))
                 (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                 (fun _ _ _ ->
@@ -2874,7 +2869,6 @@ module WatchTests =
                 (fun _ _ ->
                     uploadCalls <- uploadCalls + 1
                     Task.FromResult(()))
-                (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                 (fun _ -> Task.FromResult(List<FileSystemDifference>()))
                 (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                 (fun _ _ _ -> Task.FromResult(()))
@@ -2946,7 +2940,6 @@ module WatchTests =
                     (fun _ _ ->
                         uploadCalls <- uploadCalls + 1
                         Task.FromResult(()))
-                    (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                     (fun _ ->
                         scanCalls <- scanCalls + 1
                         Task.FromResult(List<FileSystemDifference>()))
@@ -2993,7 +2986,6 @@ module WatchTests =
                     (fun () -> Task.FromResult(status))
                     (fun () -> Task.FromResult(status))
                     (fun _ _ -> Task.FromResult(()))
-                    (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                     (fun _ -> Task.FromResult(List<FileSystemDifference>()))
                     (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -3035,7 +3027,6 @@ module WatchTests =
                     (fun _ _ ->
                         uploadCalls <- uploadCalls + 1
                         Task.FromResult(()))
-                    (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                     (fun _ -> Task.FromResult(List<FileSystemDifference>()))
                     (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -4924,8 +4915,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps file upload retry available without queuing new content.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the incremental status helper available without changing status.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
                 /// Produces a clean scan for an ordinary local resync recovery.
                 let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
                 /// Applies the scan-derived status boundary when differences exist.
@@ -4939,7 +4928,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -4995,8 +4983,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps file upload retry available without queuing new content.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the incremental status helper available without changing status.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
                 /// Produces a clean scan after transition recovery reloads durable status.
                 let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
                 /// Applies the scan-derived status boundary when differences exist.
@@ -5010,7 +4996,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -5088,8 +5073,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps file upload retry available without queuing new content.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the incremental status helper available without changing status.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
                 /// Produces a clean scan for the switched-to branch.
                 let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
                 /// Applies the scan-derived status boundary when differences exist.
@@ -5105,7 +5088,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -5375,8 +5357,6 @@ module WatchTests =
 
                 /// Records upload calls for the scan-derived recovery pass.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the incremental status helper available without mutating status in this recovery scenario.
-                let updateGraceStatus status _ = Task.FromResult(Some status)
                 /// Produces a clean scan so recovery can republish the target branch IPC boundary.
                 let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
                 /// Applies the scan-derived status boundary for the recovered target branch.
@@ -5390,7 +5370,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -5851,7 +5830,6 @@ module WatchTests =
                     (fun () -> Task.FromResult(status))
                     (fun () -> Task.FromResult(status))
                     (fun _ _ -> Task.FromResult(()))
-                    (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                     scanForDifferences
                     (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -5916,7 +5894,6 @@ module WatchTests =
                     (fun () -> Task.FromResult(status))
                     (fun () -> Task.FromResult(status))
                     (fun _ _ -> Task.FromResult(()))
-                    (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                     scanForDifferences
                     (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -6077,7 +6054,6 @@ module WatchTests =
                 (fun () -> Task.FromResult(status))
                 (fun () -> Task.FromResult(status))
                 (fun _ _ -> Task.FromResult(()))
-                (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                 scanForDifferences
                 (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                 (fun _ _ _ -> Task.FromResult(()))
@@ -6509,7 +6485,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     (fun _ _ -> Task.FromResult(()))
-                    (fun status _ -> Task.FromResult(Some status))
                     (fun _ -> Task.FromResult(List<FileSystemDifference>()))
                     (fun status _ _ -> Task.FromResult(Some status))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -6803,7 +6778,6 @@ module WatchTests =
     /// Runs one healthy incremental Watch pass with caller-controlled upload and status-application seams.
     let private processPendingWatchWorkWithUploadAndIncrementalForTest upload applyIncremental =
         let readStatus () = Task.FromResult(GraceStatus.Default)
-        let updateGraceStatus status _ = Task.FromResult(Some status)
         let updateGraceStatusFromDifferences status _ _ = Task.FromResult(Some status)
         let updateIpc _ _ = Task.FromResult(())
 
@@ -6811,7 +6785,6 @@ module WatchTests =
             readStatus
             readStatus
             upload
-            updateGraceStatus
             scannerHostileDifferenceDiscovery
             updateGraceStatusFromDifferences
             applyIncremental
@@ -6874,7 +6847,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 guardedCopyAndUpload
-                (fun status _ -> Task.FromResult(Some status))
                 scannerHostileDifferenceDiscovery
                 (fun status _ _ -> Task.FromResult(Some status))
                 (fun _ _ _ -> Task.FromResult(()))
@@ -7048,9 +7020,6 @@ module WatchTests =
                 uploadCalls <- uploadCalls + 1
                 Task.FromException<unit>(IOException("file is locked"))
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Counts scan attempts so the deferred retry can prove it blocked resync recovery.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -7074,7 +7043,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -7129,9 +7097,6 @@ module WatchTests =
                     recordUploadedFileVersion $"{pendingFilePath}"
                     Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Counts recovery scans so unreadable bytes cannot retire resync cleanly.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -7151,7 +7116,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -7252,7 +7216,6 @@ module WatchTests =
                 Task.FromResult(())
 
             let readStatus () = Task.FromResult(GraceStatus.Default)
-            let updateGraceStatus status _ = Task.FromResult(Some status)
             let updateGraceStatusFromDifferences status _ _ = Task.FromResult(Some status)
             let updateIpc _ _ = Task.FromResult(())
 
@@ -7261,7 +7224,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -7360,7 +7322,6 @@ module WatchTests =
                 (fun () -> Task.FromResult(GraceStatus.Default))
                 (fun () -> Task.FromResult(GraceStatus.Default))
                 upload
-                (fun status _ -> Task.FromResult(Some status))
                 scanForDifferences
                 (fun status _ _ -> Task.FromResult(Some status))
                 (fun _ _ _ -> Task.FromResult(()))
@@ -7474,7 +7435,6 @@ module WatchTests =
                     (fun () -> Task.FromResult(GraceStatus.Default))
                     (fun () -> Task.FromResult(GraceStatus.Default))
                     upload
-                    (fun status _ -> Task.FromResult(Some status))
                     scanForDifferences
                     (fun status _ _ -> Task.FromResult(Some status))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -7560,7 +7520,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
 
             let updateGraceStatusFromDifferences currentStatus differences _ =
@@ -7583,7 +7542,6 @@ module WatchTests =
                     (fun () -> Task.FromResult(status))
                     (fun () -> Task.FromResult(status))
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     (fun _ _ _ -> Task.FromResult(()))
@@ -7646,7 +7604,6 @@ module WatchTests =
                     (fun () -> Task.FromResult(GraceStatus.Default))
                     (fun () -> Task.FromResult(GraceStatus.Default))
                     upload
-                    (fun status _ -> Task.FromResult(Some status))
                     scanForDifferences
                     (fun status _ _ -> Task.FromResult(Some status))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -7720,7 +7677,6 @@ module WatchTests =
                     (fun () -> Task.FromResult(GraceStatus.Default))
                     (fun () -> Task.FromResult(GraceStatus.Default))
                     upload
-                    (fun status _ -> Task.FromResult(Some status))
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     (fun _ _ _ -> Task.FromResult(()))
@@ -7795,7 +7751,6 @@ module WatchTests =
                     (fun () -> Task.FromResult(GraceStatus.Default))
                     (fun () -> Task.FromResult(GraceStatus.Default))
                     upload
-                    (fun status _ -> Task.FromResult(Some status))
                     scanForDifferences
                     (fun status _ _ -> Task.FromResult(Some status))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -7912,9 +7867,6 @@ module WatchTests =
                 appliedDifferences <- List<FileSystemDifference>(differences)
                 Task.FromResult(Some status)
 
-            /// Builds update status test data used by the Watch command workflow.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply incremental test data used by the Watch command workflow.
             let applyIncremental _ _ _ = Task.FromResult(())
 
@@ -7926,7 +7878,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -8020,7 +7971,6 @@ module WatchTests =
                 Task.FromResult(Some status)
 
             let readStatus () = Task.FromResult(GraceStatus.Default)
-            let updateGraceStatus status _ = Task.FromResult(Some status)
             let applyIncremental _ _ _ = Task.FromResult(())
             let updateIpc _ _ = Task.FromResult(())
 
@@ -8029,7 +7979,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -8472,7 +8421,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -8516,7 +8464,6 @@ module WatchTests =
             readStatus
             readStatus
             upload
-            updateGraceStatus
             scanForNoDifferences
             updateGraceStatusFromDifferences
             applyIncremental
@@ -8551,7 +8498,6 @@ module WatchTests =
             readStatusMeta
             readStatusFile
             upload
-            updateGraceStatus
             scanForNoDifferences
             updateGraceStatusFromDifferences
             applyIncremental
@@ -9398,7 +9344,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 failingUpload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -9477,7 +9422,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -9497,7 +9441,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -9540,9 +9483,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -9565,7 +9505,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForNoDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -9622,9 +9561,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Completes the durable status side effect once for each queued generation.
             let updateGraceStatusFromDifferences status _ _ =
                 statusApplications <- statusApplications + 1
@@ -9636,7 +9572,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForNoDifferences
                     updateGraceStatusFromDifferences
                     (fun _ _ _ -> Task.FromResult(()))
@@ -9711,8 +9646,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             let updateGraceStatusFromDifferences _ _ _ =
                 statusApplications <- statusApplications + 1
                 Task.FromResult(None)
@@ -9721,7 +9654,6 @@ module WatchTests =
                 (fun () -> Task.FromResult(GraceStatus.Default))
                 (fun () -> Task.FromResult(GraceStatus.Default))
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 (fun _ _ _ -> Task.FromResult(()))
@@ -9872,9 +9804,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Applies the normalized observation after journal append succeeds.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     ordering.ToArray() |> should equal [| "append" |]
@@ -9900,7 +9829,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -10001,9 +9929,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Applies only the replayed pending row after startup recovery has completed.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     ordering.ToArray()
@@ -10036,7 +9961,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -10117,9 +10041,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Applies one coalesced difference while preserving all represented replay sequences.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     differences
@@ -10143,7 +10064,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -10222,9 +10142,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Fails the test if inconsistent replay rows try to upload content.
                 let upload _ _ = Task.FromException<unit>(InvalidOperationException("inconsistent replay rows should not upload"))
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Fails the test if inconsistent replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("inconsistent replay rows should not apply status"))
@@ -10238,7 +10155,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -10355,9 +10271,6 @@ module WatchTests =
                     recordUploadedFileVersion $"{pendingFilePath}"
                     Task.FromResult(())
 
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Fails if same-content replay reaches status change instead of retiring through cleanup.
                 let updateGraceStatusFromDifferences _ _ _ =
                     applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -10372,7 +10285,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -10559,9 +10471,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this directory replay scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Fails the test if an orphan directory add reaches status construction.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("orphan directory add should not apply status"))
@@ -10575,7 +10484,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -10660,9 +10568,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Applies one replayed difference even though startup scan queued the same path afterward.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     differences
@@ -10686,7 +10591,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -10763,9 +10667,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Applies one replayed difference even though startup scan queued a case variant afterward.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     differences
@@ -10789,7 +10690,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -10868,9 +10768,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only replay scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Fails the test if stale replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("stale file replay rows should not apply status"))
@@ -10884,7 +10781,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -11004,9 +10900,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Fails the test if ignored replay rows try to upload live but excluded content.
                 let upload _ _ = Task.FromException<unit>(InvalidOperationException("ignored replay rows should not upload"))
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Fails the test if ignored replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("ignored file replay rows should not apply status"))
@@ -11020,7 +10913,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -11128,9 +11020,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Fails the test if ignored directory replay rows try to upload content.
                 let upload _ _ = Task.FromException<unit>(InvalidOperationException("ignored directory replay rows should not upload"))
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Fails the test if ignored directory replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("ignored directory replay rows should not apply status"))
@@ -11144,7 +11033,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -11253,9 +11141,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Fails the test if changed-kind replay rows try to upload content.
                 let upload _ _ = Task.FromException<unit>(InvalidOperationException("changed-kind replay rows should not upload"))
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Fails the test if changed-kind replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("changed-kind replay rows should not apply status"))
@@ -11269,7 +11154,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -11363,9 +11247,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Applies the replayed pending row that delayed startup recovery queued.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     differences
@@ -11397,7 +11278,6 @@ module WatchTests =
                                 readStatus
                                 readStatus
                                 upload
-                                updateGraceStatus
                                 scannerHostileDifferenceDiscovery
                                 updateGraceStatusFromDifferences
                                 applyIncremental
@@ -11484,9 +11364,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only replay scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Fails the test if resolved replay work reaches status application.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("resolved replay rows should not apply status"))
@@ -11500,7 +11377,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -11570,8 +11446,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only replay scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
                 /// Simulates status application deferring before durable side effects.
                 let updateGraceStatusFromDifferences _ _ _ = Task.FromResult(None)
                 /// Leaves incremental status writes outside this deferred replay scenario.
@@ -11583,7 +11457,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -11760,8 +11633,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only resync scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper available without changing status.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
                 /// Produces a clean resync scan before same-path incremental capture resumes.
                 let cleanScan _ = Task.FromResult(List<FileSystemDifference>())
 
@@ -11782,7 +11653,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     cleanScan
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -11817,7 +11687,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -11880,9 +11749,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Fails the test if unjournaled work reaches status application.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -11897,7 +11763,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -11962,8 +11827,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
                 /// Simulates a failed durable status application after append succeeds.
                 let updateGraceStatusFromDifferences _ _ _ = Task.FromResult(None)
                 /// Leaves incremental status writes outside this status-only observation scenario.
@@ -11975,7 +11838,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -12062,9 +11924,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Simulates an exception after the journal append succeeds but before status can be trusted.
                 let updateGraceStatusFromDifferences _ _ _ =
                     applyCalls <- applyCalls + 1
@@ -12079,7 +11938,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -12176,9 +12034,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Simulates successful status application after the corresponding journal append.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -12193,7 +12048,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -12295,9 +12149,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Simulates a successful status application after only a later journal sequence was appended.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -12312,7 +12163,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -12404,9 +12254,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Simulates successful status application before the boundary advancement failure.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -12421,7 +12268,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -12496,9 +12342,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Simulates successful status application before the boundary repair fails.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -12521,7 +12364,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -12583,9 +12425,6 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
-                /// Keeps the legacy status helper unused by the current Watch path.
-                let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
                 /// Simulates cancellation after append and before the commit boundary can advance.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -12601,7 +12440,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -12659,9 +12497,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -12678,7 +12513,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForNoDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -12759,9 +12593,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -12779,7 +12610,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForNoDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -13091,8 +12921,6 @@ module WatchTests =
             let readStatusFile () = Task.FromResult(status)
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
-            /// Builds scan-oriented status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
 
@@ -13110,7 +12938,6 @@ module WatchTests =
                 readStatusMeta
                 readStatusFile
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -13170,9 +12997,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds legacy status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -13187,7 +13011,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -13358,8 +13181,6 @@ module WatchTests =
             let addedPath = Path.Combine(root, "added.txt")
             let changedPath = Path.Combine(root, "changed.txt")
             let deletedPath = Path.Combine(root, "deleted.txt")
-            /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
-            let mutable scanOrientedUpdateCalls = 0
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable applyFromDifferencesCalls = 0
             /// Tracks the Differences passed to the apply seam so this scenario can assert event-derived status work.
@@ -13380,11 +13201,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ =
-                scanOrientedUpdateCalls <- scanOrientedUpdateCalls + 1
-                Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -13400,7 +13216,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -13408,7 +13223,6 @@ module WatchTests =
                 .GetAwaiter()
                 .GetResult()
 
-            scanOrientedUpdateCalls |> should equal 0
             applyFromDifferencesCalls |> should equal 1
 
             observedDifferences
@@ -13447,9 +13261,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -13464,7 +13275,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -13509,9 +13319,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -13528,7 +13335,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForNoDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -13584,9 +13390,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -13603,7 +13406,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForNoDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -13673,9 +13475,6 @@ module WatchTests =
 
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -13693,7 +13492,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForNoDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -13770,9 +13568,6 @@ module WatchTests =
 
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -13790,7 +13585,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForNoDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -13850,9 +13644,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -13867,7 +13658,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -13909,9 +13699,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -13926,7 +13713,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -13966,9 +13752,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -13988,7 +13771,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14025,9 +13807,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -14042,7 +13821,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14087,9 +13865,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -14105,7 +13880,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14139,9 +13913,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -14156,7 +13927,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14195,9 +13965,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -14212,7 +13979,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14255,9 +14021,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -14272,7 +14035,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14340,9 +14102,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -14364,7 +14123,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -14425,9 +14183,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -14449,7 +14204,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -14509,9 +14263,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds legacy status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds event-derived status apply test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -14533,7 +14284,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14584,9 +14334,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds legacy status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status _ _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -14602,7 +14349,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -14654,9 +14400,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds legacy status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -14673,7 +14416,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -14741,9 +14483,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds legacy status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -14760,7 +14499,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -14817,9 +14555,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -14834,7 +14569,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14879,9 +14613,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -14901,7 +14632,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14918,8 +14648,6 @@ module WatchTests =
         withTempRepo (fun root ->
             let relativePath = "recreated.txt"
             let fullPath = Path.Combine(root, relativePath)
-            /// Tracks scan-oriented update Calls changes so this scenario can assert the no-scan-update behavior.
-            let mutable scanOrientedUpdateCalls = 0
             /// Tracks apply-from-differences Calls changes so this scenario can assert no stale delete was applied.
             let mutable applyFromDifferencesCalls = 0
 
@@ -14931,11 +14659,6 @@ module WatchTests =
 
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
-
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ =
-                scanOrientedUpdateCalls <- scanOrientedUpdateCalls + 1
-                Task.FromResult(Some status)
 
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
@@ -14956,7 +14679,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -14964,7 +14686,6 @@ module WatchTests =
                 .GetAwaiter()
                 .GetResult()
 
-            scanOrientedUpdateCalls |> should equal 0
             applyFromDifferencesCalls |> should equal 0
 
             let afterProcessing = Watch.pendingWatchWorkSnapshotForTests ()
@@ -14997,9 +14718,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds legacy status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -15015,7 +14733,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15219,9 +14936,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -15241,7 +14955,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15283,9 +14996,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -15306,7 +15016,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15344,9 +15053,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -15366,7 +15072,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15405,9 +15110,6 @@ module WatchTests =
                 uploadCalls <- uploadCalls + 1
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -15428,7 +15130,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15496,9 +15197,6 @@ module WatchTests =
 
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -15519,7 +15217,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15576,8 +15273,6 @@ module WatchTests =
                 uploadCalls <- uploadCalls + 1
                 Task.FromResult(())
 
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
                 Task.FromResult(List<FileSystemDifference>())
@@ -15594,7 +15289,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15666,9 +15360,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -15688,7 +15379,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15735,9 +15425,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -15757,7 +15444,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15789,9 +15475,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -15811,7 +15494,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15887,7 +15569,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15949,7 +15630,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -15990,9 +15670,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -16012,7 +15689,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -16051,9 +15727,6 @@ module WatchTests =
                 uploadCalls <- uploadCalls + 1
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds event-derived status apply test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -16069,7 +15742,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -16135,9 +15807,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds event-derived status apply test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -16153,7 +15822,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -16214,9 +15882,6 @@ module WatchTests =
                 uploadCalls <- uploadCalls + 1
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds event-derived status apply test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -16232,7 +15897,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -16293,9 +15957,6 @@ module WatchTests =
                 uploadCalls <- uploadCalls + 1
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -16316,7 +15977,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -16377,9 +16037,6 @@ module WatchTests =
                 uploadCalls <- uploadCalls + 1
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -16400,7 +16057,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -16448,9 +16104,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -16470,7 +16123,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -16510,9 +16162,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds event-derived status apply test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 observedDifferences <- differences
@@ -16527,7 +16176,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -16583,9 +16231,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -16607,7 +16252,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -16680,9 +16324,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds legacy status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds event-derived status apply test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -16706,7 +16347,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -16767,9 +16407,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds scan-for-differences test data used to exercise CLI watch behavior.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -16790,7 +16427,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -16879,8 +16515,6 @@ module WatchTests =
         withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "offline-add.txt"
             File.WriteAllText(Path.Combine(root, "offline-add.txt"), "offline content")
-            /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
-            let mutable scanOrientedUpdateCalls = 0
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable applyFromDifferencesCalls = 0
             /// Tracks upload Calls changes so this scenario can assert the resulting side effect explicitly.
@@ -16902,11 +16536,6 @@ module WatchTests =
 
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ =
-                scanOrientedUpdateCalls <- scanOrientedUpdateCalls + 1
-                Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -16922,7 +16551,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -16931,7 +16559,6 @@ module WatchTests =
                 .GetResult()
 
             uploadCalls |> should equal 1
-            scanOrientedUpdateCalls |> should equal 0
             applyFromDifferencesCalls |> should equal 1
 
             observedDifferences
@@ -16953,8 +16580,6 @@ module WatchTests =
             let startupDifference = FileSystemDifference.Create Delete FileSystemEntryType.File "offline-delete.txt"
             let liveFilePath = Path.Combine(root, "live-upload.txt")
             let liveUploadDifference = FileSystemDifference.Create Add FileSystemEntryType.File "live-upload.txt"
-            /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
-            let mutable scanOrientedUpdateCalls = 0
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable applyFromDifferencesCalls = 0
             /// Tracks upload Calls changes so this scenario can assert the resulting side effect explicitly.
@@ -16978,11 +16603,6 @@ module WatchTests =
 
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ =
-                scanOrientedUpdateCalls <- scanOrientedUpdateCalls + 1
-                Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -16998,7 +16618,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -17007,7 +16626,6 @@ module WatchTests =
                 .GetResult()
 
             uploadCalls |> should equal 1
-            scanOrientedUpdateCalls |> should equal 0
             applyFromDifferencesCalls |> should equal 1
 
             observedDifferences
@@ -17058,9 +16676,6 @@ module WatchTests =
 
                 Task.FromResult(())
 
-            /// Builds legacy status update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -17081,7 +16696,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -17121,8 +16735,6 @@ module WatchTests =
         withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Delete FileSystemEntryType.File "race-delete.txt"
             let createdDuringApplyPath = Path.Combine(root, "created-during-apply.txt")
-            /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
-            let mutable scanOrientedUpdateCalls = 0
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable applyFromDifferencesCalls = 0
             /// Tracks upload Calls changes so this scenario can assert the resulting side effect explicitly.
@@ -17137,11 +16749,6 @@ module WatchTests =
             let upload _ _ =
                 uploadCalls <- uploadCalls + 1
                 Task.FromResult(())
-
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ =
-                scanOrientedUpdateCalls <- scanOrientedUpdateCalls + 1
-                Task.FromResult(Some status)
 
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status differences _ =
@@ -17176,7 +16783,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForNoDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -17194,7 +16800,6 @@ module WatchTests =
             processPendingWork ()
 
             uploadCalls |> should equal 1
-            scanOrientedUpdateCalls |> should equal 0
             applyFromDifferencesCalls |> should equal 1)
 
     /// Verifies that startup apply does not drain unrelated status-only work queued before the same pass.
@@ -17204,8 +16809,6 @@ module WatchTests =
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "startup-add.txt"
             File.WriteAllText(Path.Combine(root, "startup-add.txt"), "startup content")
             let unrelatedDeletedPath = Path.Combine(root, "unrelated-delete.txt")
-            /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
-            let mutable scanOrientedUpdateCalls = 0
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable applyFromDifferencesCalls = 0
 
@@ -17219,11 +16822,6 @@ module WatchTests =
             let upload _ filePath =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
-
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ =
-                scanOrientedUpdateCalls <- scanOrientedUpdateCalls + 1
-                Task.FromResult(Some status)
 
             /// Builds apply-from-differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences status _ _ =
@@ -17239,7 +16837,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -17247,7 +16844,6 @@ module WatchTests =
                 .GetAwaiter()
                 .GetResult()
 
-            scanOrientedUpdateCalls |> should equal 0
             applyFromDifferencesCalls |> should equal 1
 
             let afterProcessing = Watch.pendingWatchWorkSnapshotForTests ()
@@ -18346,7 +17942,6 @@ module WatchTests =
                     (fun () -> Task.FromResult(status))
                     (fun () -> Task.FromResult(status))
                     (fun _ _ -> Task.FromResult(()))
-                    (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                     scannerHostileDifferenceDiscovery
                     (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -18407,7 +18002,6 @@ module WatchTests =
                     (fun _ _ ->
                         uploads <- uploads + 1
                         Task.FromResult(()))
-                    (fun currentStatus _ -> Task.FromResult(Some currentStatus))
                     scannerHostileDifferenceDiscovery
                     (fun currentStatus _ _ ->
                         statusApplies <- statusApplies + 1
@@ -19300,9 +18894,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Keeps status unchanged after pending upload work drains in the test scenario.
-            let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
             /// Keeps status unchanged after event-derived differences apply in the test scenario.
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
 
@@ -19316,7 +18907,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -19565,9 +19155,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{filePath}"
                 Task.FromResult(())
 
-            /// Builds update grace status test data used to exercise CLI watch behavior.
-            let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
             /// Builds update grace status from differences test data used to exercise CLI watch behavior.
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
 
@@ -19578,7 +19165,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -20081,7 +19667,6 @@ module WatchTests =
                 (fun () -> Task.FromResult(status))
                 (fun () -> Task.FromResult(status))
                 upload
-                (fun updatedStatus _ -> Task.FromResult(Some updatedStatus))
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -20172,9 +19757,6 @@ module WatchTests =
 
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Captures a reliable observation while the resync scan is in progress.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -20202,7 +19784,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -20230,7 +19811,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -20258,9 +19838,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Fails the scan-derived recovery before the durable status boundary.
             let scanForDifferences _ = Task.FromException<List<FileSystemDifference>>(InvalidOperationException("scan failed"))
 
@@ -20276,7 +19853,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -20317,7 +19893,6 @@ module WatchTests =
                 let status = graceStatusTracking Array.empty<string> Array.empty<string>
                 let readStatus () = Task.FromResult(status)
                 let upload _ _ = Task.FromResult(())
-                let updateGraceStatus _ _ = Task.FromResult(Some status)
                 let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
                 let applyIncremental _ _ _ = Task.FromResult(())
                 let updateIpc _ _ = Task.FromResult(())
@@ -20326,7 +19901,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     recovery
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -20366,7 +19940,6 @@ module WatchTests =
             let publicationResyncStates = ResizeArray<bool>()
             let readStatus () = Task.FromResult(status)
             let upload _ _ = Task.FromResult(())
-            let updateGraceStatus _ _ = Task.FromResult(Some status)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
             let applyIncremental _ _ _ = Task.FromResult(())
@@ -20382,7 +19955,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -20420,7 +19992,6 @@ module WatchTests =
                 let mutable finalDurableStatusReadCount = 0
                 let readStatus () = Task.FromResult(expectedStatus)
                 let upload _ _ = Task.FromResult(())
-                let updateGraceStatus _ _ = Task.FromResult(Some expectedStatus)
                 let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
                 let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
                 let applyIncremental _ _ _ = Task.FromResult(())
@@ -20433,7 +20004,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -20480,7 +20050,6 @@ module WatchTests =
             let clientPublications = ResizeArray<string>()
             let readStatus () = Task.FromResult(status)
             let upload _ _ = Task.FromResult(())
-            let updateGraceStatus _ _ = Task.FromResult(Some status)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
             let applyIncremental _ _ _ = Task.FromResult(())
@@ -20507,7 +20076,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -20559,7 +20127,6 @@ module WatchTests =
             let mutable clientPublicationCalls = 0
             let readStatus () = Task.FromResult(status)
             let upload _ _ = Task.FromResult(())
-            let updateGraceStatus _ _ = Task.FromResult(Some status)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
             let applyIncremental _ _ _ = Task.FromResult(())
@@ -20584,7 +20151,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -20631,7 +20197,6 @@ module WatchTests =
             let clientPublications = ResizeArray<string>()
             let readStatus () = Task.FromResult(status)
             let upload _ _ = Task.FromResult(())
-            let updateGraceStatus _ _ = Task.FromResult(Some status)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
             let applyIncremental _ _ _ = Task.FromResult(())
@@ -20658,7 +20223,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -20709,7 +20273,6 @@ module WatchTests =
             let mutable clientPublicationCalls = 0
             let readStatus () = Task.FromResult(status)
             let upload _ _ = Task.FromResult(())
-            let updateGraceStatus _ _ = Task.FromResult(Some status)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
             let applyIncremental _ _ _ = Task.FromResult(())
@@ -20734,7 +20297,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -20780,7 +20342,6 @@ module WatchTests =
             let status = graceStatusTracking Array.empty<string> Array.empty<string>
             let readStatus () = Task.FromResult(status)
             let upload _ _ = Task.FromResult(())
-            let updateGraceStatus _ _ = Task.FromResult(Some status)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
             let applyIncremental _ _ _ = Task.FromResult(())
@@ -20790,7 +20351,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -20850,7 +20410,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     (fun _ _ -> Task.FromResult(()))
-                    (fun _ _ -> Task.FromResult(Some status))
                     scanForDifferences
                     (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                     (fun _ _ _ -> Task.FromResult(()))
@@ -20902,7 +20461,6 @@ module WatchTests =
             let mutable publicationCalls = 0
             let readStatus () = Task.FromResult(status)
             let upload _ _ = Task.FromResult(())
-            let updateGraceStatus _ _ = Task.FromResult(Some status)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
             let applyIncremental _ _ _ = Task.FromResult(())
@@ -20919,7 +20477,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -20967,7 +20524,6 @@ module WatchTests =
 
                 Task.FromResult(())
 
-            let updateGraceStatus _ _ = Task.FromResult(Some status)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
             let updateGraceStatusFromDifferences _ _ _ = Task.FromResult(Some status)
             let applyIncremental _ _ _ = Task.FromResult(())
@@ -20995,7 +20551,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scanForDifferences
                     updateGraceStatusFromDifferences
                     applyIncremental
@@ -21027,7 +20582,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21055,7 +20609,6 @@ module WatchTests =
             let mutable publicationCalls = 0
             let readStatus () = Task.FromResult(status)
             let upload _ _ = Task.FromResult(())
-            let updateGraceStatus _ _ = Task.FromResult(Some status)
             let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
             let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
             let applyIncremental _ _ _ = Task.FromResult(())
@@ -21071,7 +20624,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21125,7 +20677,6 @@ module WatchTests =
             try
                 let readStatus () = Task.FromResult(status)
                 let upload _ _ = Task.FromResult(())
-                let updateGraceStatus _ _ = Task.FromResult(Some status)
                 let scanForDifferences _ = Task.FromResult(List<FileSystemDifference>())
                 let updateGraceStatusFromDifferences currentStatus _ _ = Task.FromResult(Some currentStatus)
                 let applyIncremental _ _ _ = Task.FromResult(())
@@ -21143,7 +20694,6 @@ module WatchTests =
                         readStatus
                         readStatus
                         upload
-                        updateGraceStatus
                         scanForDifferences
                         updateGraceStatusFromDifferences
                         applyIncremental
@@ -21233,9 +20783,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Produces a file add discovered by the resync scan.
             let scanForDifferences _ =
                 let differences = List<FileSystemDifference>()
@@ -21261,7 +20808,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21284,7 +20830,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21321,9 +20866,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Raises a second overflow during the first scan so that attempt cannot clear pending resync.
             let scanForDifferences _ =
                 scanCalls <- scanCalls + 1
@@ -21349,7 +20891,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21367,7 +20908,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21408,9 +20948,6 @@ module WatchTests =
                     recordUploadedFileVersion $"{pendingFilePath}"
                     Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Produces a file add discovered by the resync scan.
             let scanForDifferences _ =
                 let differences = List<FileSystemDifference>()
@@ -21436,7 +20973,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21453,7 +20989,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21476,7 +21011,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21507,9 +21041,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Models the production scanner's fail-closed flag with an empty result.
             let scanForDifferences _ =
                 Services.setLastScanForDifferencesSuccessfulForWatchTests false
@@ -21529,7 +21060,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21553,9 +21083,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Models a failed startup scan whose legacy list-shaped caller receives no differences.
             let scanForDifferences _ =
                 Services.setLastScanForDifferencesSuccessfulForWatchTests false
@@ -21573,7 +21100,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForDifferences
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21616,14 +21142,10 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-
             (Watch.processChangedFilesWithClients
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scanForNoDifferences
                 (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
                 (fun _ _ _ -> Task.FromResult(()))
@@ -21819,8 +21341,6 @@ module WatchTests =
             let mutable readStatusCalls = 0
             /// Tracks accidental timer uploads while only materialization pending status exists.
             let mutable uploadCalls = 0
-            /// Tracks accidental scan-based status updates while only materialization pending status exists.
-            let mutable scanStatusCalls = 0
             /// Tracks accidental event-derived status updates while only materialization pending status exists.
             let mutable eventStatusCalls = 0
             /// Tracks accidental incremental status updates while only materialization pending status exists.
@@ -21833,10 +21353,6 @@ module WatchTests =
             let upload _ _ =
                 uploadCalls <- uploadCalls + 1
                 Task.FromResult(())
-
-            let updateGraceStatus currentStatus _ =
-                scanStatusCalls <- scanStatusCalls + 1
-                Task.FromResult(Some currentStatus)
 
             let updateGraceStatusFromDifferences currentStatus _ _ =
                 eventStatusCalls <- eventStatusCalls + 1
@@ -21852,7 +21368,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -21862,7 +21377,6 @@ module WatchTests =
 
             readStatusCalls |> should equal 0
             uploadCalls |> should equal 0
-            scanStatusCalls |> should equal 0
             eventStatusCalls |> should equal 0
             incrementalCalls |> should equal 0)
 
@@ -21888,9 +21402,6 @@ module WatchTests =
                 Watch.OnError(ErrorEventArgs(InternalBufferOverflowException("watch buffer overflow")))
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise overflow race behavior.
             let updateGraceStatusFromDifferences status _ _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -21903,7 +21414,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 (fun _ _ _ -> Task.FromResult(()))
@@ -21942,9 +21452,6 @@ module WatchTests =
             /// Builds upload test data used to exercise CLI watch behavior.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise overflow during status application.
             let updateGraceStatusFromDifferences status _ _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -21962,7 +21469,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 (fun _ _ _ -> Task.FromResult(()))
@@ -22005,9 +21511,6 @@ module WatchTests =
                 recordUploadedFileVersion $"{pendingFilePath}"
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Keeps startup status application retryable so processed upload state remains observable.
             let updateGraceStatusFromDifferences status _ _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -22021,7 +21524,6 @@ module WatchTests =
                     readStatus
                     readStatus
                     upload
-                    updateGraceStatus
                     scannerHostileDifferenceDiscovery
                     updateGraceStatusFromDifferences
                     (fun _ _ _ -> Task.FromResult(()))
@@ -22082,9 +21584,6 @@ module WatchTests =
             /// Builds upload test data used to exercise suspended observation processing.
             let upload _ _ = Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise suspended observation processing.
             let updateGraceStatusFromDifferences status _ _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -22099,7 +21598,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental
@@ -22135,9 +21633,6 @@ module WatchTests =
 
                 Task.FromResult(())
 
-            /// Builds scan-oriented update test data used to exercise CLI watch behavior.
-            let updateGraceStatus status _ = Task.FromResult(Some status)
-
             /// Builds apply-from-differences test data used to exercise stopping observation processing.
             let updateGraceStatusFromDifferences status _ _ =
                 applyFromDifferencesCalls <- applyFromDifferencesCalls + 1
@@ -22152,7 +21647,6 @@ module WatchTests =
                 readStatus
                 readStatus
                 upload
-                updateGraceStatus
                 scannerHostileDifferenceDiscovery
                 updateGraceStatusFromDifferences
                 applyIncremental

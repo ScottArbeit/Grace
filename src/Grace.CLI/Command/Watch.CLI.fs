@@ -8814,20 +8814,6 @@ module Watch =
     let internal updateGraceStatusFromDifferencesWithClientsForWatchTests trustPredicate clients graceStatus differences correlationId =
         runWithStatusSideEffectTrustPredicate trustPredicate (fun () -> updateGraceStatusFromDifferencesWith clients graceStatus differences correlationId)
 
-    /// Updates the Grace Status file's Index with updates detected from the file system.
-    let updateGraceStatus graceStatus correlationId =
-        task {
-            let runtimeMode = currentGraceWatchRuntimeMode ()
-
-            if not (isGraceWatchScanLegal runtimeMode) then
-                logToAnsiConsole Colors.Verbose $"Grace Watch skipped working-tree scan while runtime mode is {runtimeMode}."
-                return Some graceStatus
-            else
-                // Get the list of differences between what's in the working directory, and what Grace Index knows about.
-                let! differences = scanForDifferencesWithWatchIgnoreSnapshot graceStatus
-                return! updateGraceStatusFromDifferences graceStatus differences correlationId
-        }
-
     /// Reads cached file version for upload skip from ParseResult, local configuration, or Grace ids.
     let private getCachedFileVersionForUploadSkip (fullPath: FilePath) =
         task {
@@ -9298,8 +9284,7 @@ module Watch =
         readGraceStatusMetaClient
         readGraceStatusFileClient
         copyFileToObjectDirectoryAndUploadToStorageClient
-        _updateGraceStatusClient
-        (_scanForDifferencesClient: GraceStatus -> Task<List<FileSystemDifference>>)
+        (scanForDifferencesClient: GraceStatus -> Task<List<FileSystemDifference>>)
         (updateGraceStatusFromDifferencesClient: GraceStatus -> List<FileSystemDifference> -> CorrelationId -> Task<GraceStatus option>)
         applyGraceStatusIncrementalClient
         updateGraceWatchInterprocessFileClient
@@ -9390,7 +9375,7 @@ module Watch =
                             let! graceStatusSnapshot = readGraceStatusFileClient ()
                             graceStatus <- graceStatusSnapshot
 
-                            let! scanDerivedDifferences = _scanForDifferencesClient graceStatus
+                            let! scanDerivedDifferences = scanForDifferencesClient graceStatus
 
                             if not (wasLastScanForDifferencesSuccessful ()) then
                                 failwith "scan-derived resync did not complete successfully"
@@ -9904,7 +9889,6 @@ module Watch =
         readGraceStatusMetaClient
         readGraceStatusFileClient
         (copyFileToObjectDirectoryAndUploadToStorageClient: GetUploadMetadataForFilesParameters -> FilePath -> Task<unit>)
-        updateGraceStatusClient
         scanForDifferencesClient
         updateGraceStatusFromDifferencesClient
         applyGraceStatusIncrementalClient
@@ -9914,7 +9898,6 @@ module Watch =
             readGraceStatusMetaClient
             readGraceStatusFileClient
             (fun (_: unit -> bool) parameters fullPath -> copyFileToObjectDirectoryAndUploadToStorageClient parameters fullPath)
-            updateGraceStatusClient
             scanForDifferencesClient
             updateGraceStatusFromDifferencesClient
             applyGraceStatusIncrementalClient
@@ -9926,7 +9909,6 @@ module Watch =
             readGraceStatusMeta
             readGraceStatusFile
             copyFileToObjectDirectoryAndUploadToStorageWhile
-            updateGraceStatus
             scanForDifferencesWithWatchIgnoreSnapshot
             updateGraceStatusFromDifferences
             applyGraceStatusIncrementalAndRecordRevision
