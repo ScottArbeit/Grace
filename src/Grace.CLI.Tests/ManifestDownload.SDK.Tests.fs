@@ -51,7 +51,16 @@ type ManifestDownloadSdkTests() =
         let blocks = Dictionary<ContentBlockAddress, byte array>()
 
         for uploadPlan in plan.ContentBlockUploads do
-            match ContentBlockFormat.encode [ ContentBlockFormat.createChunk 0L uploadPlan.Bytes ] with
+            let block = plan.Blocks[uploadPlan.BlockIndex]
+
+            let chunks =
+                block.ChunkIndexes
+                |> Array.map (fun chunkIndex ->
+                    let chunk = plan.Chunks[chunkIndex]
+                    let offset = chunk.Offset - block.Offset
+                    ContentBlockFormat.createChunk offset (Array.sub uploadPlan.Bytes (int offset) chunk.Length))
+
+            match ContentBlockFormat.encode chunks with
             | Error error -> failwith $"Failed to encode test ContentBlock: {error}."
             | Ok encodedBlock -> blocks[encodedBlock.Address] <- encodedBlock.Payload
 
@@ -117,7 +126,6 @@ type ManifestDownloadSdkTests() =
         task {
             let root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"grace-manifest-download-{Guid.NewGuid():N}")
             let previousDirectory = Environment.CurrentDirectory
-            let previousConfiguration = if configurationFileExists () then Some(Current()) else None
 
             try
                 System.IO.Directory.CreateDirectory(root)
@@ -132,9 +140,7 @@ type ManifestDownloadSdkTests() =
             finally
                 Environment.CurrentDirectory <- previousDirectory
 
-                match previousConfiguration with
-                | Some configuration -> updateConfiguration configuration
-                | None -> resetConfiguration ()
+                resetConfiguration ()
 
                 if System.IO.Directory.Exists(root) then
                     try
@@ -147,7 +153,7 @@ type ManifestDownloadSdkTests() =
     [<Test>]
     member _.ManifestDownloadResolvesBlocksAndReconstructsOriginalBytes() =
         task {
-            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 4uy
 
             let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
@@ -204,7 +210,7 @@ type ManifestDownloadSdkTests() =
     [<Test>]
     member _.ManifestDownloadRequestsOnlyManifestIdentityForEachBlockUri() =
         task {
-            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 9uy
 
             let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
@@ -291,7 +297,7 @@ type ManifestDownloadSdkTests() =
     member _.CliObjectDownloadPreservesManifestReferenceBeforeChoosingDownloadPath() =
         ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
             task {
-                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
                 payload[0] <- 6uy
 
                 let plan =
@@ -377,7 +383,7 @@ type ManifestDownloadSdkTests() =
     member _.CliManifestDownloadReportsObjectCacheWriteFailuresAsGraceErrors() =
         ManifestDownloadSdkTests.WithTempConfiguration (fun root ->
             task {
-                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
                 payload[0] <- 7uy
 
                 let plan =
@@ -443,7 +449,7 @@ type ManifestDownloadSdkTests() =
     member _.CliManifestDownloadDeletesPartialObjectCacheFileOnFailure() =
         ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
             task {
-                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
                 payload[0] <- 8uy
 
                 let plan =
@@ -493,11 +499,65 @@ type ManifestDownloadSdkTests() =
                     Assert.That(File.Exists localFileVersion.FullObjectPath, Is.False)
             })
 
+    /// A process can stop at any point in a manifest download. Until the file is complete, the object cache must not hold it under
+    /// the name that the next command looks for and trusts.
+    [<Test>]
+    member _.CliManifestDownloadPublishesOnlyCompleteFiles() =
+        ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
+            task {
+                let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+
+                let plan =
+                    LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+
+                let manifest = ManifestDownloadSdkTests.ManifestFor plan
+                let fileVersion = ManifestDownloadSdkTests.CreateManifestFileVersion "cli-half-written.bin" payload manifest
+                let downloadFile = Services.objectStorageDownloadFileFromFileVersion fileVersion
+                let cachedPath = downloadFile.LocalFileVersion.FullObjectPath
+                let parameters = GetDownloadUriParameters(CorrelationId = "corr-cli-manifest-half-written")
+                let visibleHalfWay = ref true
+
+                /// Writes the file in two halves and looks at the cache between them.
+                let manifestDownload (request: ManifestDownload.ManifestDownloadRequest) =
+                    let output = request.OutputStream.Value
+                    let half = payload.Length / 2
+                    output.Write(payload, 0, half)
+                    output.Flush()
+                    visibleHalfWay.Value <- File.Exists cachedPath
+                    output.Write(payload, half, payload.Length - half)
+
+                    let result: ManifestDownload.ManifestDownloadResult =
+                        {
+                            FileVersion = request.FileVersion
+                            Manifest = Some manifest
+                            BytesWritten = payload.LongLength
+                            DownloadedBlockCount = manifest.Blocks.Count
+                            UsedManifestDownload = true
+                        }
+
+                    Task.FromResult(Ok(GraceReturnValue.Create result request.CorrelationId))
+
+                let! result =
+                    Services.downloadFilesFromObjectStorageWithClients
+                        manifestDownload
+                        Storage.GetFileFromObjectStorage
+                        parameters
+                        [| downloadFile |]
+                        parameters.CorrelationId
+
+                match result with
+                | Error error -> Assert.Fail error
+                | Ok () ->
+                    Assert.That(visibleHalfWay.Value, Is.False, "A half-written file was in the object cache under its final name.")
+                    Assert.That((File.ReadAllBytes cachedPath = payload), Is.True)
+                    Assert.That(Directory.GetFiles(Path.GetDirectoryName cachedPath), Is.EqualTo [| cachedPath |])
+            })
+
     /// Verifies that manifest download rejects out of order manifest ranges.
     [<Test>]
     member _.ManifestDownloadRejectsOutOfOrderManifestRanges() =
         task {
-            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 2)
+            let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 24)
 
             let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
 
@@ -542,7 +602,7 @@ type ManifestDownloadSdkTests() =
     [<Test>]
     member _.ManifestDownloadRejectsCorruptContentBlockPayload() =
         task {
-            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
+            let payload = ManifestDownloadSdkTests.PseudoRandomBytes 1500000
             payload[0] <- 5uy
 
             let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload

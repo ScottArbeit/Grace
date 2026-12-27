@@ -19,14 +19,9 @@ module WorkItemNumber =
     type WorkItemNumberActor() =
         inherit Grain()
 
-        static let actorName = ActorName.WorkItemNumber
-
         let log = loggerFactory.CreateLogger("WorkItemNumber.Actor")
 
         let cachedWorkItemIds = Dictionary<WorkItemNumber, WorkItemId>()
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -36,16 +31,12 @@ module WorkItemNumber =
         interface IWorkItemNumberActor with
             /// Returns the work item id mapped to a repository-local work item number.
             member this.GetWorkItemId (workItemNumber: WorkItemNumber) correlationId =
-                this.correlationId <- correlationId
-
                 match cachedWorkItemIds.TryGetValue workItemNumber with
                 | true, workItemId -> Some workItemId |> returnTask
                 | false, _ -> None |> returnTask
 
             /// Stores the work item id mapped to a repository-local work item number.
             member this.SetWorkItemId (workItemNumber: WorkItemNumber) (workItemId: WorkItemId) correlationId =
-                this.correlationId <- correlationId
-
                 if workItemNumber > 0L && workItemId <> Guid.Empty then
                     cachedWorkItemIds[workItemNumber] <- workItemId
 

@@ -1345,7 +1345,7 @@ function Test-OnlyConfigAdded($Run) {
 $realWriter = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri }
 
 Assert-Holds '15a: the source fixture found GraceConfiguration''s members, its derived paths, and the configuration version' {
-  $members.Count -eq 28 -and ($derived -join ',') -ceq 'RootDirectory,GraceDirectory,ObjectDirectory,GraceStatusFile,GraceObjectCacheFile,DirectoryVersionCache,ConfigurationDirectory' -and
+  $members.Count -eq [regex]::Matches($classText, '(?m)^\s*member val ').Count -and ($derived -join ',') -ceq 'RootDirectory,GraceDirectory,ObjectDirectory,GraceStatusFile,GraceObjectCacheFile,DirectoryVersionCache,ConfigurationDirectory' -and
   $configurationVersion -ceq '0.1' -and $members['Prefetch'].Initializer -ceq '[| String.Empty |]' -and
   $constantsSource.Contains('JsonSerializerOptions.DefaultIgnoreCondition <- JsonIgnoreCondition.WhenWritingDefault') -and
   $constantsSource.Contains('.WithUnionTagNamingPolicy(JsonNamingPolicy.CamelCase)') -and $constantsSource.Contains('||| JsonUnionEncoding.UnwrapFieldlessTags') -and

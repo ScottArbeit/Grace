@@ -100,14 +100,22 @@ module WorkItem =
         | Ok _ -> Ok() |> returnValueTask
         | Error error -> Error error |> returnValueTask
 
-    /// Resolves resolve work item id data from request or repository state.
+    /// Resolves a WorkItem GUID or number to the ID of a WorkItem that exists in this Repository.
     let private resolveWorkItemId (repositoryId: RepositoryId) (workItemIdentifier: string) (correlationId: CorrelationId) =
         task {
             match tryParseWorkItemIdentifier workItemIdentifier with
             | Error error -> return Error(GraceError.Create (WorkItemError.getErrorMessage error) correlationId)
             | Ok identifier ->
                 match identifier with
-                | Id workItemId -> return Ok workItemId
+                | Id workItemId ->
+                    let! exists =
+                        (WorkItem.CreateActorProxy workItemId repositoryId correlationId)
+                            .Exists correlationId
+
+                    if exists then
+                        return Ok workItemId
+                    else
+                        return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
                 | Number workItemNumber ->
                     let workItemNumberActorProxy = WorkItemNumber.CreateActorProxy repositoryId correlationId
                     let! cachedWorkItemId = workItemNumberActorProxy.GetWorkItemId workItemNumber correlationId
@@ -876,11 +884,11 @@ module WorkItem =
                 return! ensureExactDescriptionStorage repositoryDto repositoryId workItemId correlationId text expectedDescription
             }
 
-    /// Classifies actor validation failures that prove a create request did not append its event before rejection.
+    /// Classifies actor validation failures that prove no saved event references a create request's text. A duplicate
+    /// correlation ID proves no such thing: a retry shares the text identity, so its saved event can reference that text.
     let internal classifyDescriptionAppendFailure (graceError: GraceError) =
         if
-            isDuplicateCorrelationIdError graceError
-            || String.Equals(graceError.Error, WorkItemError.getErrorMessage WorkItemError.WorkItemAlreadyExists, StringComparison.OrdinalIgnoreCase)
+            String.Equals(graceError.Error, WorkItemError.getErrorMessage WorkItemError.WorkItemAlreadyExists, StringComparison.OrdinalIgnoreCase)
             || String.Equals(graceError.Error, WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist, StringComparison.OrdinalIgnoreCase)
         then
             ProvenPreAppendRejection
@@ -1347,11 +1355,7 @@ module WorkItem =
                                                         | ExactDescriptionReplay ->
                                                             return Ok(GraceReturnValue.Create "Work item command succeeded." correlationId)
                                                         | ConflictingDescriptionCorrelation ->
-                                                            match storedDescription with
-                                                            | Some description ->
-                                                                do! cleanupProvenDescriptionRejection repositoryDto wasCreated description correlationId
-                                                            | None -> ()
-
+                                                            // The saved event can be this request's own retry, superseded since. Keep the text it references.
                                                             return Error(conflictingDescriptionCorrelationError correlationId)
                                                         | FreshDescriptionOperation when
                                                             stateBeforeAppend.WorkItem.WorkItemId
@@ -1792,18 +1796,18 @@ module WorkItem =
                                             disposeDescriptionClearPreAppendTestGate testGate
             }
 
-    /// Implements fetch linked reviewer attachments for the server request pipeline.
+    /// Read each linked Artifact in the WorkItem's Repository.
+    let private readLinkedArtifactMetadata (repositoryId: RepositoryId) (correlationId: CorrelationId) (artifactId: ArtifactId) =
+        let artifactActorProxy = Artifact.CreateActorProxy artifactId repositoryId correlationId
+        artifactActorProxy.Get correlationId
+
+    /// Collect reviewer attachments in creation order, breaking ties by ArtifactId.
     let private fetchLinkedReviewerAttachments (repositoryId: RepositoryId) (correlationId: CorrelationId) (workItemDto: WorkItemDto) =
         task {
             let attachments = ResizeArray<WorkItemAttachment>()
-            let artifactIds = workItemDto.ArtifactIds |> List.toArray
-            let mutable index = 0
 
-            while index < artifactIds.Length do
-                let artifactId = artifactIds[index]
-                let artifactActorProxy = Artifact.CreateActorProxy artifactId repositoryId correlationId
-                let! artifactMetadata = artifactActorProxy.Get correlationId
-
+            /// Keep only supported, undeleted reviewer attachments belonging to this WorkItem.
+            let addAttachment artifactId (artifactMetadata: ArtifactMetadata option) =
                 match artifactMetadata with
                 | Some metadata when
                     metadata.IsDeleted
@@ -1816,7 +1820,7 @@ module WorkItem =
                     | None -> ()
                 | None -> ()
 
-                index <- index + 1
+            do! iterLinkedArtifactMetadata (readLinkedArtifactMetadata repositoryId correlationId) workItemDto.ArtifactIds addAttachment
 
             return
                 attachments
@@ -1948,15 +1952,12 @@ module WorkItem =
                         do! cacheWorkItemNumber graceIds.RepositoryId workItemDto.WorkItemNumber workItemDto.WorkItemId correlationId
 
                         let artifactMetadataById = Dictionary<ArtifactId, ArtifactMetadata option>()
-                        let artifactIds = workItemDto.ArtifactIds |> List.toArray
-                        let mutable i = 0
 
-                        while i < artifactIds.Length do
-                            let artifactId = artifactIds[i]
-                            let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
-                            let! artifactMetadata = artifactActorProxy.Get correlationId
-                            artifactMetadataById[artifactId] <- artifactMetadata
-                            i <- i + 1
+                        do!
+                            iterLinkedArtifactMetadata
+                                (readLinkedArtifactMetadata graceIds.RepositoryId correlationId)
+                                workItemDto.ArtifactIds
+                                (fun artifactId artifactMetadata -> artifactMetadataById[artifactId] <- artifactMetadata)
 
                         let visiblePromotionSetIds = ResizeArray<PromotionSetId>()
 
@@ -2490,7 +2491,8 @@ module WorkItem =
                             ValueTask<Result<unit, WorkItemError>>(
                                 task {
                                     match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                                    | Error _ -> return Error WorkItemError.InvalidArtifactId
+                                    // validateLinkArtifactParameters reports a malformed identifier first, so callers see this only for a missing WorkItem.
+                                    | Error _ -> return Error WorkItemError.WorkItemDoesNotExist
                                     | Ok workItemId ->
                                         let artifactId = Guid.Parse parameters.ArtifactId
                                         let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
@@ -2584,10 +2586,7 @@ module WorkItem =
                             |> result400BadRequest (attachmentUnavailableError correlationId)
                     | Some artifactId ->
                         match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                        | Error _ ->
-                            return!
-                                context
-                                |> result400BadRequest (attachmentUnavailableError correlationId)
+                        | Error error -> return! context |> result400BadRequest error
                         | Ok workItemId ->
                             let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                             let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
@@ -2680,10 +2679,7 @@ module WorkItem =
                         |> result400BadRequest (attachmentUnavailableError correlationId)
                 | Some artifactId ->
                     match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                    | Error _ ->
-                        return!
-                            context
-                            |> result400BadRequest (attachmentUnavailableError correlationId)
+                    | Error error -> return! context |> result400BadRequest error
                     | Ok workItemId ->
                         let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                         let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
@@ -2800,10 +2796,7 @@ module WorkItem =
                                 let! artifactMetadata = artifactActorProxy.Get correlationId
 
                                 match artifactMetadata with
-                                | Some metadata when
-                                    metadata.ArtifactType = artifactType
-                                    && Grace.Actors.Artifact.isOwnedReviewerAttachment metadata
-                                    ->
+                                | Some metadata when Grace.Actors.Artifact.tryGetOwnedReviewerAttachmentType metadata = Some artifactType ->
                                     ownedAttachmentFound <- true
                                 | Some metadata when metadata.ArtifactType = artifactType -> removableArtifactIds.Add(artifactId)
                                 | _ -> ()

@@ -14,7 +14,11 @@ open Grace.Shared.Validation.Utilities
 open Grace.Types.Artifact
 open Grace.Types.Common
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.Options
 open NodaTime
+open Orleans
+open Orleans.Configuration
+open Orleans.Persistence.Cosmos
 open System
 open System.Collections.Generic
 open System.Diagnostics
@@ -120,7 +124,7 @@ module Artifact =
                         (if String.IsNullOrWhiteSpace(parameters.WorkItemId) then
                              Ok() |> returnValueTask
                          else
-                             Guid.isValidAndNotEmptyGuid parameters.WorkItemId ArtifactError.InvalidArtifactId)
+                             Guid.isValidAndNotEmptyGuid parameters.WorkItemId ArtifactError.InvalidWorkItemId)
                         String.isNotEmpty parameters.MimeType ArtifactError.InvalidMimeType
                         if parameters.Size >= 0L then Ok() else Error ArtifactError.InvalidSize
                         |> returnValueTask
@@ -200,19 +204,19 @@ module Artifact =
                 use activity = activitySource.StartActivity("GetDownloadUri", ActivityKind.Server)
                 let correlationId = getCorrelationId context
 
-                match parseGuidQueryParameter context "ownerId" ArtifactError.InvalidArtifactId with
+                match parseGuidQueryParameter context "ownerId" ArtifactError.InvalidOwnerId with
                 | Error error ->
                     return!
                         context
                         |> result400BadRequest (GraceError.Create (ArtifactError.getErrorMessage error) correlationId)
                 | Ok ownerId ->
-                    match parseGuidQueryParameter context "organizationId" ArtifactError.InvalidArtifactId with
+                    match parseGuidQueryParameter context "organizationId" ArtifactError.InvalidOrganizationId with
                     | Error error ->
                         return!
                             context
                             |> result400BadRequest (GraceError.Create (ArtifactError.getErrorMessage error) correlationId)
                     | Ok organizationId ->
-                        match parseGuidQueryParameter context "repositoryId" ArtifactError.InvalidArtifactId with
+                        match parseGuidQueryParameter context "repositoryId" ArtifactError.InvalidRepositoryId with
                         | Error error ->
                             return!
                                 context
@@ -308,12 +312,22 @@ module Artifact =
                 raise (InvalidDataException "Repository is missing, deleted or outside the requested scope.")
         }
 
+    /// Returns the id the Orleans Cosmos provider gives an Artifact's document, computed by the provider's own code from the
+    /// configured service id and the grain id. It makes no grain or storage call.
+    let private artifactDocumentId (context: HttpContext) (scope: UsageScope) correlationId (artifactId: ArtifactId) =
+        let clusterOptions = context.GetService<IOptions<ClusterOptions>>()
+        let artifactActor = Artifact.CreateActorProxy artifactId scope.RepositoryId correlationId
+
+        DefaultDocumentIdProvider(clusterOptions)
+            .GetId(Grace.Actors.Constants.StateName.Artifact, GrainExtensions.GetGrainId artifactActor)
+
     /// Serves a fresh declaration scan after route-level SystemAdmin authorization, without publishing partial quantities.
     /// `POST /admin/artifact-size/diagnose` requires SystemAdmin before parsing and reuses explicit three-ID repository
     /// parameters. It uses the provider-dispatched reader in Services.Actor.fs, checks the nondeleted repository scope
     /// before and after enumeration, and returns declared bytes plus distinct Artifact count only after complete reads.
     /// Use RequestAborted without total scan or wrapper deadlines; unsupported providers fail before Cosmos container
-    /// access. Zero is explicit; empty State contributes nothing; malformed or incomplete source returns no quantity.
+    /// access. Zero is explicit; empty State and records that cleanup cleared contribute nothing; malformed or incomplete
+    /// source returns no quantity.
     /// The one response record is server-local and the route is intentionally excluded from public OpenAPI generation.
     /// It has no Blob, SQL, usage, producer or startup dependency. Preserve the DirectoryVersion and TextContent
     /// diagnostics and the observation handlers. Hosted acceptance must use actual positive and zero public Artifact
@@ -334,7 +348,7 @@ module Artifact =
                                 (checkArtifactSizeRepository scope correlationId)
                                 (fun token ->
                                     task {
-                                        let! total, count, started, finished = readArtifactSize scope token
+                                        let! total, count, started, finished = readArtifactSize (artifactDocumentId context scope correlationId) scope token
 
                                         return
                                             {

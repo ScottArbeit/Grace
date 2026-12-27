@@ -1183,7 +1183,7 @@ type WorkItemDescriptionReplaySiloTests() =
 
                             let exactEvent = workItemEvent exactCorrelation 1 (DescriptionSet exact)
 
-                            let grain (workItemId: WorkItemId) = silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId)
+                            let grain (workItemId: WorkItemId) = silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId)
 
                             silo.Storage.Seed(
                                 Orleans.GrainExtensions.GetGrainId(grain currentWorkItemId),
@@ -1367,11 +1367,15 @@ type WorkItemTextAcceptanceActorTests() =
                         | Ok _ -> ()
                         | Error error -> Assert.Fail($"The retry must be accepted, but got {error.Error}.")
 
-                    // Both validation failures happen before a write, so text newly uploaded for them can be deleted.
-                    for correlationId in [ "create"; "another-create" ] do
+                    // A saved event under the same correlation can reference the same text, so only the other create's text can be deleted.
+                    for correlationId, expected in
+                        [
+                            "create", WorkItem.AmbiguousAppendOutcome
+                            "another-create", WorkItem.ProvenPreAppendRejection
+                        ] do
                         match! create retryActor correlationId "rejected é😀" with
                         | Ok _ -> Assert.Fail("A second create must be rejected.")
-                        | Error error -> Assert.That(WorkItem.classifyDescriptionAppendFailure error, Is.EqualTo(WorkItem.ProvenPreAppendRejection))
+                        | Error error -> Assert.That(WorkItem.classifyDescriptionAppendFailure error, Is.EqualTo expected)
 
                     let! afterRejections = accepted reactivated
                     Assert.That(afterRejections, Is.EqualTo((originalBytes, 1L)))

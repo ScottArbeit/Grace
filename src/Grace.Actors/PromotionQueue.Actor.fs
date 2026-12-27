@@ -2,8 +2,6 @@ namespace Grace.Actors
 
 open Grace.Actors.Constants
 open Grace.Actors.Context
-open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -16,7 +14,6 @@ open Grace.Types.Policy
 open Grace.Types.Queue
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
-open NodaTime
 open Orleans
 open Orleans.Runtime
 open System
@@ -30,16 +27,9 @@ module PromotionQueue =
     type PromotionQueueActor([<PersistentState(StateName.PromotionQueue, Constants.GraceActorStorage)>] state: IPersistentState<List<PromotionQueueEvent>>) =
         inherit Grain()
 
-        static let actorName = ActorName.PromotionQueue
-
         let log = loggerFactory.CreateLogger("PromotionQueue.Actor")
 
-        let mutable currentCommand = String.Empty
-
         let mutable promotionQueue = PromotionQueue.Default
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -103,25 +93,17 @@ module PromotionQueue =
         interface IPromotionQueueActor with
             /// Reports whether this PromotionQueue actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
                 (promotionQueue.TargetBranchId <> BranchId.Empty)
                 |> returnTask
 
             /// Returns the current PromotionQueue actor state snapshot.
-            member this.Get correlationId =
-                this.correlationId <- correlationId
-                promotionQueue |> returnTask
+            member this.Get correlationId = promotionQueue |> returnTask
 
             /// Returns for route data from the PromotionQueue actor state or related storage.
-            member this.GetForRoute correlationId =
-                this.correlationId <- correlationId
-                serialize promotionQueue |> returnTask
+            member this.GetForRoute correlationId = serialize promotionQueue |> returnTask
 
             /// Returns the persisted PromotionQueue event stream for replay or audit.
             member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
                 state.State :> IReadOnlyList<PromotionQueueEvent>
                 |> returnTask
 
@@ -205,11 +187,19 @@ module PromotionQueue =
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
-                    this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
                     match! isValid command metadata with
+                    // Adding a PromotionSet that is already queued succeeds and changes nothing, so callers can safely repeat it.
+                    | Ok (Enqueue promotionSetId) when
+                        promotionQueue.PromotionSetIds
+                        |> List.contains promotionSetId
+                        ->
+                        return
+                            Ok(
+                                (GraceReturnValue.Create "The PromotionSet is already queued." metadata.CorrelationId)
+                                    .enhance (nameof BranchId, promotionQueue.TargetBranchId)
+                            )
                     | Ok command -> return! processCommand command metadata
                     | Error error -> return Error error
                 }

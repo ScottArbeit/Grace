@@ -192,9 +192,6 @@ module WebhookCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-    /// Coordinates no value behavior for this CLI command path.
-    let private noValue (value: string) = if String.IsNullOrWhiteSpace value then String.Empty else value
-
     /// Reads target branch data needed by the command workflow without changing remote state.
     let private targetBranch (parseResult: ParseResult) =
         let value = parseResult.GetValue(Options.targetBranchId)

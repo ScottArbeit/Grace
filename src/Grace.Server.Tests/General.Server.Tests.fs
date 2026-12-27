@@ -317,10 +317,7 @@ type Setup() =
 
                 match Environment.GetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP") with
                 | value when not (String.IsNullOrWhiteSpace value) -> isTruthyEnvironmentValue value
-                | _ ->
-                    match Environment.GetEnvironmentVariable("GRACE_TEST_CLEANUP") with
-                    | value when not (String.IsNullOrWhiteSpace value) -> isTruthyEnvironmentValue value
-                    | _ -> false
+                | _ -> false
 
             /// Tries to resolve post without failing the caller.
             let tryPost (label: string) (path: string) (content: HttpContent) =

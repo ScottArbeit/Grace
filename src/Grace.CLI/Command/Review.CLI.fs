@@ -263,7 +263,7 @@ module ReviewCommand =
             CorrelationId = graceIds.CorrelationId
         )
 
-    /// Normalizes Grace ids for review report for output by keeping explicit scope values and clearing implicit child scopes.
+    /// Puts report sections, entries, source states, and diagnostics in a repeatable order. Entry values keep the server's ranking.
     let internal normalizeReviewReportForOutput (report: ReviewReportResult) =
         let normalized = ReviewReportResult()
         normalized.ReviewReportSchemaVersion <- report.ReviewReportSchemaVersion
@@ -292,7 +292,7 @@ module ReviewCommand =
                     |> List.map (fun entry ->
                         let normalizedEntry = ReviewReportEntry()
                         normalizedEntry.Key <- entry.Key
-                        normalizedEntry.Values <- entry.Values |> List.sort
+                        normalizedEntry.Values <- entry.Values
                         normalizedEntry)
 
                 normalizedSection.Diagnostics <- section.Diagnostics |> List.sort
@@ -628,6 +628,20 @@ module ReviewCommand =
                 return result |> renderOutput parseResult
             }
 
+    /// Prints a fetched report as Markdown for human output, and returns it in the JSON export's order for JSON output.
+    let internal completeReportShow (parseResult: ParseResult) (result: GraceResult<ReviewReportResult>) =
+        match result with
+        | Ok returnValue ->
+            if
+                not (parseResult |> json)
+                && not (parseResult |> silent)
+            then
+                let markdown = renderReviewReportMarkdown returnValue.ReturnValue
+                Console.WriteLine(markdown)
+
+            Ok { returnValue with ReturnValue = normalizeReviewReportForOutput returnValue.ReturnValue }
+        | Error error -> Error error
+
     /// Routes the report show command from parsed options through validation, the SDK call, and result rendering.
     let private reportShowHandler (parseResult: ParseResult) =
         task {
@@ -640,18 +654,7 @@ module ReviewCommand =
                 | Ok candidateId ->
                     let parameters = buildCandidateProjectionParameters graceIds candidateId
                     let! result = Review.GetReviewReport(parameters)
-
-                    match result with
-                    | Ok returnValue ->
-                        if
-                            not (parseResult |> json)
-                            && not (parseResult |> silent)
-                        then
-                            let markdown = renderReviewReportMarkdown returnValue.ReturnValue
-                            Console.WriteLine(markdown)
-
-                        return Ok returnValue
-                    | Error error -> return Error error
+                    return completeReportShow parseResult result
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }

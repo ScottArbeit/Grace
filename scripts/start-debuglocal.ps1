@@ -210,6 +210,10 @@ function Test-GraceHealth([string] $HealthUrl) {
   }
 }
 
+<#
+  Polls Grace.Server until it is healthy, the AppHost exits, or $TimeoutSeconds pass. Returns whether it is healthy.
+  It always checks at least once. A check that starts just before the deadline can end the wait a few seconds late.
+#>
 function Wait-ForGraceServer(
   [string] $HealthUrl,
   [int] $TimeoutSeconds,
@@ -217,9 +221,11 @@ function Wait-ForGraceServer(
   [System.Diagnostics.Process] $AppHostProcess
 ) {
   $safeDelayMilliseconds = [Math]::Max($DelayMilliseconds, 250)
-  $maxAttempts = [Math]::Max([int][Math]::Ceiling(($TimeoutSeconds * 1000.0) / $safeDelayMilliseconds), 1)
+  $deadline = (Get-Date -AsUTC).AddSeconds($TimeoutSeconds)
+  $attempt = 0
 
-  for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+  do {
+    $attempt++
     if (Test-GraceHealth -HealthUrl $HealthUrl) {
       return $true
     }
@@ -229,11 +235,11 @@ function Wait-ForGraceServer(
     }
 
     if ($attempt -eq 1 -or ($attempt % 10) -eq 0) {
-      Write-Detail "Waiting for Grace.Server ($attempt/$maxAttempts): $HealthUrl"
+      Write-Detail "Waiting up to $TimeoutSeconds second(s) for Grace.Server (attempt $attempt): $HealthUrl"
     }
 
     Start-Sleep -Milliseconds $safeDelayMilliseconds
-  }
+  } while ((Get-Date -AsUTC) -lt $deadline)
 
   return $false
 }
@@ -1188,7 +1194,8 @@ try {
     $stdoutLog = Join-Path $logRoot "start-debuglocal-$runId.stdout.log"
     $stderrLog = Join-Path $logRoot "start-debuglocal-$runId.stderr.log"
 
-    $dotnetArgs = @("run", "--project", $resolvedProjectPath, "--launch-profile", $LaunchProfile)
+    # Start-Process joins its arguments with spaces and adds no quotes, so quote the values that can contain a space.
+    $dotnetArgs = @("run", "--project", "`"$resolvedProjectPath`"", "--launch-profile", "`"$LaunchProfile`"")
     if ($NoBuild) {
       $dotnetArgs += "--no-build"
     }

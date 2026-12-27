@@ -797,6 +797,17 @@ module Connect =
             })
         |> WorkingDirectoryUpdateContracts.PreparedManifest.create
 
+    /// Reports whether Connect changed Grace Status, or found it already correct, for the selected configuration.
+    /// Then Connect saves the configuration again, so a Watch status written before the change no longer matches.
+    let internal savesConfigurationAfterStatus outcome =
+        match outcome with
+        | WorkingDirectoryUpdateContracts.Outcome.Updated _
+        | WorkingDirectoryUpdateContracts.Outcome.Unchanged _
+        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _ -> true
+        // A rejected filtered Connect must not save its configuration, and an incomplete update did not write Grace Status.
+        | WorkingDirectoryUpdateContracts.Outcome.Rejected _
+        | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ -> false
+
     /// Projects the shared update outcome without mixing it with Connect configuration reporting.
     let private renderWorkingDirectoryOutcome parseResult configuration correlationId outcome =
         match outcome with
@@ -1102,6 +1113,9 @@ module Connect =
                                                 ct
                                                 WorkingDirectoryUpdate.Connect.none
 
+                                        if savesConfigurationAfterStatus outcome then
+                                            updateConfigurationForCommand (Current())
+
                                         return renderFilteredWorkingDirectoryOutcome parseResult configurationOutput correlationId outcome
                         finally
                             WorkingDirectoryUpdateContracts.PreparedContent.dispose content
@@ -1185,7 +1199,8 @@ module Connect =
                                 OpenDirectZip =
                                     fun sourceUri cancellationToken ->
                                         let blobClient = BlobClient(sourceUri)
-                                        blobClient.OpenReadAsync(bufferSize = 64 * 1024, cancellationToken = cancellationToken)
+                                        // Each buffer costs one round trip and has its own retries. The default buffer is 4 MB.
+                                        blobClient.OpenReadAsync(cancellationToken = cancellationToken)
                                 UseCacheZip = ConnectCache.useVerifiedZip
                                 StageZip = fun zipFile cancellationToken -> ConnectZipStaging.prepare manifest zipFile cancellationToken
                                 ApplyPreparedContent =
@@ -1214,6 +1229,9 @@ module Connect =
                                                         correlationId
                                                         cancellationToken
                                                         WorkingDirectoryUpdate.Connect.none
+
+                                                if savesConfigurationAfterStatus outcome then
+                                                    updateConfigurationForCommand (Current())
 
                                                 return Ok outcome
                                         }
