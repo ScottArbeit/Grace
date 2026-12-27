@@ -4527,6 +4527,21 @@ module Services =
 
         newGraceStatus
 
+    /// Records the write time each file had just before Grace read it and found the content this status describes, so the next scan opens only
+    /// files written since. FAT, HFS+ and exFAT keep write times to 10 ms or more, where an edit can get the time the file already had. A time
+    /// that can come from such a clock is recorded one tick (100 ns) late. Those file systems can't store that time, so every scan hashes the file.
+    let recordVerifiedWriteTimes (verifiedWriteTimes: IReadOnlyDictionary<RelativePath, DateTime>) (status: GraceStatus) =
+        for directoryVersion in status.Index.Values do
+            directoryVersion.Files <-
+                directoryVersion.Files
+                |> Seq.map (fun file ->
+                    match verifiedWriteTimes.TryGetValue file.RelativePath with
+                    | true, lastWriteTimeUtc ->
+                        let mayBeCoarse = lastWriteTimeUtc.Ticks % (10L * TimeSpan.TicksPerMillisecond) = 0L
+                        { file with LastWriteTimeUtc = if mayBeCoarse then lastWriteTimeUtc.AddTicks 1L else lastWriteTimeUtc }
+                    | _ -> file)
+                |> List<LocalFileVersion>
+
     /// Gets the repository-scoped update marker path for a specific local repository identity.
     let internal updateInProgressFileNameForIdentity
         (repositoryId: Guid)
