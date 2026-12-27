@@ -1664,6 +1664,33 @@ module HelpDoesNotReadConfigTests =
             rootElement.GetProperty("Error").GetString()
             |> should contain "Bogus")
 
+    /// File names and URLs must remain copyable in the message and in Verbose details.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``renderOutput preserves percent escapes and literal brackets in ordinary errors`` (mode: string) =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; mode |])
+        let message = "Cannot read [red]my%20file[/] at https://example.test/a%2Fb"
+        let error = GraceError.Create message "corr-file"
+
+        error.enhance ("Path", "docs/[id]/part%231")
+        |> ignore
+
+        let output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 160
+
+                Common.renderOutput parseResult (Error error)
+                |> should equal -1)
+
+        use lines = new StringReader(Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty))
+        lines.ReadLine() |> should equal message
+
+        if mode = "Verbose" then
+            let details = lines.ReadToEnd()
+            details |> should contain message
+            details |> should contain "docs/[id]/part%231"
+
     /// Verifies that render output json success writes one stdout document and no stderr.
     [<Test>]
     let ``renderOutput json success writes one stdout document and no stderr`` () =
@@ -2424,7 +2451,7 @@ module HelpDoesNotReadConfigTests =
     [<Test>]
     let ``renderOutput json error writes GraceError envelope with shared field names`` () =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; "Json" |])
-        let error = GraceError.Create "central writer error" "corr-json-error"
+        let error = GraceError.Create "Cannot read [id]/my%20file" "corr-json-error"
 
         /// Builds standard out test data used to exercise CLI program behavior.
         let standardOut, standardError =
@@ -2438,7 +2465,7 @@ module HelpDoesNotReadConfigTests =
         let rootElement = document.RootElement
 
         rootElement.GetProperty("Error").GetString()
-        |> should equal "central writer error"
+        |> should equal "Cannot read [id]/my%20file"
 
         rootElement
             .GetProperty("CorrelationId")
