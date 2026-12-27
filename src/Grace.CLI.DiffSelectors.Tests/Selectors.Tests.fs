@@ -9,7 +9,7 @@ open System.CommandLine.Invocation
 open System.IO
 open System.Threading
 
-/// Exercises the linked handlers with a clean Watch root and in-memory SDK replies.
+/// Exercises the linked handlers with in-memory working files, Watch status and SDK replies.
 [<NonParallelizable>]
 module Selectors =
     let private firstHash = String.replicate 64 "a"
@@ -63,6 +63,9 @@ module Selectors =
                     AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
                 )
 
+            // The stand-in writes JSON through Spectre. Keep it from wrapping inside an error string.
+            AnsiConsole.Profile.Width <- 4096
+
             let code =
                 action
                     .InvokeAsync(parsed, CancellationToken.None)
@@ -75,6 +78,136 @@ module Selectors =
 
     /// Exercise the default human-readable output.
     let private run reject arguments = runWithOutput false reject arguments
+
+    /// Restore the original Save and status after each Watch-stopped comparison.
+    let private withoutWatch edited compare =
+        watchRunning <- false
+        editPending <- Some edited
+
+        try
+            compare ()
+        finally
+            watchRunning <- true
+            editPending <- None
+            rejectLookup <- false
+            rejectSave <- false
+            latestSave <- Some recordedRootId
+            statusRoot <- recordedRootId
+
+    /// The first comparison shows the edit, then the new Save becomes the baseline.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``diff save shows the edit once and does not save it twice`` (json: bool) =
+        withoutWatch true (fun () ->
+            let code, output = runWithOutput json false [| "save" |]
+            Assert.That(code, Is.Zero, output)
+
+            use scope = Assert.EnterMultipleScope()
+            Assert.That(requests, Does.Contain(ById(recordedRootId, rootId)), output)
+
+            if json then
+                use document = System.Text.Json.JsonDocument.Parse output
+                let value = document.RootElement.GetProperty("ReturnValue")
+                Assert.That(value.GetProperty("HasDifferences").GetBoolean(), Is.True)
+                Assert.That(value.GetRawText(), Does.Contain "from-diff.txt")
+            else
+                Assert.That(output, Does.Contain "Change from-diff.txt")
+
+            Assert.That(
+                requests.ToArray(),
+                Is.EqualTo [| ReadSave
+                              UploadFiles
+                              UploadDirectories
+                              CreateSave rootId
+                              ById(recordedRootId, rootId) |],
+                output
+            )
+
+            let again, unchanged = run false [| "save" |]
+            Assert.That(again, Is.Zero, unchanged)
+
+            Assert.That(
+                requests.ToArray(),
+                Is.EqualTo [| ReadSave
+                              ById(rootId, rootId) |]
+            )
+
+            Assert.That(unchanged, Does.Contain "No differences found."))
+
+    /// A clean scan needs no new Save.
+    [<Test>]
+    let ``diff save leaves an unchanged working tree alone`` () =
+        withoutWatch false (fun () ->
+            let code, output = run false [| "save" |]
+            Assert.That(code, Is.Zero, output)
+
+            Assert.That(
+                requests.ToArray(),
+                Is.EqualTo [| ReadSave
+                              ById(recordedRootId, recordedRootId) |]
+            )
+
+            Assert.That(output, Does.Contain "No differences found."))
+
+    /// The other Reference comparisons still use their own roots after saving edits.
+    [<TestCase("commit")>]
+    [<TestCase("checkpoint")>]
+    [<TestCase("promotion")>]
+    let ``an implicit Save does not change other Reference comparisons`` (verb: string) =
+        withoutWatch true (fun () ->
+            let expected =
+                match verb with
+                | "commit" -> commitId
+                | "checkpoint" -> checkpointId
+                | "promotion" -> promotionId
+                | _ -> invalidArg "verb" verb
+
+            let code, output = run false [| verb |]
+            Assert.That(code, Is.Zero, output)
+
+            Assert.That(
+                requests.ToArray(),
+                Is.EqualTo [| UploadFiles
+                              UploadDirectories
+                              CreateSave rootId
+                              ById(expected, rootId) |]
+            )
+
+            Assert.That(output, Does.Contain "Change from-diff.txt"))
+
+    /// Each refusal returns one JSON error and stops before the next operation.
+    [<TestCase("lookup", "Save lookup rejected")>]
+    [<TestCase("empty", "No matching references were found.")>]
+    [<TestCase("save", "Save refused")>]
+    [<TestCase("diff", "comparison rejected")>]
+    let ``diff save stops at the first failure`` (step: string, message: string) =
+        withoutWatch true (fun () ->
+            rejectLookup <- step = "lookup"
+            if step = "empty" then latestSave <- None
+            rejectSave <- step = "save"
+            let code, output = runWithOutput true (step = "diff") [| "save" |]
+            Assert.That(code, Is.EqualTo(-1), output)
+            use document = System.Text.Json.JsonDocument.Parse output
+
+            Assert.That(
+                document
+                    .RootElement
+                    .GetProperty("Error")
+                    .GetString(),
+                Does.Contain message
+            )
+
+            let expected =
+                [|
+                    ReadSave
+                    if step = "save" || step = "diff" then
+                        UploadFiles
+                        UploadDirectories
+                        CreateSave rootId
+                    if step = "diff" then ById(recordedRootId, rootId)
+                |]
+
+            Assert.That(requests.ToArray(), Is.EqualTo expected))
 
     /// Reusing a Tag name selects its most recent occurrence, even in JSON output.
     [<Test>]

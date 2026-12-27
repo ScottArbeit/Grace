@@ -398,7 +398,7 @@ module Diff =
                             .Columns(progressColumns)
                             .StartAsync(fun progressContext ->
                                 task {
-                                    let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Reading Grace index file.[/]")
+                                    let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Reading Grace index file.[/]", autoStart = false)
 
                                     let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]Scanning working directory for changes.[/]", autoStart = false)
 
@@ -420,120 +420,125 @@ module Diff =
                                     let t7 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending diff request to server.[/]", autoStart = false)
 
                                     let mutable rootDirectoryId = DirectoryVersionId.Empty
-                                    let mutable rootDirectorySha256Hash = Sha256Hash String.Empty
-                                    let mutable previousDirectoryIds: HashSet<DirectoryVersionId> = null
 
-                                    // Check for latest commit and latest root directory version from grace watch. If it's running, we know GraceStatus is up-to-date.
-                                    match! getGraceWatchStatus () with
-                                    | Some graceWatchStatus ->
-                                        t0.Value <- 100.0
-                                        t1.Value <- 100.0
-                                        t2.Value <- 100.0
-                                        t3.Value <- 100.0
-                                        t4.Value <- 100.0
-                                        t5.Value <- 100.0
-                                        rootDirectoryId <- graceWatchStatus.RootDirectoryId
-                                        rootDirectorySha256Hash <- graceWatchStatus.RootDirectorySha256Hash
-                                        previousDirectoryIds <- graceWatchStatus.DirectoryIds
-                                    | None ->
-                                        let! previousGraceStatus = readGraceStatusFile ()
-                                        t0.Value <- 100.0
-                                        t1.StartTask()
-                                        let! differences = scanForDifferences previousGraceStatus
-                                        stopOnFileErrors fileErrors
-                                        let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
-                                        stopOnFileErrors fileErrors
-                                        t1.Value <- 100.0
+                                    /// Preparing the working tree can create a Save. Compare with the Save that preceded it.
+                                    let prepareWorkingTree () =
+                                        task {
+                                            t0.StartTask()
 
-                                        t2.StartTask()
-
-                                        let! (updatedGraceStatus, newDirectoryVersions) =
-                                            buildDirectoryVersions fileErrors (fun () -> getNewGraceStatusAndDirectoryVersions previousGraceStatus differences)
-
-                                        rootDirectoryId <- updatedGraceStatus.RootDirectoryId
-                                        rootDirectorySha256Hash <- updatedGraceStatus.RootDirectorySha256Hash
-                                        previousDirectoryIds <- updatedGraceStatus.Index.Keys.ToHashSet()
-                                        t2.Value <- 100.0
-
-                                        t3.StartTask()
-
-                                        let getUploadMetadataForFilesParameters =
-                                            GetUploadMetadataForFilesParameters(
-                                                BranchId = graceIds.BranchIdString,
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OwnerName = graceIds.OwnerName,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                OrganizationName = graceIds.OrganizationName,
-                                                RepositoryId = graceIds.RepositoryIdString,
-                                                RepositoryName = graceIds.RepositoryName,
-                                                CorrelationId = getCorrelationId parseResult,
-                                                FileVersions =
-                                                    (newFileVersions
-                                                     |> Seq.map (fun localFileVersion -> localFileVersion.ToFileVersion)
-                                                     |> Seq.toArray)
-                                            )
-
-                                        let! uploadResult = uploadFilesToObjectStorage getUploadMetadataForFilesParameters
-
-                                        let uploadedFileVersions =
-                                            match uploadResult with
-                                            | Ok returnValue -> returnValue.ReturnValue
-                                            | Error error ->
+                                            match! getGraceWatchStatus () with
+                                            | Some graceWatchStatus ->
+                                                t0.Value <- 100.0
+                                                t1.Value <- 100.0
+                                                t2.Value <- 100.0
+                                                t3.Value <- 100.0
+                                                t4.Value <- 100.0
+                                                t5.Value <- 100.0
+                                                rootDirectoryId <- graceWatchStatus.RootDirectoryId
+                                            | None ->
+                                                let! previousGraceStatus = readGraceStatusFile ()
+                                                t0.Value <- 100.0
+                                                t1.StartTask()
+                                                let! differences = scanForDifferences previousGraceStatus
                                                 stopOnFileErrors fileErrors
-                                                raise (InvalidOperationException($"Failed to upload changed files to object storage. {error.Error}"))
+                                                let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+                                                stopOnFileErrors fileErrors
+                                                t1.Value <- 100.0
 
-                                        t3.Value <- 100.0
+                                                t2.StartTask()
 
-                                        t4.StartTask()
+                                                let! (updatedGraceStatus, newDirectoryVersions) =
+                                                    buildDirectoryVersions fileErrors (fun () ->
+                                                        getNewGraceStatusAndDirectoryVersions previousGraceStatus differences)
 
-                                        if (newDirectoryVersions.Count > 0) then
-                                            (task {
-                                                let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
+                                                rootDirectoryId <- updatedGraceStatus.RootDirectoryId
+                                                t2.Value <- 100.0
 
-                                                let! savedDirectoryVersionsResult =
-                                                    getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId (getCorrelationId parseResult)
+                                                t3.StartTask()
 
-                                                let savedDirectoryVersions =
-                                                    match savedDirectoryVersionsResult with
-                                                    | Ok returnValue -> returnValue
+                                                let getUploadMetadataForFilesParameters =
+                                                    GetUploadMetadataForFilesParameters(
+                                                        BranchId = graceIds.BranchIdString,
+                                                        OwnerId = graceIds.OwnerIdString,
+                                                        OwnerName = graceIds.OwnerName,
+                                                        OrganizationId = graceIds.OrganizationIdString,
+                                                        OrganizationName = graceIds.OrganizationName,
+                                                        RepositoryId = graceIds.RepositoryIdString,
+                                                        RepositoryName = graceIds.RepositoryName,
+                                                        CorrelationId = getCorrelationId parseResult,
+                                                        FileVersions =
+                                                            (newFileVersions
+                                                             |> Seq.map (fun localFileVersion -> localFileVersion.ToFileVersion)
+                                                             |> Seq.toArray)
+                                                    )
+
+                                                let! uploadResult = uploadFilesToObjectStorage getUploadMetadataForFilesParameters
+
+                                                let uploadedFileVersions =
+                                                    match uploadResult with
+                                                    | Ok returnValue -> returnValue.ReturnValue
                                                     | Error error ->
-                                                        raise (InvalidOperationException($"Failed to retrieve saved directory versions. {error.Error}"))
+                                                        stopOnFileErrors fileErrors
+                                                        raise (InvalidOperationException($"Failed to upload changed files to object storage. {error.Error}"))
 
-                                                saveParameters.DirectoryVersions <-
-                                                    applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
-                                                        uploadedFileVersions
-                                                        savedDirectoryVersions
-                                                        newDirectoryVersions
+                                                t3.Value <- 100.0
 
-                                                match! DirectoryVersion.SaveDirectoryVersions saveParameters with
-                                                | Ok returnValue -> ()
-                                                | Error error -> raise (InvalidOperationException($"Failed to upload new directory versions. {error.Error}"))
-                                            })
-                                                .Wait()
+                                                t4.StartTask()
 
-                                        t4.Value <- 100.0
+                                                if (newDirectoryVersions.Count > 0) then
+                                                    (task {
+                                                        let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
-                                        t5.StartTask()
+                                                        let! savedDirectoryVersionsResult =
+                                                            getSavedDirectoryVersionsForRootDirectory
+                                                                previousGraceStatus.RootDirectoryId
+                                                                (getCorrelationId parseResult)
 
-                                        if newDirectoryVersions.Count > 0 then
-                                            let updatedGraceStatus = syncGraceStatusRootDirectoryHash updatedGraceStatus
+                                                        let savedDirectoryVersions =
+                                                            match savedDirectoryVersionsResult with
+                                                            | Ok returnValue -> returnValue
+                                                            | Error error ->
+                                                                raise (InvalidOperationException($"Failed to retrieve saved directory versions. {error.Error}"))
 
-                                            (task {
-                                                match!
-                                                    createSaveReference
-                                                        (getRootDirectoryVersion updatedGraceStatus)
-                                                        $"Created during `grace diff {(getDiscriminatedUnionCaseName referenceType)
-                                                                                          .ToLowerInvariant()}` operation."
-                                                        (getCorrelationId parseResult)
-                                                    with
-                                                | Ok saveReference -> ()
-                                                | Error error -> raise (InvalidOperationException($"Failed to create a save reference. {error.Error}"))
-                                            })
-                                                .Wait()
+                                                        saveParameters.DirectoryVersions <-
+                                                            applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions
+                                                                uploadedFileVersions
+                                                                savedDirectoryVersions
+                                                                newDirectoryVersions
 
-                                            do! applyGraceStatusIncremental updatedGraceStatus newDirectoryVersions differences
+                                                        match! DirectoryVersion.SaveDirectoryVersions saveParameters with
+                                                        | Ok returnValue -> ()
+                                                        | Error error ->
+                                                            raise (InvalidOperationException($"Failed to upload new directory versions. {error.Error}"))
+                                                    })
+                                                        .Wait()
 
-                                        t5.Value <- 100.0
+                                                t4.Value <- 100.0
+
+                                                t5.StartTask()
+
+                                                if newDirectoryVersions.Count > 0 then
+                                                    let updatedGraceStatus = syncGraceStatusRootDirectoryHash updatedGraceStatus
+
+                                                    (task {
+                                                        match!
+                                                            createSaveReference
+                                                                (getRootDirectoryVersion updatedGraceStatus)
+                                                                $"Created during `grace diff {(getDiscriminatedUnionCaseName referenceType)
+                                                                                                  .ToLowerInvariant()}` operation."
+                                                                (getCorrelationId parseResult)
+                                                            with
+                                                        | Ok saveReference -> ()
+                                                        | Error error -> raise (InvalidOperationException($"Failed to create a save reference. {error.Error}"))
+                                                    })
+                                                        .Wait()
+
+                                                    do! applyGraceStatusIncremental updatedGraceStatus newDirectoryVersions differences
+
+                                                t5.Value <- 100.0
+                                        }
+
+                                    if referenceType <> Save then do! prepareWorkingTree ()
 
                                     // GetTags has no name filter. A matching Tag can predate the newest one.
                                     t6.StartTask()
@@ -619,12 +624,13 @@ module Diff =
 
                                     t6.Value <- 100.0
 
-                                    // Sending diff request to server.
-                                    t7.StartTask()
-
                                     match selectedReference with
                                     | None -> ()
                                     | Some reference ->
+                                        if referenceType = Save then do! prepareWorkingTree ()
+
+                                        t7.StartTask()
+
                                         let getDiffParameters =
                                             GetDiffParameters(
                                                 OwnerId = graceIds.OwnerIdString,
@@ -648,7 +654,7 @@ module Diff =
 
                                             if parseResult |> verbose then logToAnsiConsole Colors.Verbose (serialize error)
 
-                                    t7.Increment(100.0)
+                                        t7.Increment(100.0)
                                 //AnsiConsole.MarkupLine($"[{Colors.Important}]Differences: {differences.Count}.[/]")
                                 //AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
                                 })

@@ -10,7 +10,7 @@ open System
 open System.Collections.Generic
 open System.Threading.Tasks
 
-/// Supplies Tags and a distinct current root. The tests reset the request log before each comparison.
+/// Supplies References and a distinct current root. The tests reset the request log before each comparison.
 module Synthetic =
     let rootId = Guid.NewGuid()
     let rootHash = String.replicate 64 "c"
@@ -31,9 +31,19 @@ module Synthetic =
     let mutable jsonOutput = false
     let mutable watchRunning = true
     let recordedRootId = Guid.NewGuid()
+    let commitId, checkpointId, promotionId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+    let mutable statusRoot = recordedRootId
+    let mutable latestSave = Some recordedRootId
+    let mutable rejectLookup = false
+    let mutable rejectSave = false
+    let mutable editPending: bool option = None
 
-    /// Records the SDK operation and its two operands in call order.
+    /// Record lookups, writes and comparison operands in call order.
     type Request =
+        | ReadSave
+        | UploadFiles
+        | UploadDirectories
+        | CreateSave of Guid
         | ById of Guid * Guid
         | BySha of string * string
         | ByBlake3 of string * string
@@ -41,13 +51,14 @@ module Synthetic =
     let requests = ResizeArray<Request>()
     let mutable rejectDiff = false
 
-    /// Returns a recognizable file change or the configured rejection.
+    /// Equal roots have no differences. Distinct roots differ by one file.
     let compareVersions request : Task<GraceResult<DiffDto>> =
         requests.Add request
 
-        if rejectDiff then
-            Task.FromResult(Error(GraceError.Create "comparison rejected" "selectors"))
-        else
+        match request with
+        | _ when rejectDiff -> Task.FromResult(Error(GraceError.Create "comparison rejected" "selectors"))
+        | ById (left, right) when left = right -> Task.FromResult(Ok(GraceReturnValue.Create DiffDto.Default "selectors"))
+        | _ ->
             let diff =
                 { DiffDto.Default with
                     HasDifferences = true
@@ -69,7 +80,7 @@ module Diff =
     /// Records a BLAKE3 comparison.
     let GetDiffByBlake3Hash (p: GetDiffByBlake3HashParameters) = compareVersions (ByBlake3(p.Blake3Hash1, p.Blake3Hash2))
 
-/// Only Tag reads are expected in these tests.
+/// Return the current Reference at the instant of each lookup.
 module Branch =
     /// Select the newest Tags, then return the selected window in creation order.
     let GetTags (p: GetReferencesParameters) : Task<GraceResult<ReferenceDto array>> =
@@ -80,21 +91,45 @@ module Branch =
 
         Task.FromResult(Ok(GraceReturnValue.Create tags "selectors"))
 
-    /// Refuse reads of other Reference types.
-    let private unexpected (_: GetReferencesParameters) : Task<GraceResult<ReferenceDto array>> = failwith "Expected a Tag lookup."
+    /// A successful Save changes the next GetSaves reply.
+    let GetSaves (_: GetReferencesParameters) : Task<GraceResult<ReferenceDto array>> =
+        requests.Add ReadSave
 
-    let GetCommits = unexpected
-    let GetCheckpoints = unexpected
-    let GetSaves = unexpected
+        if rejectLookup then
+            Task.FromResult(Error(GraceError.Create "Save lookup rejected" "selectors"))
+        else
+            latestSave
+            |> Option.map (fun id -> { ReferenceDto.Default with ReferenceType = Save; DirectoryId = id })
+            |> Option.toArray
+            |> fun saves -> Task.FromResult(Ok(GraceReturnValue.Create saves "selectors"))
+
+    /// Other References keep their original roots when the command creates a Save.
+    let private fixedReference kind id : Task<GraceResult<ReferenceDto array>> =
+        let reference = { ReferenceDto.Default with ReferenceType = kind; DirectoryId = id }
+        Task.FromResult(Ok(GraceReturnValue.Create [| reference |] "selectors"))
+
+    /// Return the latest Commit.
+    let GetCommits (_: GetReferencesParameters) = fixedReference Commit commitId
+    /// Return the latest Checkpoint.
+    let GetCheckpoints (_: GetReferencesParameters) = fixedReference Checkpoint checkpointId
+
+    /// Refuse unused Reference types.
+    let private unexpected (_: GetReferencesParameters) : Task<GraceResult<ReferenceDto array>> = failwith "Unexpected Reference lookup."
+
     let GetExternals = unexpected
     let GetRebases = unexpected
-    /// Refuse Promotion lookups.
-    let Get _ : Task<GraceResult<BranchDto>> = failwith "Unexpected Branch lookup."
 
-/// The synthetic Watch status requires no writes.
+    /// Promotion comparisons use the Branch's BasedOn Reference.
+    let Get _ : Task<GraceResult<BranchDto>> =
+        let promotion = { ReferenceDto.Default with ReferenceType = Promotion; DirectoryId = promotionId }
+        Task.FromResult(Ok(GraceReturnValue.Create { BranchDto.Default with BasedOn = promotion } "selectors"))
+
+/// Record synthetic DirectoryVersion uploads.
 module DirectoryVersion =
-    /// Fail immediately if a handler tries to save anything.
-    let SaveDirectoryVersions _ : Task<GraceResult<unit>> = failwith "Unexpected write."
+    /// Accept the rebuilt root in memory.
+    let SaveDirectoryVersions _ : Task<GraceResult<unit>> =
+        requests.Add UploadDirectories
+        Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
 
 namespace Grace.Shared.Client
 
@@ -142,38 +177,70 @@ module Services =
                 None
         )
 
-    /// Fail if the handler takes the scan or upload path.
-    let private unexpected () = failwith "A clean Watch root must not require file or storage operations."
+    /// Fail if a selector unexpectedly needs working files.
+    let private unexpected () = failwith "This selector must not access the working tree."
 
     /// Supply an in-memory status only when Watch is stopped.
     let readGraceStatusFile () =
         if watchRunning then unexpected ()
-        Task.FromResult { GraceStatus.Default with RootDirectoryId = recordedRootId }
+        Task.FromResult { GraceStatus.Default with RootDirectoryId = statusRoot }
 
-    /// Forbid scanning the working tree.
-    let scanForDifferences _ : Task<unit> = unexpected ()
-    /// Forbid populating the object cache.
-    let copyUpdatedFilesToObjectCache _ _ : Task<LocalFileVersion array> = unexpected ()
-    /// Forbid rebuilding the Watch snapshot.
-    let getNewGraceStatusAndDirectoryVersions _ _ : Task<GraceStatus * List<DirectoryVersion>> = unexpected ()
-    /// Forbid file uploads.
-    let uploadFilesToObjectStorage _ : Task<GraceResult<unit>> = unexpected ()
-    /// Forbid preparing a write.
-    let directoryWriteParameters _ _ : SaveDirectoryVersionsParameters = unexpected ()
-    /// Forbid reading stored DirectoryVersions.
-    let getSavedDirectoryVersionsForRootDirectory _ _ : Task<GraceResult<unit>> = unexpected ()
+    /// Report one pending edit until Grace Status records the new root.
+    let scanForDifferences _ =
+        if watchRunning then unexpected ()
+        Task.FromResult(Option.defaultWith unexpected editPending)
 
-    /// Forbid applying upload results.
-    let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ _ : List<DirectoryVersion> = unexpected ()
+    /// Supply a changed file without using an object cache.
+    let copyUpdatedFilesToObjectCache _ changed =
+        Task.FromResult [| if changed then
+                               LocalFileVersion.CreateWithHashes
+                                   "from-diff.txt"
+                                   rootHash
+                                   rootHash
+                                   false
+                                   1L
+                                   NodaTime.Instant.MinValue
+                                   false
+                                   System.DateTime.MinValue |]
 
-    /// The clean root already has both selectors.
-    let syncGraceStatusRootDirectoryHash _ : GraceStatus = unexpected ()
-    /// No Save should need a new root.
-    let getRootDirectoryVersion _ : unit = unexpected ()
-    /// Forbid creating a Save.
-    let createSaveReference _ _ _ : Task<GraceResult<unit>> = unexpected ()
-    /// Forbid writing Grace Status.
-    let applyGraceStatusIncremental _ _ _ : Task<unit> = unexpected ()
+    /// Rebuild only the root containing the edit.
+    let getNewGraceStatusAndDirectoryVersions status changed =
+        if changed then
+            Task.FromResult({ status with RootDirectoryId = rootId }, List [ DirectoryVersion(DirectoryVersionId = rootId) ])
+        else
+            Task.FromResult(status, List<DirectoryVersion>())
+
+    /// Record only uploads with a payload.
+    let uploadFilesToObjectStorage (parameters: Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters) : Task<GraceResult<unit>> =
+        if parameters.FileVersions.Length > 0 then requests.Add UploadFiles
+        Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+
+    /// Prepare the in-memory batch.
+    let directoryWriteParameters _ _ = SaveDirectoryVersionsParameters()
+    /// The stand-in needs no previously uploaded files.
+    let getSavedDirectoryVersionsForRootDirectory _ _ : Task<GraceResult<unit>> = Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+    /// Preserve the rebuilt root.
+    let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ versions = versions
+    /// The test compares roots by ID.
+    let syncGraceStatusRootDirectoryHash status = status
+    /// Pass the actual selected root to the Save.
+    let getRootDirectoryVersion (status: GraceStatus) = status.RootDirectoryId
+
+    /// Make a successful Save immediately visible to the next lookup.
+    let createSaveReference id _ _ : Task<GraceResult<unit>> =
+        requests.Add(CreateSave id)
+
+        if rejectSave then
+            Task.FromResult(Error(GraceError.Create "Save refused" "selectors"))
+        else
+            latestSave <- Some id
+            Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+
+    /// A second scan now sees the same working files and recorded root.
+    let applyGraceStatusIncremental (status: GraceStatus) _ _ =
+        statusRoot <- status.RootDirectoryId
+        editPending <- Some false
+        Task.FromResult()
 
 /// Limit the test to valid selectors in Normal or JSON output.
 module Common =
