@@ -4931,7 +4931,7 @@ type BranchServer() =
             do! runFirstSave "Normal"
         }
 
-    /// Explicit Doctor repair restores exact nested identities, then ordinary Save and one-time remote replay remain healthy.
+    /// Doctor restores exact nested identities. After a local Save, Watch downloads a file absent from this cache and applies the remote Save once.
     [<Test; NonParallelizable>]
     member _.ProductionDoctorRepairRestoresExactStateThenSaveAndReplaySucceed() =
         task {
@@ -5394,11 +5394,7 @@ type BranchServer() =
 
                             do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId remotePayload remoteFileVersion
                             let remoteObjectCachePath = Grace.CLI.Services.getLocalObjectCachePathForFileVersion remoteFileVersion
-
-                            Directory.CreateDirectory(Path.GetDirectoryName(remoteObjectCachePath))
-                            |> ignore
-
-                            File.WriteAllBytes(remoteObjectCachePath, remotePayload)
+                            let remotePath = Path.Combine(configuration.RootDirectory, string remoteRelativePath)
                             let remoteRoot = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId Constants.RootDirectoryPath remoteFileVersion
                             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ remoteRoot ]
 
@@ -5408,8 +5404,11 @@ type BranchServer() =
                             let! remoteSaveBody = remoteSave.Content.ReadAsStringAsync()
                             Assert.That(remoteSave.StatusCode, Is.EqualTo(HttpStatusCode.OK), remoteSaveBody)
 
+                            // Only the remote writer has supplied these bytes. Replay must fetch them before applying the Save.
+                            Assert.That(File.Exists(remoteObjectCachePath), Is.False)
+                            Assert.That(File.Exists(remotePath), Is.False)
                             do! Grace.CLI.Command.Watch.replayCurrentBranchReferenceEventsForHostedTests System.Threading.CancellationToken.None
-                            let remotePath = Path.Combine(configuration.RootDirectory, string remoteRelativePath)
+                            Assert.That(Convert.ToHexString(File.ReadAllBytes(remoteObjectCachePath)), Is.EqualTo(Convert.ToHexString(remotePayload)))
                             Assert.That(Convert.ToHexString(File.ReadAllBytes(remotePath)), Is.EqualTo(Convert.ToHexString(remotePayload)))
 
                             let! replayedBoundary =
@@ -5462,6 +5461,8 @@ type BranchServer() =
 
                             File.WriteAllBytes(configuration.GraceStatusFile, Encoding.UTF8.GetBytes("corrupt local state"))
                             let! referencesBeforeCorruptRepair = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{branch.BranchId}"
+                            // The remote Save is the only new Reference across both replay passes.
+                            Assert.That(referencesBeforeCorruptRepair, Has.Length.EqualTo(referencesAfterLocalSave.Length + 1))
 
                             let corruptRepairExitCode =
                                 Grace.CLI.GraceCommand.main [| "doctor"
