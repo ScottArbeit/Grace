@@ -9,6 +9,7 @@ open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Common
 open NUnit.Framework
+open Spectre.Console
 open System
 open System.IO
 open System.Text.Json
@@ -113,6 +114,101 @@ module ReviewCommandTests =
 
         let exitCode = parseResult.Invoke()
         exitCode |> should equal -1
+
+    let private checkpointPromotionSetId = Guid.NewGuid()
+    let private checkpointReferenceId = Guid.NewGuid()
+    let private checkpointAccepted: GraceResult<string> = Ok(GraceReturnValue.Create "Review command succeeded." "corr-review")
+    let private checkpointRejected: GraceResult<string> = Error(GraceError.Create "Checkpoint rejected." "corr-review")
+
+    /// Runs the checkpoint handler and shared renderer with explicit IDs, an explicit policy and an in-memory reply.
+    let private runCheckpoint (outputArguments: string array) (reply: GraceResult<string>) =
+        let arguments =
+            [|
+                "review"
+                "checkpoint"
+                "--promotion-set"
+                checkpointPromotionSetId.ToString("N")
+                "--reference-id"
+                checkpointReferenceId.ToString("N")
+                "--policy-snapshot-id"
+                "snapshot-explicit"
+            |]
+
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(withIds (Array.append outputArguments arguments))
+        parseResult.Errors.Count |> should equal 0
+        let requests = ResizeArray<Parameters.Review.ReviewCheckpointParameters>()
+
+        /// Records the request so a duplicate or a change to either ID fails the test.
+        let send parameters =
+            requests.Add(parameters)
+            Task.FromResult reply
+
+        let originalOut = Console.Out
+        let originalConsole = AnsiConsole.Console
+        use output = new StringWriter()
+
+        try
+            Console.SetOut output
+
+            let settings =
+                AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
+
+            AnsiConsole.Console <- AnsiConsole.Create settings
+            AnsiConsole.Console.Profile.Width <- 200
+            let result = ReviewCommand.checkpointHandler send parseResult
+            let exitCode = result.GetAwaiter().GetResult() |> Common.renderOutput parseResult
+            requests.Count |> should equal 1
+            requests[0].PromotionSetId |> should equal (checkpointPromotionSetId.ToString())
+            requests[0].ReviewedUpToReferenceId |> should equal (checkpointReferenceId.ToString())
+            requests[0].PolicySnapshotId |> should equal "snapshot-explicit"
+            exitCode, output.ToString()
+        finally
+            Console.SetOut originalOut
+            AnsiConsole.Console <- originalConsole
+
+    /// Checks that only a recorded checkpoint names the PromotionSet and the last Reference reviewed.
+    [<Test>]
+    let ``review checkpoint prints one confirmation or one error`` ([<Values("Normal", "Minimal")>] format: string) =
+        let arguments = [| "--output"; format |]
+        let exitCode, confirmation = runCheckpoint arguments checkpointAccepted
+        exitCode |> should equal 0
+
+        confirmation.TrimEnd()
+        |> should equal $"Recorded checkpoint for PromotionSet {checkpointPromotionSetId} through Reference {checkpointReferenceId}."
+
+        let rejectedExitCode, error = runCheckpoint arguments checkpointRejected
+        rejectedExitCode |> should equal -1
+        error.TrimEnd() |> should equal "Checkpoint rejected."
+
+    /// Checks that a checkpoint never adds human text to Silent or JSON output, including a failed field selection.
+    [<Test>]
+    let ``review checkpoint preserves Silent and machine readable output`` ([<Values(true, false)>] accepted: bool) =
+        let reply, expectedExitCode, field, message =
+            if accepted then
+                checkpointAccepted, 0, "ReturnValue", "Review command succeeded."
+            else
+                checkpointRejected, -1, "Error", "Checkpoint rejected."
+
+        let silentExitCode, silentOutput = runCheckpoint [| "--output"; "Silent" |] reply
+        silentExitCode |> should equal expectedExitCode
+        silentOutput |> should equal String.Empty
+
+        let jsonExitCode, jsonOutput = runCheckpoint [| "--output"; "Json" |] reply
+        jsonExitCode |> should equal expectedExitCode
+        use json = JsonDocument.Parse(jsonOutput)
+        json.RootElement.GetProperty(field).GetString() |> should equal message
+
+        // The checkpoint reply is a string, so selecting a field returns a JSON error even after a successful request.
+        for format in [ "Normal"; "Verbose" ] do
+            let selectExitCode, selectOutput = runCheckpoint [| "--output"; format; "--select"; "Status" |] reply
+            selectExitCode |> should equal -1
+            use selected = JsonDocument.Parse(selectOutput)
+            let error = selected.RootElement.GetProperty("Error").GetString()
+
+            if accepted then
+                error |> should contain "Status"
+            else
+                error |> should equal message
 
     /// Verifies that review resolve requires resolution state.
     [<Test>]

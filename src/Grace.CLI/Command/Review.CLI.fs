@@ -452,11 +452,15 @@ module ReviewCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the checkpoint command from parsed options through validation, the SDK call, and result rendering.
-    let private checkpointHandler (parseResult: ParseResult) =
+    /// Confirms the PromotionSet and Reference only after the server accepts the checkpoint.
+    let internal checkpointHandler (send: Parameters.Review.ReviewCheckpointParameters -> Task<GraceResult<string>>) (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                let showText =
+                    not (parseResult |> json)
+                    && not (parseResult |> silent)
+
+                if showText && (parseResult |> verbose) then printParseResult parseResult
                 let graceIds = parseResult |> getNormalizedIdsAndNames
 
                 let promotionSetIdRaw =
@@ -491,7 +495,12 @@ module ReviewCommand =
                                     CorrelationId = graceIds.CorrelationId
                                 )
 
-                            return! Review.Checkpoint(parameters)
+                            let! result = send parameters
+
+                            if showText && Result.isOk result then
+                                AnsiConsole.MarkupLine($"[green]Recorded checkpoint for PromotionSet {promotionSetId} through Reference {referenceId}.[/]")
+
+                            return result
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
@@ -503,7 +512,7 @@ module ReviewCommand =
         /// Runs the asynchronous checkpoint action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
             task {
-                let! result = checkpointHandler parseResult
+                let! result = checkpointHandler Review.Checkpoint parseResult
                 return result |> renderOutput parseResult
             }
 
