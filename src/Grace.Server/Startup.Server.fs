@@ -255,10 +255,6 @@ module Application =
             ApplicationContext.loadPubSubSettings ()
             |> ApplicationContext.setPubSubSettings
 
-        let notLoggedIn = RequestErrors.UNAUTHORIZED "Basic" "Some Realm" "You must be logged in."
-
-        let mustBeLoggedIn = requiresAuthentication notLoggedIn
-
         let graceServerVersion =
             BuildInfo
                 .fromAssembly(
