@@ -11,6 +11,7 @@ open System
 open System.Collections.Generic
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 
 /// Mirrors only the Cosmos fields that participate in the append example.
 type BranchDocument() =
@@ -126,10 +127,119 @@ type BranchStorageTests() =
                     let message = Grace.Types.Events.GraceEvent.BranchEvent loaded[2]
                     let! accepted = Services.tryPublishGraceEvent message loaded[2].Metadata
                     Assert.That(accepted, Is.True)
-                    let expected = JsonSerializer.SerializeToElement(Grace.Types.Events.GraceEvent.BranchEvent saved, Grace.Shared.Constants.JsonSerializerOptions)
+                    let expected =
+                        JsonElement.Parse(
+                            """{"branchEvent":{"Event":{"logicalDeleted":{"force":false,"DeleteReason":"cleanup","reassignedChildBranches":false,"childrenReassignedTo":null}},"Metadata":"""
+                            + metadata.Replace("\"ClientType\":null", "\"ClientType\":\"1.2.3\"") + "}}"
+                        )
                     let published = sent |> Seq.exactlyOne
                     Assert.That(JsonElement.DeepEquals(published, expected), Is.True)
                     Assert.That(published.GetProperty("branchEvent").TryGetProperty("Revision") |> fst, Is.False)
+                finally
+                    restore ()
+            })
+
+    [<Test>]
+    member _.AssignMessageIsOptionalButCannotBeNull() =
+        let parameters = Grace.Shared.Parameters.Branch.AssignParameters()
+        Assert.That((Grace.Server.Branch.validateAssignMessage parameters).Result |> Result.isOk, Is.True)
+        parameters.Message <- null
+        match (Grace.Server.Branch.validateAssignMessage parameters).Result with
+        | Error error -> Assert.That(error, Is.EqualTo Grace.Shared.Validation.Errors.BranchError.StringIsTooLong)
+        | Ok _ -> Assert.Fail("Assign accepted a null ReferenceText.")
+
+    [<TestCase(true, TestName = "ForceDeleteRejectsNullReasonBeforeEffects")>]
+    [<TestCase(false, TestName = "ChildCreateRejectsNullParentReferenceFieldBeforeEffects")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.InvalidBranchCommandHasNoEffects(deleting: bool) =
+        let repository = Guid.NewGuid()
+        let parent = Guid.NewGuid()
+        let referenceId = Guid.NewGuid()
+        let parentReference =
+            { ReferenceDto.Default with
+                ReferenceId = source
+                RepositoryId = repository
+                BranchId = parent
+                DirectoryId = Guid.NewGuid()
+                ReferenceType = ReferenceType.Promotion
+                Sha256Hash = String('a', 64)
+                Blake3Hash = String('b', 64)
+                ReferenceText = "promotion"
+                DeleteReason = null
+            }
+
+        let mutable reads = 0
+        let mutable reminderCalls = 0
+        let mutable referenceWrites = 0
+        let unexpected = ResizeArray<string>()
+        let factory =
+            ActorTestHarness.grainFactory (fun kind key ->
+                if kind = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                    ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo _ ->
+                        match methodInfo.Name with
+                        | "Get" when unbox<Guid> key = source ->
+                            reads <- reads + 1
+                            box (Task.FromResult parentReference)
+                        | "Exists" -> box (Task.FromResult false)
+                        | name ->
+                            referenceWrites <- referenceWrites + 1
+                            failwith $"Unexpected Reference call {name}.")
+                    |> box
+                else
+                    if kind = typeof<Grace.Actors.Interfaces.IReminderActor> then reminderCalls <- reminderCalls + 1
+                    unexpected.Add kind.Name
+                    failwith $"Unexpected grain {kind.Name}.")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let stored =
+                    StoredGrainDocument<List<BranchEvent>>(
+                        (fun events -> box (List<BranchEvent>(events))),
+                        (fun value -> List<BranchEvent>(unbox<List<BranchEvent>> value)),
+                        (fun () -> List<BranchEvent>())
+                    )
+
+                if deleting then stored.Document <- Some(box (List<BranchEvent>([ read created ])))
+                let mutable attempts = 0
+                stored.BeforeCommit <- fun _ -> attempts <- attempts + 1
+                let state = stored.Activate()
+                let grain = Grace.Actors.Branch.BranchActor(state)
+                let id = GrainId.Create(GrainType.Create "branchactor", GrainIdKeyExtensions.CreateGuidKey branch)
+                ActorTestHarness.attachGrain grain id factory ignore
+                do! grain.OnActivateAsync CancellationToken.None
+                let command =
+                    if deleting then BranchCommand.DeleteLogical(true, null, false, None)
+                    else
+                        BranchCommand.Create(
+                            branch, "child", parent, source, referenceId, Guid.NewGuid(), Guid.NewGuid(), repository,
+                            [ ReferenceType.Save ], Grace.Types.Visibility.ResourceVisibility.Private,
+                            Grace.Types.Visibility.ResourceOwnership.RepositoryOwned, "user:test"
+                        )
+
+                let sender = RecordingServiceBusSender(0)
+                let mutable sends = 0
+                sender.Refuse <- fun _ ->
+                    sends <- sends + 1
+                    false
+                let restore = ServiceBusPublishers.redirect sender
+                try
+                    let! result = (grain :> Grace.Actors.Interfaces.IBranchActor).Handle command (EventMetadata.New "invalid" "user:test")
+                    match result with
+                    | Ok _ -> Assert.Fail("Branch accepted an unreadable event.")
+                    | Error error ->
+                        if deleting then Assert.That(error.Exception.Message, Does.Contain "Null Branch command field")
+                        else Assert.That(error.Error, Is.EqualTo "Invalid initial Branch Reference.")
+
+                    Assert.That(reads, Is.EqualTo(if deleting then 0 else 1))
+                    Assert.That(attempts, Is.Zero)
+                    Assert.That(stored.Writes, Is.Zero)
+                    Assert.That(stored.ClearAttempts, Is.Zero)
+                    Assert.That(state.State.Count, Is.EqualTo(if deleting then 1 else 0))
+                    Assert.That(referenceWrites, Is.Zero)
+                    Assert.That(reminderCalls, Is.Zero)
+                    Assert.That(unexpected, Is.Empty)
+                    Assert.That(sends, Is.Zero)
+                    Assert.That(sender.Accepted, Is.Empty)
                 finally
                     restore ()
             })
