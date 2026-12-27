@@ -655,6 +655,75 @@ type PermissionUnavailableTests() =
             Is.EqualTo registration
         )
 
+    /// Fail before any actor call and check the actual file entry, including any request scopes the logger appends.
+    [<TestCase("/diff/getDiff", false)>]
+    [<TestCase("/owner/listOrganizations", true)>]
+    [<TestCase("/owner/get", false)>]
+    member _.``a failed query logs one correlated Error without request details``(route: string, supplied: bool) =
+        task {
+            use output = new MemoryStream()
+            use writer = new StreamWriter(output, UTF8Encoding(false))
+            let scopes = LoggerExternalScopeProvider() :> IExternalScopeProvider
+            use scope = scopes.Push("private-scope")
+
+            use factory =
+                { new ILoggerFactory with
+                    member _.AddProvider _ = ()
+                    member _.CreateLogger name = Program.FileLogger(name, LogLevel.Error, writer, (fun () -> scopes)) :> ILogger
+                    member _.Dispose() = ()
+                }
+
+            use services =
+                ServiceCollection()
+                    .AddGiraffe()
+                    .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                    .AddSingleton<ILoggerFactory>(factory)
+                    .BuildServiceProvider()
+
+            let context = DefaultHttpContext()
+            context.RequestServices <- services
+            context.Response.Body <- new MemoryStream()
+            context.Request.Method <- "POST"
+            context.Request.Path <- PathString("/private-path")
+            context.Request.ContentType <- "application/json"
+            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes "{")
+            let id = if supplied then "private-header" else "aB3dE6gH9jK0"
+            context.Items[Constants.CorrelationId] <- id
+            if supplied then context.Request.Headers[Constants.CorrelationIdHeaderKey] <- Microsoft.Extensions.Primitives.StringValues(id)
+
+            let handler: HttpHandler =
+                match route with
+                | "/diff/getDiff" -> Diff.GetDiff
+                | "/owner/listOrganizations" -> Owner.ListOrganizations
+                | _ ->
+                    fun _ context ->
+                        Owner.processQuery
+                            context
+                            (Grace.Shared.Parameters.Owner.GetOwnerParameters())
+                            (fun _ -> raise (InvalidOperationException "private-exception"))
+                            1
+                            (fun _ _ _ -> Task.FromResult "unreachable")
+
+            let! status, body = run handler context
+            Assert.That(status, Is.EqualTo 500)
+            use response = JsonDocument.Parse body
+            Assert.That(response.RootElement.GetProperty("CorrelationId").GetString(), Is.EqualTo id)
+            let entry = Encoding.UTF8.GetString(output.ToArray())
+            Assert.That(entry.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries).Length, Is.EqualTo 1)
+            Assert.That(entry, Does.Contain "[Error]")
+            Assert.That(entry, Does.Contain route)
+            Assert.That(entry, Does.Not.Contain "private-")
+            if route = "/owner/get" then Assert.That(entry, Does.Contain "InvalidOperationException")
+
+            let expected =
+                if supplied then
+                    Encoding.UTF8.GetBytes id |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString
+                else
+                    id
+
+            Assert.That(entry, Does.Contain expected)
+        }
+
 /// Covers how an exception that escapes a handler is described (Issue #1767). The exception is made up.
 [<NonParallelizable>]
 type EscapedExceptionWordingTests() =

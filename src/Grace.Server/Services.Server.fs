@@ -15,6 +15,7 @@ open Grace.Types.Common
 open Grace.Shared.Utilities
 open Microsoft.AspNetCore.Http
 open Microsoft.Extensions.Caching.Memory
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open NodaTime
 open Orleans
@@ -157,6 +158,32 @@ module Services =
 
     /// Adds common attributes to the current OpenTelemetry activity, and returns the result with a 500 Internal server error status.
     let result500ServerError<'T> = returnResult<'T> StatusCodes.Status500InternalServerError
+
+    /// Log a previously unreported 500 using the handler's fixed route and failure description.
+    /// The caller can put arbitrary text in X-Correlation-Id. Only server-generated IDs are safe to print directly.
+    let internal logRequestFailure (context: HttpContext) (route: string) (failure: string) =
+        task {
+            try
+                let logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Grace.Server")
+                let id = getCorrelationId context
+
+                let correlation =
+                    if context.Request.Headers.ContainsKey Constants.CorrelationIdHeaderKey then
+                        let digest = Encoding.UTF8.GetBytes id |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString
+                        $"sha256:{digest}"
+                    else
+                        id
+
+                // FileLogger and OpenTelemetry include ambient scopes, which can contain the raw request path.
+                // Restore execution context flow on this thread before awaiting the isolated write.
+                let write =
+                    use _flow = System.Threading.ExecutionContext.SuppressFlow()
+                    Task.Run(fun () -> logger.LogError("HTTP 500 at {Route}: {Failure}. CorrelationId: {CorrelationId}", route, failure, correlation))
+
+                do! write
+            with
+            | _ -> () // A logging failure must not change the response or trigger an outer handler's error log.
+        }
 
     /// Returns the first of the paths that the repository's current Library catalog owns. A save or reference checks
     /// every path it holds, so this reads the catalog once and judges the paths in memory. A request with no paths
