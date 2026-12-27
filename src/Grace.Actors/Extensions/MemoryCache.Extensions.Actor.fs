@@ -230,12 +230,6 @@ module MemoryCache =
         member this.RemoveBranchNameEntry(repositoryId: RepositoryId, branchName: string) = this.Remove(branchNameKey (string repositoryId) branchName)
 
 
-        /// Create a new entry in MemoryCache to store the current thread count information.
-        member this.CreateThreadCountEntry(threadInfo: string) =
-            use newCacheEntry = this.CreateEntry("ThreadCounts", Value = threadInfo, AbsoluteExpiration = DateTimeOffset.UtcNow.AddSeconds 6)
-            ()
-
-
     /// Orders publishing a Repository's deleted state in this process's cache against forgetting it (#1220). A lookup
     ///   reads the generation before it asks the Repository actor, and publishes the answer only if no Forget ran since,
     ///   so an answer read before a committed delete or undelete never reaches the cache after that change cleared it.
