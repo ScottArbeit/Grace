@@ -2694,16 +2694,6 @@ module Watch =
             true
         | _ -> false
 
-    /// Coordinates remove status update trigger behavior for this CLI command path.
-    let private removeStatusUpdateTrigger fullPath =
-        match repositoryRelativePath fullPath with
-        | Some relativePath ->
-            let mutable generation = 0L
-
-            statusUpdateTriggers.TryRemove(relativePath, &generation)
-            |> ignore
-        | _ -> ()
-
     /// Compares pending file work scopes, using stored repository and branch names only when their accepted identifiers were absent.
     let private pendingFileWorkMatchesScope (acceptedPendingFile: PendingFileWorkSnapshot) (candidatePendingFile: PendingFileWorkSnapshot) =
         let repositoryMatches =
