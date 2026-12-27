@@ -630,15 +630,7 @@ module HistoryStorage =
                 else
                     StringComparison.InvariantCulture
 
-            /// Evaluates is option with value against parsed options and command state.
-            let isOptionWithValue (token: string) =
-                token.Equals(OptionName.Output, comparison)
-                || token.Equals("-o", comparison)
-                || token.Equals(OptionName.CorrelationId, comparison)
-                || token.Equals("-c", comparison)
-                || token.Equals(OptionName.Source, comparison)
-
-            /// Shapes local command-history rec data for persistence or display.
+            /// Skips leading options and their values to find the command being recorded.
             let rec loop index =
                 if index >= tokens.Length then
                     None
@@ -648,7 +640,7 @@ module HistoryStorage =
                     if token = "--" then
                         if index + 1 < tokens.Length then Some tokens[index + 1] else None
                     elif token.StartsWith("-", StringComparison.Ordinal) then
-                        let nextIndex = if isOptionWithValue token then index + 2 else index + 1
+                        let nextIndex = if ArgumentText.isOptionWithValue comparison token then index + 2 else index + 1
                         loop nextIndex
                     else
                         Some token
