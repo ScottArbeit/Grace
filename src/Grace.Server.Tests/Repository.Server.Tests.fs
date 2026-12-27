@@ -875,58 +875,6 @@ type Repository() =
             return branch
         }
 
-    /// Creating a child Branch is harmless. A Save on it counts even when it reuses the empty root.
-    [<Test>]
-    member this.RepositoryIsEmptyUntilChildBranchSave() =
-        task {
-            let! repo = createRepositoryAsync ()
-            do! grantRepositoryAdminAsync repo
-
-            /// Read through the same route that guards repository init.
-            let assertEmpty (expected: bool) =
-                task {
-                    let request = Parameters.Repository.IsEmptyParameters()
-                    request.OwnerId <- ownerId
-                    request.OrganizationId <- organizationId
-                    request.RepositoryId <- repo
-                    request.CorrelationId <- generateCorrelationId ()
-                    use! response = Client.PostAsync("/repository/isEmpty", createJsonContent request)
-                    let! body = response.Content.ReadAsStringAsync()
-                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-                    Assert.That((deserialize<GraceReturnValue<bool>> body).ReturnValue, Is.EqualTo(expected), body)
-                }
-
-            do! assertEmpty true
-            let! parent = this.GetDefaultBranchAsync repo
-            let child = Parameters.Branch.CreateBranchParameters()
-            child.OwnerId <- ownerId
-            child.OrganizationId <- organizationId
-            child.RepositoryId <- repo
-            child.BranchId <- string (Guid.NewGuid())
-            child.BranchName <- $"Init{Guid.NewGuid():N}"
-            child.ParentBranchId <- string parent.BranchId
-            child.ParentBranchName <- parent.BranchName
-            child.ReferenceId <- Guid.NewGuid()
-            child.CorrelationId <- generateCorrelationId ()
-            use! created = Client.PostAsync("/branch/create", createJsonContent child)
-            Assert.That(created.StatusCode, Is.EqualTo(HttpStatusCode.OK))
-            do! assertEmpty true
-
-            let save = Parameters.Branch.CreateReferenceParameters()
-            save.OwnerId <- ownerId
-            save.OrganizationId <- organizationId
-            save.RepositoryId <- repo
-            save.BranchId <- child.BranchId
-            save.ReferenceId <- Guid.NewGuid()
-            save.DirectoryVersionId <- parent.LatestPromotion.DirectoryId
-            save.Sha256Hash <- parent.LatestPromotion.Sha256Hash
-            save.Message <- "Save the initial root"
-            save.CorrelationId <- generateCorrelationId ()
-            use! saved = Client.PostAsync("/branch/save", createJsonContent save)
-            Assert.That(saved.StatusCode, Is.EqualTo(HttpStatusCode.OK))
-            do! assertEmpty false
-        }
-
     /// #1191: the exact boundary request `grace connect` sends with no selector (Connect.CLI.fs:467-486, UseDefault).
     [<Test; NonParallelizable>]
     member this.FreshRepositoryDefaultConnectBoundaryResolves() =

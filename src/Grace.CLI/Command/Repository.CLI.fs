@@ -466,6 +466,8 @@ module Repository =
 
                         match repositoryIsEmpty with
                         | Ok isEmpty ->
+                            // The initial Promotion and automatic child Branch Rebases allow init. Any other stored Reference
+                            // blocks it. Uploading DirectoryVersions without creating a Reference leaves init retryable.
                             if isEmpty.ReturnValue = true then
                                 let repositoryId = RepositoryId.Parse(parameters.RepositoryId)
 
@@ -842,14 +844,6 @@ module Repository =
                                 return
                                     Error(GraceError.Create (RepositoryError.getErrorMessage RepositoryIsAlreadyInitialized) (parseResult |> getCorrelationId))
                         | Error error -> return Error error
-                    // Take functionality from grace maint update... most of it is already there.
-                    // We need to double-check that we have the correct owner/organization/repository because we're
-                    //   going to be uploading files to object storage placed in containers named after the owner/organization/repository.
-                    // Test on small, medium, and large repositories.
-                    // Test on repositories with multiple branches - should fail.
-                    // Test on repositories with only initial branch and no references - should succeed.
-                    // Test on repositories with only initial branch and references - should fail.
-                    // Test on repositories with multiple branches and references - should fail.
                     | Error error -> return Error error
                 | Error error -> return Error error
             with

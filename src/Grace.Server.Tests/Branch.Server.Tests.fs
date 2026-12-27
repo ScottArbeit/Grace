@@ -4556,6 +4556,66 @@ type BranchServer() =
                     })
         }
 
+    /// Only the automatic Rebase is exempt. A Save or explicit Rebase counts even on the same empty root.
+    [<TestCase(false, TestName = "RepositoryIsEmptyUntilChildBranchSave")>]
+    [<TestCase(true, TestName = "ExplicitRebaseBlocksInitEvenAfterLogicalDeletion")>]
+    member _.RepositoryIsEmptyUntilAnotherReference(explicitRebase: bool) =
+        task {
+            let! repo = BranchServerTestHelpers.createRepositoryAsync "Init"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repo testUserId "RepositoryAdmin"
+
+            /// Read through the same route that guards repository init.
+            let assertEmpty (expected: bool) =
+                task {
+                    let request = Parameters.Repository.IsEmptyParameters()
+                    request.OwnerId <- ownerId
+                    request.OrganizationId <- organizationId
+                    request.RepositoryId <- repo
+                    request.CorrelationId <- generateCorrelationId ()
+                    use! response = Client.PostAsync("/repository/isEmpty", createJsonContent request)
+                    do! BranchServerTestHelpers.assertOk response
+                    let! result = deserializeContent<GraceReturnValue<bool>> response
+                    Assert.That(result.ReturnValue, Is.EqualTo(expected))
+                }
+
+            do! assertEmpty true
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync Client repo
+            let parent = Array.exactlyOne branches
+            let! child = BranchServerTestHelpers.createBranchAsync repo parent $"Init{Guid.NewGuid():N}"
+            do! assertEmpty true
+
+            if explicitRebase then
+                let rebase = Parameters.Branch.RebaseParameters()
+                rebase.OwnerId <- ownerId
+                rebase.OrganizationId <- organizationId
+                rebase.RepositoryId <- repo
+                rebase.BranchId <- string child.BranchId
+                rebase.ReferenceId <- Guid.NewGuid()
+                rebase.BasedOn <- parent.LatestPromotion.ReferenceId
+                rebase.CorrelationId <- generateCorrelationId ()
+                use! rebased = Client.PostAsync("/branch/rebase", createJsonContent rebase)
+                do! BranchServerTestHelpers.assertOk rebased
+                do! assertEmpty false
+
+                let delete = Parameters.Branch.DeleteBranchParameters()
+                delete.OwnerId <- ownerId
+                delete.OrganizationId <- organizationId
+                delete.RepositoryId <- repo
+                delete.BranchId <- rebase.BranchId
+                delete.DeleteReason <- "Check init while the Rebase is still stored"
+                delete.CorrelationId <- generateCorrelationId ()
+                use! deleted = Client.PostAsync("/branch/delete", createJsonContent delete)
+                do! BranchServerTestHelpers.assertOk deleted
+                let! stored = BranchServerTestHelpers.waitForReferenceDeletedAsync repo child.BranchId rebase.ReferenceId
+                Assert.That(stored.ReferenceId, Is.EqualTo(rebase.ReferenceId))
+                Assert.That(stored.DeletedAt.IsSome, Is.True)
+            else
+                use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repo child parent.LatestPromotion.DirectoryId parent.LatestPromotion.Sha256Hash
+                do! BranchServerTestHelpers.assertOk saved
+
+            do! assertEmpty false
+        }
+
     /// Repository creation from nested existing code records exact status only after its matching Save and event boundary succeed.
     [<Test; NonParallelizable>]
     member _.ProductionRepositoryInitializationCommitsExactStateOnlyAfterPublication() =
