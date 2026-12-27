@@ -6,6 +6,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Reflection
+open System.Reflection.PortableExecutable
 open System.Runtime.InteropServices
 open System.Text.RegularExpressions
 open Microsoft.Win32.SafeHandles
@@ -550,11 +551,48 @@ module internal TestUserDirectory =
         verifyOwned UserConfiguration.userGraceDirectoryOverride
         |> ignore
 
+    /// Finds the x64 host above the shared Microsoft.NETCore.App runtime. Never fall back to PATH.
+    let x64Host (runtime: string) =
+        let refuse () = invalidOp "Refusing to run Grace from a test: the x64 runtime has no usable x64 dotnet.exe for the startup hook."
+        let framework = (DirectoryInfo runtime).Parent
+
+        if isNull framework
+           || framework.Name <> "Microsoft.NETCore.App"
+           || isNull framework.Parent
+           || framework.Parent.Name <> "shared" then
+            refuse ()
+
+        let host = Path.GetFullPath("../../../dotnet.exe", runtime)
+
+        try
+            use stream = File.OpenRead host
+            use image = new PEReader(stream)
+
+            if image.PEHeaders.CoffHeader.Machine
+               <> Machine.Amd64
+               || image.PEHeaders.IsDll then
+                refuse ()
+
+            host
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException
+        | :? BadImageFormatException -> refuse ()
+
     /// Gives a grace.dll process the test's user directory, this run's profile and the original real profile, or fails when
     /// the user directory isn't inside this run's profile. Every test that starts grace.dll
     /// must call this. Other programs must not get the hook, because they may be unable to load this assembly.
     let addTo (startInfo: ProcessStartInfo) =
-        startInfo.Environment[ VariableName ] <- verifyOwned UserConfiguration.userGraceDirectoryOverride
+        let directory = verifyOwned UserConfiguration.userGraceDirectoryOverride
+
+        // Bare dotnet can select native Arm64 when an x64 test host runs outside the x64 SDK directory.
+        if OperatingSystem.IsWindows()
+           && RuntimeInformation.OSArchitecture = Architecture.Arm64
+           && RuntimeInformation.ProcessArchitecture = Architecture.X64
+           && startInfo.FileName = "dotnet" then
+            startInfo.FileName <- x64Host (RuntimeEnvironment.GetRuntimeDirectory())
+
+        startInfo.Environment[ VariableName ] <- directory
         startInfo.Environment[ OwnedProfileVariableName ] <- Option.get ownedProfile
         startInfo.Environment[ RealProfileVariableName ] <- realProfile
         startInfo.Environment[ "DOTNET_STARTUP_HOOKS" ] <- Assembly.GetExecutingAssembly().Location

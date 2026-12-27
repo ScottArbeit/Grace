@@ -7,6 +7,7 @@ open System
 open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
+open System.Runtime.InteropServices
 open System.Threading
 
 /// Verifies that neither the test process nor a CLI process it starts uses the real per-user .grace directory.
@@ -240,6 +241,152 @@ module UserDirectoryIsolationTests =
             action root
         finally
             Directory.Delete(root, true)
+
+    /// The child must never fall back to PATH when the runtime's host is absent, corrupt or built for another machine.
+    [<Test>]
+    let ``x64 child host refuses an unusable runtime installation`` () =
+        withOwnedRoot (fun root ->
+            let runtime = Path.Combine(root, "shared", "Microsoft.NETCore.App", "11.0.1")
+            let host = Path.Combine(root, "dotnet.exe")
+            Directory.CreateDirectory runtime |> ignore
+
+            /// Exercise the host lookup without launching any file from the fake installation.
+            let refused () = assertRefused (fun () -> TestUserDirectory.x64Host runtime |> ignore)
+            refused ()
+            File.WriteAllText(host, "not an executable")
+            refused ()
+            File.Copy(typeof<TestAttribute>.Assembly.Location, host, true)
+            refused ())
+
+    /// Runs only disposable stand-ins. An x64 parent outside the SDK directory resolves bare dotnet via PATH.
+    [<Test>]
+    [<Platform("Win")>]
+    let ``x64 child host loads the hook even with native Arm64 dotnet on PATH`` () =
+        withOwnedRoot (fun root ->
+            let expected = TestUserDirectory.x64Host (RuntimeEnvironment.GetRuntimeDirectory())
+
+            let native =
+                if RuntimeInformation.OSArchitecture = Architecture.Arm64 then
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet")
+                else
+                    Path.GetDirectoryName expected
+
+            let home = Path.Combine(root, "developer")
+            Directory.CreateDirectory home |> ignore
+
+            // The same source builds an x64 launcher containing the hook and a portable child.
+            File.WriteAllText(
+                Path.Combine(root, "Probe.cs"),
+                """
+using System;
+using System.Diagnostics;
+// The launcher doubles as the x64 startup hook for a portable child.
+public class StartupHook {
+    // Called by dotnet before the portable child's Main.
+    public static void Initialize() { Console.WriteLine("hook"); }
+    // With arguments, launch the stand-in. Without them, report the host that actually loaded us.
+    public static int Main(string[] args) {
+        if (args.Length == 0) {
+            Console.WriteLine(Process.GetCurrentProcess().MainModule.FileName);
+            return 0;
+        }
+        var info = new ProcessStartInfo(args[0], "Child.dll") { UseShellExecute = false };
+        if (args.Length == 2) info.EnvironmentVariables["DOTNET_STARTUP_HOOKS"] = args[1];
+        using (var p = Process.Start(info)) { p.WaitForExit(); return p.ExitCode; }
+    }
+}
+"""
+            )
+
+            File.WriteAllText(
+                Path.Combine(root, "Child.runtimeconfig.json"),
+                """{"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"}}}"""
+            )
+
+            /// Runs a compiler or stand-in with only the synthetic profile and system paths.
+            let run (program: string) (args: string list) =
+                let info = ProcessStartInfo(program, WorkingDirectory = root, UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true)
+                info.Environment.Clear()
+                info.Environment[ "SystemRoot" ] <- Environment.GetEnvironmentVariable "SystemRoot"
+                info.Environment[ "PATH" ] <- native
+
+                info.Environment[
+                    "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"
+                ] <- "true"
+
+                for name in
+                    [
+                        "HOME"
+                        "USERPROFILE"
+                        "DOTNET_CLI_HOME"
+                        "APPDATA"
+                        "LOCALAPPDATA"
+                        "TMP"
+                        "TEMP"
+                        "TMPDIR"
+                    ] do
+                    info.Environment[ name ] <- home
+
+                args |> List.iter info.ArgumentList.Add
+                use child = Process.Start info
+                let output = child.StandardOutput.ReadToEndAsync()
+
+                if not (child.WaitForExit 30000) then
+                    child.Kill true
+                    Assert.That(child.WaitForExit 5000, Is.True, "Synthetic host probe did not stop.")
+                    Assert.Fail "Synthetic host probe timed out."
+
+                let result =
+                    output
+                        .WaitAsync(TimeSpan.FromSeconds 5.0)
+                        .Result.Trim()
+
+                Assert.That(child.ExitCode, Is.Zero, result)
+                result
+
+            let compiler = Path.Combine(Environment.GetEnvironmentVariable "SystemRoot", @"Microsoft.NET\Framework64\v4.0.30319\csc.exe")
+
+            for platform, file in
+                [
+                    "x64", "Parent.exe"
+                    "anycpu", "Child.dll"
+                ] do
+                run
+                    compiler
+                    [
+                        "/nologo"
+                        $"/platform:{platform}"
+                        $"/out:{file}"
+                        "Probe.cs"
+                    ]
+                |> ignore
+
+            let parent = Path.Combine(root, "Parent.exe")
+            let selected = ProcessStartInfo("dotnet")
+            TestUserDirectory.addTo selected
+
+            if RuntimeInformation.OSArchitecture = Architecture.Arm64 then
+                let resolved = run parent [ "dotnet" ]
+
+                let nativeHost = Path.Combine(native, "dotnet.exe")
+                Assert.That(resolved, Is.EqualTo(nativeHost).IgnoreCase)
+
+                use stream = File.OpenRead resolved
+                use image = new Reflection.PortableExecutable.PEReader(stream)
+                Assert.That(image.PEHeaders.CoffHeader.Machine, Is.EqualTo(Reflection.PortableExecutable.Machine.Arm64))
+                let runtime = Path.Combine(root, "shared", "Microsoft.NETCore.App", "11.0.1")
+                Directory.CreateDirectory runtime |> ignore
+                File.Copy(resolved, Path.Combine(root, "dotnet.exe"))
+                assertRefused (fun () -> TestUserDirectory.x64Host runtime |> ignore)
+                Assert.That(selected.FileName, Is.EqualTo(expected))
+                TestContext.Out.WriteLine("Bare dotnet resolved to Arm64. Refused an Arm64 replacement for the x64 host.")
+            else
+                Assert.That(selected.FileName, Is.EqualTo("dotnet"))
+
+            let output = run parent [ selected.FileName; parent ]
+            let expectedOutput = $"hook{Environment.NewLine}{expected}"
+            Assert.That(output, Is.EqualTo(expectedOutput).IgnoreCase)
+            TestContext.Out.WriteLine("The x64 hook ran before the stand-in child entered Main."))
 
     /// Checks child preparation without starting a process, then simulates a separate run with two sibling profiles.
     [<Test>]
