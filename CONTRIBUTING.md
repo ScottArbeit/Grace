@@ -55,7 +55,7 @@ Environment variables, run modes, and test toggles are listed in `src/docs/ENVIR
 | Stage | What to check |
 | --- | --- |
 | Ready to implement | The outcome, scope, and acceptance checks are clear. Resolve decisions that affect this slice. |
-| Ready to publish | The PR delivers its agreed slice, focused checks pass, and the author has checked the diff. Start CI and independent review together. |
+| Ready for review | The PR delivers its agreed slice, the author has checked the diff, and all applicable checks pass. |
 | Ready to merge | Required evidence, review, repairs, and CI cover the exact head. So does Scott's approval, unless the PR changes only tests. |
 | Ready to close the issue | The work has landed where promised and all issue checks are satisfied, even if it took several PRs. |
 
@@ -133,7 +133,7 @@ resolve the discrepancy before changing the promise.
 1. Start with the observable result through the real caller. Use an existing test if it catches the failure.
    For a gap, write the failing test before the fix. Derive the expected result from the contract or a known example.
 1. Make the smallest complete change that passes. Refactor while the checks stay green.
-1. Format, run focused checks and `git diff --check`, review your diff, and commit.
+1. Format, run focused checks and `git diff --check`, review your diff, and commit. The [draft PR exception](#pull-requests) lets you defer focused local checks.
 
 ## Verification
 
@@ -189,8 +189,15 @@ new manual run on `main`. To check what a run used:
 
 ## Pull requests
 
-When focused checks pass on the complete slice, push it and open or update a ready-for-review PR using the
+Normally, when focused checks pass on the complete slice, push it and open or update a PR using the
 [template](.github/PULL_REQUEST_TEMPLATE.md). Start independent review while CI runs. Update results as they arrive.
+
+After independent source review of the exact diff for a bounded change, you may push it and open or update a
+draft PR before running focused local checks. This exception applies only to ordinary GitHub CI that's already
+authorized. If CI would exceed an active hold, keep the change local. In the draft PR, record the exact head SHA
+and list the checks you haven't run.
+
+Every applicable check must pass on the exact head before you mark the PR ready for review or merge it.
 
 - Use `Closes #123` only for a PR into `main` that completes the issue.
 - Use `Part of #123` for partial work or a PR into an epic branch. Identify the checks this PR covers and leave
