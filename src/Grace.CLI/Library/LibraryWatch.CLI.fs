@@ -3,6 +3,8 @@ namespace Grace.CLI.Command
 open Grace.CLI.LibraryLocalState
 open Grace.Types.Library
 open System
+open System.Collections.Concurrent
+open System.Collections.Immutable
 open System.Threading
 open System.Threading.Tasks
 
@@ -26,6 +28,29 @@ module internal LibraryWatch =
 
             TimeSpan.FromSeconds(min seconds 300.0)
 
+    /// The timer registers for Library hints. A replacement SignalR connection needs its own registration.
+    type Registration(connected: unit -> bool, register: unit -> Task, wake: unit -> unit) =
+        let mutable registered = 0
+
+        /// Wake the existing timer even if the next retry of a locked file is minutes away.
+        member _.Reconnected() =
+            Interlocked.Exchange(&registered, 0) |> ignore
+            wake ()
+
+        /// Only the timer calls this. Mark the attempt before awaiting it so a late reply cannot undo a reconnect.
+        member _.EnsureRegistered() : Task =
+            task {
+                if Volatile.Read(&registered) = 0 && connected () then
+                    Interlocked.Exchange(&registered, 1) |> ignore
+
+                    try
+                        do! register ()
+                    with
+                    | ex ->
+                        Interlocked.Exchange(&registered, 0) |> ignore
+                        return raise ex
+            }
+
     /// The effects one tick needs, supplied by Watch and replaced by tests.
     type Ports =
         {
@@ -37,8 +62,8 @@ module internal LibraryWatch =
             EnsureRegistered: unit -> Task
             /// Classifies the paths Watch observed in Library roots since the last tick.
             Classify: unit -> Task
-            /// Runs one Library sync. A pause isn't a failure and returns normally.
-            Run: unit -> Task
+            /// Returns the locked paths when they are the only work left. A racing pause returns an empty list.
+            Run: unit -> Task<string list>
             /// Reads the repository's Library catalog from the server.
             ReadCatalog: unit -> Task<LibraryCatalogDto>
             /// Reads the latest recorded failure and success.
@@ -60,6 +85,10 @@ module internal LibraryWatch =
             NextSync: DateTime
             /// How many Library steps failed in a row; while nonzero, sync waits for NextSync.
             SyncFailures: int
+            /// Full paths that can stay queued without triggering an early retry.
+            LockedPaths: ImmutableHashSet<string>
+            /// Consecutive runs waiting on this same set of files.
+            LockAttempts: int
             /// When Watch next reads the catalog.
             NextCatalogRefresh: DateTime
             /// How many catalog reads failed in a row.
@@ -68,18 +97,42 @@ module internal LibraryWatch =
             MayHaveFailures: Set<SyncFailureSource>
         }
 
+    /// Match the Windows observation queue even when the spellings differ in case.
+    let private noLocks = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase)
+
     /// Starts tick state from the catalog Watch read at startup. Earlier runs may have left failures recorded.
     let initialState (now: DateTime) (catalog: LibraryCatalogDto) =
         {
             Catalog = catalog
             NextSync = DateTime.MinValue
             SyncFailures = 0
+            LockedPaths = noLocks
+            LockAttempts = 0
             NextCatalogRefresh = now + pullInterval
             CatalogFailures = 0
             MayHaveFailures =
                 Set.ofList [ SyncFailureSource.Watch
                              SyncFailureSource.Catalog ]
         }
+
+    /// Leave locked observations queued for classification on the next attempt. Another path can still wake sync.
+    let hasNewObservation (pending: ConcurrentDictionary<string, unit>) (state: State) =
+        not pending.IsEmpty
+        && (state.LockedPaths.IsEmpty
+            || pending
+               |> Seq.exists (fun entry -> not (state.LockedPaths.Contains entry.Key)))
+
+    /// Start the delay at completion. New locks start at five seconds and ordinary progress resets the delay.
+    let private afterRun (now: DateTime) (locked: string list) (state: State) =
+        let paths = noLocks.Union locked
+
+        let attempts =
+            if paths.IsEmpty then 0
+            elif paths.SetEquals state.LockedPaths then state.LockAttempts + 1
+            else 1
+
+        let delay = if attempts = 0 then pullInterval else retryDelay attempts
+        { state with SyncFailures = 0; LockedPaths = paths; LockAttempts = attempts; NextSync = now + delay }
 
     /// Reports whether an exception means Watch itself is stopping, which is the only thing allowed to propagate.
     let private isStopping (cancellationToken: CancellationToken) (ex: exn) =
@@ -134,8 +187,12 @@ module internal LibraryWatch =
             let mutable state = state
 
             // Library sync: local status, wake registration, observation classification, then the run itself.
-            // After a failure, none of it runs until the backoff ends; observations stay queued until then.
-            let inBackoff = state.SyncFailures > 0 && now < state.NextSync
+            // A thrown failure delays all sync work. A lock delays only a retry of the same files.
+            let waitingForLocks = state.LockAttempts > 0 && not (observed || woke)
+
+            let inBackoff =
+                (state.SyncFailures > 0 || waitingForLocks)
+                && now < state.NextSync
 
             if not inBackoff then
                 // Watch's own steps. Their failures are recorded as Watch failures and cleared when the steps next succeed.
@@ -157,7 +214,7 @@ module internal LibraryWatch =
                             || now >= state.NextSync
                     else
                         // A paused or disabled copy has nothing to retry.
-                        state <- clearIfNeeded ports SyncFailureSource.Watch { state with SyncFailures = 0 }
+                        state <- clearIfNeeded ports SyncFailureSource.Watch { state with SyncFailures = 0; LockedPaths = noLocks; LockAttempts = 0 }
                 with
                 | ex when not (isStopping cancellationToken ex) ->
                     reportFailure ports SyncFailureSource.Watch tickStartTicks ex
@@ -173,8 +230,8 @@ module internal LibraryWatch =
                 // The sync run. It records its own failures and successes; only a later successful run clears them.
                 if runDue then
                     try
-                        do! ports.Run()
-                        state <- { state with SyncFailures = 0; NextSync = ports.Now() + pullInterval }
+                        let! locked = ports.Run()
+                        state <- afterRun (ports.Now()) locked state
                     with
                     | ex when not (isStopping cancellationToken ex) ->
                         reportFailure ports SyncFailureSource.Sync tickStartTicks ex

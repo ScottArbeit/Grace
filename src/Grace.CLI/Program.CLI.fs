@@ -517,6 +517,7 @@ module GraceCommand =
                         "history"
                         "maintenance"
                         "alias"
+                        "update"
                     ]
             }
         ]
@@ -834,6 +835,47 @@ module GraceCommand =
         Alias.Subcommands.Add(ListAliases)
         Alias
 
+    /// Explains why `grace update` and `grace update --check` can't run in the build with the given informational version.
+    ///
+    /// Directory.Build.props writes the build kind into the version: `0.2.0-dev.local` is a developer build,
+    /// `0.2.0-ci.1234+abcdef1` is a CI build, and a release build has no suffix before the `+`.
+    let internal describeUpdateUnavailable (informationalVersion: string) =
+        let buildKind =
+            match (informationalVersion.Split('+')[0]).Split('-', 2) with
+            | [| _; suffix |] -> suffix.Split('.')[0]
+            | _ -> String.Empty
+
+        let nothingHappened = "Grace didn't check for updates, and this installation was not changed."
+
+        match buildKind with
+        | "dev" -> $"Grace can't update a developer build. This copy of Grace ({informationalVersion}) is not a release. {nothingHappened}"
+        | "ci" -> $"Grace can't update a CI build. This copy of Grace ({informationalVersion}) is not a release. {nothingHappened}"
+        | _ -> $"Grace can't update itself in this release. {nothingHappened}"
+
+    /// Reports that Grace can't upgrade its own installation yet, and returns the failure exit code. It doesn't start a
+    /// package manager, look for a newer version, or change anything.
+    let private renderUpdateUnavailable (parseResult: ParseResult) =
+        // Read this assembly's version, because the entry assembly is the test runner when tests call Grace in-process.
+        let buildInfo = BuildInfo.fromAssembly (System.Reflection.Assembly.GetExecutingAssembly())
+        let error = GraceError.Create (describeUpdateUnavailable buildInfo.InformationalVersion) (getCorrelationId parseResult)
+        let result: GraceResult<string> = Error error
+        renderOutput parseResult result
+
+    /// Builds the `update` command, which always fails, with or without `--check`, until Grace can upgrade its own installation.
+    let private buildUpdateCommand () =
+        let updateCommand = Command("update", "Update the Grace CLI. Not available in this release.")
+
+        updateCommand.Options.Add(
+            new Option<bool>(
+                OptionName.Check,
+                Required = false,
+                Description = "Check for a newer Grace CLI without installing it. Not available in this release."
+            )
+        )
+
+        updateCommand.SetAction(fun parseResult -> renderUpdateUnavailable parseResult)
+        updateCommand
+
     /// Every top-level command's name and aliases, in help order, paired with the function that builds its subtree.
     ///
     /// Reading a command's `Build` value initializes that command's whole source file, so startup builds only the entry
@@ -871,6 +913,7 @@ module GraceCommand =
             [| "admin" |], (fun () -> Admin.Build)
             [| "authorize"; "authz" |], (fun () -> Access.Build)
             [| "alias" |], buildAliasCommand
+            [| "update" |], buildUpdateCommand
         |]
 
     /// Creates the root command with Grace's global options and the given top-level commands.
@@ -1115,7 +1158,10 @@ module GraceCommand =
 
         let isRecognizedCommand =
             match tryGetTopLevelCommandFromArgs args false with
-            | Some token when not (token.Equals("doctor", StringComparison.Ordinal)) ->
+            | Some token when
+                not (token.Equals("doctor", StringComparison.Ordinal))
+                && not (token.Equals("update", StringComparison.Ordinal))
+                ->
                 topLevelCommands
                 |> Array.exists (fun (names, _) ->
                     names
@@ -1258,12 +1304,19 @@ module GraceCommand =
                option :? VersionOption
                && obj.ReferenceEquals(option.Action, parseResult.Action))
 
+    /// Checks if the command is the top-level `grace update`, which runs without repository configuration. Other commands
+    /// named `update`, such as `grace webhook update`, don't match.
+    let isGraceUpdate (parseResult: ParseResult) =
+        (commandIdentityFromCommandResult parseResult.CommandResult)
+            .CommandId = "update"
+
     /// Checks if the command is a foreground `grace watch` command.
     let isGraceWatchForeground (parseResult: ParseResult) =
         (parseResult |> isGraceWatch)
         && not (Command.Watch.isCheckRequested parseResult)
 
     /// Check the canonical command before loading configuration. Some Diff commands create a Save.
+    /// `grace config write` is not listed, because it checks the directory that --directory names instead of the current one.
     let private changesWorkingDirectory (parseResult: ParseResult) =
         let identity = commandIdentityFromCommandResult parseResult.CommandResult
 
@@ -1274,7 +1327,6 @@ module GraceCommand =
         | "repository.create"
         | "branch.create" -> not (getValueByName<bool> parseResult OptionName.DoNotSwitch)
         | "connect"
-        | "config.write"
         | "owner.set-name"
         | "repository.init"
         | "branch.switch"
@@ -1300,6 +1352,18 @@ module GraceCommand =
         | "library.sync.pause"
         | "library.sync.resume" -> true
         | _ -> false
+
+    /// Checks if this is `grace config write --overwrite` in a directory whose configuration can't be read.
+    /// The command refuses to overwrite that file and says why, so it must run without the configuration being loaded first.
+    let private isConfigOverwriteOfUnreadableConfiguration (parseResult: ParseResult) =
+        let identity = commandIdentityFromCommandResult parseResult.CommandResult
+
+        identity.CommandId = "config.write"
+        && parseResult.Errors.Count = 0
+        && getValueByName<bool> parseResult OptionName.Overwrite
+        && (match tryInspectCurrentDirectoryConfiguration () with
+            | Error (ConfigurationFileMalformed _) -> true
+            | _ -> false)
 
     /// Checks if the command is a `grace config` command.
     let isGraceConfig (parseResult: ParseResult) =
@@ -1439,8 +1503,12 @@ module GraceCommand =
 
                     let argvToParse = if args.Length = 0 then [| helpOptions[0] |] else argvNormalized
 
-                    // Build only the requested top-level command's subtree; unrecognized input gets the full tree.
-                    let rootCommand = buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
+                    // Build only the requested top-level command's subtree; unrecognized input gets the full tree. Reporting the
+                    // version needs no commands at all.
+                    let rootCommand =
+                        match argvToParse with
+                        | [| "--version" |] -> createRootCommand []
+                        | _ -> buildRootCommand (tryGetTopLevelCommandFromArgs argvToParse false)
 
                     let parsed, expandedArgv = parseWithExpandedArguments rootCommand argvToParse
                     parseResult <- parsed
@@ -1612,10 +1680,18 @@ module GraceCommand =
                         Console.Write(finalHelpText)
                         returnValue <- invokeResult
                     else if parseResult |> isGraceDoctor
-                            || parseResult |> isVersionRequest then
+                            || parseResult |> isVersionRequest
+                            || parseResult |> isGraceUpdate then
                         let invokedReturnValue = parseResult.Invoke()
                         returnValue <- invokedReturnValue
-                    else if configurationFileExists () then
+                    else if
+                        configurationFileExists ()
+                        && not
+                            (
+                                parseResult
+                                |> isConfigOverwriteOfUnreadableConfiguration
+                            )
+                    then
                         match tryGetJsonConfigurationError parseResult with
                         | Some error ->
                             Common.writeJsonErrorStdout error
@@ -1699,7 +1775,7 @@ module GraceCommand =
 
                                     AnsiConsole.WriteLine()
                     else
-                        // We don't have a config file, so write an error message and exit.
+                        // No config file was loaded. Run the commands that work without one. For any other command, write an error message and exit.
                         let comparison =
                             if isCaseInsensitive then
                                 StringComparison.InvariantCultureIgnoreCase

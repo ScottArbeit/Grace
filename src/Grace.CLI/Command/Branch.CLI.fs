@@ -519,41 +519,29 @@ module Branch =
 
         parameters
 
-    /// Coordinates common validations behavior for this CLI command path.
-    let private CommonValidations parseResult =
-        let ``Message must not be empty`` (parseResult: ParseResult) =
-            if parseResult.CommandResult.Command.Options.FirstOrDefault(fun option -> option.Name = OptionName.Message)
-               <> null then
-                let message =
-                    parseResult
-                        .GetValue<string>(OptionName.Message)
-                        .Trim()
+    /// Refuses a blank message or one longer than 2048 characters. Only a command that doesn't require a message can leave it out.
+    let internal CommonValidations (parseResult: ParseResult) =
+        let messageOption = parseResult.CommandResult.Command.Options.FirstOrDefault(fun option -> option.Name = OptionName.Message)
 
-                if not <| String.IsNullOrEmpty(message) then
-                    Ok(parseResult)
-                else
-                    Error(GraceError.Create (getErrorMessage BranchError.MessageIsRequired) (getCorrelationId parseResult))
-            else
-                Ok(parseResult)
+        /// Builds the error result for a message this command can't accept.
+        let refuse (error: BranchError) = Error(GraceError.Create (getErrorMessage error) (getCorrelationId parseResult))
 
-        let ``Message must be less than 2048 characters`` (parseResult: ParseResult) =
-            if parseResult.CommandResult.Command.Options.FirstOrDefault(fun option -> option.Name = OptionName.Message)
-               <> null then
-                let message =
-                    parseResult
-                        .GetValue<string>(OptionName.Message)
-                        .Trim()
+        if isNull messageOption then
+            Ok(parseResult)
+        else
+            match parseResult.GetValue<string>(OptionName.Message) with
+            | null when not messageOption.Required -> Ok(parseResult)
+            | message when String.IsNullOrWhiteSpace(message) -> refuse BranchError.MessageIsRequired
+            | message when message.Trim().Length > 2048 -> refuse BranchError.StringIsTooLong
+            | _ -> Ok(parseResult)
 
-                if message.Length <= 2048 then
-                    Ok(parseResult)
-                else
-                    Error(GraceError.Create (getErrorMessage BranchError.StringIsTooLong) (getCorrelationId parseResult))
-            else
-                Ok(parseResult)
-
-        (parseResult)
-        |> ``Message must not be empty``
-        >>= ``Message must be less than 2048 characters``
+    /// Refuses a missing message when a command runs. Promote uses this instead of a required option, which would also
+    /// make the parser refuse --schema and --examples without a message.
+    let internal requireMessage (parseResult: ParseResult) =
+        if isNull (parseResult.GetValue<string>(OptionName.Message)) then
+            Error(GraceError.Create (getErrorMessage BranchError.MessageIsRequired) (getCorrelationId parseResult))
+        else
+            CommonValidations parseResult
 
     /// Validates branch name must not be empty and adds a parser error when the command input is not acceptable.
     let private ``BranchName must not be empty`` (parseResult: ParseResult) =
@@ -1082,14 +1070,14 @@ module Branch =
                     + $"({directoryVersion.DirectoryVersionId})"
 
                 AnsiConsole.MarkupLine(
-                    $"[{Colors.Highlighted}]{formatInstantAligned directoryVersion.CreatedAt}   {formatListContentsVersionHash hashDisplayMode directoryVersion.Blake3Hash directoryVersion.Sha256Hash}  {directoryVersion.Size, 13:N0}  /{directoryVersion.RelativePath}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
+                    $"[{Colors.Highlighted}]{formatInstantAligned directoryVersion.CreatedAt}   {formatListContentsVersionHash hashDisplayMode directoryVersion.Blake3Hash directoryVersion.Sha256Hash}  {directoryVersion.Size, 13:N0}  /{Markup.Escape(directoryVersion.RelativePath)}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
                 )
                 //if parseResult.CommandResult.Command.Options.Contains(Options.listFiles) then
                 let sortedFiles = directoryVersion.Files.OrderBy(fun f -> f.RelativePath)
 
                 for file in sortedFiles do
                     AnsiConsole.MarkupLine(
-                        $"[{Colors.Verbose}]{formatInstantAligned file.CreatedAt}   {formatListContentsVersionHash hashDisplayMode file.Blake3Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {file.RelativePath.Split('/').LastOrDefault()}[/]"
+                        $"[{Colors.Verbose}]{formatInstantAligned file.CreatedAt}   {formatListContentsVersionHash hashDisplayMode file.Blake3Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {Markup.Escape(file.RelativePath.Split('/').LastOrDefault())}[/]"
                     ))
 
     /// Routes the list contents command from parsed options through validation, the SDK call, and result rendering.
@@ -1369,8 +1357,9 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
-    /// Validates and clean message from parsed options and returns a correlated GraceError when input is invalid.
-    let private validateAndCleanMessage (message: string) (correlationId: CorrelationId) : Result<string, GraceError> =
+    /// Cleans the message text and refuses control characters. Empty text stays empty, because CommonValidations decides
+    /// whether the command can leave its message out.
+    let internal validateAndCleanMessage (message: string) (correlationId: CorrelationId) : Result<string, GraceError> =
 
         // Helpers local to this function to keep things simple.
         /// Builds a correlated GraceError for validation failures in this command path.
@@ -1380,7 +1369,6 @@ module Branch =
         // you can hoist them to module-level if you want them compiled once.
         let disallowedControlChars = Regex("[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]", RegexOptions.Compiled)
         let bidiControls = Regex("[\u202A-\u202E\u2066-\u2069]", RegexOptions.Compiled)
-        let nonWhitespace = Regex(@"\S", RegexOptions.Compiled)
 
         // 1. Normalize newlines to '\n'
         let step1 =
@@ -1417,16 +1405,10 @@ module Branch =
 
         // 5. Actual validations
 
-        // 5a. Must contain at least one non-whitespace character
-        if
-            String.IsNullOrEmpty cleaned
-            || not (nonWhitespace.IsMatch cleaned)
-        then
-            fail "Message must contain at least one non-whitespace character."
-        // 5b. Disallow unwanted control characters
-        elif disallowedControlChars.IsMatch cleaned then
+        // 5a. Disallow unwanted control characters
+        if disallowedControlChars.IsMatch cleaned then
             fail "Message contains disallowed control characters."
-        // 5c. Disallow bidi control characters
+        // 5b. Disallow bidi control characters
         elif bidiControls.IsMatch cleaned then
             fail "Message contains disallowed Unicode bidi control characters."
         else
@@ -2062,7 +2044,11 @@ module Branch =
                         parseResult.GetValue(Options.message)
                         |> valueOrEmpty
 
-                    let! result = promotionHandler parseResult message
+                    let! result =
+                        match requireMessage parseResult with
+                        | Ok _ -> promotionHandler parseResult message
+                        | Error error -> Task.FromResult(Error error)
+
                     return result |> renderOutput parseResult
                 with
                 | ex ->
@@ -2995,7 +2981,7 @@ module Branch =
         }
 
     /// Builds the Spectre table that displays branch references and their metadata.
-    let private createReferenceTable (parseResult: ParseResult) (references: ReferenceDto array) =
+    let internal createReferenceTable (parseResult: ParseResult) (references: ReferenceDto array) =
         let sortedResults =
             references
             |> Array.sortByDescending (fun row -> row.CreatedAt)
@@ -3041,7 +3027,7 @@ module Branch =
                 table.AddRow(
                     [|
                         $"{getDiscriminatedUnionCaseName (row.ReferenceType)}"
-                        $"{row.ReferenceText}"
+                        Markup.Escape($"{row.ReferenceText}")
                         versionHash
                         ago row.CreatedAt
                         $"[{Colors.Deemphasized}]{referenceTime}[/]"
@@ -3053,7 +3039,7 @@ module Branch =
                 table.AddRow(
                     [|
                         $"{getDiscriminatedUnionCaseName (row.ReferenceType)}"
-                        $"{row.ReferenceText}"
+                        Markup.Escape($"{row.ReferenceText}")
                         versionHash
                         ago row.CreatedAt
                         $"[{Colors.Deemphasized}]{referenceTime}[/]"
@@ -3065,7 +3051,7 @@ module Branch =
 
     /// Formats print reference table data for Spectre.Console output.
     let printReferenceTable (table: Table) (references: ReferenceDto array) branchName referenceName =
-        AnsiConsole.MarkupLine($"[{Colors.Important}]{referenceName} in branch {branchName}:[/]")
+        AnsiConsole.MarkupLine($"[{Colors.Important}]{referenceName} in branch {Markup.Escape(string branchName)}:[/]")
         AnsiConsole.Write(table)
         AnsiConsole.MarkupLine($"[{Colors.Important}]Returned {references.Length} rows.[/]")
 

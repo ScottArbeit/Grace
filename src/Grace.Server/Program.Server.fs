@@ -60,6 +60,21 @@ module OrleansFsharpFix =
     [<assembly: Orleans.ApplicationPartAttribute("Grace.Orleans.CodeGen")>]
     do ()
 
+/// Configures the shared actor store independently of the Library stores.
+module internal ActorStorage =
+    /// Observe both executor overloads before Orleans replaces the SDK exception with text.
+    let configureSizeDiagnostics (options: CosmosGrainStorageOptions) =
+        let inner = options.OperationExecutor
+
+        options.OperationExecutor <-
+            { new ICosmosOperationExecutor with
+                member _.ExecuteOperation<'Arg, 'Result>(operation: Func<'Arg, Task<'Result>>, arg: 'Arg) =
+                    DirectoryVersionWrite.execute (fun () -> inner.ExecuteOperation(operation, arg))
+
+                member _.ExecuteOperation<'Arg, 'Result>(operation: Func<'Arg, Task<'Result>>, arg: 'Arg, cancellationToken: CancellationToken) =
+                    DirectoryVersionWrite.execute (fun () -> inner.ExecuteOperation(operation, arg, cancellationToken))
+            }
+
 /// Contains Grace Server program behavior and supporting helpers.
 module Program =
 
@@ -243,18 +258,14 @@ module Program =
                     ))
         |> ignore
 
-    /// Chooses the blob container for saved diffs: the configured name, then the environment variable, then `diffs`.
+    /// Chooses the blob container for saved diffs: the configured name, or `diffs` when it is missing or blank. The
+    /// environment variable needs no separate read, because environment variables are the last configuration source.
     /// DiffBlobGrainStorage creates the container when it first writes a diff, so startup doesn't.
     let internal getDiffContainerName (configuration: IConfiguration) =
         let configuredDiffContainerName = configuration[getConfigKey EnvironmentVariables.DiffContainerName]
 
         if String.IsNullOrWhiteSpace configuredDiffContainerName then
-            let environmentDiffContainerName = Environment.GetEnvironmentVariable EnvironmentVariables.DiffContainerName
-
-            if String.IsNullOrWhiteSpace environmentDiffContainerName then
-                "diffs"
-            else
-                environmentDiffContainerName
+            "diffs"
         else
             configuredDiffContainerName
 
@@ -482,6 +493,7 @@ module Program =
                         GraceActorStorage,
                         (fun (options: CosmosGrainStorageOptions) ->
                             options.PartitionKeyLevelCount <- 3
+                            ActorStorage.configureSizeDiagnostics options
                             options.ContainerName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBContainerName]
                             options.DatabaseName <- configuration[getConfigKey EnvironmentVariables.AzureCosmosDBDatabaseName]
 
@@ -614,6 +626,39 @@ module Program =
                 |> ignore)
             .Build()
 
+    /// Registers Grace Server's configuration sources on `builder`: appsettings, then user secrets, then environment
+    /// variables. Later sources win. User secrets are registered only when `environment`, the value of
+    /// ASPNETCORE_ENVIRONMENT, is Development. Environment variables override them so that a hosted test run or isolated
+    /// stack keeps the resources Aspire gave it. The caller supplies the user secrets and environment variable sources,
+    /// so a test can use made-up ones.
+    let internal addConfigurationSources
+        (addUserSecrets: IConfigurationBuilder -> IConfigurationBuilder)
+        (addEnvironmentVariables: IConfigurationBuilder -> IConfigurationBuilder)
+        (environment: string)
+        (builder: IConfigurationBuilder)
+        =
+        builder.AddJsonFile("appsettings.json", true, true) // Load appsettings.json
+        |> ignore
+
+        if not <| String.IsNullOrWhiteSpace(environment) then
+            builder.AddJsonFile($"appsettings.{environment}.json", true, true) // Load environment-specific settings
+            |> ignore
+
+        if String.Equals(environment, Environments.Development, StringComparison.OrdinalIgnoreCase) then
+            addUserSecrets builder |> ignore
+
+        addEnvironmentVariables builder
+
+    /// Builds the configuration Grace Server starts with, from the real user secrets and environment variables.
+    let private buildConfiguration (environment: string) =
+        // The type names the assembly that holds the user secrets ID. Without it, .NET looks in its own core library and
+        // silently loads nothing.
+        let addUserSecrets (builder: IConfigurationBuilder) = builder.AddUserSecrets<Application.Startup>()
+        let addEnvironmentVariables (builder: IConfigurationBuilder) = builder.AddEnvironmentVariables()
+
+        let builder = addConfigurationSources addUserSecrets addEnvironmentVariables environment (ConfigurationBuilder())
+        builder.Build()
+
     /// Starts the Grace Server host process.
     [<EntryPoint>]
     let main args =
@@ -622,21 +667,7 @@ module Program =
                 logToConsole "----------------------------- Starting Grace Server ------------------------------"
 
                 // Build the configuration
-                let environment = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT")
-
-                let configurationBuilder =
-                    ConfigurationBuilder()
-                        .AddJsonFile("appsettings.json", true, true) // Load appsettings.json
-
-                if not <| String.IsNullOrWhiteSpace(environment) then
-                    configurationBuilder.AddJsonFile($"appsettings.{environment}.json", true, true) // Load environment-specific settings
-                    |> ignore
-
-                let configuration =
-                    configurationBuilder
-                        .AddEnvironmentVariables()
-                        .AddUserSecrets() // Use `dotnet user-secrets` to store sensitive settings during development
-                        .Build()
+                let configuration = buildConfiguration (Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"))
 
                 // Store the configuration in memory cache for easy access throughout the application.
                 use configurationEntry = memoryCache.CreateEntry(MemoryCache.GraceConfiguration)

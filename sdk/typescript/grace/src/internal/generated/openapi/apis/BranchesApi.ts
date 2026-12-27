@@ -163,6 +163,11 @@ import {
     ResolveReferenceEventBoundaryParametersFromJSON,
     ResolveReferenceEventBoundaryParametersToJSON,
 } from '../models/ResolveReferenceEventBoundaryParameters.js';
+import {
+    type SetBranchNameParameters,
+    SetBranchNameParametersFromJSON,
+    SetBranchNameParametersToJSON,
+} from '../models/SetBranchNameParameters.js';
 
 export interface AnnotateBranchRequest {
     annotateParameters: AnnotateParameters;
@@ -286,6 +291,10 @@ export interface ResolveReferenceEventBoundaryRequest {
 
 export interface SaveBranchRequest {
     createReferenceParameters: CreateReferenceParameters;
+}
+
+export interface SetBranchNameRequest {
+    setBranchNameParameters: SetBranchNameParameters;
 }
 
 export interface TagBranchRequest {
@@ -2061,6 +2070,63 @@ export class BranchesApi extends runtime.BaseAPI {
      */
     async saveBranch(requestParameters: SaveBranchRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<BranchCommandReturnValue> {
         const response = await this.saveBranchRaw(requestParameters, initOverrides);
+        return await response.value();
+    }
+
+    /**
+     * Creates request options for setBranchName without sending the request
+     */
+    async setBranchNameRequestOpts(requestParameters: SetBranchNameRequest): Promise<runtime.RequestOpts> {
+        if (requestParameters['setBranchNameParameters'] == null) {
+            throw new runtime.RequiredError(
+                'setBranchNameParameters',
+                'Required parameter "setBranchNameParameters" was null or undefined when calling setBranchName().'
+            );
+        }
+
+        const queryParameters: any = {};
+
+        const headerParameters: runtime.HTTPHeaders = {};
+
+        headerParameters['Content-Type'] = 'application/json';
+
+        if (this.configuration && this.configuration.accessToken) {
+            const token = this.configuration.accessToken;
+            const tokenString = await token("bearerAuth", []);
+
+            if (tokenString) {
+                headerParameters["Authorization"] = `Bearer ${tokenString}`;
+            }
+        }
+
+        let urlPath = `/branch/setName`;
+
+        return {
+            path: urlPath,
+            method: 'POST',
+            headers: headerParameters,
+            query: queryParameters,
+            body: SetBranchNameParametersToJSON(requestParameters['setBranchNameParameters']),
+        };
+    }
+
+    /**
+     * Requires BranchAdmin on the Branch. You cannot rename the Repository\'s default Branch, even to change only the letter case. For other Branches, you can change the case or choose a name no other Branch in the Repository uses.
+     * Rename a Branch.
+     */
+    async setBranchNameRaw(requestParameters: SetBranchNameRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<BranchCommandReturnValue>> {
+        const requestOptions = await this.setBranchNameRequestOpts(requestParameters);
+        const response = await this.request(requestOptions, initOverrides);
+
+        return new runtime.JSONApiResponse(response, (jsonValue) => BranchCommandReturnValueFromJSON(jsonValue));
+    }
+
+    /**
+     * Requires BranchAdmin on the Branch. You cannot rename the Repository\'s default Branch, even to change only the letter case. For other Branches, you can change the case or choose a name no other Branch in the Repository uses.
+     * Rename a Branch.
+     */
+    async setBranchName(requestParameters: SetBranchNameRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<BranchCommandReturnValue> {
+        const response = await this.setBranchNameRaw(requestParameters, initOverrides);
         return await response.value();
     }
 

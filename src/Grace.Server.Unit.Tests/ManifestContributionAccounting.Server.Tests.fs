@@ -274,6 +274,7 @@ type ManifestContributionAccountingServerTests() =
                     fun _ _ _ ->
                         effects.Add "directory-read"
                         Task.FromResult(currentDirectoryVersionDto ())
+                AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                 ExactRelationships = store
                 EnsureAutomaticPhysicalDeletionReminder =
                     fun _ _ _ _ ->
@@ -909,6 +910,7 @@ type ManifestContributionAccountingServerTests() =
                 let dependencies: ManifestContributionAccountingDependencies =
                     {
                         ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                        AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                         GetReference =
                             fun _ _ _ ->
                                 Task.FromResult
@@ -960,6 +962,10 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges =
+                        fun _ _ _ ->
+                            effectOrder.Add("deletion-check")
+                            Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             referenceReads <- referenceReads + 1
@@ -984,6 +990,7 @@ type ManifestContributionAccountingServerTests() =
                     EnsureDirectoryVersionManifest =
                         fun relationship currentManifest _ _ ->
                             Assert.That(currentManifest, Is.EqualTo(manifest))
+                            effectOrder.Add("manifest")
                             manifestWrites.Add(relationship)
                             Task.CompletedTask
                 }
@@ -996,9 +1003,21 @@ type ManifestContributionAccountingServerTests() =
                 "The Reference is reread before and after the root write, before the manifest mutation, and before lifecycle convergence."
             )
 
-            Assert.That(directoryReads, Is.EqualTo(2), "The current root is read to discover candidates and reread immediately before the manifest mutation.")
+            Assert.That(directoryReads, Is.EqualTo(1), "The current root is read once to discover its manifests.")
             Assert.That(exactWrites.Count, Is.EqualTo(1))
-            Assert.That(effectOrder |> Seq.toArray, Is.EqualTo<string array>([| "exact-root"; "lifecycle" |]))
+
+            Assert.That(
+                effectOrder |> Seq.toArray,
+                Is.EqualTo<string array>(
+                    [|
+                        "exact-root"
+                        "deletion-check"
+                        "manifest"
+                        "lifecycle"
+                    |]
+                ),
+                "The root's deletion state is read again immediately before the manifest mutation."
+            )
 
             match exactWrites[0] with
             | ExactRelationship.ReferenceRoot relationship ->
@@ -1054,6 +1073,7 @@ type ManifestContributionAccountingServerTests() =
                         fun _ directoryVersionId _ ->
                             effects.Add "directory-read"
                             Task.FromResult directories[directoryVersionId]
+                    AcceptsOutgoingEdges = fun _ directoryVersionId _ -> Task.FromResult directories[directoryVersionId].DeletedAt.IsNone
                     EnsureDirectoryVersionManifest =
                         fun relationship _ _ _ ->
                             manifests.Add(label relationship.DirectoryVersionId)
@@ -1071,6 +1091,78 @@ type ManifestContributionAccountingServerTests() =
                 |> Seq.sort
 
             return $"""manifests={String.Join(",", Seq.sort manifests)}; links={String.Join(",", links)}"""
+        }
+
+    /// A folder's deletion that starts, or finishes, between two manifest writes stops the second write. The folder is the
+    /// real DirectoryVersion actor, restarted for every read, and its manifests are listed only once.
+    [<TestCase("none", ExpectedResult = 2)>]
+    [<TestCase("deleted", ExpectedResult = 1)>]
+    [<TestCase("cleared", ExpectedResult = 1)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DeletionBetweenTwoManifestWritesStopsTheSecond(change: string) =
+        task {
+            let metadata = EventMetadata.New "deletion-between-writes" "unit-test"
+            let first, _ = manifestBackedFile ()
+            let secondHash = FileContentHash(String.replicate 64 "c")
+            let unaddressed = { finalizedManifest with FileContentHash = secondHash }
+            let secondManifest = { unaddressed with ManifestAddress = ContentAddress.computeManifestAddressForManifest unaddressed }
+            let second = FileVersion.CreateWithHashes (RelativePath "second.bin") (Sha256Hash "sha-second") (Blake3Hash secondHash) "" true 4L
+            second.ContentReference <- FileContentReference.FileManifest secondManifest
+
+            let folder =
+                nestedDirectoryVersionDto currentDirectoryVersionId (RelativePath ".") (List<DirectoryVersionId>()) (List<FileVersion>([ first; second ]))
+
+            let created: DirectoryVersionEvent = { Event = DirectoryVersionEventType.Created folder.DirectoryVersion; Metadata = metadata }
+            let deleted: DirectoryVersionEvent = { Event = DirectoryVersionEventType.LogicalDeleted "Reclaim started."; Metadata = metadata }
+            let document = directoryVersionDocument [ created ]
+            let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+            let recording, _, _ = lateRootAccounting (HashSet<ExactRelationship>()) (fun _ -> true) String.Empty
+            let written = ref 0
+
+            /// Loads what storage holds now into a new activation.
+            let activate () =
+                task {
+                    let grain = DirectoryVersionActor.DirectoryVersionActor(document.Activate(), recording.ExactRelationships)
+
+                    ActorTestHarness.attachGrain
+                        grain
+                        (GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(currentDirectoryVersionId)))
+                        factory
+                        ignore
+
+                    do! grain.OnActivateAsync CancellationToken.None
+                    return grain :> IDirectoryVersionActor
+                }
+
+            let dependencies =
+                { recording with
+                    GetDirectoryVersion =
+                        fun _ _ correlationId ->
+                            task {
+                                let! grain = activate ()
+                                return! grain.Get correlationId
+                            }
+                    AcceptsOutgoingEdges =
+                        fun repositoryId _ correlationId ->
+                            task {
+                                let! grain = activate ()
+                                return! grain.AcceptsOutgoingEdges repositoryId correlationId
+                            }
+                    EnsureDirectoryVersionManifest =
+                        fun _ _ _ _ ->
+                            written.Value <- written.Value + 1
+
+                            match change with
+                            | "deleted" -> document.Document <- Some(box (List<DirectoryVersionEvent>([ created; deleted ])))
+                            | "cleared" -> document.Document <- None
+                            | _ -> ()
+
+                            Task.CompletedTask
+                }
+
+            do! ActorTestHarness.withActorContext factory (fun () -> handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ()))
+
+            return written.Value
         }
 
     /// #1401, normal path: a retained Reference costs one more Reference read after its root edge, and no extra write.
@@ -1325,6 +1417,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1510,6 +1603,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1575,6 +1669,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1626,6 +1721,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1688,6 +1784,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1762,6 +1859,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -2161,6 +2259,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult

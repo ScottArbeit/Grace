@@ -290,7 +290,8 @@ module RestartDurabilityHelpers =
 
             let! uploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent uploadUriParameters)
             let! uploadUriBody = requireOkAsync uploadUriResponse
-            Assert.That(uploadUriResponse.Content.Headers.ContentType, Is.Null)
+            Assert.That(uploadUriResponse.Content.Headers.ContentType, Is.Not.Null)
+            Assert.That(uploadUriResponse.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"))
 
             let uploadUri = Uri uploadUriBody
             let! uploadETag = uploadContentBlockWithSasAsync block.Payload uploadUri

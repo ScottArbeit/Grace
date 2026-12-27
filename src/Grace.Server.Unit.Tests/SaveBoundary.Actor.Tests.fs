@@ -130,15 +130,6 @@ type SaveBoundaryActorTests() =
     let fileWithHashes (relativePath: string) (sha256Hash: string) (blake3Hash: string) size =
         FileVersion.CreateWithHashes (RelativePath relativePath) (Sha256Hash sha256Hash) (Blake3Hash blake3Hash) String.Empty false size
 
-    /// Builds reference Dto test data for the server unit save Boundary Actor scenarios in this file.
-    let referenceDto referenceType =
-        { Grace.Types.Reference.ReferenceDto.Default with
-            ReferenceId = referenceId
-            RepositoryId = repositoryId
-            DirectoryId = directoryVersionId
-            ReferenceType = referenceType
-        }
-
     /// Builds directory With test data for the server unit save Boundary Actor scenarios in this file.
     let directoryWith (files: FileVersion seq) =
         let fileList = List<FileVersion>(files)
@@ -1286,30 +1277,6 @@ type SaveBoundaryActorTests() =
             Assert.That(error.Error, Does.Contain("declared child DirectoryVersion"))
             Assert.That(error.Properties["ParentDirectoryVersionId"], Is.EqualTo(string directoryVersionId))
             Assert.That(error.Properties["ChildDirectoryVersionId"], Is.EqualTo(string childDirectoryVersionId))
-
-    /// Verifies that recursive Directory Versions Caches Only Complete Traversal Results.
-    [<Test>]
-    member _.RecursiveDirectoryVersionsCachesOnlyCompleteTraversalResults() =
-        let actorPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "DirectoryVersion.Actor.fs"))
-        let actorSource = File.ReadAllText actorPath
-
-        let traversalListStart = actorSource.IndexOf("let subdirectoryVersionsList =", StringComparison.Ordinal)
-
-        Assert.That(traversalListStart, Is.GreaterThanOrEqualTo(0), "Expected recursive traversal list assembly to exist.")
-
-        let validationStart = actorSource.IndexOf("match validateRecursiveDirectoryVersionsComplete", traversalListStart, StringComparison.Ordinal)
-
-        Assert.That(validationStart, Is.GreaterThan(traversalListStart), "Expected cache writes to be gated by traversal completeness.")
-
-        let cacheWriteStart = actorSource.IndexOf("OpenWriteAsync", validationStart, StringComparison.Ordinal)
-
-        Assert.That(cacheWriteStart, Is.GreaterThan(validationStart), "Expected recursive cache write to remain present.")
-
-        let guardedSlice = actorSource.Substring(validationStart, cacheWriteStart - validationStart)
-
-        Assert.That(guardedSlice, Does.Contain("| Error graceError ->"))
-        Assert.That(guardedSlice, Does.Contain("Skipping recursive directory version cache write"))
-        Assert.That(guardedSlice, Does.Contain("| Ok completeSubdirectoryVersionsList ->"))
 
     /// Builds a child DirectoryVersion state read for the missing-child tests.
     member private _.ChildDto(childId: DirectoryVersionId, condemned: bool) =

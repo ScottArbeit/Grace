@@ -310,6 +310,55 @@ module MaintenanceCliTests =
     /// Removes ANSI styling, line wrapping, and spaces so full-hash assertions do not depend on console width.
     let private withoutWhitespace (value: string) = Text.RegularExpressions.Regex.Replace(value, @"\x1b\[[0-9;]*m|\s", String.Empty)
 
+    /// Uses a valid Spectre color name in the path and an unknown tag in the file name.
+    let private writeBracketedFile root =
+        let directory = Directory.CreateDirectory(Path.Combine(root, "app", "[red]pages"))
+        File.WriteAllText(Path.Combine(directory.FullName, "[id].tsx"), "page")
+
+    /// Both the indexed RelativePath and the file name should be printable as written.
+    [<Test>]
+    let ``maintenance list-contents prints literal brackets in paths and file names`` () =
+        withTempRepo (fun root ->
+            writeBracketedFile root
+            createIndex ()
+
+            let output =
+                runHumanMaintenance [| "list-contents" |]
+                |> withoutWhitespace
+
+            Assert.That(output, Does.Contain("/app/[red]pages"))
+            Assert.That(output, Does.Contain("|-[id].tsx")))
+
+    /// Scan prints differences and new DirectoryVersions separately, with and without progress.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    let ``maintenance scan prints literal brackets in differences and new DirectoryVersions`` (mode: string) =
+        withTempRepo (fun root ->
+            createIndex ()
+            writeBracketedFile root
+
+            let output =
+                runHumanMaintenance [| "scan"
+                                       "--output"
+                                       mode |]
+                |> withoutWhitespace
+
+            Assert.That(output, Does.Contain("app/[red]pages/[id].tsx"))
+            Assert.That(output, Does.Contain("RelativePath:app/[red]pages")))
+
+    /// Check both kinds of ignore entry, including the wildcard Grace adds to directory patterns.
+    [<Test>]
+    let ``maintenance check-ignore-entries prints literal brackets in both lists`` () =
+        withTempRepo (fun root ->
+            File.WriteAllLines(Path.Combine(root, Constants.GraceIgnoreFileName), [| "app/[red]pages"; "[id].tsx" |])
+
+            let output =
+                runHumanMaintenance [| "check-ignore-entries" |]
+                |> withoutWhitespace
+
+            Assert.That(output, Does.Contain("Directoryignoreentries:*app/[red]pages"))
+            Assert.That(output, Does.Contain("Fileignoreentries:[id].tsx")))
+
     /// Verifies that maintenance check ignore entries json emits one clean envelope.
     [<Test>]
     let ``maintenance check ignore entries json emits one clean envelope`` () =
