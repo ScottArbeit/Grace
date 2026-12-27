@@ -2919,9 +2919,14 @@ module WatchTests =
             Watch.setGraceStatusForWatchTests status
             Watch.setLocalObservationCandidateSchedulingForWatchTests true
 
-            (Watch.publishGraceWatchInterprocessFileForCurrentConfidenceForWatchTests status directoryIds Services.updateGraceWatchInterprocessFile)
+            (Watch.tryPublishGraceWatchInterprocessFileForCurrentConfidence
+                status
+                directoryIds
+                Services.updateGraceWatchInterprocessFile
+                "test refresh")
                 .GetAwaiter()
                 .GetResult()
+            |> ignore
 
             (Watch.storeGraceStatusInMemoryStream ())
                 .GetAwaiter()
@@ -3065,13 +3070,18 @@ module WatchTests =
                 Watch.setGraceStatusForWatchTests status
                 Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
 
-                (Watch.publishGraceWatchInterprocessFileForCurrentConfidenceForWatchTests status directoryIds (fun publishedStatus publishedDirectoryIds ->
-                    task {
-                        Current().BranchId <- Guid.NewGuid()
-                        do! Services.updateGraceWatchInterprocessFile publishedStatus publishedDirectoryIds
-                    }))
+                (Watch.tryPublishGraceWatchInterprocessFileForCurrentConfidence
+                    status
+                    directoryIds
+                    (fun publishedStatus publishedDirectoryIds ->
+                        task {
+                            Current().BranchId <- Guid.NewGuid()
+                            do! Services.updateGraceWatchInterprocessFile publishedStatus publishedDirectoryIds
+                        })
+                    "test refresh")
                     .GetAwaiter()
                     .GetResult()
+                |> ignore
 
                 Watch.lastPublishedWatchObservationScopeForWatchTests ()
                 |> should equal None
@@ -11394,7 +11404,11 @@ module WatchTests =
                                 updateIpc
                     }
 
-                (Watch.completeStartupRecoveryIfPendingWorkDrainedForWatchTests readStatus updateIpc processStartupReplay)
+                (Watch.completeStartupRecoveryIfPendingWorkDrainedWithReplayForWatchTests
+                    readStatus
+                    updateIpc
+                    processStartupReplay
+                    (fun () -> Task.FromResult(())))
                     .GetAwaiter()
                     .GetResult()
 
@@ -19451,7 +19465,11 @@ module WatchTests =
             let readStatus () = Task.FromResult(status)
             let processChangedFiles () = Task.FromResult(())
 
-            (Watch.completeStartupRecoveryIfPendingWorkDrainedForWatchTests readStatus Services.updateGraceWatchInterprocessFile processChangedFiles)
+            (Watch.completeStartupRecoveryIfPendingWorkDrainedWithReplayForWatchTests
+                readStatus
+                Services.updateGraceWatchInterprocessFile
+                processChangedFiles
+                (fun () -> Task.FromResult(())))
                 .GetAwaiter()
                 .GetResult()
 
@@ -21649,9 +21667,14 @@ module WatchTests =
 
             Watch.requestGraceWatchExplicitResyncForWatchTests "test resync refresh"
 
-            (Watch.publishGraceWatchInterprocessFileForCurrentConfidenceForWatchTests status directoryIds Services.updateGraceWatchInterprocessFile)
+            (Watch.tryPublishGraceWatchInterprocessFileForCurrentConfidence
+                status
+                directoryIds
+                Services.updateGraceWatchInterprocessFile
+                "test refresh")
                 .GetAwaiter()
                 .GetResult()
+            |> ignore
 
             Services.getGraceWatchStatus().Result
             |> should equal None)

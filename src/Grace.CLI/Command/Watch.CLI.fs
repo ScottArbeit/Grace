@@ -8947,7 +8947,7 @@ module Watch =
         }
 
     /// Publishes a trusted Watch IPC snapshot only when incremental mode is currently safe for other processes.
-    let private tryPublishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient context =
+    let internal tryPublishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient context =
         task {
             let runtimeMode = currentGraceWatchRuntimeMode ()
 
@@ -8974,18 +8974,6 @@ module Watch =
 
             return publicationVerified
         }
-
-    /// Publishes a trusted Watch IPC snapshot only when incremental mode is currently safe for other processes.
-    let private publishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient context =
-        task {
-            let! _ = tryPublishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient context
-
-            ()
-        }
-
-    /// Publishes Watch IPC for tests that verify confidence-lost states cannot advertise incremental safety.
-    let internal publishGraceWatchInterprocessFileForCurrentConfidenceForWatchTests trustedStatus directoryIds updateGraceWatchInterprocessFileClient =
-        publishGraceWatchInterprocessFileForCurrentConfidence trustedStatus directoryIds updateGraceWatchInterprocessFileClient "test refresh"
 
     /// Publishes a reloaded Grace Status snapshot after clearing the refresh flag consumed by this timer tick.
     let private publishGraceStatusRefreshSnapshot observedRefreshGeneration updatedGraceStatus updateGraceWatchInterprocessFileClient =
@@ -10227,22 +10215,6 @@ module Watch =
                 else
                     setGraceWatchPendingWorkStatusFlag true
         }
-
-    /// Re-enters startup replay and promotion after delayed startup work drains on a later timer pass.
-    let private completeStartupRecoveryIfPendingWorkDrained readGraceStatusFileClient updateGraceWatchInterprocessFileClient processChangedFilesClient =
-        completeStartupRecoveryIfPendingWorkDrainedWithReplay
-            readGraceStatusFileClient
-            updateGraceWatchInterprocessFileClient
-            processChangedFilesClient
-            (fun () -> Task.FromResult(()))
-
-    /// Exposes delayed startup replay completion to tests without starting the foreground watcher loop.
-    let internal completeStartupRecoveryIfPendingWorkDrainedForWatchTests
-        readGraceStatusFileClient
-        updateGraceWatchInterprocessFileClient
-        processChangedFilesClient
-        =
-        completeStartupRecoveryIfPendingWorkDrained readGraceStatusFileClient updateGraceWatchInterprocessFileClient processChangedFilesClient
 
     /// Exposes verified startup publication before the cursor-replay wake for focused Watch tests.
     let internal completeStartupRecoveryIfPendingWorkDrainedWithReplayForWatchTests
