@@ -95,6 +95,19 @@ module Config =
     type WriteParameters() =
         inherit CommonParameters()
 
+    /// Keep the unit result for a skipped write and put the explanation inside the JSON envelope.
+    let private skippedWrite parseResult graceConfigPath correlationId =
+        let message =
+            $"Found existing Grace configuration file at {graceConfigPath}. Nothing was written. Specify {OptionName.Overwrite} if you'd like to overwrite it."
+
+        let result = GraceReturnValue.Create () correlationId
+
+        if json parseResult then result.enhance ("Message", message) |> ignore
+        elif hasOutput parseResult then printfn $"{message}{Environment.NewLine}"
+        elif minimal parseResult then printfn "%s" message
+
+        Ok result
+
     /// Writes handler data through the CLI output contract.
     let writeHandler (parseResult: ParseResult) (parameters: WriteParameters) =
         task {
@@ -128,11 +141,7 @@ module Config =
                         File.Exists(graceConfigPath)
                         && not parameters.Overwrite
                     then
-                        if parseResult |> hasOutput then
-                            printfn
-                                $"Found existing Grace configuration file at {graceConfigPath}. Specify {OptionName.Overwrite} if you'd like to overwrite it.{Environment.NewLine}"
-
-                        Ok()
+                        skippedWrite parseResult graceConfigPath parameters.CorrelationId
                     else
                         let directoryInfo = Directory.CreateDirectory(graceDirPath)
 
@@ -143,13 +152,11 @@ module Config =
                             GraceConfiguration()
                             |> saveConfigFile graceConfigPath
 
-                            Ok()
+                            Ok(GraceReturnValue.Create () parameters.CorrelationId)
                         with
                         | ex -> Error(GraceError.Create ex.Message parameters.CorrelationId)
 
-                match writeResult with
-                | Ok () -> return Ok(GraceReturnValue.Create () parameters.CorrelationId)
-                | Error error -> return Error error
+                return writeResult
             | Error error -> return (Error error)
         }
 
@@ -189,11 +196,7 @@ module Config =
 
                     let writeResult =
                         if File.Exists(graceConfigPath) && not overwrite then
-                            if parseResult |> hasOutput then
-                                printfn
-                                    $"Found existing Grace configuration file at {graceConfigPath}. Specify {OptionName.Overwrite} if you'd like to overwrite it.{Environment.NewLine}"
-
-                            Ok()
+                            skippedWrite parseResult graceConfigPath (getCorrelationId parseResult)
                         else
                             let directoryInfo = Directory.CreateDirectory(graceDirPath)
 
@@ -204,16 +207,11 @@ module Config =
                                 GraceConfiguration()
                                 |> saveConfigFile graceConfigPath
 
-                                Ok()
+                                Ok(GraceReturnValue.Create () (getCorrelationId parseResult))
                             with
                             | ex -> Error(GraceError.Create ex.Message (getCorrelationId parseResult))
 
-                    match writeResult with
-                    | Ok () ->
-                        return
-                            Ok(GraceReturnValue.Create () (getCorrelationId parseResult))
-                            |> renderOutput parseResult
-                    | Error error -> return Error error |> renderOutput parseResult
+                    return writeResult |> renderOutput parseResult
                 | Error error -> return (Error error) |> renderOutput parseResult
             //let! writeResult = writeHandler parseResult
             //return writeResult |> renderOutput parseResult
