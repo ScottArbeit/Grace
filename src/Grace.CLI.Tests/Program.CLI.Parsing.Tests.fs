@@ -950,16 +950,8 @@ module BooleanSettingParsingTests =
         for (_, command, optionName) as setting in settings do
             let parseResult = parse setting [||]
 
-            Assert.That(
-                errorMessages parseResult,
-                Is.EqualTo(
-                    [
-                        $"Option '{optionName}' is required."
-                    ]
-                ),
-                command
-            )
-
+            Assert.That(parseResult.Errors, Has.Count.EqualTo(1), command)
+            Assert.That(parseResult.Errors[0].Message, Does.Contain(optionName), command)
             Assert.That(parseResult.Action, Is.InstanceOf<ParseErrorAction>(), command)
 
     /// Verifies that both explicit values still reach the command unchanged.
@@ -993,4 +985,6 @@ module BooleanSettingParsingTests =
         for (_, command, optionName) as setting in repositorySettings do
             let parseResult = parse setting [| optionName |]
 
-            Assert.That(errorMessages parseResult, Has.Some.EqualTo($"Required argument missing for option: '{optionName}'."), command)
+            Assert.That(parseResult.Errors, Has.Count.EqualTo(1), command)
+            Assert.That(parseResult.Errors[0].Message, Does.Contain(optionName), command)
+            Assert.That(parseResult.Action, Is.InstanceOf<ParseErrorAction>(), command)

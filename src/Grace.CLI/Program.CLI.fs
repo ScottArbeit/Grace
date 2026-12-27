@@ -276,48 +276,50 @@ module GraceCommand =
         Common.writeJsonErrorStdout error
         -1
 
-    /// Only the eight Branch enable commands and three Repository setting commands require these options.
-    let private missingBooleanSettingErrors =
-        [
-            OptionName.Enabled
-            OptionName.AnonymousAccess
-            OptionName.AllowsLargeFiles
-            OptionName.RecordSaves
-        ]
-        |> List.map (fun name -> $"Option '{name}' is required.")
+    /// System.CommandLine localizes the error text. Only an omitted setting has an implicit result.
+    let private isOmittedBooleanSetting commandId (error: ParseError) =
+        match error.SymbolResult with
+        | :? OptionResult as result when result.Implicit && result.Option.Required ->
+            match commandId, result.Option.Name with
+            | "branch.enable-assign", OptionName.Enabled
+            | "branch.enable-promotion", OptionName.Enabled
+            | "branch.enable-commit", OptionName.Enabled
+            | "branch.enable-checkpoints", OptionName.Enabled
+            | "branch.enable-save", OptionName.Enabled
+            | "branch.enable-tag", OptionName.Enabled
+            | "branch.enable-external", OptionName.Enabled
+            | "branch.enable-auto-rebase", OptionName.Enabled
+            | "repository.set-anonymous-access", OptionName.AnonymousAccess
+            | "repository.set-allows-large-files", OptionName.AllowsLargeFiles
+            | "repository.set-record-saves", OptionName.RecordSaves -> true
+            | _ -> false
+        | _ -> false
 
-    /// Introspection needs neither positional arguments nor a boolean setting. A supplied but invalid value still fails.
-    /// System.CommandLine exposes no structured error kind, so match the missing option messages exactly.
-    let private isIgnorableIntrospectionParseError (error: ParseError) =
-        (error.Message.StartsWith("Required argument ", StringComparison.Ordinal)
-         && error.Message.Contains(" missing for command: ", StringComparison.Ordinal))
-        || List.contains error.Message missingBooleanSettingErrors
-
-    /// Evaluates has blocking introspection parse errors against parsed options and command state.
-    let private hasBlockingIntrospectionParseErrors (parseResult: ParseResult) =
+    /// Introspection can omit positional arguments and the selected command's setting. Keep all other diagnostics.
+    let private blockingIntrospectionParseErrors commandId (parseResult: ParseResult) =
         parseResult.Errors
-        |> Seq.exists (isIgnorableIntrospectionParseError >> not)
+        |> Seq.filter (fun error ->
+            not (
+                (error.Message.StartsWith("Required argument ", StringComparison.Ordinal)
+                 && error.Message.Contains(" missing for command: ", StringComparison.Ordinal))
+                || isOmittedBooleanSetting commandId error
+            ))
+        |> Seq.map (fun error -> error.Message)
+        |> Seq.toList
 
-    /// Writes introspection parse error data through the CLI output contract.
-    let private writeIntrospectionParseError (parseResult: ParseResult) =
-        let message =
-            parseResult.Errors
-            |> Seq.filter (isIgnorableIntrospectionParseError >> not)
-            |> Seq.map (fun error -> error.Message)
-            |> String.concat Environment.NewLine
-
-        writeIntrospectionError parseResult message
-
-    /// Coordinates the introspection request command path, including validation, service calls, and output.
+    /// Reports blocking errors or writes the selected command's schema or examples.
     let private handleIntrospectionRequest (parseResult: ParseResult) kind =
         let identity = commandIdentityFromCommandResult parseResult.CommandResult
 
-        match CommandOutputContract.tryFind identity with
-        | Some entry ->
-            let document = CommandOutputContract.introspectionDocument kind entry
-            Common.writeJsonStdout document
-            0
-        | None -> writeIntrospectionError parseResult $"Command '{identity.CommandId}' does not have CLI output contract metadata."
+        match blockingIntrospectionParseErrors identity.CommandId parseResult with
+        | [] ->
+            match CommandOutputContract.tryFind identity with
+            | Some entry ->
+                let document = CommandOutputContract.introspectionDocument kind entry
+                Common.writeJsonStdout document
+                0
+            | None -> writeIntrospectionError parseResult $"Command '{identity.CommandId}' does not have CLI output contract metadata."
+        | errors -> writeIntrospectionError parseResult (String.concat Environment.NewLine errors)
 
     /// Writes json parse error data through the CLI output contract.
     let private writeJsonParseError (parseResult: ParseResult) =
@@ -1461,11 +1463,7 @@ module GraceCommand =
                         isIntrospection <- true
                         Services.parseResult <- parseResult
 
-                        returnValue <-
-                            if hasBlockingIntrospectionParseErrors parseResult then
-                                writeIntrospectionParseError parseResult
-                            else
-                                handleIntrospectionRequest parseResult kind
+                        returnValue <- handleIntrospectionRequest parseResult kind
 
                         raise (IntrospectionExit returnValue)
                     | Some (Error message) ->

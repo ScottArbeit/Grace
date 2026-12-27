@@ -187,7 +187,8 @@ module CommandOutputContractRegistryTests =
                     TestCaseData(group, command, kind)
         ]
 
-    /// The requested document must describe the selected command even when its setting is absent.
+    /// System.CommandLine translates the missing option error into Spanish. Neither document needs that option.
+    [<SetUICulture("es-ES")>]
     [<TestCaseSource(nameof settingIntrospectionCases)>]
     let ``setting introspection needs no boolean`` (group: string, command: string, kind: string) =
         let exitCode, output =
