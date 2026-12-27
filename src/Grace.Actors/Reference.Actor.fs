@@ -502,8 +502,6 @@ module Reference =
 
         let log = loggerFactory.CreateLogger("Reference.Actor")
 
-        let mutable currentCommand = String.Empty
-
         let mutable referenceDto = ReferenceDto.Default
 
         /// What this activation knows about storage after its last state write. A failed write leaves it `Unknown`
@@ -1247,7 +1245,6 @@ module Reference =
 
                 task {
                     do! this.EnsureStateResolvedAsync()
-                    currentCommand <- $"{getDiscriminatedUnionCaseName command} {getDiscriminatedUnionCaseName referenceDto.ReferenceType}"
                     this.correlationId <- metadata.CorrelationId
 
                     match! isValid command metadata with
