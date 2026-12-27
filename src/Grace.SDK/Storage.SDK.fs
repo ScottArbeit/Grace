@@ -15,13 +15,10 @@ open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
 open NodaTime.Text
 open System
-open System.Buffers
 open System.Collections.Generic
 open System.Globalization
 open System.IO
 open System.IO.Compression
-open System.IO.Enumeration
-open System.Linq
 open System.Net
 open System.Net.Http
 open System.Net.Http.Json

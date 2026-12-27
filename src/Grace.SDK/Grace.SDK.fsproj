@@ -48,7 +48,6 @@
 
 	<ItemGroup>
 		<PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
-		<PackageReference Include="Ben.Demystifier" Version="0.4.1" />
 		<PackageReference Include="Polly" Version="8.9.1" />
 	</ItemGroup>
 
