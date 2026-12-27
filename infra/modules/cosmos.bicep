@@ -110,6 +110,72 @@ resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/container
   }
 }
 
+// Grace Server does not create these containers, so the lab provisions the same layouts as the AppHost.
+var libraryContainers = [
+  {
+    name: 'grace-library-control'
+    paths: [
+      '/PartitionKey'
+    ]
+  }
+  {
+    name: 'grace-library-changes'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+    ]
+  }
+  {
+    name: 'grace-library-current'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+    ]
+  }
+  {
+    name: 'grace-library-receipts'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+      '/PartitionKey3'
+    ]
+  }
+  {
+    name: 'grace-library-baselines'
+    paths: [
+      '/PartitionKey'
+      '/PartitionKey2'
+      '/PartitionKey3'
+    ]
+  }
+]
+
+resource libraryContainerResources 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-05-15' = [
+  for libraryContainer in libraryContainers: {
+    parent: database
+    name: libraryContainer.name
+    properties: {
+      resource: {
+        id: libraryContainer.name
+        indexingPolicy: {
+          automatic: true
+          indexingMode: 'consistent'
+          includedPaths: [
+            {
+              path: '/*'
+            }
+          ]
+        }
+        partitionKey: {
+          kind: length(libraryContainer.paths) == 1 ? 'Hash' : 'MultiHash'
+          paths: libraryContainer.paths
+          version: 2
+        }
+      }
+    }
+  }
+]
+
 resource developerAccess 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-05-15' = {
   parent: account
   name: guid(account.id, developerPrincipalId, cosmosDataContributorRoleDefinitionId)

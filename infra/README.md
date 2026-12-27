@@ -33,6 +33,12 @@ The first deployment is intentionally explicit because the immutable image must 
 Create the identity and registry, build the image in ACR, and then deploy the complete profile. These commands create
 billable Azure resources; review the subscription, resource group, names, cost, and cleanup plan before running them.
 
+Both profiles create the five Library containers in the Grace database. The production deployment prompts for
+`libraryTokenSecret`. Supply a base64 encoding of at least 32 random bytes at the secure prompt. Keep it in your
+secret store and reuse it on every deployment so existing Library cursors remain valid. Keep the value out of
+command arguments and deployment outputs. The Container App setting `grace__libraries__token_secret` references
+the `library-token-secret` secret.
+
 PowerShell:
 
 ```powershell

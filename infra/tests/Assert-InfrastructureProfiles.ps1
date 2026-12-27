@@ -1,7 +1,7 @@
 #Requires -Version 7.6
 
 [CmdletBinding()]
-param()
+param([switch] $StaticOnly)
 
 $ErrorActionPreference = 'Stop'
 $infraRoot = Split-Path -Parent $PSScriptRoot
@@ -79,6 +79,19 @@ Assert-Pattern $labTemplate "skuName:\s*'GP_S_Gen5_1'" 'The lab profile must use
 Assert-Pattern $labTemplate "modules/redis-container\.bicep" 'The lab profile must use the disposable Redis container module.'
 Assert-PatternAbsent $labTemplate "modules/redis\.bicep" 'The lab profile must not deploy Azure Managed Redis.'
 
+$cosmosModule = Get-Content -LiteralPath (Join-Path $infraRoot 'modules/cosmos.bicep') -Raw
+foreach ($profile in @($labTemplate, $productionTemplate)) {
+    Assert-Pattern $profile "module\s+cosmos\s+'modules/cosmos\.bicep'" 'Both profiles must deploy the shared Cosmos module.'
+}
+foreach ($template in @($productionTemplate, $containerAppModule)) {
+    Assert-Pattern $template '(?m)^@secure\(\)\s+@minLength\(44\)\s+param libraryTokenSecret string\s*$' 'Require a secure Library token secret without a default.'
+    Assert-PatternAbsent $template '(?im)^output.*libraryTokenSecret' 'Never output the Library token secret.'
+}
+Assert-Pattern $productionTemplate 'libraryTokenSecret:\s*libraryTokenSecret' 'Pass the Library secret to the app module.'
+Assert-Pattern $containerAppModule "secrets:\s*\[\s*\{\s*name:\s*'library-token-secret'\s*value:\s*libraryTokenSecret\s*\}" 'Store the Library secret in Container Apps.'
+Assert-Pattern $containerAppModule "name:\s*'grace__libraries__token_secret',\s*secretRef:\s*'library-token-secret'\s*\}" 'Reference the Library secret in the environment.'
+Assert-PatternAbsent $containerAppModule "name:\s*'grace__libraries__token_secret',\s*value:|env:\s*\[[^\]]*libraryTokenSecret" 'Never inline the Library secret in the environment.'
+Assert-Pattern $cosmosModule 'for libraryContainer in libraryContainers:\s*\{\s*parent: database\s*name: libraryContainer.name' 'Create the Library containers in the Grace database.'
 $libraryContainerLayouts = [ordered]@{
     'grace-library-control' = @('/PartitionKey')
     'grace-library-changes' = @('/PartitionKey', '/PartitionKey2')
@@ -88,9 +101,9 @@ $libraryContainerLayouts = [ordered]@{
 }
 foreach ($libraryContainer in $libraryContainerLayouts.GetEnumerator()) {
     $pathPattern = ($libraryContainer.Value | ForEach-Object { "'$([regex]::Escape($_))'" }) -join '\s*'
-    Assert-Pattern $labTemplate "name:\s*'$([regex]::Escape($libraryContainer.Key))'\s*paths:\s*\[\s*$pathPattern\s*\]" "The lab profile must create $($libraryContainer.Key) with its ordered Library partition-key paths."
+    Assert-Pattern $cosmosModule "name:\s*'$([regex]::Escape($libraryContainer.Key))'\s*paths:\s*\[\s*$pathPattern\s*\]" "Cosmos must create $($libraryContainer.Key) with its ordered Library partition-key paths."
 }
-Assert-Pattern $labTemplate "kind:\s*length\(libraryContainer\.paths\)\s*==\s*1\s*\?\s*'Hash'\s*:\s*'MultiHash'" 'Lab Library containers must use Hash for one path and MultiHash for more.'
+Assert-Pattern $cosmosModule "kind:\s*length\(libraryContainer\.paths\)\s*==\s*1\s*\?\s*'Hash'\s*:\s*'MultiHash'" 'Library containers must use Hash for one path and MultiHash for more.'
 
 Assert-Pattern $productionTemplate 'serverless:\s*false' 'The production-shaped profile must use provisioned Cosmos throughput.'
 Assert-Pattern $productionTemplate 'param\s+cosmosProvisionedThroughput\s+int(\s|$)' 'The production-shaped profile must require Cosmos throughput.'
@@ -157,7 +170,7 @@ Assert-Pattern $containerAppModule "type:\s*'Readiness'" 'Grace Server must have
 Assert-Pattern $containerAppModule "type:\s*'Liveness'" 'Grace Server must have a liveness probe.'
 Assert-Pattern $containerAppModule "path:\s*'/healthz'" 'Grace Server HTTP probes must use the existing health endpoint.'
 Assert-PatternAbsent $containerAppModule '(registryPassword|passwordSecretRef|adminUserEnabled:\s*true)' 'The Container App must not use registry credentials.'
-Assert-PatternAbsent $containerAppModule '(grace__redis__(username|password|ca_certificate)|secretRef)' 'The Container App must not receive Redis credentials, custom trust, or secrets.'
+Assert-PatternAbsent $containerAppModule '(grace__redis__(username|password|ca_certificate)|grace__redis__[^}]*secretRef)' 'The Container App must not receive Redis credentials, custom trust, or secrets.'
 
 Assert-Pattern $graceServerDockerfile 'FROM\s+mcr\.microsoft\.com/dotnet/aspnet:11\.0\s+AS\s+final' 'The production image must use the ASP.NET runtime image.'
 Assert-Pattern $graceServerDockerfile 'dotnet publish[^\r\n]+-c Release' 'The production image must publish Grace Server in Release mode.'
@@ -201,6 +214,11 @@ Assert-Pattern $labRunner "'deployment', 'group', 'create'[\s\S]*Clear-LabRedisD
 Assert-Pattern $labRunner "-PreflightOnly[\s\S]*Invoke-BicepBuilds[\s\S]*'deployment', 'group', 'create'" 'Deploy must reject a pre-existing Grace Server listener before rotating Azure credentials.'
 Assert-PatternAbsent $labRunner 'redis(ServerPrivateKey|AclFile|Password)=\$' 'The runner must not place secure Redis values in Azure CLI arguments.'
 Assert-PatternAbsent $labRunner 'Write-(Host|LabStatus)[^\r\n]*(Password|ServerKeyBase64|AclBase64|CaBase64)' 'The runner must not write generated Redis material to status output.'
+
+if ($StaticOnly) {
+    Write-Host 'Static infrastructure profile assertions passed.'
+    return
+}
 
 $expectedInventory = @(
     [pscustomobject]@{ name = 'expected-redis'; type = 'Microsoft.ContainerInstance/containerGroups' }

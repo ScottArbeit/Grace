@@ -34,6 +34,11 @@ param redisSkuName string
 @description('Immutable Grace Server image in this deployment registry, including its sha256 digest.')
 param graceServerImage string
 
+@description('Stable base64 Library token secret containing at least 32 random bytes.')
+@secure()
+@minLength(44)
+param libraryTokenSecret string
+
 @description('Auth0 issuer URL used to validate Grace CLI access tokens.')
 @minLength(1)
 param oidcAuthority string
@@ -184,6 +189,7 @@ module graceServer 'modules/container-app.bicep' = {
     location: location
     name: containerAppName
     bootstrapSystemAdminUsers: bootstrapSystemAdminUsers
+    libraryTokenSecret: libraryTokenSecret
     oidcAudience: oidcAudience
     oidcAuthority: oidcAuthority
     oidcCliClientId: oidcCliClientId
