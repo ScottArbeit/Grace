@@ -40,6 +40,7 @@ public partial class Program
     private const string GraceEventTopicResourceName = "grace-event-topic";
     private const string GraceEventSubscriptionResourceName = "grace-event-subscription";
     private const string OperationsSqlConnectionStringSettingName = EnvironmentVariables.OperationsSqlConnectionString;
+    private const string OperationsSqlLocalOnlySettingName = EnvironmentVariables.OperationsSqlLocalOnly;
     internal const string DebugAzureBootstrapModeEnvironmentVariable = "GRACE_DEBUGAZURE_BOOTSTRAP_MODE";
     internal const string DebugAzureBootstrapUserIdEnvironmentVariable = "GRACE_DEBUGAZURE_BOOTSTRAP_USER_ID";
     internal const string DebugAzureBootstrapModeSuppress = "Suppress";
@@ -295,6 +296,69 @@ public partial class Program
         }
     }
 
+    /// <summary>
+    /// Returns DebugLocal's Operations SQL connection string, or null when the developer asked to run without Operations SQL.
+    /// Setting neither or both is an error, so a missing connection string never turns storage history off by itself.
+    /// </summary>
+    internal static string? DebugLocalOperationsConnection(string? connection, bool localOnly)
+    {
+        var configured = !string.IsNullOrWhiteSpace(connection);
+        if (configured == localOnly)
+        {
+            throw new InvalidOperationException(
+                $"DebugLocal needs exactly one of these settings: {OperationsSqlConnectionStringSettingName}, or {OperationsSqlLocalOnlySettingName}=true to run without storage history.");
+        }
+
+        return configured ? connection : null;
+    }
+
+    /// <summary>
+    /// Gives a local Grace.Server its Operations SQL settings, and adds a SQL Server container only for a hosted run that asks for one.
+    /// `resolveSetting` looks up the developer's settings, and a hosted run never calls it.
+    /// </summary>
+    internal static void ConfigureLocalOperationsSql<T>(
+        IDistributedApplicationBuilder builder,
+        IResourceBuilder<T> graceServer,
+        bool hosted,
+        string? testRunId,
+        Func<string, string?> resolveSetting)
+        where T : IResourceWithEnvironment, IResourceWithWaitSupport
+    {
+        var localOnly = !hosted && IsTruthy(resolveSetting(OperationsSqlLocalOnlySettingName));
+        var connection = hosted
+            ? HostedOperationsConnection()
+            : DebugLocalOperationsConnection(resolveSetting(OperationsSqlConnectionStringSettingName), localOnly);
+        // Always set, so a hosted server can't inherit the developer's choice.
+        graceServer.WithEnvironment(OperationsSqlLocalOnlySettingName, localOnly ? "true" : "false");
+
+        if (localOnly)
+        {
+            Console.WriteLine("Grace.Server runs without Operations SQL and keeps no storage history.");
+        }
+        else if (connection is null)
+        {
+            var operations = builder.AddSqlServer("operations-sql")
+                .WithImageTag("2025-latest")
+                .WithContainerName($"operations-sql-{testRunId}")
+                .WithLifetime(ContainerLifetime.Session)
+                .AddDatabase("operations", "GraceOperations");
+            graceServer
+                .WithEnvironment(OperationsSqlConnectionStringSettingName, operations.Resource.ConnectionStringExpression)
+                .WaitFor(operations);
+        }
+        else
+        {
+            graceServer.WithEnvironment(OperationsSqlConnectionStringSettingName, connection);
+        }
+    }
+
+    /// <summary>Returns whether a setting's text turns it on.</summary>
+    private static bool IsTruthy(string? value) =>
+        !string.IsNullOrWhiteSpace(value)
+        && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("true", StringComparison.OrdinalIgnoreCase)
+            || value.Equals("yes", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>Hosted validation must choose its own SQL target before creating any external resources.</summary>
     internal static string? HostedOperationsConnection()
     {
@@ -354,11 +418,6 @@ public partial class Program
             var testRunId = isTestRun && Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) is { Length: > 0 } suppliedRunId
                 ? suppliedRunId
                 : null;
-            static bool IsTruthy(string? value) =>
-                !string.IsNullOrWhiteSpace(value)
-                && (value.Equals("1", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("true", StringComparison.OrdinalIgnoreCase)
-                    || value.Equals("yes", StringComparison.OrdinalIgnoreCase));
             var useFixedTestPorts = isTestRun && IsTruthy(Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestFixedPorts));
             if (isolatedRunId is not null && (isPublishMode || isAzureDebugRun || testRunId != isolatedRunId || useFixedTestPorts))
             {
@@ -564,26 +623,7 @@ public partial class Program
                     Console.WriteLine("Configuring Grace.Server for DebugLocal with local emulators.");
                     // Both DebugLocal launchers set GRACE_TESTING. The isolated launcher also supplies a run id.
                     var hosted = testRunId is not null && isolatedRunId is null;
-                    var connection = hosted
-                        ? HostedOperationsConnection()
-                        : ResolveSetting(configuration, OperationsSqlConnectionStringSettingName)
-                            ?? throw new InvalidOperationException($"Set {OperationsSqlConnectionStringSettingName} for DebugLocal.");
-
-                    if (connection is null)
-                    {
-                        var operations = builder.AddSqlServer("operations-sql")
-                            .WithImageTag("2025-latest")
-                            .WithContainerName($"operations-sql-{testRunId}")
-                            .WithLifetime(ContainerLifetime.Session)
-                            .AddDatabase("operations", "GraceOperations");
-                        graceServer
-                            .WithEnvironment(OperationsSqlConnectionStringSettingName, operations.Resource.ConnectionStringExpression)
-                            .WaitFor(operations);
-                    }
-                    else
-                    {
-                        graceServer.WithEnvironment(OperationsSqlConnectionStringSettingName, connection);
-                    }
+                    ConfigureLocalOperationsSql(builder, graceServer, hosted, testRunId, name => ResolveSetting(configuration, name));
 
                     graceServer.WithEnvironment(async context =>
                     {
@@ -789,6 +829,7 @@ public partial class Program
 
                     graceServer
                         .WithEnvironment(OperationsSqlConnectionStringSettingName, operationsSqlConnectionString)
+                        .WithEnvironment(OperationsSqlLocalOnlySettingName, "false")
                         .WithEnvironment(EnvironmentVariables.AzureStorageAccountName, azureStorageAccountName)
                         .WithEnvironment(EnvironmentVariables.AzureStorageConnectionString, azureStorageConnectionString)
                         .WithEnvironment(EnvironmentVariables.AzureCosmosDBEndpoint, cosmosdbEndpoint)

@@ -76,7 +76,7 @@
                 summary: Set owner type
                 value:
                   <<: *ownerBaseExample
-                  OwnerType: Public
+                  OwnerType: public
       responses:
         '200':
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
@@ -103,7 +103,7 @@
                 summary: Set owner search visibility
                 value:
                   <<: *ownerBaseExample
-                  SearchVisibility: Visible
+                  SearchVisibility: visible
       responses:
         '200':
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'

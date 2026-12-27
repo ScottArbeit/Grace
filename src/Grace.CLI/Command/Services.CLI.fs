@@ -3229,28 +3229,10 @@ module Services =
             Recovered: bool
         }
 
-    /// Returns the DirectoryVersionIds a failed server call reported as missing in its `MissingDirectoryVersionIds`
-    /// property, or an empty array for any other failure. Grace.SDK returns a 400 answer with the server's serialized
-    /// GraceError as its Error text, so the property is read from that text when the error itself carries none.
-    let missingDirectoryVersionIds (error: GraceError) : DirectoryVersionId array =
-        match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
-        | [||] when
-            not (String.IsNullOrWhiteSpace error.Error)
-            && error
-                .Error
-                .TrimStart()
-                .StartsWith("{", StringComparison.Ordinal)
-            ->
-            try
-                Grace.Types.DirectoryVersion.MissingDirectoryVersions.get (deserialize<GraceError> error.Error)
-            with
-            | _ -> Array.empty
-        | missingIds -> missingIds
-
     /// Copies the missing DirectoryVersionIds `source` reports onto `error` as its typed property, so an error that
     /// wraps the server's answer in more text still carries them to the renderer.
     let withMissingDirectoryVersionIdsFrom (source: GraceError) (error: GraceError) =
-        match missingDirectoryVersionIds source with
+        match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get source with
         | [||] -> error
         | missingIds ->
             error
@@ -3406,7 +3388,7 @@ module Services =
                 | Ok fileVersions -> return Ok(savedDirectoryVersions, fileVersions)
                 | Error reconstructError -> return Error reconstructError
             | Error error ->
-                match missingDirectoryVersionIds error with
+                match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
                 | [||] -> return Error error
                 | _ ->
                     match! reconstructFileVersionsForIncompleteSavedTree operations newDirectoryVersions Array.empty uploadedFileVersions with
@@ -3468,15 +3450,15 @@ module Services =
                                     $"Reading DirectoryVersion '{id}' to recover a save returned DirectoryVersion '{directoryVersionDto.DirectoryVersion.DirectoryVersionId}' instead. {recoveryStoppedText}"
                                     correlationId
                             )
-                    | Error error when missingDirectoryVersionIds error = [| id |] ->
+                    | Error error when Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error = [| id |] ->
                         missing.Add id |> ignore
                         enqueueChildren id
                     | Error error when
-                        missingDirectoryVersionIds error
+                        Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error
                         |> Array.isEmpty
                         |> not
                         ->
-                        let namedText = String.Join(", ", missingDirectoryVersionIds error)
+                        let namedText = String.Join(", ", Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error)
 
                         failure <-
                             Some(
@@ -3777,7 +3759,7 @@ module Services =
                             Recovered = false
                         }
             | Error error ->
-                match missingDirectoryVersionIds error with
+                match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
                 | [||] -> return Error error
                 | missingIds ->
                     return! rebuildAndRetrySave operations graceStatus newDirectoryVersions directoryVersionsToSave savedDirectoryVersions missingIds
@@ -3820,7 +3802,7 @@ module Services =
             match! createReference (getRootDirectoryVersion outcome.GraceStatus) with
             | Ok created -> return Ok(created, outcome)
             | Error error ->
-                match missingDirectoryVersionIds error with
+                match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
                 | [||] -> return Error error
                 | missingIds ->
                     return!
@@ -3929,7 +3911,7 @@ module Services =
             match! createReference watchRoot with
             | Ok created -> return Ok(created, None)
             | Error error ->
-                match missingDirectoryVersionIds error with
+                match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
                 | [||] -> return Error error
                 | missingIds ->
                     let! (graceStatus, revision) = readGraceStatusWithRevision ()

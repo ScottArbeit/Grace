@@ -17,6 +17,7 @@
     <Compile Include="DirectoryVersionZip.Tests.fs" />
     <Compile Include="EventPublication.Server.Tests.fs" />
     <Compile Include="DirectoryVersionSizeDiagnosis.Server.Tests.fs" />
+    <Compile Include="DirectoryVersionWrite.Tests.fs" />
     <Compile Include="TextContentSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="ArtifactSizeDiagnosis.Server.Tests.fs" />
     <Compile Include="LibrarySizeDiagnosis.Server.Tests.fs" />
@@ -135,6 +136,7 @@
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
     <Compile Include="DirectoryVersion.IncompleteTree.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
+    <Compile Include="PromotionSet.RecomputeTrees.Tests.fs" />
     <Compile Include="ApprovalRequest.Silo.Tests.fs" />
     <Compile Include="RepositoryPublication.Actor.Tests.fs" />
     <Compile Include="Repository.CreateRetry.Tests.fs" />
