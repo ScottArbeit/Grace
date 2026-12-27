@@ -62,6 +62,21 @@ type BranchStorageTests() =
                 + ","
             )
 
+    /// Write synthetic storage JSON independently of Grace. Distinct IDs and times expose reordered events.
+    let history (settings: string list) =
+        let entries = created :: one :: settings
+
+        entries
+        |> List.mapi (fun index json ->
+            json
+                .Replace("\"CorrelationId\":\"test\"", $"\"CorrelationId\":\"change-{index}\"")
+                .Replace("03:04:05Z", $"03:04:0{index}.000Z")
+            |> JsonElement.Parse)
+        |> List.toArray
+
+    /// The first writer knows only the Boolean representation of EnabledSave.
+    let saveV1 enabled = entry (if enabled then """{"enabledSave":true}""" else """{"enabledSave":false}""")
+
     /// Reads a single event through the same options used for a Cosmos document.
     let read (json: string) = JsonSerializer.Deserialize<BranchEvent>(json, BranchStorage.options)
 
@@ -77,6 +92,26 @@ type BranchStorageTests() =
 
         let saved: BranchEvent = { Event = BranchEventType.Revealed("op", choice, id); Metadata = (read all).Metadata }
         JsonSerializer.SerializeToElement(saved, BranchStorage.options)
+
+    [<Test>]
+    member _.BaselineReaderReplaysIndependentBooleanChanges() =
+        let saved = history [ saveV1 false; saveV1 true ]
+
+        let events =
+            saved
+            |> Array.map (fun json -> read (json.GetRawText()))
+
+        Assert.That(
+            (Services.foldPersistedBranchEvents events[..2])
+                .SaveEnabled,
+            Is.False
+        )
+
+        Assert.That(
+            (Services.foldPersistedBranchEvents events)
+                .SaveEnabled,
+            Is.True
+        )
 
     [<Test>]
     member _.RejectUnreadableValuesBeforeTheStoreOrPublisherReceivesThem() =
