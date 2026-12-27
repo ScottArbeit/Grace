@@ -88,6 +88,9 @@ module WorkItem =
         | LinkValidationResult of validationResultId: ValidationResultId
         | UnlinkValidationResult of validationResultId: ValidationResultId
         | AddComment of comment: WorkItemComment
+        /// Changes several fields together: every change is saved or none is. It accepts only commands that set the
+        /// title, status, constraints or one of the notes fields.
+        | UpdateFields of commands: WorkItemCommand list
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<WorkItemCommand>()

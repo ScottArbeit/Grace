@@ -42,9 +42,6 @@ module PromotionQueue =
 
             Task.CompletedTask
 
-        /// Retire the activation so the next turn reloads both the event history and its ETag.
-        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
-
         /// Applies one persisted PromotionQueue event to this activation's in-memory state.
         member private this.ApplyEvent(queueEvent: PromotionQueueEvent) =
             task {
@@ -52,7 +49,7 @@ module PromotionQueue =
 
                 try
                     state.State.Add(queueEvent)
-                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                    do! state.WriteStateAsync()
 
                     promotionQueue <-
                         promotionQueue

@@ -171,9 +171,6 @@ type SimulatedGrainTurns(name: string, timeout: TimeSpan) =
     static let crossTurnCalls = System.Collections.Concurrent.ConcurrentQueue<string * string>()
     let gate = new SemaphoreSlim(1, 1)
 
-    /// The grain whose turn the current call chain is running in, if any.
-    static member CurrentTurn = currentTurn.Value
-
     /// Every call made from inside another grain's turn, as (caller, callee).
     static member CrossTurnCalls = crossTurnCalls
 
@@ -300,7 +297,7 @@ module ActorTestHarness =
             .GetField("<Runtime>k__BackingField", instanceMembers)
             .SetValue(grain, runtime)
 
-    /// The Cosmos SDK serializer Grace's grain storage uses, configured with Grace's production JSON options.
+    /// Default serializer for tests of the shared domain encoding.
     let cosmosSerializer =
         Microsoft
             .Azure
@@ -317,7 +314,7 @@ module ActorTestHarness =
             .MakeGenericType(stateType)
 
     /// Writes `state` as Cosmos grain storage stores it: inside a `GrainStateEntity<'T>`, through the Cosmos serializer.
-    let toCosmosGrainDocument<'T> (state: 'T) =
+    let toCosmosGrainDocumentWith<'T> (serializer: Microsoft.Azure.Cosmos.CosmosSerializer) (state: 'T) =
         let entityType = grainStateEntityType typeof<'T>
         let entity = Activator.CreateInstance entityType
 
@@ -341,7 +338,7 @@ module ActorTestHarness =
             typeof<Microsoft.Azure.Cosmos.CosmosSerializer>
                 .GetMethod("ToStream")
                 .MakeGenericMethod(entityType)
-                .Invoke(cosmosSerializer, [| entity |])
+                .Invoke(serializer, [| entity |])
             :?> Stream
 
         use reader = new StreamReader(stream)
@@ -349,7 +346,7 @@ module ActorTestHarness =
 
     /// Reads one stored grain document as Cosmos grain storage loads it, and returns its state. A rejected document
     /// raises the serializer's own exception.
-    let fromCosmosGrainDocument<'T> (document: string) : 'T =
+    let fromCosmosGrainDocumentWith<'T> (serializer: Microsoft.Azure.Cosmos.CosmosSerializer) (document: string) : 'T =
         let entityType = grainStateEntityType typeof<'T>
         use stream = new MemoryStream(Encoding.UTF8.GetBytes document)
 
@@ -358,11 +355,17 @@ module ActorTestHarness =
                 typeof<Microsoft.Azure.Cosmos.CosmosSerializer>
                     .GetMethod("FromStream")
                     .MakeGenericMethod(entityType)
-                    .Invoke(cosmosSerializer, [| box stream |])
+                    .Invoke(serializer, [| box stream |])
             with
             | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
 
         entityType.GetProperty("State").GetValue(entity) :?> 'T
+
+    /// Write a document with the shared serializer.
+    let toCosmosGrainDocument<'T> (state: 'T) = toCosmosGrainDocumentWith cosmosSerializer state
+
+    /// Read a document with the shared serializer.
+    let fromCosmosGrainDocument<'T> document = fromCosmosGrainDocumentWith<'T> cosmosSerializer document
 
     /// A stored counter document, kept as the Cosmos grain document JSON an activation would read.
     let counterDocument () =

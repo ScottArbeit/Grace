@@ -132,6 +132,9 @@ module ValidationSet =
                                             (ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist)
                                             eventMetadata.CorrelationId
                                     )
+                            // The caller may have read its copy before DeleteLogical.
+                            | ValidationSetCommand.Update _ when validationSet.DeletedAt.IsSome ->
+                                return Error(GraceError.Create "The ValidationSet was deleted." eventMetadata.CorrelationId)
                             | _ -> return Ok validationSetCommand
                     }
 

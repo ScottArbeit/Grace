@@ -1243,3 +1243,61 @@ type ManifestContributionWorkflowActorTests() =
                     }
                     :> Task)
         }
+
+    /// One block is counted, the next is refused, and saving the progress between them fails, either before it reaches storage
+    /// or with its reply lost. The caller still gets the refusal, and nothing more is written from the uncertain state. The next
+    /// call reads what storage holds and saves the refusal, and a later success counts each block once.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RefusedRangeIsReportedWhenSavingTheProgressBeforeItFails(progressLands: bool) =
+        task {
+            let counted = ContentBlockAddress(String('d', 64))
+            let refused = ContentBlockAddress(String('e', 64))
+
+            let contribution = RetriedContribution(repositoryId, storagePoolId, manifestAddress, ManifestContributionDirection.Increment, [ counted; refused ])
+
+            let refusal = $"ContentBlockMetadata does not exist for workflow range {storagePoolId}/{refused}."
+
+            let failProgress (saved: ManifestContributionWorkflowDto) =
+                if saved.CompletedRanges.Length > 0 then
+                    raise (TimeoutException "The progress write failed.")
+
+            do!
+                contribution.Run (fun () ->
+                    task {
+                        do! contribution.Upload(counted, 0)
+
+                        if progressLands then
+                            contribution.Stored.AfterCommit <- failProgress
+                        else
+                            contribution.Stored.BeforeCommit <- failProgress
+
+                        let! firstError = contribution.StartError()
+                        contribution.Stored.AfterCommit <- ignore
+                        contribution.Stored.BeforeCommit <- ignore
+                        Assert.That(firstError, Is.EqualTo(refusal), "The caller sees why the block was refused.")
+                        Assert.That(contribution.Saved.CompletedRanges, Has.Length.EqualTo(if progressLands then 1 else 0))
+                        Assert.That(contribution.Saved.FailedRanges, Is.Empty, "Nothing is saved from state a failed write left uncertain.")
+                        Assert.That(contribution.Stored.RejectedWrites, Is.Zero)
+
+                        let! retryError = contribution.StartError()
+                        Assert.That(retryError, Is.EqualTo(refusal))
+                        Assert.That(contribution.Saved.CompletedRanges, Has.Length.EqualTo(1))
+                        Assert.That(contribution.Saved.FailedRanges, Has.Length.EqualTo(1))
+                        Assert.That(contribution.Saved.FailedRanges[0].Message, Is.EqualTo(refusal))
+
+                        do! contribution.Upload(refused, 0)
+                        let! successError = contribution.StartError()
+                        Assert.That(successError, Is.EqualTo("none"))
+                        Assert.That(contribution.Saved.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
+                        Assert.That(contribution.Saved.FailedRanges, Is.Empty)
+
+                        for address in [ counted; refused ] do
+                            let! current = (contribution.Block address).Get "corr-counts"
+
+                            for range in current.Value.Ranges do
+                                Assert.That(range.ActiveManifestCount, Is.EqualTo(1), $"Block {address} is counted once.")
+                    }
+                    :> Task)
+        }

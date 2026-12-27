@@ -118,6 +118,12 @@ module internal WatchSession =
     /// here, because a configuration saved before versions existed has none. Commands must call mayUseStatus instead.
     let mayConfirmOwnStatus watchIsRunning (selected: Guid) (published: Guid) = watchIsRunning && selected = published
 
+    /// Reports whether a command that changes local state must refuse because of the Watch that wrote a status.
+    /// The caller reads the status first, which is the opposite order from readStatusAfterLock. A starting Watch closes its
+    /// claim only after it takes the lock, so a lock that is free after the status was read means that its writer stopped.
+    /// When the lock can't be checked, the status alone decides.
+    let mustRefuse statusReportsLiveWatch (observeLock: unit -> LockObservation) = statusReportsLiveWatch && observeLock () <> Free
+
     /// Remembers the ConfigurationVersionId that was current before a flow began to read Grace Status.
     /// A configuration saved after that read then can't be paired with the older root.
     type ConfigurationVersionHold() =

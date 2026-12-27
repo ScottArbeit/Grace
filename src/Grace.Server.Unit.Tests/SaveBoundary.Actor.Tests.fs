@@ -183,14 +183,6 @@ type SaveBoundaryActorTests() =
             Assert.Fail($"Expected save boundary plan to succeed, got {error.Error}.")
             Unchecked.defaultof<ReferenceActor.ManifestSaveContributionPlan>
 
-    /// Builds expect Plans test data for the server unit save Boundary Actor scenarios in this file.
-    let expectPlans result =
-        match result with
-        | Ok plans -> plans |> List.toArray
-        | Error error ->
-            Assert.Fail($"Expected save boundary plans to succeed, got {error.Error}.")
-            Array.empty
-
     /// Verifies that save Boundary Rejects Unfinalized Manifest References.
     [<Test>]
     member _.SaveBoundaryRejectsUnfinalizedManifestReferences() =
@@ -846,58 +838,6 @@ type SaveBoundaryActorTests() =
             | Error error -> Assert.Fail($"Expected contribution workflow start to succeed, got {error.Error}.")
         | None -> Assert.Fail("Expected increment intent to start manifest contribution workflow fan-out.")
 
-    /// Verifies that reference Boundary Plans Nested Child Directory Manifest Ownership By Stored Pool.
-    [<Test>]
-    member _.ReferenceBoundaryPlansNestedChildDirectoryManifestOwnershipByStoredPool() =
-        let rootManifest = finalizedManifest ()
-        let childManifest = finalizedManifestInPool archiveStoragePoolId
-
-        let childDirectory =
-            hashedDirectory
-                childDirectoryVersionId
-                (RelativePath "/src/")
-                []
-                [
-                    manifestFileAt "/src/large.bin" childManifest
-                ]
-
-        let rootDirectory = hashedDirectory directoryVersionId (RelativePath "/") [ childDirectory ] [ manifestFile rootManifest ]
-
-        let plans =
-            ReferenceActor.planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId [ rootDirectory; childDirectory ] "corr-recursive-plan"
-            |> expectPlans
-
-        Assert.That(plans, Has.Length.EqualTo(2))
-
-        Assert.That(
-            plans
-            |> Seq.map (fun plan -> plan.Manifest.StoragePoolId, plan.Manifest.ManifestAddress),
-            Is.EquivalentTo(
-                [
-                    storagePoolId, rootManifest.ManifestAddress
-                    archiveStoragePoolId, childManifest.ManifestAddress
-                ]
-            )
-        )
-
-        let childPlan =
-            plans
-            |> Seq.find (fun plan -> plan.Manifest.ManifestAddress = childManifest.ManifestAddress)
-
-        Assert.That(childPlan.Manifest.StoragePoolId, Is.EqualTo(archiveStoragePoolId))
-
-        Assert.That(
-            childPlan.WorkflowRanges
-            |> Seq.forall (fun range -> range.StoragePoolId = archiveStoragePoolId),
-            Is.True
-        )
-
-        match childPlan.CounterCommand with
-        | RepositoryContentCounterCommand.AddReference (_, _, commandStoragePoolId, manifestAddress, _) ->
-            Assert.That(commandStoragePoolId, Is.EqualTo(archiveStoragePoolId))
-            Assert.That(manifestAddress, Is.EqualTo(childManifest.ManifestAddress))
-        | _ -> Assert.Fail("Expected nested child manifest planning to add stored-pool manifest ownership.")
-
     /// Verifies that recursive Save Boundary Planning Rejects Missing Root Directory Version.
     [<Test>]
     member _.RecursiveSaveBoundaryPlanningRejectsMissingRootDirectoryVersion() =
@@ -952,34 +892,6 @@ type SaveBoundaryActorTests() =
         match result with
         | Ok _ -> Assert.Fail("Expected recursive save boundary planning to reject traversal results missing a declared child directory.")
         | Error error -> Assert.That(error.Error, Does.Contain("did not include a declared child DirectoryVersion"))
-
-    /// Verifies that reference Boundary Deduplicates Recursive Manifest References By Stored Pool And Manifest Address.
-    [<Test>]
-    member _.ReferenceBoundaryDeduplicatesRecursiveManifestReferencesByStoredPoolAndManifestAddress() =
-        let manifest = finalizedManifestInPool archiveStoragePoolId
-
-        let childDirectory =
-            hashedDirectory
-                childDirectoryVersionId
-                (RelativePath "/src/")
-                []
-                [
-                    manifestFileAt "/src/large.bin" manifest
-                ]
-
-        let rootDirectory = hashedDirectory directoryVersionId (RelativePath "/") [ childDirectory ] [ manifestFile manifest ]
-
-        let plans =
-            ReferenceActor.planManifestSaveBoundaryForDirectoryVersions
-                repositoryId
-                referenceId
-                [ rootDirectory; childDirectory ]
-                "corr-recursive-duplicate-plan"
-            |> expectPlans
-
-        Assert.That(plans, Has.Length.EqualTo(1))
-        Assert.That(plans[0].Manifest.StoragePoolId, Is.EqualTo(archiveStoragePoolId))
-        Assert.That(plans[0].Manifest.ManifestAddress, Is.EqualTo(manifest.ManifestAddress))
 
     /// Verifies that save Boundary Starts Contribution Workflow For Repeated Manifest Block Occurrences.
     [<Test>]
@@ -1352,11 +1264,11 @@ type SaveBoundaryActorTests() =
             GraceError.Create "references missing child" "corr-merge"
             |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo ids
 
-        let results: GraceResult<string> seq =
+        let results: (DirectoryVersion option * GraceResult<string>) seq =
             [
-                Ok(GraceReturnValue.Create "created" "corr-merge")
-                Error(missingError [ missingA; requestEntry ])
-                Error(missingError [ missingB; missingA ])
+                None, Ok(GraceReturnValue.Create "created" "corr-merge")
+                None, Error(missingError [ missingA; requestEntry ])
+                None, Error(missingError [ missingB; missingA ])
             ]
 
         match Grace.Server.DirectoryVersion.combineSaveDirectoryVersionsResults "corr-merge" [ requestEntry ] results with

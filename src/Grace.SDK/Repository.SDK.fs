@@ -29,8 +29,7 @@ type Repository() =
     /// Registers repository metadata under the requested organization.
     /// </summary>
     /// <param name="parameters">Values to use when creating the new repository.</param>
-    static member public Create(parameters: CreateRepositoryParameters) =
-        Repository.CreateWith(parameters, postServer<CreateRepositoryParameters, String>)
+    static member public Create(parameters: CreateRepositoryParameters) = Repository.CreateWith(parameters, postServer<CreateRepositoryParameters, String>)
 
     /// <summary>
     /// Initializes repository storage and default branch state after the repository record exists.

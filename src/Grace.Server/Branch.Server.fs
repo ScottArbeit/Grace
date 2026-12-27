@@ -703,6 +703,14 @@ module Branch =
                         .ToArray()
         }
 
+    /// Checks whether a Reveal may keep its BasedOn link. A Public base qualifies. So does a RepositoryOwned base on the same
+    /// Branch, because everyone who can read the Branch already sees it. Private contributor work and a private base on
+    /// another Branch don't.
+    let private canRevealBasedOn (referenceDto: Reference.ReferenceDto) (basedOnReference: Reference.ReferenceDto) =
+        basedOnReference.Visibility = ResourceVisibility.Public
+        || (basedOnReference.Ownership = ResourceOwnership.RepositoryOwned
+            && basedOnReference.BranchId = referenceDto.BranchId)
+
     /// Validates that a reveal will not disclose hidden reference or non-terminal promotion-review links.
     let private validateRevealLinks context branchDto repositoryId selectedReferenceId (referenceDto: Reference.ReferenceDto) correlationId =
         task {
@@ -723,8 +731,7 @@ module Branch =
                                     .enhance(nameof ReferenceId, selectedReferenceId)
                                     .enhance ("BasedOnReferenceId", basedOnReferenceId)
                             )
-                    elif basedOnReference.Visibility
-                         <> ResourceVisibility.Public then
+                    elif not (canRevealBasedOn referenceDto basedOnReference) then
                         error <-
                             Some(
                                 (GraceError.Create "Reference reveal cannot disclose a private BasedOn reference." correlationId)
@@ -1535,10 +1542,6 @@ module Branch =
     let private tryResolveRootDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
         task { return! getRootDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
 
-    /// Resolves try resolve directory version for hash query data from request or repository state.
-    let private tryResolveDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
-        task { return! Services.getDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
-
     /// Checks every path under one resolved root against the Library catalog in a single read. A path the catalog owns
     /// is recorded as this request's rejection, so the Branch command is never sent. Otherwise the command carries the
     /// Library anchor from that same read. A failed read throws, and the request fails before anything is sent.
@@ -1644,6 +1647,9 @@ module Branch =
 
     /// Validates the caller-supplied stable identity required by every Reference producer.
     let validateReferenceId referenceId = Guid.isNotEmpty referenceId BranchError.InvalidReferenceId
+
+    /// Assign permits an empty message and has no length limit. Use the optional Reference message null check.
+    let internal validateAssignMessage (parameters: AssignParameters) = String.maxLength parameters.Message Int32.MaxValue BranchError.StringIsTooLong
 
     /// Preserves the focused Commit validation seam while using the Reference-wide identity rule.
     let validateCommitReferenceId (parameters: CommitReferenceParameters) = validateReferenceId parameters.ReferenceId
@@ -2249,6 +2255,7 @@ module Branch =
                 let validations (parameters: AssignParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
+                        validateAssignMessage parameters
                         String.isEmptyOrValidSha256HashPrefix parameters.Sha256Hash BranchError.InvalidSha256Hash
                         String.isEmptyOrValidBlake3HashPrefix parameters.Blake3Hash BranchError.InvalidBlake3Hash
                         Input.oneOfTheseValuesMustBeProvided

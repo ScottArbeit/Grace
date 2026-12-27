@@ -14,8 +14,11 @@ open System.Threading.Tasks
 /// Version-control work runs on the same tick whatever happens here. Only cancellation of Watch itself propagates.
 module internal LibraryWatch =
 
-    /// The ordinary interval between Library pulls, and between catalog refreshes, while nothing is failing.
-    let pullInterval = TimeSpan.FromSeconds 5.0
+    /// Recover missed content hints and local edits when the last sync caught up.
+    let private idleSyncInterval = TimeSpan.FromSeconds 60.0
+
+    /// Recover missed Repository notifications even when Library sync is disabled or paused.
+    let private catalogInterval = TimeSpan.FromSeconds 60.0
 
     /// Spaces retries after consecutive failures: 5 seconds, doubling each time, capped at 5 minutes.
     let retryDelay consecutiveFailures =
@@ -97,6 +100,26 @@ module internal LibraryWatch =
             MayHaveFailures: Set<SyncFailureSource>
         }
 
+    /// Coalesce hints for this Watch connection. Only the timer reads the catalog and updates exclusions.
+    type CatalogRefresh(repositoryId: Guid, wakeSync: unit -> unit) =
+        let mutable pending = 0
+
+        /// Refresh exclusions on every copy and let participating copies adopt added roots promptly.
+        member _.Changed(id: Guid) =
+            if id = repositoryId then
+                Interlocked.Exchange(&pending, 1) |> ignore
+                wakeSync ()
+
+        /// A catalog change may have occurred while the connection was down.
+        member _.Reconnected() = Interlocked.Exchange(&pending, 1) |> ignore
+
+        /// Consume the request before the read so a change during the read schedules another refresh.
+        member _.BeforeTick(state: State) =
+            if Interlocked.Exchange(&pending, 0) = 1 then
+                { state with NextCatalogRefresh = DateTime.MinValue }
+            else
+                state
+
     /// Match the Windows observation queue even when the spellings differ in case.
     let private noLocks = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase)
 
@@ -108,7 +131,7 @@ module internal LibraryWatch =
             SyncFailures = 0
             LockedPaths = noLocks
             LockAttempts = 0
-            NextCatalogRefresh = now + pullInterval
+            NextCatalogRefresh = now + catalogInterval
             CatalogFailures = 0
             MayHaveFailures =
                 Set.ofList [ SyncFailureSource.Watch
@@ -131,7 +154,7 @@ module internal LibraryWatch =
             elif paths.SetEquals state.LockedPaths then state.LockAttempts + 1
             else 1
 
-        let delay = if attempts = 0 then pullInterval else retryDelay attempts
+        let delay = if attempts = 0 then idleSyncInterval else retryDelay attempts
         { state with SyncFailures = 0; LockedPaths = paths; LockAttempts = attempts; NextSync = now + delay }
 
     /// Reports whether an exception means Watch itself is stopping, which is the only thing allowed to propagate.
@@ -203,15 +226,21 @@ module internal LibraryWatch =
 
                     if status.Enabled && not status.Paused then
                         do! ports.EnsureRegistered()
-                        do! ports.Classify()
-                        state <- clearIfNeeded ports SyncFailureSource.Watch state
 
-                        runDue <-
+                        let needsSync =
                             state.SyncFailures > 0
                             || woke
                             || observed
                             || status.State <> "current"
+                            || status.PendingOperationCount > 0
                             || now >= state.NextSync
+
+                        // An edit can arrive after the timer sampled the queue. Leave it queued on idle ticks.
+                        if needsSync then
+                            do! ports.Classify()
+                            runDue <- true
+
+                        state <- clearIfNeeded ports SyncFailureSource.Watch state
                     else
                         // A paused or disabled copy has nothing to retry.
                         state <- clearIfNeeded ports SyncFailureSource.Watch { state with SyncFailures = 0; LockedPaths = noLocks; LockAttempts = 0 }
@@ -251,7 +280,7 @@ module internal LibraryWatch =
                         clearIfNeeded
                             ports
                             SyncFailureSource.Catalog
-                            { state with Catalog = catalog; CatalogFailures = 0; NextCatalogRefresh = ports.Now() + pullInterval }
+                            { state with Catalog = catalog; CatalogFailures = 0; NextCatalogRefresh = ports.Now() + catalogInterval }
                 with
                 | ex when not (isStopping cancellationToken ex) ->
                     let failure =

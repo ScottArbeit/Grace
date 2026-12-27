@@ -129,7 +129,7 @@ module Artifact =
                         |> ArtifactMetadata.UpdateDto artifactEvent
 
                     eventState.State.Add(artifactEvent)
-                    do! writeStateOrRetireActivation eventState (fun () -> this.DeactivateActorOnIdle())
+                    do! eventState.WriteStateAsync()
 
                     artifact <- updatedArtifact
 

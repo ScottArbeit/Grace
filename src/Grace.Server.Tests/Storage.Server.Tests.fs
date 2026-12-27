@@ -2439,7 +2439,7 @@ type StorageManifestUploadSessionRoutes() =
             setStorageParameters wrongPoolDownload repositoryId correlationId
             applyContentBlockDownloadProof wrongPoolDownload referenceId fileVersion
             wrongPoolDownload.ContentBlockAddress <- block.Address
-            wrongPoolDownload.StoragePoolId <- StoragePoolRouting.repositoryDedupeStoragePoolId (Guid.Parse repositoryId)
+            wrongPoolDownload.StoragePoolId <- StoragePoolId "pool-other"
             wrongPoolDownload.ManifestAddress <- manifest.ManifestAddress
 
             let! wrongPoolDownloadResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent wrongPoolDownload)
@@ -2721,16 +2721,16 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(Convert.ToHexString(firstDownloadedBlock), Is.EqualTo(Convert.ToHexString(block.Payload)))
             Assert.That(Convert.ToHexString(secondDownloadedBlock), Is.EqualTo(Convert.ToHexString(block.Payload)))
 
-            let oldRepositoryScopedPool = StoragePoolRouting.repositoryDedupeStoragePoolId (Guid.Parse secondRepositoryId)
+            let wrongPoolId = StoragePoolId "pool-other"
 
-            Assert.That(oldRepositoryScopedPool, Is.Not.EqualTo(sharedStoragePoolId))
-            Assert.That(candidate.StoragePoolId, Is.Not.EqualTo(oldRepositoryScopedPool))
+            Assert.That(wrongPoolId, Is.Not.EqualTo(sharedStoragePoolId))
+            Assert.That(candidate.StoragePoolId, Is.Not.EqualTo(wrongPoolId))
 
             let wrongPoolDownload = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters wrongPoolDownload secondRepositoryId secondCorrelationId
             applyContentBlockDownloadProof wrongPoolDownload secondReferenceId secondFileVersion
             wrongPoolDownload.ContentBlockAddress <- block.Address
-            wrongPoolDownload.StoragePoolId <- oldRepositoryScopedPool
+            wrongPoolDownload.StoragePoolId <- wrongPoolId
             wrongPoolDownload.ManifestAddress <- secondManifest.ManifestAddress
 
             let! wrongPoolResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent wrongPoolDownload)
@@ -2742,7 +2742,7 @@ type StorageManifestUploadSessionRoutes() =
 
             writeReceipt
                 "same-pool discovery through the Storage routes"
-                "a second repository discovered the first repository's saved block in the shared storage pool, claimed its range and finalized without uploading it; both downloads returned its bytes from one placement; a repository-scoped pool was refused"
+                "a second repository discovered the first repository's saved block in the shared storage pool, claimed its range and finalized without uploading it; both downloads returned its bytes from one placement; a download from the wrong pool was refused"
         }
 
     /// Verifies the large binary save lifecycle requires finalized manifest and downloads after route change scenario.
@@ -2889,7 +2889,7 @@ type StorageManifestUploadSessionRoutes() =
             setStorageParameters wrongPoolDownload repositoryId correlationId
             applyContentBlockDownloadProof wrongPoolDownload savedBranch.LatestSave.ReferenceId manifestFileVersion
             wrongPoolDownload.ContentBlockAddress <- firstBlock.Address
-            wrongPoolDownload.StoragePoolId <- StoragePoolRouting.repositoryDedupeStoragePoolId (Guid.Parse repositoryId)
+            wrongPoolDownload.StoragePoolId <- StoragePoolId "pool-other"
             wrongPoolDownload.ManifestAddress <- manifest.ManifestAddress
 
             let! wrongPoolDownloadResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent wrongPoolDownload)

@@ -454,18 +454,9 @@ module Branch =
         task {
             let promotionSetActorProxy = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
 
-            let! promotionSetDto = promotionSetActorProxy.Get correlationId
-            let! promotionSetEvents = promotionSetActorProxy.GetEvents correlationId
-
-            let expectedTerminalReferenceId =
-                promotionSetEvents
-                |> Seq.rev
-                |> Seq.tryPick (fun promotionSetEvent ->
-                    match promotionSetEvent.Event with
-                    | Grace.Types.PromotionSet.PromotionSetEventType.Applied terminalReferenceId -> Some terminalReferenceId
-                    | _ -> None)
-
-            return promotionSetDto.Status, expectedTerminalReferenceId
+            match! promotionSetActorProxy.GetOutcome correlationId with
+            | Some outcome -> return outcome.CommittedStatus, outcome.AppliedReferenceId
+            | None -> return invalidOp "The PromotionSet write outcome is unknown."
         }
 
     /// Returns the first of the newest-first Promotions that may advance the public Branch projection: a live ordinary
@@ -864,6 +855,56 @@ module Branch =
                 selectedRebase
         }
 
+    /// The most References a Branch rebuild reads in its first query, across every type it needs.
+    [<Literal>]
+    let private NewestReferencesRead = 20
+
+    /// Reads the newest live Reference of each type a Branch rebuild needs. `historyOnlyTypes` are the ones among
+    /// `referenceTypes` that only the Branch's history admits; see historyOnlyReconstructionReferenceTypes.
+    ///
+    /// The first query reads the Branch's newest References of all the types together, and only the types those don't
+    /// settle are read again, one query each. A Tag or External has no slot of its own and matters only as the latest
+    /// Reference, so once any type is settled an unsettled one is older than that and isn't read. The result then leaves
+    /// it out.
+    let internal readLatestReferencesByType
+        (referenceTypes: ReferenceType array)
+        (historyOnlyTypes: ReferenceType array)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        =
+        task {
+            let isHistoryOnly referenceType = historyOnlyTypes |> Array.contains referenceType
+
+            // The types only the history admits share one query, so this is how many a read by type opens. A rebuild that
+            // needs only one gains nothing from reading the newest References first.
+            let queriesByType =
+                referenceTypes.Length - historyOnlyTypes.Length
+                + min 1 historyOnlyTypes.Length
+
+            let! newest, unsettled =
+                if queriesByType > 1 then
+                    getLatestReferenceOfEachTypeInOneQuery (Some NewestReferencesRead) referenceTypes repositoryId branchId
+                else
+                    Task.FromResult((Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>), referenceTypes)
+
+            let remaining =
+                unsettled
+                |> Array.filter (fun referenceType ->
+                    newest.Count = 0
+                    || (referenceType <> ReferenceType.Tag
+                        && referenceType <> ReferenceType.External))
+
+            let! provenReferences = getLatestReferenceByReferenceTypes (remaining |> Array.filter (isHistoryOnly >> not)) repositoryId branchId
+            let! historyOnlyReferences, _ = getLatestReferenceOfEachTypeInOneQuery None (remaining |> Array.filter isHistoryOnly) repositoryId branchId
+
+            return
+                Seq.concat [ newest :> seq<KeyValuePair<ReferenceType, ReferenceDto>>
+                             provenReferences
+                             historyOnlyReferences ]
+                |> Dictionary<ReferenceType, ReferenceDto>
+                :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
+        }
+
     /// Builds the public Branch command result without mutating the aggregate a second time for exact Commit retries.
     let private createBranchCommandReturnValue (branchDto: BranchDto) (branchEvent: BranchEvent) =
         let returnValue = GraceReturnValue.Create "Branch command succeeded." branchEvent.Metadata.CorrelationId
@@ -895,9 +936,8 @@ module Branch =
 
         returnValue
 
-    /// Implements the Orleans grain for branch actor. Orleans admits only MarkForRecompute while another request on this
-    /// activation is suspended (see MayInterleaveWhileBusy), so a PromotionSet that marks this Branch from inside its
-    /// Apply turn never waits on a Branch request that is waiting on that PromotionSet (Issue #1342).
+    /// A Branch rebuild can wait for the same PromotionSet that needs to read the last Promotion or mark the Branch
+    /// for recomputation. Admit those two calls while the rebuild is suspended (Issue #1342 and Issue #34).
     [<Orleans.Concurrency.MayInterleave("MayInterleaveWhileBusy")>]
     type BranchActor([<PersistentState(StateName.Branch, Constants.GraceActorStorage)>] state: IPersistentState<List<BranchEvent>>) =
         inherit Grain()
@@ -910,7 +950,7 @@ module Branch =
 
         let mutable currentCommand = String.Empty
 
-        /// Set by MarkForRecompute, which may run while another request is suspended. Only Get consumes it, so a mark
+        /// Set by MarkForRecompute, which may run while another request is suspended. Refresh consumes it, so a mark
         /// never changes the DTO, command or correlation of a request in flight, and survives any rebuild that started
         /// before it.
         let mutable recomputeRequested = false
@@ -954,19 +994,12 @@ module Branch =
                 let referenceTypes = projectionReconstructionReferenceTypes state.State branchDto
                 let historyOnlyTypes = historyOnlyReconstructionReferenceTypes state.State branchDto
 
-                // Each type the Branch can prove it reads is one query, as before; the types only its history admits share one.
-                let provenTypes =
-                    referenceTypes
-                    |> Array.filter (fun referenceType -> not (historyOnlyTypes |> Array.contains referenceType))
-
-                let! provenReferences = getLatestReferenceByReferenceTypes provenTypes branchDto.RepositoryId branchDto.BranchId
-                let! historyOnlyReferences = getLatestReferenceOfEachTypeInOneQuery historyOnlyTypes branchDto.RepositoryId branchDto.BranchId
-                let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
-
-                for KeyValue (referenceType, referenceDto) in Seq.append provenReferences historyOnlyReferences do
-                    queriedReferences[referenceType] <- referenceDto
-
-                let! latestProjectablePromotion = getLatestProjectablePromotion branchDto correlationId
+                // Neither read depends on the other, so they run together. If either fails, the rebuild fails.
+                let referencesRead = readLatestReferencesByType referenceTypes historyOnlyTypes branchDto.RepositoryId branchDto.BranchId
+                let promotionRead = getLatestProjectablePromotion branchDto correlationId
+                do! Task.WhenAll(referencesRead :> Task, promotionRead :> Task)
+                let! queriedReferences = referencesRead
+                let! latestProjectablePromotion = promotionRead
 
                 let! projected, selectedRebase =
                     projectLatestReferences
@@ -974,7 +1007,7 @@ module Branch =
                         durableBranchDto
                         currentRebase.ReferenceId
                         referenceTypes
-                        (queriedReferences :> IReadOnlyDictionary<ReferenceType, ReferenceDto>)
+                        queriedReferences
                         latestProjectablePromotion
                         (readPromotionSetOutcome branchDto.RepositoryId correlationId)
                         (fun referenceId ->
@@ -1012,11 +1045,58 @@ module Branch =
                         return { projected with BasedOn = selectBasedOnProjection durableBranchDto.BasedOn (Some(copy, basedOn)) latestProjectablePromotion }
             }
 
-        /// Rebuilds the latest-Reference projection when a mark or a new activation left it stale, so the caller sees the
-        /// Branch's current latest Promotion. A pending mark is consumed before the first await, so a mark that arrives
-        /// during the rebuild stays pending, and a failed rebuild leaves the projection marked.
-        let refreshLatestReferences correlationId =
+        // Only this activation can retain a failed call's identity. A restart rebuilds from storage.
+        let mutable uncertainPublication: (PromotionSetId * Guid * ReferenceDto) option = None
+        let mutable uncertainDirect: ReferenceId option = None
+
+        /// Retain a confirmed terminal even when the query client has not caught up.
+        let installPromotion (terminal: ReferenceDto) = branchDto <- { branchDto with LatestPromotion = terminal; ShouldRecomputeLatestReferences = true }
+
+        /// Resolve lost replies before comparing bases. Consume marks before awaiting the rebuild
+        /// so a new mark during that rebuild remains pending.
+        let refreshLatestReferences correlationId publishing =
             task {
+                match uncertainPublication with
+                | Some (id, previousAttempt, terminal) ->
+                    let actor = PromotionSet.CreateActorProxy id branchDto.RepositoryId correlationId
+                    let! outcome = actor.GetOutcome correlationId
+
+                    match outcome with
+                    | None -> invalidOp "The previous publication outcome is unknown."
+                    | Some value when value.AppliedReferenceId = Some terminal.ReferenceId -> installPromotion terminal
+                    // Apply commands on one set are serialized. A different attempt from that same set
+                    // owns the new pending callback. Always reconcile the earlier outcome first.
+                    | Some value when
+                        value.CommitPending
+                        && not (
+                            publishing
+                            |> Option.exists (fun (caller, attempt) -> caller = id && attempt <> previousAttempt)
+                        )
+                        ->
+                        invalidOp "The previous publication is in progress."
+                    | _ -> ()
+
+                    uncertainPublication <- None
+                | None -> ()
+
+                match uncertainDirect with
+                | Some id ->
+                    let! actual =
+                        (Reference.CreateActorProxy id branchDto.RepositoryId correlationId)
+                            .Get correlationId
+
+                    if actual.ReferenceId = id
+                       && actual.RepositoryId = branchDto.RepositoryId
+                       && actual.BranchId = branchDto.BranchId
+                       && isDirectBranchPromotionReference actual
+                       && isNotDeletedReference actual
+                       && isNewerReference actual branchDto.LatestPromotion then
+                        installPromotion actual
+
+                    recomputeRequested <- true
+                    uncertainDirect <- None
+                | None -> ()
+
                 if recomputeRequested then
                     recomputeRequested <- false
                     branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
@@ -1026,11 +1106,17 @@ module Branch =
                     branchDto <- branchDtoWithLatestReferences
             }
 
-        /// Orleans' interleaving predicate: admits IBranchActor.MarkForRecompute while another request is suspended, and
-        /// nothing else.
+        /// Only the recompute flag and the read of the installed Promotion can bypass a suspended Branch request.
         static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
-            request.GetInterfaceType() = typeof<IBranchActor>
-            && request.GetMethod().Name = nameof Unchecked.defaultof<IBranchActor>.MarkForRecompute
+            if request.GetInterfaceType() <> typeof<IBranchActor> then
+                false
+            else
+                let methodName = request.GetMethod().Name
+
+                methodName = nameof Unchecked.defaultof<IBranchActor>.MarkForRecompute
+                || methodName = nameof
+                                    Unchecked.defaultof<IBranchActor>
+                                        .GetLatestPromotion
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
@@ -1155,30 +1241,19 @@ module Branch =
         member private this.ApplyEvent branchEvent =
             task {
                 try
-                    // If the branchEvent is Created or Rebased, we need to get the reference that the branch is based on for updating the branchDto.
+                    // Created already carries the snapshot checked before the initial Rebase.
                     match branchEvent.Event with
-                    | Created (branchId, branchName, parentBranchId, basedOn, ownerId, organizationId, repositoryId, branchPermissions, _, _, _) ->
-                        let! basedOnReferenceDto =
-                            if basedOn <> ReferenceId.Empty then
-                                task {
-                                    let referenceActorProxy = Reference.CreateActorProxy basedOn repositoryId branchEvent.Metadata.CorrelationId
-                                    return! referenceActorProxy.Get branchEvent.Metadata.CorrelationId
-                                }
-                            else
-                                ReferenceDto.Default |> returnTask
-
-                        branchEvent.Metadata.Properties[ "basedOnReferenceDto" ] <- serialize basedOnReferenceDto
                     | Rebased basedOn ->
                         let referenceActorProxy = Reference.CreateActorProxy basedOn branchDto.RepositoryId branchEvent.Metadata.CorrelationId
                         let! basedOnReferenceDto = referenceActorProxy.Get branchEvent.Metadata.CorrelationId
                         branchEvent.Metadata.Properties[ "basedOnReferenceDto" ] <- serialize basedOnReferenceDto
                     | _ -> ()
 
-                    // Update the branchDto with the event.
-                    branchDto <- branchDto |> BranchDto.UpdateDto branchEvent
-                    branchEvent.Metadata.Properties[ nameof RepositoryId ] <- $"{branchDto.RepositoryId}"
+                    // Keep the current projection until storage accepts the complete event and metadata.
+                    let nextBranch = branchDto |> BranchDto.UpdateDto branchEvent
+                    branchEvent.Metadata.Properties[ nameof RepositoryId ] <- $"{nextBranch.RepositoryId}"
 
-                    // Reference actors own the durable event and its publication; this activation only records the ReferenceId.
+                    // Record the identity the subscriber needs for this event. Reference actors publish their own events.
                     match branchEvent.Event with
                     | Assigned (referenceDto, _, _, _, _)
                     | Promoted (referenceDto, _, _, _, _)
@@ -1188,7 +1263,14 @@ module Branch =
                     | Tagged (referenceDto, _, _, _, _)
                     | ExternalCreated (referenceDto, _, _, _, _) -> branchEvent.Metadata.Properties[ nameof ReferenceId ] <- $"{referenceDto.ReferenceId}"
                     | Rebased referenceId -> applyReferenceIdMetadata branchEvent.Metadata.Properties referenceId
+                    // Watch subscribes to the child. The event case itself names only the new parent.
+                    | ParentBranchUpdated _ -> branchEvent.Metadata.Properties[ nameof BranchId ] <- $"{nextBranch.BranchId}"
                     | _ -> ()
+
+                    if shouldPersistAndPublishBranchEvent branchEvent.Event then
+                        BranchStorage.prepare branchEvent
+
+                    branchDto <- nextBranch
 
                     // Physical deletion already cleared storage. Publish the event without recreating the record.
                     if branchEvent.Event <> PhysicalDeleted
@@ -1485,7 +1567,7 @@ module Branch =
                                 | _ ->
                                     // The base must still be this Branch's latest Promotion when the new one is written.
                                     // The check runs in this Branch's turn, so no other Promote publishes in between.
-                                    do! refreshLatestReferences metadata.CorrelationId
+                                    do! refreshLatestReferences metadata.CorrelationId None
 
                                     if branchDto.LatestPromotion.ReferenceId = basedOn then
                                         return Ok command
@@ -1547,8 +1629,23 @@ module Branch =
                             Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
                         ] <- string requiresBrokerAcceptance
 
+                        /// Keep the attempted identity if storage or broker acceptance fails after creation.
+                        let create () =
+                            task {
+                                if referenceType = ReferenceType.Promotion then
+                                    uncertainDirect <- Some referenceId
+
+                                let! result = referenceActor.Handle referenceCommand metadata
+
+                                if referenceType = ReferenceType.Promotion
+                                   && Result.isOk result then
+                                    uncertainDirect <- None
+
+                                return result
+                            }
+
                         match permissions with
-                        | None -> return! referenceActor.Handle referenceCommand metadata
+                        | None -> return! create ()
                         | Some (expectedRepository, expectedBranch, grants, denials) ->
                             let forbidden = Error(GraceError.Create "Reference path permission denied." metadata.CorrelationId)
 
@@ -1559,7 +1656,7 @@ module Branch =
                                 return forbidden
                             elif Array.isEmpty denials
                                  && Array.contains RootDirectoryPath grants then
-                                return! referenceActor.Handle referenceCommand metadata
+                                return! create ()
                             else
                                 // A previous Reference can be durable even when its publication failed.
                                 let! destination = updateLatestReferences branchDto metadata.CorrelationId
@@ -1595,7 +1692,7 @@ module Branch =
                                             GraceError.Create "DirectoryVersion does not exist." metadata.CorrelationId
                                             |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo [ id ]
                                         )
-                                | None when allowed -> return! referenceActor.Handle referenceCommand metadata
+                                | None when allowed -> return! create ()
                                 | None -> return forbidden
                     }
 
@@ -1617,7 +1714,7 @@ module Branch =
                         libraryAnchor
 
                 /// Maps every Branch Reference producer to the uniform durable Reference Create contract.
-                let callerOwnedReferenceCommand command =
+                let callerOwnedReferenceCommand command (basedOnReference: ReferenceDto) =
                     task {
                         let createFromCurrentBranch referenceId directoryVersionId sha256Hash blake3Hash referenceType referenceText links libraryAnchor =
                             referenceId,
@@ -1641,9 +1738,6 @@ module Branch =
                         | BranchCommand.Create (branchId, _, _, basedOn, referenceId, ownerId, organizationId, repositoryId, _, _, _, _) when
                             basedOn <> ReferenceId.Empty
                             ->
-                            let basedOnActor = Reference.CreateActorProxy basedOn repositoryId metadata.CorrelationId
-                            let! basedOnReference = basedOnActor.Get metadata.CorrelationId
-
                             return
                                 Some(
                                     referenceId,
@@ -1774,9 +1868,9 @@ module Branch =
                     }
 
                 /// Reads durable Reference state before dispatch so an exact retry avoids a second Branch transition.
-                let getReferenceOperationDisposition command =
+                let getReferenceOperationDisposition command creationBase =
                     task {
-                        match! callerOwnedReferenceCommand command with
+                        match! callerOwnedReferenceCommand command creationBase with
                         | None -> return None
                         | Some (referenceId, repositoryId, referenceCommand) ->
                             let referenceActor = Reference.CreateActorProxy referenceId repositoryId metadata.CorrelationId
@@ -1791,9 +1885,11 @@ module Branch =
                     }
 
                 /// Runs Branch command decisions, applies emitted events, and persists the result.
-                let processCommand (command: BranchCommand) (metadata: EventMetadata) referenceDisposition =
+                let processCommand (command: BranchCommand) (metadata: EventMetadata) referenceDisposition (promotionDto: ReferenceDto) initialJson =
                     task {
                         try
+                            BranchStorage.validateInputs command metadata
+
                             //logToConsole
                             //    $"In BranchActor.Handle.processCommand: command: {getDiscriminatedUnionFullName command}; metadata: {serialize metadata}."
 
@@ -1829,15 +1925,13 @@ module Branch =
 
                                         // Add an initial Rebase reference to this branch that points to the BasedOn reference, unless we're creating `main`.
                                         if branchName = InitialBranchName then
+                                            metadata.Properties[ "basedOnReferenceDto" ] <- initialJson
                                             memoryCache.CreateBranchNameEntry(repositoryId, branchName, branchId)
                                             return Ok createdEvent
                                         else
                                             metadata.Properties[ "InheritedVisibility" ] <- $"{visibility}"
                                             metadata.Properties[ "InheritedOwnership" ] <- $"{ownership}"
                                             metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}"
-                                            // We need to get the reference that we're rebasing on, so we can get the DirectoryId and root hashes.
-                                            let referenceActorProxy = Reference.CreateActorProxy basedOn repositoryId this.correlationId
-                                            let! promotionDto = referenceActorProxy.Get this.correlationId
 
                                             match!
                                                 addReferenceWithId
@@ -1858,7 +1952,7 @@ module Branch =
                                                     None
                                                 with
                                             | Ok _ ->
-                                                //logToConsole $"In BranchActor.Handle.processCommand: rebaseReferenceDto: {rebaseReferenceDto}."
+                                                metadata.Properties[ "basedOnReferenceDto" ] <- initialJson
                                                 memoryCache.CreateBranchNameEntry(repositoryId, branchName, branchId)
                                                 return Ok createdEvent
                                             | Error error -> return Error error
@@ -1930,7 +2024,7 @@ module Branch =
                                                     return Ok(BranchEventType.Revealed(operationId, true, None))
                                                 else
                                                     // The event names the Reference to copy, so a retry never picks a later one.
-                                                    do! refreshLatestReferences metadata.CorrelationId
+                                                    do! refreshLatestReferences metadata.CorrelationId None
                                                     let latest = branchDto.LatestReference
 
                                                     if latest.ReferenceId = ReferenceId.Empty
@@ -2308,18 +2402,43 @@ module Branch =
                     currentCommand <- getDiscriminatedUnionCaseName command
                     this.correlationId <- metadata.CorrelationId
 
-                    let! referenceDisposition = getReferenceOperationDisposition command
+                    match command with
+                    | BranchCommand.Assign _
+                    | BranchCommand.Promote _ when
+                        uncertainPublication.IsSome
+                        || uncertainDirect.IsSome
+                        ->
+                        do! refreshLatestReferences metadata.CorrelationId None
+                    | _ -> ()
 
-                    match! isValid command metadata referenceDisposition with
-                    | Ok command -> return! processCommand command metadata referenceDisposition
-                    | Error error -> return Error error
+                    // Use one snapshot for retry matching, the initial Rebase and the stored Branch history.
+                    let! creationBase =
+                        match command with
+                        | BranchCommand.Create (_, _, _, basedOn, _, _, _, repositoryId, _, _, _, _) when basedOn <> ReferenceId.Empty ->
+                            let parent = Reference.CreateActorProxy basedOn repositoryId metadata.CorrelationId
+                            parent.Get metadata.CorrelationId
+                        | _ -> returnTask ReferenceDto.Default
+
+                    let initialJson =
+                        match command with
+                        | BranchCommand.Create _ -> BranchStorage.tryPrepareInitialReference creationBase
+                        | _ -> Some String.Empty
+
+                    match initialJson with
+                    | None -> return Error(GraceError.Create "Invalid initial Branch Reference." metadata.CorrelationId)
+                    | Some json ->
+                        let! referenceDisposition = getReferenceOperationDisposition command creationBase
+
+                        match! isValid command metadata referenceDisposition with
+                        | Ok command -> return! processCommand command metadata referenceDisposition creationBase json
+                        | Error error -> return Error error
                 }
 
             /// Returns the current Branch actor state snapshot.
             member this.Get correlationId =
                 task {
                     this.correlationId <- correlationId
-                    do! refreshLatestReferences correlationId
+                    do! refreshLatestReferences correlationId None
 
                     if not (BranchDto.IsValidPublicProjection branchDto) then
                         raise (InvalidOperationException $"Branch '{branchDto.BranchId}' cannot be returned with incomplete or mismatched References.")
@@ -2345,10 +2464,48 @@ module Branch =
                 this.correlationId <- correlationId
                 branchDto.LatestCommit |> returnTask
 
-            /// Returns the latest promotion reference tracked by this branch.
-            member this.GetLatestPromotion correlationId =
-                this.correlationId <- correlationId
-                branchDto.LatestPromotion |> returnTask
+            /// Assign, Promote and committed public sets install their References. A suspended rebuild keeps the previous
+            /// projection until it finishes. Read it without changing the suspended request's correlation.
+            member _.GetLatestPromotion _correlationId = branchDto.LatestPromotion |> returnTask
+
+            /// The Branch owns this turn until the set confirms the Applied append.
+            member _.PublishPromotionSet(setId, attempt, expected, root, terminal, correlationId) =
+                task {
+                    do! refreshLatestReferences correlationId (Some(setId, attempt))
+                    let current = branchDto.LatestPromotion
+
+                    let inherited =
+                        if branchDto.BasedOn.ReferenceId <> ReferenceId.Empty then
+                            branchDto.BasedOn.DirectoryId
+                        else
+                            branchDto.LatestReference.DirectoryId
+
+                    if
+                        current.ReferenceId <> expected
+                        || (expected = ReferenceId.Empty && inherited <> root)
+                        || (expected <> ReferenceId.Empty
+                            && not (isNewerReference terminal current))
+                        || terminal.BranchId <> branchDto.BranchId
+                        || terminal.RepositoryId <> branchDto.RepositoryId
+                        || tryGetPromotionSetId terminal <> Some setId
+                        || not (isPromotionSetTerminalReference setId terminal)
+                        || not (terminalPromotionCanPublishBranchAuthority terminal)
+                        || not (isNotDeletedReference terminal)
+                    then
+                        return false
+                    else
+                        let actor = PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId
+                        uncertainPublication <- Some(setId, attempt, terminal)
+                        recomputeRequested <- true
+                        let! committed = actor.CommitApplied(attempt, terminal.ReferenceId)
+
+                        if not committed then
+                            return invalidOp "The PromotionSet commit could not be confirmed."
+                        else
+                            installPromotion terminal
+                            uncertainPublication <- None
+                            return true
+                }
 
             /// Records that the next Get must rebuild the latest-Reference projection. It may run while another request
             /// is suspended, so it sets only recomputeRequested and leaves the DTO and correlation to that request.

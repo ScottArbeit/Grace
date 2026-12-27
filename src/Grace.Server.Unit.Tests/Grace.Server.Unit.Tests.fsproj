@@ -115,6 +115,7 @@
     <Compile Include="Branch.ReferenceDestination.Actor.Tests.fs" />
     <Compile Include="Services.EffectivePromotion.Tests.fs" />
     <Compile Include="Services.RepositoryNameUniqueness.Tests.fs" />
+    <Compile Include="Services.LiveChildren.Tests.fs" />
     <Compile Include="NameCache.Server.Tests.fs" />
     <Compile Include="Validation.Artifact.Contract.Tests.fs" />
     <Compile Include="Policy.Validation.Derived.Tests.fs" />
@@ -128,6 +129,7 @@
     <Compile Include="Branch.Server.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
+    <Compile Include="Branch.Storage.Tests.fs" />
     <Compile Include="PromotionQueue.RepeatedEnqueue.Tests.fs" />
     <Compile Include="DirectoryVersion.Notification.Actor.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
@@ -149,9 +151,13 @@
     <Compile Include="Artifact.DeletionRetry.Silo.Tests.fs" />
     <Compile Include="ArtifactSizeDiagnosis.Silo.Tests.fs" />
     <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
+    <Compile Include="WorkItem.Update.Silo.Tests.fs" />
     <Compile Include="WorkItem.RepositoryKey.Silo.Tests.fs" />
     <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />
+    <Compile Include="ManifestContributionWorkflow.Silo.Tests.fs" />
+    <Compile Include="RetireOnFailedSave.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
+    <Compile Include="WebhookRules.Actor.Tests.fs" />
     <Compile Include="ValidationSet.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />
