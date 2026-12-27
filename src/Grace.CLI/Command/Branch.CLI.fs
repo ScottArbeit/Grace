@@ -1056,7 +1056,10 @@ module Branch =
                                 createBranch parameters
 
                         match result with
-                        | Ok _ when not switches && not (parseResult.GetValue(Options.doNotSwitch)) ->
+                        | Ok _ when
+                            not switches
+                            && not (parseResult.GetValue(Options.doNotSwitch))
+                            ->
                             if
                                 hasOutput parseResult
                                 && not (hasSelect parseResult)

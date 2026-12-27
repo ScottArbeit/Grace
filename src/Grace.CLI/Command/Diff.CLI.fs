@@ -802,8 +802,10 @@ module Diff =
                 | Error error -> return (Error error) |> renderOutput parseResult
                 | Ok _ when not (hasOutput parseResult) -> return 0
                 | Ok _ when
-                    (comparison = ById && not (directoryIdUsesWorkingTree parseResult))
-                    || (comparison = BySha && not (shaUsesWorkingTree parseResult))
+                    (comparison = ById
+                     && not (directoryIdUsesWorkingTree parseResult))
+                    || (comparison = BySha
+                        && not (shaUsesWorkingTree parseResult))
                     ->
                     let graceIds = getNormalizedIdsAndNames parseResult
 

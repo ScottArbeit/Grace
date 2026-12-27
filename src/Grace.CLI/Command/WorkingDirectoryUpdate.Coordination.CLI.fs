@@ -372,7 +372,9 @@ module internal WorkingDirectoryUpdateCoordination =
         /// Serialize a switching Create with Rebase from before the server write through local selection.
         let admitCreate switches correlationId validation =
             task {
-                if Result.isError validation || not switches || (Current()).RepositoryId = Guid.Empty then
+                if Result.isError validation
+                   || not switches
+                   || (Current()).RepositoryId = Guid.Empty then
                     return (null: IDisposable), validation
                 else
                     match! tryAcquireCapture () with

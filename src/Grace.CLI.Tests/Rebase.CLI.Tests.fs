@@ -1000,7 +1000,16 @@ module RebaseTests =
                         let create options =
                             let parsed =
                                 GraceCommand.fullRootCommand.Value.Parse(
-                                    Array.append [| "branch"; "create"; "-b"; "dev"; "--output"; "Json" |] options
+                                    Array.append
+                                        [|
+                                            "branch"
+                                            "create"
+                                            "-b"
+                                            "dev"
+                                            "--output"
+                                            "Json"
+                                        |]
+                                        options
                                 )
 
                             Assert.That(parsed.Errors, Is.Empty)
@@ -1022,7 +1031,13 @@ module RebaseTests =
                         Assert.That(creates, Is.Zero)
                         Assert.That(create [| "--do-not-switch" |], Is.Zero)
                         Assert.That(creates, Is.EqualTo 1)
-                        Assert.That(create [| "--repository-name"; "other" |], Is.Zero)
+
+                        Assert.That(
+                            create [| "--repository-name"
+                                      "other" |],
+                            Is.Zero
+                        )
+
                         Assert.That(creates, Is.EqualTo 2)
                         Assert.That(Current().BranchId, Is.EqualTo branch.BranchId)
                         Assert.That(LocalStateDb.rebaseSavePending cfg.GraceStatusFile, Is.True)
@@ -1295,7 +1310,11 @@ module RebaseTests =
                 Assert.That(Result.isError outcome, Is.True)
                 Assert.That((disk = beforeRetry), Is.True)
                 Assert.That(recorded.ToArray(), Is.EqualTo [| (requestId, originalPromotionId) |])
-                let pending = LocalStateDb.readRebaseRecovery cfg.GraceStatusFile |> Option.get
+
+                let pending =
+                    LocalStateDb.readRebaseRecovery cfg.GraceStatusFile
+                    |> Option.get
+
                 Assert.That(pending.Saved, Is.True)
                 Assert.That(pending.PromotionId, Is.EqualTo originalPromotionId)
                 Assert.That(pending.ReferenceId, Is.EqualTo requestId)
@@ -1305,7 +1324,10 @@ module RebaseTests =
                 Assert.That(Result.isError outcome, Is.True)
 
                 if scenario = "retry-reparented-new-base" then
-                    let pending = LocalStateDb.readRebaseRecovery cfg.GraceStatusFile |> Option.get
+                    let pending =
+                        LocalStateDb.readRebaseRecovery cfg.GraceStatusFile
+                        |> Option.get
+
                     Assert.That(pending.PromotionId, Is.EqualTo originalPromotionId)
                     Assert.That(pending.Applied, Is.False)
 
