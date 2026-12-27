@@ -13,6 +13,95 @@ open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
 
+/// Exercise the Watch timer with an in-memory queue and clock. No working copy or server is needed.
+module LibraryLockRetryTests =
+
+    /// Keep one file locked until second 16, then release it without delivering another observation.
+    let private simulate observed otherEdit incompletePull =
+        task {
+            let start = DateTime.UnixEpoch
+            let catalog = LibraryCatalogDto.CreateInitial(Guid.Empty, NodaTime.Instant.FromUnixTimeTicks(0L), "watch")
+            let pending = Collections.Concurrent.ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
+            let calls = List<int>()
+            let mutable second = 0
+            let mutable locked = true
+            let mutable catchingUp = true
+
+            if observed then pending["Library/HELD.txt"] <- ()
+
+            let ports: LibraryWatch.Ports =
+                {
+                    Now = fun () -> start.AddSeconds(float second)
+                    ReadStatus =
+                        fun () ->
+                            Task.FromResult<LibrarySynchronization.LibrarySynchronizationStatus>(
+                                {
+                                    Enabled = true
+                                    Paused = false
+                                    State = if catchingUp then "catchingUp" else "current"
+                                    LibraryCatalogVersion = None
+                                    AppliedCursor = None
+                                    PendingOperationCount = 0
+                                    LastError = None
+                                    LastErrorAt = None
+                                    LastErrorPath = None
+                                    LastErrorOperationId = None
+                                    NextStep = None
+                                    LastSuccessfulSyncAt = None
+                                }
+                            )
+                    EnsureRegistered = fun () -> Task.CompletedTask
+                    Classify =
+                        fun () ->
+                            if not locked then pending.TryRemove("Library/held.txt") |> ignore
+                            pending.TryRemove("Library/other.txt") |> ignore
+                            Task.CompletedTask
+                    Run =
+                        fun () ->
+                            calls.Add second
+                            catchingUp <- locked
+
+                            let capture: LibrarySynchronization.CaptureOutcome =
+                                { Captured = false; DeferredName = false; LockedPaths = if locked then [ "Library/held.txt" ] else [] }
+
+                            LibrarySynchronization.watchRetryPaths (not incompletePull || second > 0) 0 capture
+                            |> Task.FromResult
+                    ReadCatalog = fun () -> Task.FromResult catalog
+                    ReadHealth = fun () -> { LastFailure = None; LastSuccessAtUnixTicks = None }
+                    ClearFailure = ignore
+                    RecordFailure = ignore
+                    Log = ignore
+                }
+
+            let mutable state = LibraryWatch.initialState start catalog
+
+            for tick in 0..40 do
+                second <- tick
+                if second = 16 then locked <- false
+                if second = 7 && otherEdit then pending["Library/other.txt"] <- ()
+                let! next = LibraryWatch.tick ports CancellationToken.None (LibraryWatch.hasNewObservation pending state) false state
+                state <- next
+
+            Assert.That(pending, Is.Empty)
+            return calls
+        }
+
+    /// A requeued observation and catchingUp must both respect the delay. Success restores ordinary pulls.
+    [<TestCase(false); TestCase(true)>]
+    let ``a persistent lock spaces syncs until the file becomes readable`` observed =
+        task {
+            let! calls = simulate observed false false
+            Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35; 40 ]))
+        }
+
+    /// A second edit and a pull with more pages both need an immediate pass even with a locked path.
+    [<Test>]
+    let ``a lock never delays a different edit or the next page`` () =
+        task {
+            let! calls = simulate true true true
+            Assert.That(calls |> Seq.take 4, Is.EqualTo([ 0; 1; 6; 7 ]))
+        }
+
 /// Proves a Library failure never stops Grace Watch: each tick records the failure for status, retries on a backoff
 /// and keeps using the last catalog it read. Status is read back through the real local database.
 [<NonParallelizable; OwnTempDirectory>]
@@ -79,8 +168,11 @@ module LibraryWatchTests =
             Classify = fun () -> Task.CompletedTask
             Run =
                 fun () ->
-                    calls.Runs <- calls.Runs + 1
-                    run ()
+                    task {
+                        calls.Runs <- calls.Runs + 1
+                        do! run ()
+                        return []
+                    }
             ReadCatalog =
                 fun () ->
                     calls.CatalogReads <- calls.CatalogReads + 1

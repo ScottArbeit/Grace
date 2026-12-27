@@ -320,7 +320,7 @@ module Watch =
     /// Coalesces advisory Library callbacks until the existing timer can classify their terminal echoes.
     let private libraryObservedPaths = ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
 
-    /// Requeues locked paths for the next tick. Other failures keep the whole batch for the existing retry.
+    /// Requeues locked paths for the next attempt. Other failures keep the whole batch for the existing retry.
     let internal classifyLibraryObservations configuration (pending: ConcurrentDictionary<string, unit>) cancellationToken =
         task {
             let observations = pending.Keys |> Seq.toArray
@@ -10461,9 +10461,7 @@ module Watch =
                                     }
                                     :> Task
                             Classify = fun () -> classifyLibraryObservations cachedOperationalConfiguration libraryObservedPaths cancellationToken :> Task
-                            Run =
-                                fun () ->
-                                    LibrarySynchronization.runFromWatch cachedOperationalConfiguration (getCorrelationId parseResult) cancellationToken :> Task
+                            Run = fun () -> LibrarySynchronization.runFromWatch cachedOperationalConfiguration (getCorrelationId parseResult) cancellationToken
                             ReadCatalog = fun () -> LibrarySynchronization.catalog cachedOperationalConfiguration (getCorrelationId parseResult)
                             ReadHealth =
                                 fun () ->
@@ -10680,7 +10678,7 @@ module Watch =
 
                     while ticked
                           && not (cancellationToken.IsCancellationRequested) do
-                        let observedLibraryPaths = not libraryObservedPaths.IsEmpty
+                        let observedLibraryPaths = LibraryWatch.hasNewObservation libraryObservedPaths libraryWatchState
                         let libraryWoke = takeLibraryWake ()
                         let previousLibraryCatalog = libraryWatchState.Catalog
 
