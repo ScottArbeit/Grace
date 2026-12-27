@@ -5570,6 +5570,7 @@ module Branch =
             }
 
     module Wdu = WorkingDirectoryUpdateContracts
+    module Coordination = WorkingDirectoryUpdateCoordination
 
     /// Stops at the first failed SDK operation. The shared caller reports the original message.
     let private rebaseValue (result: Result<'a, GraceError>) =
@@ -5611,7 +5612,7 @@ module Branch =
         | _ -> false
 
     /// Applies only parent changes to the captured Branch, rebuilding affected directories from leaves to root.
-    let private mergeRebaseTrees (basis: GraceStatus) (parent: GraceStatus) (child: GraceStatus) (metadata: DirectoryVersion array) =
+    let private mergeRebaseTrees retryRootId (basis: GraceStatus) (parent: GraceStatus) (child: GraceStatus) (metadata: DirectoryVersion array) =
         let original = rebaseFiles basis
         let incoming = rebaseFiles parent
         let local = rebaseFiles child
@@ -5641,7 +5642,20 @@ module Branch =
         let previous = paths basis
         let promoted = paths parent
         let retained = Set.difference (paths child) (Set.difference previous promoted)
-        let directories = Set.union retained (Set.difference promoted previous)
+
+        /// Keep the full path to each surviving file, even if the other Branch removed its last old sibling.
+        let rec includeParents directories path =
+            match getParentPath path with
+            | Some parent when not (Set.contains parent directories) -> includeParents (Set.add parent directories) parent
+            | _ -> directories
+
+        let required = Seq.fold includeParents Set.empty files.Keys
+
+        let directories =
+            Set.unionMany [ retained
+                            Set.difference promoted previous
+                            required ]
+
         let children = Dictionary<string, List<DirectoryVersionId>>()
         let members = Dictionary<string, List<LocalFileVersion>>()
 
@@ -5683,9 +5697,14 @@ module Branch =
                     ->
                     current
                 | _ ->
+                    let id =
+                        match retryRootId with
+                        | Some id when path = Constants.RootDirectoryPath -> id
+                        | _ -> Guid.NewGuid()
+
                     let next =
                         LocalDirectoryVersion.CreateWithHashes
-                            (Guid.NewGuid())
+                            id
                             root.OwnerId
                             root.OrganizationId
                             root.RepositoryId
@@ -5718,7 +5737,7 @@ module Branch =
         status, uploads
 
     /// Seals the exact local revision and delegates all working-file writes and removals to WorkingDirectoryUpdate.
-    let private applyRebase (branch: BranchDto) accepted revision (merged: GraceStatus) correlationId =
+    let private applyRebase injection (branch: BranchDto) accepted revision (merged: GraceStatus) correlationId =
         task {
             let selection = Wdu.BranchSelection.DirectoryVersion
 
@@ -5763,14 +5782,7 @@ module Branch =
             let! prepared = Wdu.PreparedContent.create manifest (new BranchSwitchPreparedReader(sources)) CancellationToken.None
 
             let! result =
-                WorkingDirectoryUpdate.run
-                    phase
-                    selection
-                    graph
-                    (prepared |> Result.defaultWith invalidOp)
-                    correlationId
-                    CancellationToken.None
-                    WorkingDirectoryUpdate.BranchDirectoryVersion.none
+                WorkingDirectoryUpdate.run phase selection graph (prepared |> Result.defaultWith invalidOp) correlationId CancellationToken.None injection
 
             match WorkingDirectoryUpdate.projectRunOutcome result with
             | Wdu.Outcome.Updated _
@@ -5852,9 +5864,64 @@ module Branch =
             return accepted, pending
         }
 
+    /// A partial update is not a new edit. Only resume from the child root already saved before application.
+    let private interruptedRebase (branch: BranchDto) (current: GraceStatus) =
+        task {
+            let config = Current()
+
+            let scope =
+                Coordination.Scope.create branch.RepositoryId config.RootDirectory
+                |> Result.defaultWith invalidOp
+
+            match Coordination.Marker.readForCapture scope with
+            | None -> return None
+            | Some (marker, rootId) ->
+                let! completed = Grace.CLI.LocalStateDb.hasTerminalWorkingDirectoryUpdateEvidence config.GraceStatusFile marker.OperationId marker.Target
+
+                if completed then
+                    return None
+                else
+                    if (tryFindReferenceForRoot current.RootDirectoryId current.RootDirectorySha256Hash current.RootDirectoryBlake3Hash branch)
+                        .IsNone then
+                        invalidOp "Cannot resume Rebase without a saved Reference for the current local status."
+
+                    return Some(scope, rootId)
+        }
+
+    /// Match both recomputed hashes and the exact operation before adopting the saved root.
+    let private resumeRebaseTree (branch: BranchDto) scope (expected: GraceStatus) changedChildren readTree =
+        task {
+            let rootId = expected.RootDirectoryId
+            let sha256 = expected.RootDirectorySha256Hash
+            let blake3 = expected.RootDirectoryBlake3Hash
+
+            let target =
+                Wdu.Target.create branch.RepositoryId branch.BranchId rootId sha256 blake3
+                |> Result.defaultWith invalidOp
+
+            let operation =
+                Wdu.Operation.branchSwitchWithSelection branch.BranchId Wdu.BranchSelection.DirectoryVersion target
+                |> Result.defaultWith invalidOp
+
+            let! inspection = Coordination.Marker.inspect scope target operation
+
+            if inspection
+               <> Coordination.MarkerInspection.ExactMatch then
+                invalidOp "The interrupted Working Directory Update does not match this Rebase."
+
+            // A root awaiting its first Save may not yet be visible. Only a rebuilt descendant needs
+            // IDs beyond the marker and the saved child tree. Never commit freshly allocated substitutes.
+            if changedChildren then
+                let! saved = readTree rootId
+                return rebaseTree rootId sha256 blake3 (rebaseValue saved)
+            else
+                return expected
+        }
+
     /// Shared by manual and automatic Rebase. Stage incoming objects before creating any Reference, then
     /// save local edits before applying the parent and advance BasedOn only after the merged Save succeeds.
-    let internal rebaseWith
+    let internal rebaseWithInjection
+        injection
         (operations: CliCurrentStateCaptureOperations)
         (readTree: DirectoryVersionId -> Task<Result<DirectoryVersion array, GraceError>>)
         (download: FileVersion array -> Task<Result<unit, string>>)
@@ -5900,18 +5967,37 @@ module Branch =
                     let! downloaded = download changed
                     downloaded |> Result.defaultWith invalidOp
 
-                let! accepted, pending = captureRebase operations branch current correlationId
+                let! interrupted = interruptedRebase branch current
+
+                let! accepted, pending =
+                    match interrupted with
+                    | None -> captureRebase operations branch current correlationId
+                    | Some _ -> Task.FromResult(current, None)
+
                 let! childResult = readTree accepted.RootDirectoryId
                 let childDirectories = rebaseValue childResult
 
                 rebaseTree accepted.RootDirectoryId accepted.RootDirectorySha256Hash accepted.RootDirectoryBlake3Hash childDirectories
                 |> ignore
 
-                let merged, uploads = mergeRebaseTrees basis incoming accepted (Array.append parentDirectories childDirectories)
+                let expected, uploads = mergeRebaseTrees (Option.map snd interrupted) basis incoming accepted (Array.append parentDirectories childDirectories)
 
-                if uploads.Count > 0 then
-                    let! uploaded = operations.UploadDirectoryVersions uploads
-                    rebaseValue uploaded
+                let! merged =
+                    task {
+                        match interrupted with
+                        | Some (scope, _) ->
+                            let changedChildren =
+                                uploads
+                                |> Seq.exists (fun dv -> dv.RelativePath <> Constants.RootDirectoryPath)
+
+                            return! resumeRebaseTree branch scope expected changedChildren readTree
+                        | None ->
+                            if uploads.Count > 0 then
+                                let! uploaded = operations.UploadDirectoryVersions uploads
+                                rebaseValue uploaded
+
+                            return expected
+                    }
 
                 let! acceptedRevision =
                     task {
@@ -5925,7 +6011,7 @@ module Branch =
                                 |> Result.defaultWith (fun _ -> invalidOp "Local status changed during Rebase.")
                     }
 
-                do! applyRebase branch accepted acceptedRevision merged correlationId
+                do! applyRebase injection branch accepted acceptedRevision merged correlationId
                 do! updateGraceWatchInterprocessFilePreservingLiveWorkState merged None
                 let message = $"Save after rebase from {parent.BranchName}; {getShortSha256Hash promotion.Sha256Hash} - {promotion.ReferenceText}."
                 let! saved = operations.CreateSaveReference (getRootDirectoryVersion merged) message
@@ -5941,6 +6027,9 @@ module Branch =
             with
             | ex -> return Error ex.Message
         }
+
+    /// Uses normal working directory effects for manual and automatic Rebase.
+    let internal rebaseWith = rebaseWithInjection WorkingDirectoryUpdate.BranchDirectoryVersion.none
 
     /// Binds the shared workflow to the configured Branch and the parent Promotion selected for this operation.
     let rebaseHandler (graceIds: GraceIds) (graceStatus: GraceStatus) (referenceId: ReferenceId) =

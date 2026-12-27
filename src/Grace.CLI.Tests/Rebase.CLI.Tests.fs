@@ -515,6 +515,14 @@ module RebaseTests =
                   "change-delete",
                   "add-add",
                   "nested",
+                  "parent-add",
+                  "child-add",
+                  "retry",
+                  "retry-nested",
+                  "retry-edited",
+                  "retry-missing-tree",
+                  "retry-missing-save",
+                  "retry-changed-parent",
                   "saved",
                   "late-edit",
                   "partial-tree")>] scenario: string)
@@ -547,6 +555,7 @@ module RebaseTests =
             let cfg = Current()
             let bytes (text: string) = Encoding.UTF8.GetBytes text
             let draft = bytes "my draft"
+            let interrupted = scenario.StartsWith("retry", StringComparison.Ordinal)
 
             let originalFiles =
                 Map.ofList [ "a.txt", bytes "old"
@@ -566,6 +575,7 @@ module RebaseTests =
 
             let working =
                 match scenario with
+                | _ when interrupted -> child.Add("draft.txt", draft)
                 | "disjoint" -> child.Add("b.txt", draft)
                 | "indexed"
                 | "overlap"
@@ -578,6 +588,10 @@ module RebaseTests =
 
             let parent =
                 match scenario with
+                | _ when interrupted ->
+                    starting
+                        .Add("a.txt", bytes "parent")
+                        .Add("b.txt", bytes "parent b")
                 | "delete"
                 | "older-parent"
                 | "delete-change" -> starting.Remove "a.txt"
@@ -592,7 +606,15 @@ module RebaseTests =
 
             let latest = createRoot cfg child
             let before = if scenario = "indexed" then createRoot cfg working else latest
-            let based = if child = starting then latest else createRoot cfg starting
+
+            let based =
+                if child = starting
+                   && scenario <> "parent-add"
+                   && scenario <> "child-add" then
+                    latest
+                else
+                    createRoot cfg starting
+
             let after = createRoot cfg parent
             let trees = Dictionary<Guid, DirectoryVersion>()
 
@@ -607,16 +629,35 @@ module RebaseTests =
                 trees[after.DirectoryVersionId]
                     .Directories.Add(Guid.NewGuid())
 
-            if scenario = "nested" then
-                let nested = createRoot cfg (Map.ofList [ "new/c.txt", bytes "nested" ])
+            let index = GraceIndex()
+
+            /// Adds the saved subtree and, for the child Branch, its working files.
+            let addNested (directory: LocalDirectoryVersion) files =
+                let nested = createRoot cfg files
                 nested.RelativePath <- RelativePath "new"
-                after.Directories.Add nested.DirectoryVersionId
-                let enriched = Services.applyUploadedFileVersionsToDirectoryVersions Array.empty [ nested; after ]
+                directory.Directories.Add nested.DirectoryVersionId
+                let enriched = Services.applyUploadedFileVersionsToDirectoryVersions Array.empty [ nested; directory ]
 
                 for dv in enriched do
                     trees[dv.DirectoryVersionId] <- dv
 
-            let index = GraceIndex()
+                if directory.DirectoryVersionId = before.DirectoryVersionId then
+                    index[nested.DirectoryVersionId] <- nested
+                    Directory.CreateDirectory("new") |> ignore
+
+                    files
+                    |> Map.iter (fun name data -> File.WriteAllBytes(name, data))
+
+            if scenario = "nested"
+               || scenario = "retry-nested"
+               || scenario = "retry-missing-tree" then
+                addNested after (Map.ofList [ "new/c.txt", bytes "nested" ])
+
+            if scenario = "parent-add" || scenario = "child-add" then
+                let previous = Map.ofList [ "new/old.txt", bytes "remove" ]
+                addNested based previous
+                addNested (if scenario = "parent-add" then after else latest) (previous.Add("new/c.txt", bytes "nested"))
+
             index[before.DirectoryVersionId] <- before
 
             let initial =
@@ -657,6 +698,8 @@ module RebaseTests =
 
             let calls = ResizeArray<string>()
             let saves = ResizeArray<DirectoryVersion>()
+            let mutable uploadedRoot = Guid.Empty
+            let mutable retryRoot = Guid.Empty
             let fail reason = GraceError.Create reason "test"
 
             /// Returns only the descendants reachable from this synthetic root.
@@ -671,7 +714,13 @@ module RebaseTests =
                     | _ -> ()
                 }
 
-            let read id = Task.FromResult(Ok(tree id |> Seq.toArray))
+            /// A newly uploaded root normally has no visible Reference until the merged Save.
+            let read id =
+                if id = retryRoot && scenario <> "retry-nested" then
+                    calls.Add "unreferenced"
+                    Task.FromResult(Error(fail "No visible Reference for the merged root."))
+                else
+                    Task.FromResult(Ok(tree id |> Seq.toArray))
 
             let capture =
                 { Services.defaultCliCurrentStateCaptureOperations "test" with
@@ -694,6 +743,9 @@ module RebaseTests =
 
                             for dv in directories do
                                 trees[dv.DirectoryVersionId] <- dv
+
+                                if dv.RelativePath = Constants.RootDirectoryPath then
+                                    uploadedRoot <- dv.DirectoryVersionId
 
                             if scenario = "late-edit" then File.WriteAllText("a.txt", "late edit")
                             Task.FromResult(if scenario = "upload-error" then Error(fail "upload failed") else Ok())
@@ -738,6 +790,63 @@ module RebaseTests =
 
             let mutable result = None
 
+            if interrupted then
+                /// Count only file replacements, as the update can create a directory first.
+                let changedFiles () =
+                    [ "a.txt"; "b.txt" ]
+                    |> List.filter (fun path -> File.ReadAllBytes(path) = parent[path])
+
+                let stop =
+                    { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
+                        ThrowAt =
+                            fun point ->
+                                if point = WorkingDirectoryUpdate.BranchDirectoryVersion.DuringApplication
+                                   && not (changedFiles ()).IsEmpty then
+                                    raise (IOException "interrupted after one file")
+                    }
+
+                let first =
+                    (Branch.rebaseWithInjection stop capture read download record branch parentBranch initial "first")
+                        .Result
+
+                Assert.That(first, Is.EqualTo(Error "interrupted after one file": Result<unit, string>))
+                Assert.That(saves.Count, Is.EqualTo 1)
+                Assert.That(calls.Contains "rebase", Is.False)
+                Assert.That(readStatusRoot (), Is.EqualTo saves[0].DirectoryVersionId)
+                let changed = changedFiles ()
+                Assert.That(changed, Has.Length.EqualTo 1)
+                retryRoot <- uploadedRoot
+                if scenario = "retry-edited" then File.WriteAllText(changed.Head, "later work")
+                calls.Clear()
+
+            let restart = (Services.readGraceStatusFile ()).Result
+
+            let branch =
+                if interrupted && scenario <> "retry-missing-save" then
+                    { branch with LatestReference = reference (Services.getRootDirectoryVersion restart) }
+                else
+                    branch
+
+            let parentBranch =
+                if scenario = "retry-changed-parent" then
+                    { parentBranch with LatestPromotion = reference based }
+                else
+                    parentBranch
+
+            let beforeRetry = readWorkingFiles root
+
+            let scope =
+                WorkingDirectoryUpdateCoordination.Scope.create cfg.RepositoryId root
+                |> Result.defaultWith failwith
+
+            /// Read the marker independently of the invocation that produced it.
+            let marker () =
+                (WorkingDirectoryUpdateCoordination.Marker.readEvidence scope)
+                    .Result
+
+            let firstMarker = marker ()
+            if interrupted then Assert.That(firstMarker.IsSome, Is.True)
+
             /// Captures the shared result even when Watch discards the return value.
             let run status =
                 task {
@@ -773,7 +882,7 @@ module RebaseTests =
                 finally
                     Watch.setSignalRBranchSubscriptionForWatchTests old.BranchId old.ParentBranchId
             else
-                (run initial).GetAwaiter().GetResult()
+                (run restart).GetAwaiter().GetResult()
 
             let outcome = Option.get result
 
@@ -797,6 +906,21 @@ module RebaseTests =
                 )
 
             match scenario with
+            | "retry-edited"
+            | "retry-missing-tree"
+            | "retry-missing-save"
+            | "retry-changed-parent" ->
+                Assert.That(Result.isError outcome, Is.True)
+                Assert.That((marker () |> Option.map (fun m -> m.OperationId)), Is.EqualTo(firstMarker |> Option.map (fun m -> m.OperationId)))
+                Assert.That((disk = beforeRetry), Is.True)
+                Assert.That(final.RootDirectoryId, Is.EqualTo restart.RootDirectoryId)
+                Assert.That(saves.Count, Is.EqualTo 1)
+                Assert.That(calls.Contains "upload" || calls.Contains "rebase", Is.False)
+                checkDraft ()
+            | "retry-nested"
+            | "retry"
+            | "parent-add"
+            | "child-add"
             | "clean"
             | "delete"
             | "older-parent"
@@ -806,17 +930,32 @@ module RebaseTests =
                 Assert.That(outcome, Is.EqualTo(Ok(): Result<unit, string>))
 
                 let expected =
-                    if scenario = "disjoint" || scenario = "saved" then
+                    if interrupted then
+                        parent.Add("draft.txt", draft)
+                    elif scenario = "disjoint" || scenario = "saved" then
                         parent.Add("b.txt", working["b.txt"])
                     else
                         parent
 
                 Assert.That((disk = expected), Is.True, "Working bytes")
 
-                if scenario = "nested" then
+                if scenario = "nested"
+                   || scenario = "parent-add"
+                   || scenario = "child-add" then
                     Assert.That(File.ReadAllText("new/c.txt"), Is.EqualTo "nested")
+                    Assert.That(File.Exists("new/old.txt"), Is.False)
 
-                if scenario = "disjoint" then
+                if interrupted then
+                    Assert.That(final.RootDirectoryId, Is.EqualTo retryRoot)
+                    Assert.That((marker ()).IsNone, Is.True)
+                    Assert.That(calls.Contains "upload", Is.False)
+                    Assert.That(calls.Contains "unreferenced", Is.False)
+
+                    if scenario = "retry-nested" then
+                        Assert.That(final.Index.ContainsKey(trees[retryRoot].Directories[0]), Is.True)
+                        Assert.That(File.ReadAllText("new/c.txt"), Is.EqualTo "nested")
+
+                if scenario = "disjoint" || interrupted then
                     Assert.That(saves.Count, Is.EqualTo 2)
                     checkDraft ()
                 else
