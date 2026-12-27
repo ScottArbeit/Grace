@@ -462,17 +462,18 @@ module internal WorkingDirectoryUpdate =
                                 | Ok _ -> rejection <- Some { Path = targetDirectory; Classification = Untracked }
                             | Directory ->
                                 match localClassification classifier trackedFiles trackedDirectories fullPath targetDirectory Directory with
+                                // Connect --force reuses this directory. Each selected child gets its own check.
+                                | Error value when
+                                    allowTargetReplacement
+                                    && value.Classification = Untracked
+                                    ->
+                                    ()
                                 | Error value when
                                     value.Classification = Untracked
                                     && isNull (DirectoryInfo(fullPath).LinkTarget)
                                     && (scanInput.Libraries |> Array.exists (Grace.Shared.Validation.Library.librariesOverlap targetDirectory))
                                     ->
                                     rejection <- firstUnsafeDescendant fullPath
-                                | Error value when
-                                    allowTargetReplacement
-                                    && value.Classification = Untracked
-                                    ->
-                                    ()
                                 | Error value when
                                     value.Classification <> Untracked
                                     || not (isExactTarget fullPath targetDirectory Directory)

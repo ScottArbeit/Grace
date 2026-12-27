@@ -2009,6 +2009,89 @@ module BranchCommandTests =
 
         File.WriteAllText(path, serialize snapshot)
 
+    /// A Branch-name switch must save ordinary edits without linking the previous status's Library subtree.
+    [<Test>]
+    let ``Save before Branch name switch drops stale Library entries and preserves local bytes`` () =
+        withTempBranchSwitchRepo (fun () ->
+            let configuration = Current()
+            let originalUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+            let original = [| 1uy |]
+            let edit = [| 2uy; 3uy |]
+            let incoming = [| 4uy |]
+            let directory path children file =
+                switchFixtureDirectoryVersion configuration (Guid.NewGuid()) path children file original
+
+            let library = directory "library" Array.empty "library/local.txt"
+            let root = directory Constants.RootDirectoryPath [| library |] "tracked.bin"
+            let index = GraceIndex()
+            index[root.DirectoryVersionId] <- root
+            index[library.DirectoryVersionId] <- library
+            let previous =
+                { GraceStatus.Default with
+                    Index = index
+                    RootDirectoryId = root.DirectoryVersionId
+                    RootDirectorySha256Hash = root.Sha256Hash
+                    RootDirectoryBlake3Hash = root.Blake3Hash
+                }
+
+            let _, selected = switchFixtureStatus configuration (Guid.NewGuid()) "selected.bin" incoming
+            let reference =
+                { ReferenceDto.Default with
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = configuration.RepositoryId
+                    BranchId = Guid.NewGuid()
+                    ReferenceId = targetReferenceId
+                    DirectoryId = selected.DirectoryVersionId
+                }
+            let destination =
+                { BranchDto.Default with
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = configuration.RepositoryId
+                    BranchId = reference.BranchId
+                    BranchName = "selected"
+                    LatestReference = reference
+                }
+            let source = { destination with BranchId = configuration.BranchId; BranchName = configuration.BranchName; SaveEnabled = true; LatestReference = ReferenceDto.Default }
+            let local = Path.Combine(configuration.RootDirectory, "library", "local.txt")
+            let watch = Services.IpcFileName()
+            try
+                Directory.CreateDirectory(Path.GetDirectoryName local) |> ignore
+                File.WriteAllText(local, "Library edit")
+                File.WriteAllBytes(Path.Combine(configuration.RootDirectory, "tracked.bin"), edit)
+                let _, edited = switchFixtureStatus configuration (Guid.NewGuid()) "tracked.bin" edit
+                let cache = Services.getLocalObjectCachePathForFileVersion edited.Files[0].ToFileVersion
+                Directory.CreateDirectory(Path.GetDirectoryName cache) |> ignore
+                File.WriteAllBytes(cache, edit)
+                LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile previous |> fun task -> task.GetAwaiter().GetResult() |> ignore
+                writeSwitchWatchSnapshot previous
+                withSwitchLoopback
+                    [| "library" |]
+                    (fun read -> if read = 2 || read = 3 then source else destination)
+                    reference [| selected |] Array.empty edit incoming ignore
+                    (fun uri requests _ bodies ->
+                        use _catalog = Services.beginLibraryCatalog Services.readLibraryCatalog
+                        configuration.ServerUri <- uri
+                        configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                        Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, uri)
+                        let args = parse [| "branch"; "switch"; "--to-branch-name"; "selected" |]
+                        let code, output = captureOutput (fun () -> (new Branch.Switch()).InvokeAsync(args, CancellationToken.None).GetAwaiter().GetResult())
+                        Assert.That(code, Is.Zero, output)
+                        let body route =
+                            let i = requests |> Seq.findIndex (fun request -> request = $"POST /{route} HTTP/1.1")
+                            Encoding.UTF8.GetString(bodies[i])
+                        let save = deserialize<Grace.Shared.Parameters.Branch.CreateReferenceParameters> (body "branch/Save")
+                        let batch = deserialize<Grace.Shared.Parameters.DirectoryVersion.SaveDirectoryVersionsParameters> (body "directory/SaveDirectoryVersions")
+                        let saved = batch.DirectoryVersions |> Seq.find (fun version -> version.DirectoryVersionId = save.DirectoryVersionId)
+                        saved.Directories |> should be Empty
+                        saved.Files |> Seq.map (fun file -> file.RelativePath) |> Seq.toList |> should equal [ "tracked.bin" ]
+                        File.ReadAllText(local) |> should equal "Library edit"
+                        File.ReadAllBytes(Path.Combine(configuration.RootDirectory, "selected.bin")) |> should equal incoming)
+            finally
+                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, originalUri)
+                File.Delete(watch))
+
     /// Checks both directions on disk and in SQLite. A switch that loses Save must protect edits just like a switch that started without Save.
     [<TestCase("--blake3-hash", false, false)>]
     [<TestCase("--reference-id", false, false)>]

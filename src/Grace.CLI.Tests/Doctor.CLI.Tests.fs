@@ -2437,6 +2437,43 @@ module DoctorCliTests =
                                 probes |> should equal 0
                                 snapshotFiles root |> should equal before))))
 
+    /// Use the real read-only Doctor request and response parser without an injected Library policy.
+    [<Test>]
+    let ``doctor excludes the nested Library returned by the catalog server`` () =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                seedWorkingTreeSnapshot root |> ignore
+                let directory = Directory.CreateDirectory(Path.Combine(root, "assets", "library"))
+                File.WriteAllText(Path.Combine(directory.FullName, "local.txt"), "local")
+                let inspection = Configuration.tryInspectCurrentDirectoryConfiguration () |> Result.defaultWith (fun error -> failwithf "%A" error)
+                let initial = Grace.Types.Library.LibraryCatalogDto.CreateInitial(inspection.Configuration.RepositoryId, NodaTime.Instant.MinValue, "loopback")
+                let catalog = { initial with Libraries = [| "assets/library" |] }
+                let bytes = Encoding.UTF8.GetBytes(Utilities.serialize (GraceReturnValue.Create catalog "loopback"))
+                use listener = new Sockets.TcpListener(IPAddress.Loopback, 0)
+                listener.Start()
+                let uri = $"http://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}"
+                use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+                let server =
+                    task {
+                        use! client = listener.AcceptTcpClientAsync stop.Token
+                        use stream = client.GetStream()
+                        let! path = readRequestPath stream stop.Token
+                        let headers = $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n"
+                        do! stream.WriteAsync(ReadOnlyMemory(Encoding.ASCII.GetBytes headers), stop.Token)
+                        do! stream.WriteAsync(ReadOnlyMemory bytes, stop.Token)
+                        return path
+                    }
+
+                withEnv Constants.EnvironmentVariables.GraceServerUri (Some uri) (fun () ->
+                    let checks = Doctor.catalog |> Array.filter (fun check -> check.Id = "working-tree.scan")
+                    let token = PersonalAccessToken.formatToken "reader" (Guid.NewGuid()) (Array.zeroCreate 32)
+                    withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
+                        let report = Doctor.createReportForChecks true false false checks
+                        server.GetAwaiter().GetResult() |> should equal (Some "/libraries/catalog/get")
+                        let scan = report.Checks |> Array.exactlyOne
+                        scan.Summary |> should contain "3 total"
+                        scan.Summary |> should contain "1 added"))))
+
     /// An unavailable online catalog cannot produce a clean scan or prevent other checks.
     [<Test>]
     let ``doctor skips traversal when the catalog cannot be reached`` () =
