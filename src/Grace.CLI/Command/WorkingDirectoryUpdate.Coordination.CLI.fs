@@ -363,6 +363,23 @@ module internal WorkingDirectoryUpdateCoordination =
         let captureError correlationId =
             GraceError.Create "Rebase has not finished saving the merged files. Retry Rebase before saving other changes." correlationId
 
+        /// Keep the configured working copy available for Rebase until its merged Save succeeds.
+        let selectionMessage = "Retry Rebase to save the merged files before changing the working copy configuration."
+
+        /// Attach the refusing command's correlation ID.
+        let selectionError correlationId = GraceError.Create selectionMessage correlationId
+
+        /// Serialize a switching Create with Rebase from before the server write through local selection.
+        let admitCreate switches correlationId validation =
+            task {
+                if Result.isError validation || not switches || (Current()).RepositoryId = Guid.Empty then
+                    return (null: IDisposable), validation
+                else
+                    match! tryAcquireCapture () with
+                    | None -> return null, Error(selectionError correlationId)
+                    | Some lease -> return (lease :> IDisposable), validation
+            }
+
         /// Hold the lease from before the first scan through the Save and its local status write.
         let withCapture correlationId (work: unit -> Task<Result<'a, GraceError>>) =
             task {

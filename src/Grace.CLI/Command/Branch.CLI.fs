@@ -799,6 +799,23 @@ module Branch =
             let referenceId = parseResult.GetValue(Options.referenceId)
             if referenceId = ReferenceId.Empty then ReferenceId.NewGuid() else referenceId
 
+    /// A name alone clears the implicit ID. If the caller supplied both, both must match.
+    let private matchesConfiguredSelector parseResult idOption (id, name) (configuredId, configuredName) =
+        (isOptionResultImplicit parseResult idOption
+         || id = configuredId)
+        && (isNull name
+            || String.Equals(name, configuredName, StringComparison.OrdinalIgnoreCase))
+
+    /// Only a Branch in the working directory's Repository can use or replace its local state.
+    let private matchesConfiguredRepository parseResult (ids: GraceIds) (current: GraceConfiguration) =
+        matchesConfiguredSelector parseResult OptionName.OwnerId (ids.OwnerId, ids.OwnerName) (current.OwnerId, current.OwnerName)
+        && matchesConfiguredSelector
+            parseResult
+            OptionName.OrganizationId
+            (ids.OrganizationId, ids.OrganizationName)
+            (current.OrganizationId, current.OrganizationName)
+        && matchesConfiguredSelector parseResult OptionName.RepositoryId (ids.RepositoryId, ids.RepositoryName) (current.RepositoryId, current.RepositoryName)
+
     /// Builds the branch create request from the single identity resolved for verbose output and server submission.
     let internal buildCreateParameters (parseResult: ParseResult) (graceIds: GraceIds) (parentBranchId: string) (parentBranchName: string) =
         let initialPermissions =
@@ -824,10 +841,107 @@ module Branch =
             CorrelationId = graceIds.CorrelationId
         )
 
+    /// The saved state and server call that selecting a newly created Branch uses, so tests can supply them in memory.
+    type internal CreatedBranchOperations =
+        {
+            SaveConfiguration: GraceConfiguration -> unit
+            ReadLocalStatus: unit -> Task<GraceStatus option>
+            ReadBoundary: RepositoryId -> BranchId -> Task<ReferenceMaterializationBoundaryDto option>
+            ResolveBoundary: ResolveReferenceEventBoundaryParameters -> Task<GraceResult<ReferenceMaterializationBoundaryDto>>
+            EstablishBoundary: GraceStatus -> ReferenceMaterializationBoundaryDto -> CancellationToken -> Task<ReferenceMaterializationBoundaryDto>
+        }
+
+    /// Selects a newly created Branch in the local configuration, then saves the remote-event boundary that Watch requires
+    /// for that Branch at startup. The boundary pairs the root already on disk with a cursor from the server, so working
+    /// files and local status don't change. A folder with no saved root has nothing to pair, and a Branch that already has a
+    /// boundary keeps it.
+    let internal selectCreatedBranch
+        (operations: CreatedBranchOperations)
+        (configuration: GraceConfiguration)
+        (branchId: BranchId)
+        (branchName: BranchName)
+        (correlationId: CorrelationId)
+        (cancellationToken: CancellationToken)
+        : Task<Result<unit, GraceError>>
+        =
+        task {
+            configuration.BranchId <- branchId
+            configuration.BranchName <- branchName
+            operations.SaveConfiguration configuration
+
+            try
+                match! operations.ReadLocalStatus() with
+                | Some status when status.RootDirectoryId <> DirectoryVersionId.Empty ->
+                    match! operations.ReadBoundary configuration.RepositoryId branchId with
+                    | Some _ -> return Ok()
+                    | None ->
+                        let parameters =
+                            ResolveReferenceEventBoundaryParameters(
+                                OwnerId = $"{configuration.OwnerId}",
+                                OwnerName = configuration.OwnerName,
+                                OrganizationId = $"{configuration.OrganizationId}",
+                                OrganizationName = configuration.OrganizationName,
+                                RepositoryId = $"{configuration.RepositoryId}",
+                                RepositoryName = configuration.RepositoryName,
+                                BranchId = $"{branchId}",
+                                BranchName = branchName,
+                                DirectoryVersionId = status.RootDirectoryId,
+                                Sha256Hash = status.RootDirectorySha256Hash,
+                                Blake3Hash = status.RootDirectoryBlake3Hash,
+                                CorrelationId = correlationId
+                            )
+
+                        match! operations.ResolveBoundary parameters with
+                        | Error error -> return invalidOp error.Error
+                        | Ok resolved ->
+                            let boundary = resolved.ReturnValue
+
+                            if boundary.RepositoryId
+                               <> configuration.RepositoryId
+                               || boundary.BranchId <> branchId then
+                                invalidOp "Grace Server returned a remote-event boundary for a different Branch."
+
+                            let! _ = operations.EstablishBoundary status boundary cancellationToken
+                            return Ok()
+                | _ -> return Ok()
+            with
+            | ex ->
+                return
+                    Error(
+                        GraceError.Create
+                            $"Branch {branchName} was created and selected, but its remote-event boundary could not be saved, so grace watch can't start on it yet: {ex.Message}"
+                            correlationId
+                    )
+        }
+
+    /// Selects a created Branch with the real configuration file, local state database, and Grace Server.
+    let private createdBranchOperations =
+        {
+            SaveConfiguration = updateConfigurationForCommand
+            ReadLocalStatus =
+                fun () ->
+                    task {
+                        // Reading a missing database would create it, so check first.
+                        if File.Exists(Current().GraceStatusFile) then
+                            let! status = readGraceStatusMeta ()
+                            return Some status
+                        else
+                            return None
+                    }
+            ReadBoundary = fun repositoryId branchId -> Grace.CLI.LocalStateDb.readRemoteReferenceBoundary (Current().GraceStatusFile) repositoryId branchId
+            ResolveBoundary = Grace.SDK.Branch.ResolveReferenceEventBoundary
+            EstablishBoundary =
+                fun status boundary cancellationToken ->
+                    Grace.CLI.LocalStateDb.establishRemoteReferenceBoundaryIfAbsent (Current().GraceStatusFile) status boundary cancellationToken
+        }
+
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
-    type Create() =
+    type Create internal (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>, createBranch: CreateBranchParameters -> Task<GraceResult<string>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Production calls use the SDK for both operations.
+        new() = Create(Branch.Get, Branch.Create)
 
         /// Runs the asynchronous create action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -843,7 +957,14 @@ module Branch =
                         |> CommonValidations
                         >>= ``BranchName must not be empty``
 
-                    match validateIncomingParameters with
+                    let switches =
+                        not (parseResult.GetValue(Options.doNotSwitch))
+                        && matchesConfiguredRepository parseResult graceIds (Current())
+
+                    let! lease, admission = WorkingDirectoryUpdateCoordination.Lease.admitCreate switches graceIds.CorrelationId validateIncomingParameters
+                    use _selection = lease
+
+                    match admission with
                     | Ok _ ->
                         let parentBranchId = parseResult.GetValue(Options.parentBranchId)
                         let parentBranchNameResult = parseResult.GetResult(Options.parentBranchName)
@@ -896,7 +1017,7 @@ module Branch =
                                                     CorrelationId = graceIds.CorrelationId
                                                 )
 
-                                            match! Branch.Get(currentBranchParameters) with
+                                            match! getBranch currentBranchParameters with
                                             | Ok returnValue ->
                                                 let currentBranch = returnValue.ReturnValue
                                                 // If current branch supports promotions, use it as parent
@@ -927,22 +1048,43 @@ module Branch =
                                         task {
                                             let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
 
-                                            let! response = Branch.Create(parameters)
+                                            let! response = createBranch parameters
                                             t0.Increment(100.0)
                                             return response
                                         })
                             else
-                                Branch.Create(parameters)
+                                createBranch parameters
 
                         match result with
-                        | Ok returnValue ->
-                            if not <| parseResult.GetValue(Options.doNotSwitch) then
-                                let newConfig = Current()
-                                newConfig.BranchId <- Guid.Parse($"{returnValue.Properties[nameof BranchId]}")
-                                newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
-                                updateConfigurationForCommand newConfig
+                        | Ok _ when not switches && not (parseResult.GetValue(Options.doNotSwitch)) ->
+                            if
+                                hasOutput parseResult
+                                && not (hasSelect parseResult)
+                            then
+                                AnsiConsole.WriteLine(
+                                    $"Created Branch {parameters.BranchName}. This working copy did not switch because the supplied selectors do not match its configuration."
+                                )
 
                             return result |> renderOutput parseResult
+                        | Ok returnValue ->
+                            if parseResult.GetValue(Options.doNotSwitch) then
+                                return result |> renderOutput parseResult
+                            else
+                                let! selected =
+                                    selectCreatedBranch
+                                        createdBranchOperations
+                                        (Current())
+                                        (Guid.Parse($"{returnValue.Properties[nameof BranchId]}"))
+                                        $"{returnValue.Properties[nameof BranchName]}"
+                                        (getCorrelationId parseResult)
+                                        cancellationToken
+
+                                match selected with
+                                | Ok () -> return result |> renderOutput parseResult
+                                | Error error ->
+                                    return
+                                        GraceResult.Error error
+                                        |> renderOutput parseResult
                         | Error _ -> return result |> renderOutput parseResult
                     | Error error ->
                         return
@@ -2433,10 +2575,62 @@ module Branch =
         | Some _ -> resolve id correlationId
         | None -> Coordination.Lease.withCapture correlationId (fun () -> resolve None correlationId)
 
-    /// Runs the annotate handler flow with an injected service function so tests can exercise the command without the real SDK call.
+    /// Resolve a different Branch once and bind the annotation to the exact Reference returned by that lookup.
+    let private latestAnnotationReference (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>) (ids: GraceIds) =
+        task {
+            let parameters =
+                GetBranchParameters(
+                    OwnerId = ids.OwnerIdString,
+                    OwnerName = ids.OwnerName,
+                    OrganizationId = ids.OrganizationIdString,
+                    OrganizationName = ids.OrganizationName,
+                    RepositoryId = ids.RepositoryIdString,
+                    RepositoryName = ids.RepositoryName,
+                    BranchId = ids.BranchIdString,
+                    BranchName = ids.BranchName,
+                    CorrelationId = ids.CorrelationId
+                )
+
+            match! getBranch parameters with
+            | Error error -> return Error error
+            | Ok response ->
+                let selected = response.ReturnValue
+
+                /// A name-only selector leaves its ID empty until the lookup returns.
+                let resolvedId requested resolved = if requested = Guid.Empty then resolved else requested
+
+                let ownerId = resolvedId ids.OwnerId selected.OwnerId
+                let organizationId = resolvedId ids.OrganizationId selected.OrganizationId
+                let repositoryId = resolvedId ids.RepositoryId selected.RepositoryId
+
+                match tryCreateBranchSelectorReferenceTarget ownerId organizationId repositoryId ids.BranchId ids.BranchName selected with
+                | Error message -> return Error(GraceError.Create message ids.CorrelationId)
+                | Ok _ when
+                    not (isNull ids.BranchName)
+                    && not (String.Equals(ids.BranchName, selected.BranchName, StringComparison.OrdinalIgnoreCase))
+                    ->
+                    return Error(GraceError.Create "The selected Branch response does not match the requested Branch name." ids.CorrelationId)
+                | Ok reference ->
+                    let resolved =
+                        { ids with
+                            OwnerId = ownerId
+                            OwnerIdString = string ownerId
+                            OrganizationId = organizationId
+                            OrganizationIdString = string organizationId
+                            RepositoryId = repositoryId
+                            RepositoryIdString = string repositoryId
+                            BranchId = selected.BranchId
+                            BranchIdString = string selected.BranchId
+                        }
+
+                    return Ok(resolved, reference.ReferenceId)
+        }
+
+    /// Validate the request before resolving a Reference or capturing the working directory.
     let internal annotateHandlerWith
         (annotateCommand: BranchAnnotateCommand)
         (resolveTargetReference: BranchAnnotateTargetReferenceResolver)
+        (getBranch: GetBranchParameters -> Task<GraceResult<BranchDto>>)
         (parseResult: ParseResult)
         =
         task {
@@ -2488,9 +2682,29 @@ module Branch =
                 let errorText = String.Join(" ", errors)
                 return Error(GraceError.Create $"Invalid --max-references: {errorText}" correlationId)
             | Ok path, Ok lineRange, Ok referenceTypes, Ok () ->
-                match! resolveTargetReference explicitReferenceId correlationId with
+                /// Only the configured Branch can use a Save made from the working directory.
+                let usesConfiguredBranch () =
+                    let current = Current()
+
+                    matchesConfiguredRepository parseResult graceIds current
+                    && matchesConfiguredSelector parseResult OptionName.BranchId (graceIds.BranchId, graceIds.BranchName) (current.BranchId, current.BranchName)
+
+                let! selection =
+                    task {
+                        if explicitReferenceId.IsSome
+                           || usesConfiguredBranch () then
+                            let! capture = resolveTargetReference explicitReferenceId correlationId
+
+                            return
+                                capture
+                                |> Result.map (fun value -> graceIds, value.TargetReferenceId)
+                        else
+                            return! latestAnnotationReference getBranch graceIds
+                    }
+
+                match selection with
                 | Error error -> return Error error
-                | Ok targetReference ->
+                | Ok (graceIds, referenceId) ->
                     let parameters =
                         AnnotateParameters(
                             OwnerId = graceIds.OwnerIdString,
@@ -2501,7 +2715,7 @@ module Branch =
                             RepositoryName = graceIds.RepositoryName,
                             BranchId = graceIds.BranchIdString,
                             BranchName = graceIds.BranchName,
-                            TargetReferenceId = targetReference.TargetReferenceId,
+                            TargetReferenceId = referenceId,
                             Path = path,
                             StartLine = lineRange.StartLine,
                             EndLine = lineRange.EndLine,
@@ -2526,8 +2740,9 @@ module Branch =
 
                     let! result =
                         annotateHandlerWith
-                            (fun parameters -> Branch.Annotate parameters)
+                            Branch.Annotate
                             (resolveAnnotateReferenceWith resolveCliCurrentStateTargetReferenceForBranchAnnotate)
+                            Branch.Get
                             parseResult
 
                     let rendered = result |> renderOutput parseResult
@@ -5400,8 +5615,8 @@ module Branch =
         /// Creates a switch action with action-boundary operations for behavioral routing tests.
         static member internal CreateForTests(operations: SwitchTestOperations) = Switch(Some operations)
 
-        /// Runs the asynchronous switch action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
+        /// Resume or start a Switch only after checking the interrupted Rebase.
+        member private _.SwitchAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             let sha256Hash = getSha256HashPrefix parseResult
             let blake3Hash = getBlake3HashPrefix parseResult
             let branchIdBeforeFinalization = Current().BranchId
@@ -5637,6 +5852,14 @@ module Branch =
                                         | Ok result -> return result
                                     }
             }
+
+        /// Even a Switch without a Save can replace the Branch needed to resume Rebase.
+        override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
+            if Grace.CLI.LocalStateDb.rebaseSavePending (Current().GraceStatusFile) then
+                let error = Coordination.Lease.selectionError (getCorrelationId parseResult)
+                Task.FromResult(renderOutput parseResult (GraceResult.Error error))
+            else
+                this.SwitchAsync(parseResult, cancellationToken)
 
     module Wdu = WorkingDirectoryUpdateContracts
 
@@ -6467,29 +6690,57 @@ module Branch =
                 return -1
         }
 
-    /// Executes the rebase command by binding ParseResult values to the SDK request and CLI output contract.
-    type Rebase() =
+    /// Runs Rebase with the working directory's status and the caller's ReferenceId.
+    type Rebase internal (run: GraceIds -> ParseResult -> Task<int>) =
         inherit AsynchronousCommandLineAction()
 
-        /// Runs the asynchronous rebase action when System.CommandLine dispatches the parsed command.
+        /// Reads local status before applying the parent Branch's changes.
+        new() =
+            Rebase (fun graceIds parseResult ->
+                task {
+                    let! graceStatus = readGraceStatusFile ()
+                    return! rebaseHandler graceIds graceStatus (getOrCreateReferenceId parseResult)
+                })
+
+        /// Check the Branch and its parents before creating the Watch marker or reading local status.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
-                Directory.CreateDirectory(Path.GetDirectoryName(updateInProgressFileName ()))
-                |> ignore
+                let current = Current()
+                let ids = getNormalizedIdsAndNames parseResult
 
-                try
-                    if parseResult |> verbose then printParseResult parseResult
+                /// An explicit name clears the implicit ID. When both are supplied, both must match.
+                let matches idOption (id, name) (configuredId, configuredName) =
+                    (isOptionResultImplicit parseResult idOption
+                     || id = configuredId)
+                    && (isNull name
+                        || String.Equals(name, configuredName, StringComparison.OrdinalIgnoreCase))
 
-                    do! File.WriteAllTextAsync(updateInProgressFileName (), "`grace rebase` is in progress.")
+                let matchesConfiguration =
+                    matches OptionName.OwnerId (ids.OwnerId, ids.OwnerName) (current.OwnerId, current.OwnerName)
+                    && matches OptionName.OrganizationId (ids.OrganizationId, ids.OrganizationName) (current.OrganizationId, current.OrganizationName)
+                    && matches OptionName.RepositoryId (ids.RepositoryId, ids.RepositoryName) (current.RepositoryId, current.RepositoryName)
+                    && matches OptionName.BranchId (ids.BranchId, ids.BranchName) (current.BranchId, current.BranchName)
 
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-                    let! graceStatus = readGraceStatusFile ()
+                if current.BranchId = BranchId.Empty
+                   || not matchesConfiguration then
+                    let error =
+                        GraceError.Create
+                            "Rebase requires the configured Branch, Repository, Organization and Owner. Switch to the Branch you want to rebase first."
+                            ids.CorrelationId
 
-                    let! result = rebaseHandler graceIds graceStatus (getOrCreateReferenceId parseResult)
-                    return result
-                finally
-                    if File.Exists(updateInProgressFileName ()) then
-                        File.Delete(updateInProgressFileName ())
+                    return renderOutput parseResult (GraceResult.Error error)
+                else
+                    // A name alone leaves the normalized ID empty. Save and Rebase both need the configured ID.
+                    let graceIds = { ids with BranchId = current.BranchId; BranchIdString = string current.BranchId }
+                    let marker = updateInProgressFileName ()
+
+                    try
+                        if parseResult |> verbose then printParseResult parseResult
+
+                        do! File.WriteAllTextAsync(marker, "`grace rebase` is in progress.")
+                        return! run graceIds parseResult
+                    finally
+                        if File.Exists(marker) then File.Delete(marker)
             }
 
     /// Models parent branch references state values passed between the parser and branch handlers.

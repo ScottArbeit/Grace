@@ -6,6 +6,7 @@ open Grace.CLI.Services
 open Grace.Shared.Client.Configuration
 open Grace.Shared
 open Grace.Shared.Constants
+open Grace.Shared.Parameters.Branch
 open Grace.Types.Branch
 open Grace.Types.DirectoryVersion
 open Grace.Types.Common
@@ -1299,6 +1300,204 @@ module CurrentStateCaptureCliTests =
             NewDirectoryVersionId = fun () -> Guid.NewGuid()
             GetDirectoryVersion = fun _ -> Task.FromResult(Error(GraceError.Create "Not used by these tests." "current-state-tests"))
         }
+
+    /// Exercise the Annotate handler and current state capture together. All status and Reference operations run in memory.
+    let private runBranchAnnotate (configuration: GraceConfiguration) localReference lookup selectors =
+        configuration.BranchId <- currentBranchId
+        configuration.BranchName <- "work"
+
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                Array.append
+                    [|
+                        "branch"
+                        "annotate"
+                        "--path"
+                        "src/App.fs"
+                        "--correlation-id"
+                        correlationId
+                    |]
+                    selectors
+            )
+
+        Assert.That(parsed.Errors, Is.Empty)
+        let saves = ResizeArray<BranchId * DirectoryVersionId * string>()
+        let requests = ResizeArray<AnnotateParameters>()
+        let configuredBranch = { branch true localReference with BranchName = configuration.BranchName }
+
+        let operations =
+            { defaultOperations configuredBranch with
+                CreateSaveReference =
+                    fun root message ->
+                        saves.Add(Current().BranchId, root.DirectoryVersionId, message)
+                        Task.FromResult(Ok savedReferenceId)
+            }
+
+        /// Use the same capture logic as Annotate, with synthetic status and Reference operations.
+        let resolve referenceId correlation = resolveCliCurrentStateTargetReference operations referenceId branchAnnotateImplicitSaveMessage correlation
+
+        /// Record the outgoing request without contacting Grace Server.
+        let annotate (request: AnnotateParameters) =
+            requests.Add request
+
+            let response =
+                Grace.Types.Annotation.BranchAnnotationDto.Create(
+                    { StartLine = 1; EndLine = 1 },
+                    request.TargetReferenceId,
+                    request.Path,
+                    [||],
+                    1,
+                    true,
+                    [||],
+                    [||],
+                    [||],
+                    [||],
+                    [||]
+                )
+
+            Task.FromResult(Ok(GraceReturnValue.Create response request.CorrelationId))
+
+        let result =
+            (Grace.CLI.Command.Branch.annotateHandlerWith annotate resolve lookup parsed)
+                .GetAwaiter()
+                .GetResult()
+
+        match result with
+        | Error error -> Assert.Fail(error.Error)
+        | Ok _ -> ()
+
+        Seq.exactlyOne requests, saves
+
+    /// The configured Branch and an explicit Reference need no additional Branch lookup.
+    let private unexpectedLookup (_: GetBranchParameters) = failwith "Unexpected Branch lookup."
+
+    /// The configured Branch still captures an unsaved root and annotates that Save.
+    [<Test>]
+    let ``branch annotate on the configured Branch keeps local capture`` () =
+        withTempRepo (fun _ configuration ->
+            let request, saves = runBranchAnnotate configuration ReferenceDto.Default unexpectedLookup [||]
+            Assert.That(Seq.exactlyOne saves, Is.EqualTo((currentBranchId, rootDirectoryId, branchAnnotateImplicitSaveMessage)))
+            Assert.That(request.BranchId, Is.EqualTo(string currentBranchId))
+            Assert.That(request.TargetReferenceId, Is.EqualTo(savedReferenceId)))
+
+    /// Explicitly naming the configured Branch still reuses a matching Reference.
+    [<Test>]
+    let ``branch annotate naming the configured Branch reuses its existing Reference`` () =
+        withTempRepo (fun _ configuration ->
+            let existing = referenceDto (Guid.NewGuid()) rootDirectoryId rootSha
+            let request, saves = runBranchAnnotate configuration existing unexpectedLookup [| "--branch-name"; "work" |]
+            Assert.That(saves, Is.Empty)
+            Assert.That(request.BranchName, Is.EqualTo("work"))
+            Assert.That(request.TargetReferenceId, Is.EqualTo(existing.ReferenceId)))
+
+    /// Naming a Reference on another Branch must bypass the configured Branch's unsaved root.
+    [<Test>]
+    let ``branch annotate on another Branch keeps an explicit Reference`` () =
+        withTempRepo (fun _ configuration ->
+            let referenceId = Guid.NewGuid()
+
+            let request, saves =
+                runBranchAnnotate
+                    configuration
+                    ReferenceDto.Default
+                    unexpectedLookup
+                    [|
+                        "--branch-name"
+                        "main"
+                        "--reference-id"
+                        string referenceId
+                    |]
+
+            Assert.That(saves, Is.Empty)
+            Assert.That(request.BranchName, Is.EqualTo("main"))
+            Assert.That(request.BranchId, Is.Empty)
+            Assert.That(request.TargetReferenceId, Is.EqualTo(referenceId)))
+
+    /// A request for another Branch must use that Branch's latest Reference, even if work already has a Save.
+    [<TestCase("name", false)>]
+    [<TestCase("name", true)>]
+    [<TestCase("id", false)>]
+    [<TestCase("other repository", false)>]
+    let ``branch annotate on another Branch without a Reference uses its latest version`` selection hasLocalReference =
+        withTempRepo (fun _ configuration ->
+            configuration.RepositoryName <- "local"
+            let existing = referenceDto (Guid.NewGuid()) rootDirectoryId rootSha
+            let localReference = if hasLocalReference then existing else ReferenceDto.Default
+            let selectedId = Guid.NewGuid()
+            let selectedName = if selection = "other repository" then "work" else "main"
+
+            let repositoryId =
+                if selection = "other repository" then
+                    Guid.NewGuid()
+                else
+                    configuration.RepositoryId
+
+            let selectors =
+                match selection with
+                | "id" -> [| "--branch-id"; string selectedId |]
+                | "other repository" ->
+                    [|
+                        "--repository-name"
+                        "other"
+                        "-b"
+                        selectedName
+                    |]
+                | _ -> [| "--branch-name"; selectedName |]
+
+            let latest =
+                { ReferenceDto.Default with
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = repositoryId
+                    BranchId = selectedId
+                    DirectoryId = Guid.NewGuid()
+                    ReferenceId = Guid.NewGuid()
+                    ReferenceType = ReferenceType.Commit
+                }
+
+            let selected =
+                { BranchDto.Default with
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = repositoryId
+                    BranchId = selectedId
+                    BranchName = selectedName
+                    LatestReference = latest
+                }
+
+            let lookups = ResizeArray<GetBranchParameters>()
+
+            /// Return one fixed version so we can check both requests against it.
+            let lookup (parameters: GetBranchParameters) =
+                lookups.Add parameters
+                Task.FromResult(Ok(GraceReturnValue.Create selected correlationId))
+
+            let request, saves = runBranchAnnotate configuration localReference lookup selectors
+
+            Assert.Multiple (fun () ->
+                Assert.That(saves, Is.Empty)
+                Assert.That(request.TargetReferenceId, Is.EqualTo(latest.ReferenceId))
+                Assert.That(request.BranchId, Is.EqualTo(string selectedId))
+                Assert.That(request.RepositoryId, Is.EqualTo(string repositoryId))
+                Assert.That(request.CorrelationId, Is.EqualTo(correlationId))
+                Assert.That(configuration.BranchId, Is.EqualTo(currentBranchId)))
+
+            let lookupRequest = Seq.exactlyOne lookups
+            Assert.That(lookupRequest.CorrelationId, Is.EqualTo(correlationId))
+            Assert.That(lookupRequest.OwnerId, Is.EqualTo(string configuration.OwnerId))
+            Assert.That(lookupRequest.OrganizationId, Is.EqualTo(string configuration.OrganizationId))
+
+            if selection = "other repository" then
+                Assert.That(lookupRequest.RepositoryId, Is.Empty)
+                Assert.That(lookupRequest.RepositoryName, Is.EqualTo("other"))
+            else
+                Assert.That(lookupRequest.RepositoryId, Is.EqualTo(string repositoryId))
+
+            if selection = "id" then
+                Assert.That(lookupRequest.BranchId, Is.EqualTo(string selectedId))
+            else
+                Assert.That(lookupRequest.BranchId, Is.Empty)
+                Assert.That(lookupRequest.BranchName, Is.EqualTo(selectedName)))
 
     /// Verifies that explicit reference bypasses local state capture.
     [<Test>]

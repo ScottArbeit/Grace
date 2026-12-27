@@ -124,7 +124,12 @@ module Owner =
                         |> ownerCommonValidations
                         >>= (``Option must be present`` OptionName.OwnerName OwnerNameIsRequired)
 
-                    match validateIncomingParameters with
+                    let switches = not (parseResult.GetValue(Options.doNotSwitch))
+
+                    let! lease, admission = WorkingDirectoryUpdateCoordination.Lease.admitCreate switches graceIds.CorrelationId validateIncomingParameters
+                    use _selection = lease
+
+                    match admission with
                     | Ok _ ->
                         let parameters = buildCreateParameters graceIds
 

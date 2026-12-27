@@ -523,6 +523,9 @@ module Connect =
                 | Error (ConfigurationFileMalformed (_, message)) ->
                     WorkingDirectoryUpdateCoordination.Lease.dispose lease
                     return Error message
+                | Ok saved when LocalStateDb.rebaseSavePending saved.Configuration.GraceStatusFile ->
+                    WorkingDirectoryUpdateCoordination.Lease.dispose lease
+                    return Error WorkingDirectoryUpdateCoordination.Lease.selectionMessage
                 | Ok saved ->
                     match! WorkingDirectoryUpdate.Connect.describeFilteredRefusal saved.Configuration with
                     | None -> return Ok lease
@@ -1290,6 +1293,9 @@ module Connect =
 
             match validateIncomingParameters with
             | Error error -> return (Error error |> renderOutput parseResult)
+            | Ok _ when LocalStateDb.rebaseSavePending (Current().GraceStatusFile) ->
+                let error = WorkingDirectoryUpdateCoordination.Lease.selectionError (getCorrelationId parseResult)
+                return renderOutput parseResult (Error error)
             | Ok _ ->
                 let graceIds = getNormalizedIdsAndNames parseResult
 
