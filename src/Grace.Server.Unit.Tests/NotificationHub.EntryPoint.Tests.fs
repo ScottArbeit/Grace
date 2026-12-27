@@ -46,6 +46,7 @@ type InMemoryNotificationGroups() =
             member _.NotifyRepository(_, _) = deliver groupName "NotifyRepository"
             member _.NotifyLibraryContentAvailable _ = deliver groupName "NotifyLibraryContentAvailable"
             member _.NotifyCurrentBranchReference _ = deliver groupName "NotifyCurrentBranchReference"
+            member _.NotifyParentBranchUpdated(_, _) = deliver groupName "NotifyParentBranchUpdated"
             member _.NotifyOnCommit(_, _, _, _) = deliver groupName "NotifyOnCommit"
             member _.NotifyOnCheckpoint(_, _, _, _) = deliver groupName "NotifyOnCheckpoint"
             member _.NotifyOnSave(_, _, _, _) = deliver groupName "NotifyOnSave"

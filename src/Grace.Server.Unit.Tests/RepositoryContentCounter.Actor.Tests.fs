@@ -171,9 +171,6 @@ type SimulatedGrainTurns(name: string, timeout: TimeSpan) =
     static let crossTurnCalls = System.Collections.Concurrent.ConcurrentQueue<string * string>()
     let gate = new SemaphoreSlim(1, 1)
 
-    /// The grain whose turn the current call chain is running in, if any.
-    static member CurrentTurn = currentTurn.Value
-
     /// Every call made from inside another grain's turn, as (caller, callee).
     static member CrossTurnCalls = crossTurnCalls
 

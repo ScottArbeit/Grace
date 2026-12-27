@@ -190,7 +190,7 @@ type DirectoryVersionNotificationTests() =
                             do! handle grain (DirectoryVersionCommand.Create(directoryVersion, repository)) createMetadata
 
                             Assert.That(document.Writes, Is.EqualTo 1, "Create writes storage once.")
-                            Assert.That(cosmos.Received, Has.Count.EqualTo 2, "Create looks up the earlier DirectoryVersion for its two validations.")
+                            Assert.That(cosmos.Received, Has.Count.EqualTo 1, "Create looks up the earlier DirectoryVersion once.")
 
                             do! handle grain (DirectoryVersionCommand.SetRecursiveSize 4096L) (EventMetadata.New "corr-size" "user:test")
 

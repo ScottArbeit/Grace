@@ -320,7 +320,7 @@ module Watch =
     /// Coalesces advisory Library callbacks until the existing timer can classify their terminal echoes.
     let private libraryObservedPaths = ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
 
-    /// Requeues locked paths for the next tick. Other failures keep the whole batch for the existing retry.
+    /// Requeues locked paths for the next attempt. Other failures keep the whole batch for the existing retry.
     let internal classifyLibraryObservations configuration (pending: ConcurrentDictionary<string, unit>) cancellationToken =
         task {
             let observations = pending.Keys |> Seq.toArray
@@ -342,12 +342,16 @@ module Watch =
     /// Coalesces content-free Library hints without accepting their advertised cursor as local progress.
     let mutable private libraryWakePending = 0
 
+    /// Both content hints and reconnects request one pass on the next Watch tick.
+    let private requestLibraryWake () =
+        Interlocked.Exchange(&libraryWakePending, 1)
+        |> ignore
+
     /// Accepts only the named advisory event for this repository; ordering still comes from an authenticated pull.
     let internal recordLibraryWake repositoryId (payload: Grace.Types.Library.LibraryContentAvailable) =
         if payload.EventName = "LibraryContentAvailable.v1"
            && payload.RepositoryId = repositoryId then
-            Interlocked.Exchange(&libraryWakePending, 1)
-            |> ignore
+            requestLibraryWake ()
 
     /// Consumes coalesced hints once at the existing Watch timer boundary.
     let internal takeLibraryWake () = Interlocked.Exchange(&libraryWakePending, 0) = 1
@@ -1890,6 +1894,7 @@ module Watch =
         | Ok snapshot ->
             resetConfiguration ()
             Current() |> ignore
+            renewHeldConfigurationVersion ()
             clearShouldIgnoreCache ()
             activeWatchIgnoreSnapshot <- Some snapshot
             configureWatchPathComparisonForCurrentRepository ()
@@ -2853,8 +2858,13 @@ module Watch =
         else
             false
 
-    /// Reads enqueue file upload data needed by the command workflow without changing remote state.
-    let private enqueueFileUpload fullPath =
+    /// Gives a path the one spelling used as a key in filesToProcess and fileRecoveryEvidence, so a file reached through
+    /// its own event, a directory listing or a repository-relative path is one entry. Casing is left alone.
+    let private fileWorkPath (path: string) = Path.GetFullPath(path, Path.GetFullPath(Current().RootDirectory))
+
+    /// Queues one file for upload, replacing any entry already queued for the same path, unless Watch ignores the file.
+    let private enqueueFileUpload path =
+        let fullPath = fileWorkPath path
         let shouldIgnore = shouldIgnoreFileForWatch fullPath
 
         if not shouldIgnore then
@@ -3017,43 +3027,22 @@ module Watch =
     let private removePendingFileUpload filePath =
         let mutable pendingFile = Unchecked.defaultof<PendingFileWorkSnapshot>
 
-        filesToProcess.TryRemove(filePath, &pendingFile)
+        filesToProcess.TryRemove(fileWorkPath filePath, &pendingFile)
 
     /// Cancels pending upload work covered by a delete or rename-old path before status observes the disappearance.
     let private cancelPendingUploadsForDeletedPath fullPath =
-        let mutable canceledFileUpload = removePendingFileUpload fullPath
-
-        match repositoryRelativePath fullPath with
-        | Some relativePath -> if removePendingFileUpload relativePath then canceledFileUpload <- true
-        | None -> ()
-
-        let normalizedFullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(fullPath))
+        let mutable canceledFileUpload = false
+        let normalizedFullPath = Path.TrimEndingDirectorySeparator(fileWorkPath fullPath)
 
         let fullPathPrefix =
             normalizedFullPath
             + string Path.DirectorySeparatorChar
 
-        let relativePathPrefix =
-            match repositoryRelativePath fullPath with
-            | Some relativePath -> Some(relativePath.TrimEnd('/') + "/")
-            | None -> None
-
         for queuedFile in filesToProcess.Keys.ToArray() do
-            let normalizedQueuedFile =
-                try
-                    Path.GetFullPath(queuedFile)
-                with
-                | _ -> queuedFile
-
-            let removeQueuedFile =
-                normalizedQueuedFile.Equals(normalizedFullPath, watchPathComparison)
-                || normalizedQueuedFile.StartsWith(fullPathPrefix, watchPathComparison)
-                || (match relativePathPrefix with
-                    | Some prefix -> queuedFile.StartsWith(prefix, watchPathComparison)
-                    | None -> false)
-
-            if removeQueuedFile then
-                if removePendingFileUpload queuedFile then canceledFileUpload <- true
+            if (queuedFile.Equals(normalizedFullPath, watchPathComparison)
+                || queuedFile.StartsWith(fullPathPrefix, watchPathComparison))
+               && removePendingFileUpload queuedFile then
+                canceledFileUpload <- true
 
         canceledFileUpload
 
@@ -3066,7 +3055,7 @@ module Watch =
             let directoryRelativePath = RelativePath relativePath
             let mutable removedRecoveryEvidence = Unchecked.defaultof<PendingFileWorkSnapshot>
 
-            fileRecoveryEvidence.TryRemove(directoryPath, &removedRecoveryEvidence)
+            fileRecoveryEvidence.TryRemove(fileWorkPath directoryPath, &removedRecoveryEvidence)
             |> ignore
 
             clearProcessedFileRelativePathsPendingStatusForPaths [ directoryRelativePath ]
@@ -3691,7 +3680,7 @@ module Watch =
 
     /// Distinguishes a verified clean recovery from a verified dirty recovery publication that must retain retry state.
     type private ResyncRecoveryPublicationResult =
-        /// The recovered status is clean, inspected as usable and healthy, and has no fresh pending-work evidence.
+        /// The recovered status is clean and healthy, is confirmed as Watch's own, and has no fresh pending-work evidence.
         | VerifiedCleanRecoveryPublication
         /// Recovery wrote and verified a dirty IPC snapshot, so latch and resync retirement remain forbidden.
         | VerifiedDirtyRecoveryPublication
@@ -3953,6 +3942,7 @@ module Watch =
         && status.RepositoryName = current.RepositoryName
         && status.BranchId = current.BranchId
         && status.BranchName = current.BranchName
+        && status.ConfigurationVersionId = current.ConfigurationVersionId
         && String.Equals(status.RootDirectory, current.RootDirectory, watchPathComparison)
         && status.HasPendingWatchWork = hasPendingWork
         && status.IsWorkingTreeClean = not hasPendingWork
@@ -4123,14 +4113,14 @@ module Watch =
         tryPublishWatchIpcWithPendingWorkEvidenceProbeResult readPendingWorkEvidence expectedStatus expectedDirectoryIds writeSnapshot
         |> isPendingWatchWorkPublicationVerified
 
-    /// Verifies that the inspected Watch IPC snapshot is a usable healthy clean publication of the expected status.
+    /// Verifies that Watch can confirm the inspected IPC snapshot as its own healthy clean publication of the expected status.
     let private isUsableHealthyCleanPendingWorkPublication expectedStatus expectedDirectoryIds (inspection: GraceWatchStatusInspection) =
-        inspection.IsUsable
+        inspection.IsConfirmedByWatch
         && inspection.EffectiveMode = Some GraceWatchRuntimeMode.HealthyIncremental
         && (inspection.Status
             |> Option.exists (statusMatchesExpectedPendingWorkPublication expectedStatus expectedDirectoryIds false))
 
-    /// Reads the inspected Watch IPC snapshot and proves it is usable, healthy, clean, and matches the expected status.
+    /// Reads the inspected Watch IPC snapshot and confirms it is Watch's own healthy, clean publication of the expected status.
     let private tryVerifyUsableHealthyCleanPendingWorkPublication expectedStatus expectedDirectoryIds =
         try
             inspectGraceWatchStatus().GetAwaiter().GetResult()
@@ -4225,6 +4215,7 @@ module Watch =
     /// Publishes a clean or dirty Watch IPC transition and reports whether the exact snapshot was verified on disk.
     let private tryPublishPendingWatchWorkTransitionIfNeeded () =
         lock watchStatusPublishLock (fun () ->
+            use _ = holdConfigurationVersionForWatchStatus ()
             let pendingEvidence = readPendingWatchWorkEvidence ()
             let hasPendingWork = pendingEvidence.HasPendingWork
             let mutable transitionWasPublished = false
@@ -4399,6 +4390,8 @@ module Watch =
     /// Publishes a final clean materialization snapshot only while pending work is empty and durable status identity remains current.
     let private tryPublishCurrentBranchMaterializationCleanStatus () =
         lock watchStatusPublishLock (fun () ->
+            use _ = holdConfigurationVersionForWatchStatus ()
+
             if (readPendingWatchWorkEvidence ()).HasPendingWork then
                 false
             elif currentGraceWatchRuntimeMode ()
@@ -4453,6 +4446,7 @@ module Watch =
     /// Replaces an unproven clean materialization snapshot with a verified dirty IPC state before degraded resync begins.
     let private tryPublishCurrentBranchMaterializationDirtyStatus () =
         lock watchStatusPublishLock (fun () ->
+            use _ = holdConfigurationVersionForWatchStatus ()
             let pendingEvidence = readPendingWatchWorkEvidence ()
 
             if not pendingEvidence.HasPendingWork then
@@ -4497,10 +4491,20 @@ module Watch =
     /// Publishes a pending-work transition through the normal Watch IPC writer for deterministic Watch tests.
     let internal publishPendingWatchWorkTransitionIfNeededForWatchTests () = publishPendingWatchWorkTransitionIfNeeded ()
 
-    /// Records an accepted production candidate and immediately publishes its pending local-work transition.
+    /// Records an accepted production candidate and publishes the pending state unless Watch has already published it.
+    ///
+    /// Publishing reads the journal, Grace Status and the Watch status file. Doing that for every event of a bulk change
+    /// holds up the FileSystemWatcher until its buffer overflows. A failed publication clears the last published value,
+    /// so the next event tries again. If another process rewrites the status file, the next timer tick restores it,
+    /// because this candidate makes that tick publish.
     let private acceptLocalObservationCandidate kind fullPath seenAt =
         match recordLocalObservationCandidate kind fullPath seenAt with
-        | Some _ -> publishPendingWatchWorkTransitionIfNeeded ()
+        | Some _ ->
+            // The candidate is recorded first, so a clean publication either sees it or leaves Some false here.
+            let pendingWorkAlreadyPublished = lock watchStatusPublishLock (fun () -> lastPublishedHasPendingWatchWork = Some true)
+
+            if not pendingWorkAlreadyPublished then
+                publishPendingWatchWorkTransitionIfNeeded ()
         | None -> ()
 
     /// Applies a due create or rename candidate after its quiet window has separated raw callbacks from filesystem work.
@@ -5054,23 +5058,18 @@ module Watch =
             Colors.Error
             $"Grace Watch could not retire previous branch IPC after transition marker deletion at {completedUtc:O}; verifying old IPC downgrade before target publication: {Markup.Escape(failure)}."
 
-        if retryOrDowngradePreviousBranchWatchIpc previousIpcFileName failure then
-            try
+        let retired = retryOrDowngradePreviousBranchWatchIpc previousIpcFileName failure
+
+        let deferredReason =
+            Grace.CLI.WatchSession.activateBranchAfterRetireFailure retired (fun () ->
                 reloadConfigurationForTransitionCompletion ()
                 rebindUpdateMarkerWatcherAfterTransitionCompletion ()
-                publishNonIncrementalTransitionCompletionStatus $"previous branch IPC retirement failed: {failure}"
-                None
-            with
-            | ex ->
-                let reason = $"branch transition completion could not reload target configuration after previous branch IPC retirement failed: {ex.Message}"
+                publishNonIncrementalTransitionCompletionStatus $"previous branch IPC retirement failed: {failure}")
 
-                logToAnsiConsole
-                    Colors.Error
-                    $"Grace Watch could not publish target branch resync IPC after previous branch IPC retirement failed at {completedUtc:O}: {Markup.Escape(ex.Message)}."
+        deferredReason
+        |> Option.iter (fun reason -> logToAnsiConsole Colors.Important $"{Markup.Escape(reason)} Grace Watch will try again on the next timer tick.")
 
-                Some reason
-        else
-            None
+        deferredReason
 
     /// Completes a Grace-owned branch transition, then records any failed target activation after releasing the status publication monitor.
     let private completeGraceUpdateTransitionAfterMarkerDeletion completedUtc =
@@ -5122,6 +5121,8 @@ module Watch =
                             false
 
                     if reloadedConfiguration then
+                        use _ = holdConfigurationVersionForWatchStatus ()
+
                         try
                             let refreshedStatus =
                                 readGraceStatusFileForTransitionCompletion()
@@ -5513,7 +5514,11 @@ module Watch =
         | Some _, _, _, _ -> "unreadableStatus"
         | None, false, _, _ -> "notRunning"
         | None, true, None, _ -> "unreadableStatus"
-        | None, true, Some _, _ when not inspection.IsFresh -> "staleStatus"
+        | None, true, Some _, _ when
+            not inspection.IsFresh
+            || not inspection.WatchIsRunning
+            ->
+            "staleStatus"
         | None, true, Some status, _ when status.IsStartupClaim -> "startingUp"
         | None, true, Some _, Some GraceWatchRuntimeMode.HealthyIncremental when trustInspection.DurableInspectionError.IsSome -> "durableStatusUnavailable"
         | None, true, Some _, Some GraceWatchRuntimeMode.HealthyIncremental when trustInspection.HasDurablePendingRows -> "resynchronizing"
@@ -5550,7 +5555,9 @@ module Watch =
             |> Option.defaultValue "Unavailable"
 
         {
-            IsRunning = inspection.IsLiveProcess
+            IsRunning =
+                inspection.IsLiveProcess
+                && inspection.WatchIsRunning
             CanUseIncrementalStatus = trustInspection.CanUseIncrementalStatus
             Mode = mode
             Reason = reason
@@ -5647,6 +5654,20 @@ module Watch =
             )
             .AddJsonProtocol(configureGraceSignalRJsonProtocol)
             .Build()
+
+    /// Describes a closed SignalR connection. SignalR passes a null exception when it closes without an error.
+    let internal signalRConnectionClosedMessage (ex: exn) =
+        if isNull ex then
+            "SignalR connection closed. Live notifications have stopped."
+        else
+            $"SignalR connection closed: {ex.Message}."
+
+    /// Describes a reconnecting SignalR connection, with the error text when SignalR supplies an exception.
+    let internal signalRConnectionReconnectingMessage (ex: exn) =
+        if isNull ex then
+            "SignalR connection reconnecting."
+        else
+            $"SignalR connection reconnecting: {ex.Message}."
 
     /// Reads a GUID-valued property from a SignalR automation event payload without throwing on unsupported input.
     let private tryParseAutomationEventGuidProperty (propertyName: string) (dataJson: string) =
@@ -6792,6 +6813,8 @@ module Watch =
 
     /// Publishes and verifies the dirty materialization boundary before target change can begin.
     let private tryPublishCurrentBranchMaterializationPendingStatus () =
+        use _ = holdConfigurationVersionForWatchStatus ()
+
         try
             let expectedStatus =
                 readGraceStatusFileForPendingWorkTransition()
@@ -6973,7 +6996,7 @@ module Watch =
             |> Array.map (fun reason -> reason.Description)
             |> String.concat "; "
             |> Blocked
-        elif inspection.IsUsable
+        elif inspection.IsConfirmedByWatch
              || inspectionMatchesOwnedPendingPublication then
             if not (hasReadableLocalStateDbAuthority ()) then
                 Degraded "missing local-state DB authority"
@@ -7145,11 +7168,7 @@ module Watch =
                                                 | Blocked reason ->
                                                     setGraceWatchPendingWorkStatusFlag false
                                                     publishPendingWatchWorkTransitionIfNeeded ()
-
-                                                    if currentBranchReferenceNotificationTargetsCurrentAndPersistedBranch payload then
-                                                        return outcome CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint acceptedDecision
-                                                    else
-                                                        return outcome CurrentBranchMaterializationCoordinatorOutcomeReason.NotCurrentBranch acceptedDecision
+                                                    return waitForBlockedState acceptedDecision reason true
                                                 | Degraded reason ->
                                                     setGraceWatchPendingWorkStatusFlag false
                                                     publishPendingWatchWorkTransitionIfNeeded ()
@@ -7874,6 +7893,9 @@ module Watch =
                 logToAnsiConsole Colors.Error "GraceWatch is already running."
                 raise (WatchCommandExit -1)
 
+            // Read the saved configuration again now that this Watch owns the working directory.
+            adoptSavedConfigurationVersion ()
+            use _ = holdConfigurationVersionForWatchStatus ()
             afterWatchStartupClaim ()
 
             let! initializedStateAfterClaim = requireInitializedLocalStateForWatch true cachedOperationalConfiguration operationalConfiguration
@@ -7915,7 +7937,7 @@ module Watch =
 
                 match inspection.Status with
                 | Some status when
-                    inspection.IsUsable
+                    inspection.IsConfirmedByWatch
                     && status.RootDirectoryId = initializedState.Status.RootDirectoryId
                     && status.RootDirectorySha256Hash = initializedState.Status.RootDirectorySha256Hash
                     && status.RootDirectoryBlake3Hash = initializedState.Status.RootDirectoryBlake3Hash
@@ -8082,6 +8104,15 @@ module Watch =
     /// How many times one registration runs again because the hub connection changed under it.
     let private maxSignalRRegistrationRestarts = 3
 
+    /// Look up the parent by the identity of the watched Branch, even when the notification was delayed.
+    let private parentLookupParameters (current: Grace.Shared.Client.Configuration.GraceConfiguration) =
+        GetBranchParameters(
+            OwnerId = $"{current.OwnerId}",
+            OrganizationId = $"{current.OrganizationId}",
+            RepositoryId = $"{current.RepositoryId}",
+            BranchId = $"{current.BranchId}"
+        )
+
     /// Registers the SignalR repository and branch groups only while the local refresh still has authority for the
     /// active branch.
     let private registerCurrentSignalRParentBranchWithClients
@@ -8107,13 +8138,7 @@ module Watch =
 
                 let current = Current()
 
-                let branchGetParameters =
-                    GetBranchParameters(
-                        OwnerId = $"{current.OwnerId}",
-                        OrganizationId = $"{current.OrganizationId}",
-                        RepositoryId = $"{current.RepositoryId}",
-                        BranchId = $"{current.BranchId}"
-                    )
+                let branchGetParameters = parentLookupParameters current
 
                 /// Logs that a branch change replaced this registration's generation, and reports it.
                 let invalidated (message: string) =
@@ -8272,6 +8297,10 @@ module Watch =
             registerParentBranch
             cancellationToken
 
+    /// Ask the hub to authorize the parent returned by GetParentBranch.
+    let private registerParentOnConnection (connection: HubConnection) (branchId: BranchId) (parentId: BranchId) (cancellationToken: CancellationToken) =
+        connection.InvokeAsync("RegisterParentBranch", branchId, parentId, cancellationToken)
+
     /// Registers the current repository branch with its parent-branch SignalR group and refreshes local event trust.
     let private registerCurrentSignalRParentBranch (signalRConnection: HubConnection) cancellationToken =
         registerCurrentSignalRParentBranchWithClients
@@ -8281,9 +8310,59 @@ module Watch =
             (fun repositoryId cancellationToken -> signalRConnection.InvokeAsync("RegisterRepository", repositoryId, cancellationToken))
             (fun repositoryId branchId cancellationToken ->
                 signalRConnection.InvokeAsync("RegisterCurrentBranchSource", repositoryId, branchId, watchProcessId.ToString("N"), cancellationToken))
-            (fun branchId parentBranchId cancellationToken ->
-                signalRConnection.InvokeAsync("RegisterParentBranch", branchId, parentBranchId, cancellationToken))
+            (registerParentOnConnection signalRConnection)
             cancellationToken
+
+    /// Refresh only the parent on the existing connection. Keep same-Branch replay active even if the new parent is refused.
+    let internal handleParentBranchUpdated
+        (connectionId: unit -> string)
+        (getParentBranch: GetBranchParameters -> Task<Result<GraceReturnValue<Grace.Types.Branch.BranchDto>, GraceError>>)
+        (registerParentBranch: BranchId -> BranchId -> CancellationToken -> Task)
+        (cancellationToken: CancellationToken)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        =
+        task {
+            let originalConnection = connectionId ()
+            do! signalRBranchSubscriptionRefreshSemaphore.WaitAsync(cancellationToken)
+
+            try
+                let current = Current()
+
+                match completedSignalRRegistrationWake () with
+                | Some registration when
+                    registration.BranchId = branchId
+                    && current.RepositoryId = repositoryId
+                    && not (String.IsNullOrEmpty originalConnection)
+                    && connectionId () = originalConnection
+                    && trySetSignalRBranchSubscription registration BranchId.Empty
+                    ->
+                    try
+                        // Neither parent is trusted during the lookup or while the hub decides the grant.
+                        match! getParentBranch (parentLookupParameters current) with
+                        | Ok response when
+                            connectionId () = originalConnection
+                            && signalRReplayWakeStillCurrent registration
+                            ->
+                            let parentId = response.ReturnValue.BranchId
+                            do! registerParentBranch branchId parentId cancellationToken
+
+                            if connectionId () = originalConnection then
+                                trySetSignalRBranchSubscription registration parentId
+                                |> ignore
+                        | Error error when
+                            error.Error
+                            <> BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist
+                            ->
+                            logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(error.ToString())}"
+                        | _ -> ()
+                    with
+                    | ex -> logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(ex.Message)}"
+                | _ -> ()
+            finally
+                signalRBranchSubscriptionRefreshSemaphore.Release()
+                |> ignore
+        }
 
     /// Admits one raw callback only after the shared classifier selects its complete side-effect boundary.
     let private admitRawLocalObservation fallbackKind fullPath seenAt =
@@ -8520,6 +8599,51 @@ module Watch =
                 fun graceStatus directoryVersions differences -> applyGraceStatusIncrementalAndRecordRevision graceStatus directoryVersions differences
         }
 
+    /// The longest Save message Grace Server accepts, in UTF-16 characters.
+    let private saveMessageMaximumLength = 4096
+
+    /// Builds the Save message for the changed files, one per line. When they don't all fit, the message lists as many as
+    /// it can and ends with how many more there are.
+    let private saveMessageForFileDifferences (fileDifferences: List<FileSystemDifference>) =
+        let lines =
+            fileDifferences
+            |> Seq.map (fun fileDifference ->
+                match fileDifference.DifferenceType with
+                | Change -> $"{fileDifference.RelativePath}"
+                | Add -> $"Add {fileDifference.RelativePath}"
+                | Delete -> $"Delete {fileDifference.RelativePath}")
+            |> Seq.toArray
+
+        let newLineLength = Environment.NewLine.Length
+
+        let completeLength =
+            (lines |> Array.sumBy (fun line -> line.Length))
+            + newLineLength * (lines.Length - 1)
+
+        if completeLength <= saveMessageMaximumLength then
+            String.Join(Environment.NewLine, lines)
+        else
+            let moreFiles count = if count = 1 then "and 1 more file" else $"and {count} more files"
+
+            let mutable listed = 0
+            let mutable listedLength = 0
+
+            // Each listed line leaves room for the ending that would follow it.
+            while listed < lines.Length
+                  && listedLength
+                     + lines[listed].Length
+                     + newLineLength
+                     + (moreFiles (lines.Length - listed - 1)).Length
+                     <= saveMessageMaximumLength do
+                listedLength <-
+                    listedLength
+                    + lines[listed].Length
+                    + newLineLength
+
+                listed <- listed + 1
+
+            String.Join(Environment.NewLine, Array.append (Array.take listed lines) [| moreFiles (lines.Length - listed) |])
+
     /// Applies already-derived filesystem differences to Grace Status, object cache, and save history through `clients`.
     let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
         task {
@@ -8590,29 +8714,7 @@ module Watch =
                         .Where(fun diff -> diff.FileSystemEntryType = FileSystemEntryType.File)
                         .ToList()
 
-                let message =
-                    if fileDifferences |> Seq.isEmpty then
-                        String.Empty
-                    else
-                        let sb = stringBuilderPool.Get()
-
-                        try
-                            for fileDifference in fileDifferences do
-                                match fileDifference.DifferenceType with
-                                | Change ->
-                                    sb.AppendLine($"{fileDifference.RelativePath}")
-                                    |> ignore
-                                | Add ->
-                                    sb.AppendLine($"Add {fileDifference.RelativePath}")
-                                    |> ignore
-                                | Delete ->
-                                    sb.AppendLine($"Delete {fileDifference.RelativePath}")
-                                    |> ignore
-
-                            let saveMessage = sb.ToString()
-                            saveMessage.Remove(saveMessage.LastIndexOf(Environment.NewLine), Environment.NewLine.Length)
-                        finally
-                            stringBuilderPool.Return(sb)
+                let message = saveMessageForFileDifferences fileDifferences
 
                 // The echo intent for the root this save's Reference names. Recovery can rebuild the root, so each
                 // attempt records its own root and fails the previous attempt's intent.
@@ -9784,11 +9886,11 @@ module Watch =
                         $"Error in processChangedFiles: Message: {ex.Message}{Environment.NewLine}{Environment.NewLine}{ex.StackTrace}"
             elif pendingWatchWorkTransitionNeedsPublication () then
                 publishPendingWatchWorkTransitionIfNeeded ()
-            // Refresh the file every (just under) 5 minutes to indicate that `grace watch` is still alive.
-            elif
-                graceWatchStatusUpdateTime
-                < getCurrentInstant().Minus(Duration.FromMinutes(4.8))
-            then
+            // Refresh the file every (just under) 5 minutes to indicate that `grace watch` is still alive, and right after a
+            // configuration save so commands can use the status again.
+            elif graceWatchStatusUpdateTime < getCurrentInstant()
+                     .Minus(Duration.FromMinutes(4.8))
+                 || publishedConfigurationVersionIsOutdated () then
                 let runtimeMode = currentGraceWatchRuntimeMode ()
 
                 if
@@ -10423,33 +10525,22 @@ module Watch =
                     | Ok _ -> ()
 
                     use signalRConnection = createSignalRConnection signalRUrl
-                    let mutable libraryRegistered = 0
+
+                    let libraryRegistration =
+                        LibraryWatch.Registration(
+                            (fun () -> signalRConnection.State = HubConnectionState.Connected),
+                            (fun () -> signalRConnection.InvokeAsync("RegisterLibraryContent", operationalConfiguration.RepositoryId, cancellationToken)),
+                            requestLibraryWake
+                        )
 
                     // Library work for each timer tick. A failure here is recorded and retried; it never stops Watch.
                     let libraryWatchPorts: LibraryWatch.Ports =
                         {
                             Now = fun () -> DateTime.UtcNow
                             ReadStatus = fun () -> LibrarySynchronization.status cachedOperationalConfiguration
-                            EnsureRegistered =
-                                fun () ->
-                                    task {
-                                        if Volatile.Read(&libraryRegistered) = 0
-                                           && signalRConnection.State = HubConnectionState.Connected then
-                                            do!
-                                                signalRConnection.InvokeAsync(
-                                                    "RegisterLibraryContent",
-                                                    operationalConfiguration.RepositoryId,
-                                                    cancellationToken
-                                                )
-
-                                            Interlocked.Exchange(&libraryRegistered, 1)
-                                            |> ignore
-                                    }
-                                    :> Task
+                            EnsureRegistered = libraryRegistration.EnsureRegistered
                             Classify = fun () -> classifyLibraryObservations cachedOperationalConfiguration libraryObservedPaths cancellationToken :> Task
-                            Run =
-                                fun () ->
-                                    LibrarySynchronization.runFromWatch cachedOperationalConfiguration (getCorrelationId parseResult) cancellationToken :> Task
+                            Run = fun () -> LibrarySynchronization.runFromWatch cachedOperationalConfiguration (getCorrelationId parseResult) cancellationToken
                             ReadCatalog = fun () -> LibrarySynchronization.catalog cachedOperationalConfiguration (getCorrelationId parseResult)
                             ReadHealth =
                                 fun () ->
@@ -10492,6 +10583,20 @@ module Watch =
                         signalRConnection.On<string>(
                             "ServerToClientMessage",
                             (fun message -> logToAnsiConsole Colors.Important $"From Grace Server: {message}")
+                        )
+
+                    use notifyParentBranchUpdated =
+                        signalRConnection.On<RepositoryId, BranchId>(
+                            "NotifyParentBranchUpdated",
+                            fun repositoryId branchId ->
+                                handleParentBranchUpdated
+                                    (fun () -> signalRConnection.ConnectionId)
+                                    Branch.GetParentBranch
+                                    (registerParentOnConnection signalRConnection)
+                                    cancellationToken
+                                    repositoryId
+                                    branchId
+                                :> Task
                         )
 
                     use notifyAutomationEvent =
@@ -10561,7 +10666,7 @@ module Watch =
                             invalidateSignalRRegistrationForConnectionLoss ()
                             |> ignore
 
-                            logToAnsiConsole Colors.Error $"SignalR connection closed: {ex.Message}."
+                            logToAnsiConsole Colors.Error (signalRConnectionClosedMessage ex)
                         })
 
                     signalRConnection.add_Reconnecting (fun ex ->
@@ -10569,13 +10674,12 @@ module Watch =
                             invalidateSignalRRegistrationForConnectionLoss ()
                             |> ignore
 
-                            logToAnsiConsole Colors.Important $"SignalR connection reconnecting: {ex.Message}."
+                            logToAnsiConsole Colors.Important (signalRConnectionReconnectingMessage ex)
                         })
 
                     signalRConnection.add_Reconnected (fun connectionId ->
                         task {
-                            Interlocked.Exchange(&libraryRegistered, 0)
-                            |> ignore
+                            libraryRegistration.Reconnected()
 
                             logToAnsiConsole Colors.Important $"SignalR connection reconnected: {connectionId}."
 
@@ -10641,14 +10745,20 @@ module Watch =
                     let mutable libraryWatchState = LibraryWatch.initialState DateTime.UtcNow startupLibraryCatalog
 
                     graceStatus <- GraceStatus.Default
-                    do! processChangedFiles ()
 
                     do!
-                        completeStartupRecoveryIfPendingWorkDrainedWithReplay
-                            readGraceStatusFile
-                            updateGraceWatchInterprocessFile
-                            processChangedFiles
-                            (fun () -> replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken))
+                        task {
+                            adoptSavedConfigurationVersion ()
+                            use _ = holdConfigurationVersionForWatchStatus ()
+                            do! processChangedFiles ()
+
+                            do!
+                                completeStartupRecoveryIfPendingWorkDrainedWithReplay
+                                    readGraceStatusFile
+                                    updateGraceWatchInterprocessFile
+                                    processChangedFiles
+                                    (fun () -> replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken))
+                        }
 
                     // Create a timer to process the file changes detected by the FileSystemWatcher.
                     // This timer is the reason that there's a delay in stopping `grace watch`.
@@ -10660,7 +10770,7 @@ module Watch =
 
                     while ticked
                           && not (cancellationToken.IsCancellationRequested) do
-                        let observedLibraryPaths = not libraryObservedPaths.IsEmpty
+                        let observedLibraryPaths = LibraryWatch.hasNewObservation libraryObservedPaths libraryWatchState
                         let libraryWoke = takeLibraryWake ()
                         let previousLibraryCatalog = libraryWatchState.Catalog
 
@@ -10687,28 +10797,34 @@ module Watch =
                         widenWatchLibraryExclusion selectedLibraries
 
                         do!
-                            runWatchTimerLocalRecoveryPass
-                                (fun () ->
-                                    task {
-                                        do!
-                                            processLocalStatusRevisionCheck
-                                                (fun () -> Grace.CLI.LocalStateDb.readLocalStatusRevision operationalConfiguration.GraceStatusFile)
-                                                recordGraceStatusRefreshObservation
-                                                requestGraceWatchExplicitResync
+                            task {
+                                adoptSavedConfigurationVersion ()
+                                use _ = holdConfigurationVersionForWatchStatus ()
 
-                                        // Grace Status may have changed from branch switch, or other commands.
-                                        if graceStatusHasChanged then
-                                            let refreshGeneration = currentGraceStatusRefreshGeneration ()
-                                            let! updatedGraceStatus = readGraceStatusFile ()
+                                do!
+                                    runWatchTimerLocalRecoveryPass
+                                        (fun () ->
+                                            task {
+                                                do!
+                                                    processLocalStatusRevisionCheck
+                                                        (fun () -> Grace.CLI.LocalStateDb.readLocalStatusRevision operationalConfiguration.GraceStatusFile)
+                                                        recordGraceStatusRefreshObservation
+                                                        requestGraceWatchExplicitResync
 
-                                            do! publishGraceStatusRefreshSnapshot refreshGeneration updatedGraceStatus updateGraceWatchInterprocessFile
-                                    })
-                                readGraceStatusFile
-                                updateGraceWatchInterprocessFile
-                                processChangedFiles
-                                hasPendingWatchWork
-                                isGraceWatchResyncPending
-                                (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken)
+                                                // Grace Status may have changed from branch switch, or other commands.
+                                                if graceStatusHasChanged then
+                                                    let refreshGeneration = currentGraceStatusRefreshGeneration ()
+                                                    let! updatedGraceStatus = readGraceStatusFile ()
+
+                                                    do! publishGraceStatusRefreshSnapshot refreshGeneration updatedGraceStatus updateGraceWatchInterprocessFile
+                                            })
+                                        readGraceStatusFile
+                                        updateGraceWatchInterprocessFile
+                                        processChangedFiles
+                                        hasPendingWatchWork
+                                        isGraceWatchResyncPending
+                                        (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken)
+                            }
 
                         let! tick = periodicTimer.WaitForNextTickAsync()
                         ticked <- tick

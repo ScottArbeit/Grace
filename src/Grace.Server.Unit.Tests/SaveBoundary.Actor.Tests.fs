@@ -33,13 +33,14 @@ type private WholeFileContainer() =
 
     override _.GetBlockBlobClientCore(name) =
         { new Azure.Storage.Blobs.Specialized.BlockBlobClient() with
-            override _.ExistsAsync(_) = Task.FromResult(Azure.Response.FromValue(blobs.ContainsKey name, null))
+            override _.DownloadStreamingAsync(_: Azure.Storage.Blobs.Models.BlobDownloadOptions, _: Threading.CancellationToken) =
+                match blobs.TryGetValue name with
+                | true, bytes ->
+                    reads.Add name
 
-            override _.OpenReadAsync(position: int64, _: Nullable<int>, _: Azure.Storage.Blobs.Models.BlobRequestConditions, _: Threading.CancellationToken) =
-                let stream = new MemoryStream(blobs[name], false)
-                stream.Position <- position
-                reads.Add name
-                Task.FromResult(stream :> Stream)
+                    Azure.Storage.Blobs.Models.BlobsModelFactory.BlobDownloadStreamingResult(new MemoryStream(bytes, false))
+                    |> fun result -> Task.FromResult(Azure.Response.FromValue(result, null))
+                | _ -> Task.FromException<_>(Azure.RequestFailedException(404, "missing", "BlobNotFound", null))
         }
 
 /// Covers save Boundary Actor behavior in no-Aspire server unit tests.
@@ -128,15 +129,6 @@ type SaveBoundaryActorTests() =
     /// Builds file With Hashes test data for the server unit save Boundary Actor scenarios in this file.
     let fileWithHashes (relativePath: string) (sha256Hash: string) (blake3Hash: string) size =
         FileVersion.CreateWithHashes (RelativePath relativePath) (Sha256Hash sha256Hash) (Blake3Hash blake3Hash) String.Empty false size
-
-    /// Builds reference Dto test data for the server unit save Boundary Actor scenarios in this file.
-    let referenceDto referenceType =
-        { Grace.Types.Reference.ReferenceDto.Default with
-            ReferenceId = referenceId
-            RepositoryId = repositoryId
-            DirectoryId = directoryVersionId
-            ReferenceType = referenceType
-        }
 
     /// Builds directory With test data for the server unit save Boundary Actor scenarios in this file.
     let directoryWith (files: FileVersion seq) =
@@ -494,32 +486,6 @@ type SaveBoundaryActorTests() =
                     .And.Contain("Blake3Hash")
             )
 
-    /// Verifies that a previously validated file cannot grandfather an empty BLAKE3 hash.
-    [<Test>]
-    member _.DirectoryVersionHashValidationRejectsPreviouslyValidatedManifestFileWithoutBlake3() =
-        let manifest = finalizedManifest ()
-        let fileVersion = manifestFile manifest
-        fileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let previousFileVersion = manifestFile manifest
-        previousFileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let directoryVersion = hashedDirectory directoryVersionId (RelativePath "/") [] [ fileVersion ]
-
-        match
-            DirectoryVersionActor.validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-                "corr-legacy-manifest-file-blake3"
-                directoryVersion
-                []
-                [ previousFileVersion ]
-            with
-        | Ok () -> Assert.Fail("Expected a previously validated FileVersion without BLAKE3 to be rejected.")
-        | Error error ->
-            Assert.That(
-                error.Error,
-                Does
-                    .Contain("child file")
-                    .And.Contain("Blake3Hash")
-            )
-
     /// Verifies that directory Version Hash Validation Requires Directory Blake3 Before Save.
     [<Test>]
     member _.DirectoryVersionHashValidationRequiresDirectoryBlake3BeforeSave() =
@@ -611,44 +577,6 @@ type SaveBoundaryActorTests() =
 
         match DirectoryVersionActor.validateDirectoryVersionHashesWithChildren "corr-legacy-whole-file-blake3" directoryVersion [] with
         | Ok () -> Assert.Fail("Expected new whole-file FileVersion without BLAKE3 to reject before Save.")
-        | Error error ->
-            Assert.That(
-                error.Error,
-                Does
-                    .Contain("child file")
-                    .And.Contain("Blake3Hash")
-            )
-
-    /// Verifies that a previous whole-file record cannot grandfather an empty BLAKE3 hash.
-    [<Test>]
-    member _.DirectoryVersionHashValidationRejectsPreviouslyValidatedWholeFileWithoutBlake3() =
-        let fileVersion =
-            fileWithHashes
-                "/a.txt"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                1L
-
-        fileVersion.Blake3Hash <- Blake3Hash String.Empty
-
-        let previousFileVersion =
-            fileWithHashes
-                "/a.txt"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                1L
-
-        previousFileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let directoryVersion = hashedDirectory directoryVersionId (RelativePath "/") [] [ fileVersion ]
-
-        match
-            DirectoryVersionActor.validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-                "corr-legacy-whole-file-blake3"
-                directoryVersion
-                []
-                [ previousFileVersion ]
-            with
-        | Ok () -> Assert.Fail("Expected a previously validated whole-file record without BLAKE3 to be rejected.")
         | Error error ->
             Assert.That(
                 error.Error,
@@ -1350,30 +1278,6 @@ type SaveBoundaryActorTests() =
             Assert.That(error.Properties["ParentDirectoryVersionId"], Is.EqualTo(string directoryVersionId))
             Assert.That(error.Properties["ChildDirectoryVersionId"], Is.EqualTo(string childDirectoryVersionId))
 
-    /// Verifies that recursive Directory Versions Caches Only Complete Traversal Results.
-    [<Test>]
-    member _.RecursiveDirectoryVersionsCachesOnlyCompleteTraversalResults() =
-        let actorPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "DirectoryVersion.Actor.fs"))
-        let actorSource = File.ReadAllText actorPath
-
-        let traversalListStart = actorSource.IndexOf("let subdirectoryVersionsList =", StringComparison.Ordinal)
-
-        Assert.That(traversalListStart, Is.GreaterThanOrEqualTo(0), "Expected recursive traversal list assembly to exist.")
-
-        let validationStart = actorSource.IndexOf("match validateRecursiveDirectoryVersionsComplete", traversalListStart, StringComparison.Ordinal)
-
-        Assert.That(validationStart, Is.GreaterThan(traversalListStart), "Expected cache writes to be gated by traversal completeness.")
-
-        let cacheWriteStart = actorSource.IndexOf("OpenWriteAsync", validationStart, StringComparison.Ordinal)
-
-        Assert.That(cacheWriteStart, Is.GreaterThan(validationStart), "Expected recursive cache write to remain present.")
-
-        let guardedSlice = actorSource.Substring(validationStart, cacheWriteStart - validationStart)
-
-        Assert.That(guardedSlice, Does.Contain("| Error graceError ->"))
-        Assert.That(guardedSlice, Does.Contain("Skipping recursive directory version cache write"))
-        Assert.That(guardedSlice, Does.Contain("| Ok completeSubdirectoryVersionsList ->"))
-
     /// Builds a child DirectoryVersion state read for the missing-child tests.
     member private _.ChildDto(childId: DirectoryVersionId, condemned: bool) =
         let child =
@@ -1448,11 +1352,11 @@ type SaveBoundaryActorTests() =
             GraceError.Create "references missing child" "corr-merge"
             |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo ids
 
-        let results: GraceResult<string> seq =
+        let results: (DirectoryVersion option * GraceResult<string>) seq =
             [
-                Ok(GraceReturnValue.Create "created" "corr-merge")
-                Error(missingError [ missingA; requestEntry ])
-                Error(missingError [ missingB; missingA ])
+                None, Ok(GraceReturnValue.Create "created" "corr-merge")
+                None, Error(missingError [ missingA; requestEntry ])
+                None, Error(missingError [ missingB; missingA ])
             ]
 
         match Grace.Server.DirectoryVersion.combineSaveDirectoryVersionsResults "corr-merge" [ requestEntry ] results with

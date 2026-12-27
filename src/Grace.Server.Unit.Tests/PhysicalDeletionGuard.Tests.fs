@@ -390,10 +390,6 @@ module PhysicalDeletionActorChild =
     [<Literal>]
     let Command = "physical-deletion-actor"
 
-    /// The scenario where the delete's LogicalDeleted write fails.
-    [<Literal>]
-    let FailedDeleteWrite = "failed-delete-write"
-
     /// The scenario where the deletion is stored and current.
     [<Literal>]
     let StoredDelete = "stored-delete"
@@ -543,31 +539,6 @@ module PhysicalDeletionActorChild =
                 with
             | Ok () -> ()
             | Error error -> failwith $"{kind.Name}: the reminder failed: {error.Error}"
-        }
-
-    /// A delete whose LogicalDeleted write fails, then its reminder. Orleans sends a message to a new activation, which
-    /// loads storage, once the current one has asked to deactivate, so the reminder goes to the same activation unless
-    /// it retired, otherwise to a new one. Returns whether it retired, the clears, and whether storage kept its event.
-    let private failedDeleteWriteAsync (kind: PhysicalDeletionTestKind<'TEvent>) =
-        task {
-            let state = PhysicalDeletionTestState<'TEvent>([ kind.Stored ], true)
-            let actor, deactivations, _ = activate kind state
-
-            do! applyEventAsync actor (kind.LogicalDeleted "delete")
-
-            let retired = deactivations.Requests > 0
-            let receivingState = if retired then state.Reactivated() else state
-
-            let receiver =
-                if retired then
-                    let reactivated, _, _ = activate kind receivingState
-                    reactivated
-                else
-                    actor
-
-            do! deliverAsync kind receiver "delete"
-
-            return retired, receivingState.ClearCount, (List.ofSeq receivingState.DurableEvents = [ kind.Stored ])
         }
 
     /// A stored, current deletion's reminder, delivered to the live activation.
@@ -1389,9 +1360,6 @@ module PhysicalDeletionActorChild =
             let pick (kind: PhysicalDeletionTestKind<'TEvent>) : Task<string> =
                 task {
                     match scenario with
-                    | FailedDeleteWrite ->
-                        let! retired, clears, durableKept = failedDeleteWriteAsync kind
-                        return $"retired={retired} clears={clears} durableKept={durableKept}"
                     | StoredDelete ->
                         let! retired, clears, durableKept = storedDeleteAsync kind
                         return $"retired={retired} clears={clears} durableKept={durableKept}"
@@ -1428,9 +1396,8 @@ module PhysicalDeletionActorChild =
             Console.WriteLine($"ERROR {ex}")
             2
 
-/// Covers #1162's failed-write case through the real Owner, Organization and Repository actors. A logical delete
-/// schedules its reminder before writing LogicalDeleted. If that write fails, the activation still holds the unwritten
-/// event in memory, and a reminder that reached that activation would see a matching deletion and erase the record.
+/// Delivers a stored deletion's reminder to the real Owner, Organization and Repository actors. RetireOnFailedSaveSiloTests
+/// covers the reminder of a deletion whose write failed (#1162), because storage is what retires that activation.
 /// Each case runs in its own child process with explicit local settings (PhysicalDeletionActorChild), so building the
 /// actors never fixes Grace.Shared's once-per-process Azure settings for the tests in this process.
 [<NonParallelizable>]
@@ -1491,14 +1458,8 @@ type PhysicalDeletionFailedWriteTests() =
                 parts[0], parts[1])
             |> dict
 
-    /// A delete whose LogicalDeleted write fails, then its reminder: nothing is erased, and storage is unchanged.
-    let assertFailedDeleteWriteErasesNothing kind =
-        let outcome = runChild kind PhysicalDeletionActorChild.FailedDeleteWrite
-        let retired = outcome["retired"]
-        Assert.That(Int32.Parse outcome["clears"], Is.EqualTo 0, $"{kind}: a deletion that was never stored must not erase. Retired: {retired}.")
-        Assert.That(Boolean.Parse outcome["durableKept"], Is.True, $"{kind}: storage keeps what it held.")
-
-    /// A stored deletion's reminder still erases, so the failed-write cases can't pass because nothing ever erases.
+    /// A stored deletion's reminder still erases, so the failed-write cases of RetireOnFailedSaveSiloTests can't pass because
+    /// nothing ever erases.
     let assertStoredDeleteErases kind =
         let outcome = runChild kind PhysicalDeletionActorChild.StoredDelete
         Assert.That(Int32.Parse outcome["clears"], Is.EqualTo 1, $"{kind}: a stored, current deletion's reminder erases.")
@@ -1532,15 +1493,6 @@ type PhysicalDeletionFailedWriteTests() =
                 Assert.That(Boolean.Parse result[key], Is.True, key)
 
             Assert.That(Int32.Parse result["rows"], Is.Zero))
-
-    [<Test>]
-    member _.``an owner whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothing "owner"
-
-    [<Test>]
-    member _.``an organization whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothing "organization"
-
-    [<Test>]
-    member _.``a repository whose delete write failed survives the delete's reminder``() = assertFailedDeleteWriteErasesNothing "repository"
 
     [<Test>]
     member _.``an owner's stored deletion is still erased by its reminder``() = assertStoredDeleteErases "owner"

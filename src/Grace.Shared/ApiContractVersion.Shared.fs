@@ -21,8 +21,6 @@ module ApiContractVersion =
 
     let CurrentReleasedDate = DateOnly(2023, 10, 1)
 
-    let ReleasedVersions = [| CurrentReleased |]
-
     let ExplicitOverrideAliases = [| Latest; Edge |]
 
     let private comparer = StringComparer.OrdinalIgnoreCase
@@ -30,20 +28,11 @@ module ApiContractVersion =
     /// Compares contract version strings case-insensitively after normalization.
     let private equals expected actual = comparer.Equals(expected, actual)
 
-    /// Indicates whether a contract version is released rather than preview-only.
-    let isReleased value =
-        not (String.IsNullOrWhiteSpace value)
-        && ReleasedVersions
-           |> Array.exists (fun released -> equals released (value.Trim()))
-
     /// Recognizes aliases that mean the caller intentionally selected an explicit contract version.
     let isExplicitOverrideAlias value =
         not (String.IsNullOrWhiteSpace value)
         && ExplicitOverrideAliases
            |> Array.exists (fun alias -> equals alias (value.Trim()))
-
-    /// Checks whether a contract version is accepted by the current shared API surface.
-    let isSupported value = isReleased value || isExplicitOverrideAlias value
 
     /// Attempts to parse date.
     let private tryParseDate value =

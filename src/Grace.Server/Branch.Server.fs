@@ -703,6 +703,14 @@ module Branch =
                         .ToArray()
         }
 
+    /// Checks whether a Reveal may keep its BasedOn link. A Public base qualifies. So does a RepositoryOwned base on the same
+    /// Branch, because everyone who can read the Branch already sees it. Private contributor work and a private base on
+    /// another Branch don't.
+    let private canRevealBasedOn (referenceDto: Reference.ReferenceDto) (basedOnReference: Reference.ReferenceDto) =
+        basedOnReference.Visibility = ResourceVisibility.Public
+        || (basedOnReference.Ownership = ResourceOwnership.RepositoryOwned
+            && basedOnReference.BranchId = referenceDto.BranchId)
+
     /// Validates that a reveal will not disclose hidden reference or non-terminal promotion-review links.
     let private validateRevealLinks context branchDto repositoryId selectedReferenceId (referenceDto: Reference.ReferenceDto) correlationId =
         task {
@@ -723,8 +731,7 @@ module Branch =
                                     .enhance(nameof ReferenceId, selectedReferenceId)
                                     .enhance ("BasedOnReferenceId", basedOnReferenceId)
                             )
-                    elif basedOnReference.Visibility
-                         <> ResourceVisibility.Public then
+                    elif not (canRevealBasedOn referenceDto basedOnReference) then
                         error <-
                             Some(
                                 (GraceError.Create "Reference reveal cannot disclose a private BasedOn reference." correlationId)
@@ -1947,7 +1954,7 @@ module Branch =
                 let directoryActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryVersionId branchDto.RepositoryId correlationId
 
                 if includeOnlyReferenceRoots then
-                    // An empty recursive listing must not hide a matching root or resolve an ambiguous prefix.
+                    // Only roots can match, so read each root alone. A failed recursive read must not fail this lookup.
                     let! root = directoryActorProxy.Get correlationId
 
                     if isReferenceRootDirectoryVersion root.DirectoryVersion then

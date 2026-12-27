@@ -124,8 +124,9 @@ module Repository =
             (new Option<String>(OptionName.Status, Required = true, Description = "The status of the repository.", Arity = ArgumentArity.ExactlyOne))
                 .AcceptOnlyFromAmong(RepositoryStatus.Names)
 
+        // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
         let recordSaves =
-            new Option<bool>(
+            new Option<Nullable<bool>>(
                 OptionName.RecordSaves,
                 Required = true,
                 Description = "True to record all saves; false to turn it off.",
@@ -234,16 +235,18 @@ module Repository =
                 DefaultValueFactory = (fun _ -> false)
             )
 
+        // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
         let anonymousAccess =
-            new Option<bool>(
+            new Option<Nullable<bool>>(
                 OptionName.AnonymousAccess,
                 Required = true,
                 Description = "The anonymous access setting to store for the Repository. Permission checks ignore this setting.",
                 Arity = ArgumentArity.ExactlyOne
             )
 
+        // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
         let allowsLargeFiles =
-            new Option<bool>(
+            new Option<Nullable<bool>>(
                 OptionName.AllowsLargeFiles,
                 Required = true,
                 Description = "Enable or disable large file support for the repository.",
@@ -988,7 +991,12 @@ module Repository =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if
+                        parseResult |> verbose
+                        && not (parseResult |> json)
+                    then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
 
                     let validateIncomingParameters =
@@ -1009,7 +1017,10 @@ module Repository =
                             )
 
                         let! result =
-                            if parseResult |> hasOutput then
+                            if
+                                parseResult |> hasOutput
+                                && not (parseResult |> json)
+                            then
                                 progress
                                     .Columns(progressColumns)
                                     .StartAsync(fun progressContext ->
@@ -1024,9 +1035,15 @@ module Repository =
 
                         match result with
                         | Ok graceReturnValue ->
-                            let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
-                            AnsiConsole.Write(jsonText)
-                            AnsiConsole.WriteLine()
+                            // renderOutput writes the JSON document, and Silent writes nothing.
+                            if
+                                not (parseResult |> json)
+                                && not (parseResult |> silent)
+                            then
+                                let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
+                                AnsiConsole.Write(jsonText)
+                                AnsiConsole.WriteLine()
+
                             return Ok graceReturnValue |> renderOutput parseResult
                         | Error graceError -> return Error graceError |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
@@ -1320,7 +1337,7 @@ module Repository =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
-                                RecordSaves = parseResult.GetValue(Options.recordSaves),
+                                RecordSaves = parseResult.GetValue(Options.recordSaves).Value,
                                 CorrelationId = getCorrelationId parseResult
                             )
 
@@ -2039,7 +2056,12 @@ module Repository =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
-                                AnonymousAccess = parseResult.GetValue(Options.anonymousAccess),
+                                AnonymousAccess =
+                                    parseResult
+                                        .GetValue(
+                                            Options.anonymousAccess
+                                        )
+                                        .Value,
                                 CorrelationId = getCorrelationId parseResult
                             )
 
@@ -2093,7 +2115,12 @@ module Repository =
                                 OrganizationName = graceIds.OrganizationName,
                                 RepositoryId = graceIds.RepositoryIdString,
                                 RepositoryName = graceIds.RepositoryName,
-                                AllowsLargeFiles = parseResult.GetValue(Options.allowsLargeFiles),
+                                AllowsLargeFiles =
+                                    parseResult
+                                        .GetValue(
+                                            Options.allowsLargeFiles
+                                        )
+                                        .Value,
                                 CorrelationId = getCorrelationId parseResult
                             )
 
