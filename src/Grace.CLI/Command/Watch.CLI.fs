@@ -3850,10 +3850,6 @@ module Watch =
         runWatchOwnedLocalStatusWrite (fun () ->
             Grace.CLI.LocalStateDb.applyStatusIncrementalWithRevision (Current().GraceStatusFile) graceStatus directoryVersions differences)
 
-    /// Replaces a Watch-owned status snapshot and remembers its committed local-status revision.
-    let private writeGraceStatusFileAndRecordRevision graceStatus =
-        runWatchOwnedLocalStatusWrite (fun () -> Grace.CLI.LocalStateDb.replaceStatusSnapshotWithRevision (Current().GraceStatusFile) graceStatus)
-
     /// Exposes deterministic local-status revision processing without starting the foreground timer.
     let internal processLocalStatusRevisionCheckForWatchTests readRevision revisionAdvanced revisionUntrusted =
         processLocalStatusRevisionCheck readRevision revisionAdvanced revisionUntrusted
