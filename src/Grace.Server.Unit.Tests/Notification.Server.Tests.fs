@@ -74,8 +74,8 @@ type NotificationServerTests() =
     let subscriptionBranch ownerId organizationId repositoryId branchId : Grace.Types.Branch.BranchDto =
         { Grace.Types.Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
 
-    /// Creates a fake SignalR hub context that records current-branch group sends without a hosted server.
-    let recordingHubContext (observedTargets: ResizeArray<string * string * string array>) (observedPayloads: ResizeArray<CurrentBranchReferenceNotification>) =
+    /// Records the selected connections and lets the test complete or fail the notification in memory.
+    let recordingHubContext (observedTargets: ResizeArray<string * string * string array>) (notify: CurrentBranchReferenceNotification -> Task) =
         let client =
             { new IGraceClientConnection with
                 member _.RegisterRepository _ = Task.CompletedTask
@@ -85,9 +85,7 @@ type NotificationServerTests() =
                 member _.NotifyRepository(_, _) = Task.CompletedTask
                 member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
 
-                member _.NotifyCurrentBranchReference payload =
-                    observedPayloads.Add payload
-                    Task.CompletedTask
+                member _.NotifyCurrentBranchReference payload = notify payload
 
                 member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask
                 member _.NotifyOnCheckpoint(_, _, _, _) = Task.CompletedTask
@@ -204,8 +202,19 @@ type NotificationServerTests() =
                     ReferenceType = ReferenceType.Save
                 }
 
+            let publication = WatchPublicationAttempt()
+
             let! result =
-                deliverCurrentBranchReference (recordingHubContext observedTargets (ResizeArray())) services "delivery-test" branchDto referenceDto payload
+                deliverCurrentBranchReference
+                    publication
+                    (recordingHubContext observedTargets (fun _ -> Task.CompletedTask))
+                    services
+                    "delivery-test"
+                    branchDto
+                    referenceDto
+                    payload
+
+            publication.Complete()
 
             let reached =
                 observedTargets
@@ -1446,6 +1455,184 @@ type NotificationServerTests() =
             )
         }
 
+    /// A failed send, later handler failure or failed settlement must not let a retry echo the Save to its publisher.
+    [<TestCase("send")>]
+    [<TestCase("handler")>]
+    [<TestCase("complete")>]
+    member _.WatchPublisherStaysExcludedUntilSaveMessageCompletes(failure: string) =
+        task {
+            let repositoryId, branchId, referenceId, processId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let publisher, peer, other = $"publisher-{processId}", $"peer-{processId}", $"other-{processId}"
+            let readers = ref [ "watch"; "other" ]
+            let evaluator = countingEvaluator (fun scope -> repositoryReaders readers.Value scope) (ConcurrentQueue())
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
+            let branch, reference = deliverySource repositoryId branchId referenceId ResourceVisibility.Public ResourceOwnership.RepositoryOwned "watch"
+
+            let payload =
+                { CurrentBranchReferenceNotification.Default with
+                    RepositoryId = repositoryId
+                    BranchId = branchId
+                    ReferenceId = referenceId
+                    ReferenceType = ReferenceType.Save
+                }
+
+            let event =
+                GraceEvent.ReferenceEvent
+                    {
+                        Event =
+                            ReferenceEventType.Created(
+                                referenceId,
+                                branch.OwnerId,
+                                branch.OrganizationId,
+                                repositoryId,
+                                branchId,
+                                Guid.NewGuid(),
+                                Sha256Hash "",
+                                Blake3Hash "",
+                                ReferenceType.Save,
+                                "save",
+                                [],
+                                System.Text.Json.Serialization.Skippable.Skip
+                            )
+                        Metadata = metadata "retry" repositoryId
+                    }
+
+            let recipients = ResizeArray<string * string * string array>()
+            let payloads = ResizeArray<CurrentBranchReferenceNotification>()
+
+            let hub =
+                recordingHubContext recipients (fun notification ->
+                    payloads.Add notification
+
+                    if failure = "send" && payloads.Count = 1 then
+                        Task.FromException(TimeoutException "notification")
+                    else
+                        Task.CompletedTask)
+
+            let settlements = ResizeArray<string>()
+
+            /// Run the subscriber's settlement logic with in-memory client and broker callbacks.
+            let attempt count =
+                let publication = WatchPublicationAttempt()
+
+                let dependencies: Subscriber.GraceEventSettlementDependencies =
+                    {
+                        Parse = fun _ -> Ok event
+                        Handle =
+                            fun _ _ ->
+                                task {
+                                    let! _ = deliverCurrentBranchReference publication hub services "retry" branch reference payload
+
+                                    if count = 1 && failure = "handler" then
+                                        raise (TimeoutException "after notification")
+                                }
+                        Complete =
+                            publication.CompleteAfter (fun _ ->
+                                settlements.Add "complete"
+
+                                if count = 1 && failure = "complete" then
+                                    Task.FromException(TimeoutException "completion")
+                                else
+                                    Task.CompletedTask)
+                        Abandon =
+                            fun _ ->
+                                settlements.Add "abandon"
+                                Task.CompletedTask
+                        DeadLetter = fun _ _ _ -> failwith "Unexpected dead letter."
+                    }
+
+                Subscriber.processGraceEventWith
+                    dependencies
+                    { MessageId = "save"; CorrelationId = "retry"; DeliveryCount = count }
+                    (BinaryData.FromString("{}"))
+                    CancellationToken.None
+
+            try
+                for connection, user in
+                    [
+                        publisher, "watch"
+                        peer, "watch"
+                        other, "other"
+                    ] do
+                    registerCurrentBranchRecipient connection (watchPrincipal user) repositoryId branchId
+
+                registerWatchSourceSubscription publisher processId repositoryId branchId
+
+                prepareWatchPublicationSource processId repositoryId branchId referenceId
+                |> ignore
+
+                try
+                    do! attempt 1
+                    Assert.That(failure, Is.Not.EqualTo("complete"))
+                with
+                | :? Subscriber.GraceEventSettlementFailureException as ex ->
+                    Assert.That(failure, Is.EqualTo("complete"))
+                    Assert.That(ex.Operation, Is.EqualTo("complete"))
+
+                readers.Value <- [ "watch" ]
+                do! attempt 2
+                do! attempt 3
+
+                Assert.That(
+                    settlements.ToArray(),
+                    Is.EqualTo(
+                        [|
+                            (if failure = "complete" then "complete" else "abandon")
+                            "complete"
+                            "complete"
+                        |]
+                    )
+                )
+
+                Assert.That(payloads.ToArray(), Is.EqualTo(Array.create 3 payload))
+                Assert.That(recipients.Count, Is.EqualTo(3))
+
+                /// Verify each attempt used individual connections and return their ids.
+                let connections index =
+                    let selector, _, ids = recipients[index]
+                    Assert.That(selector, Is.EqualTo("Clients"))
+                    ids
+
+                Assert.That(connections 0, Is.EquivalentTo([| peer; other |]))
+                Assert.That(connections 1, Is.EqualTo([| peer |]), "Retry must exclude the publisher and recheck the peer that lost access.")
+                Assert.That(connections 2, Is.EquivalentTo([| peer; publisher |]), "Completion consumes the binding once.")
+            finally
+                removeWatchPublicationSource { RepositoryId = repositoryId; BranchId = branchId; ReferenceId = referenceId }
+                unregisterWatchSourceSubscription publisher
+
+                for connection in [ publisher; peer; other ] do
+                    unregisterCurrentBranchRecipient connection
+        }
+
+    /// Completing an older attempt cannot consume a Save prepared again with identical ids or renew its original lifetime.
+    [<Test>]
+    [<NonParallelizable>]
+    member _.WatchPublicationCompletionLeavesReplacementAndOriginalExpiryIntact() =
+        let now = DateTimeOffset.UtcNow
+        let repositoryId, branchId, referenceId, processId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+        let connection = $"publisher-{processId}"
+
+        /// Reuse the original timestamp so even the expiry matches the older binding.
+        let prepare () =
+            prepareWatchPublicationSourceAt now processId repositoryId branchId referenceId
+            |> ignore
+
+        /// Check the source at a simulated offset from publication.
+        let read (attempt: WatchPublicationAttempt) seconds = attempt.SourceConnectionAt (now.AddSeconds seconds) repositoryId branchId referenceId
+
+        try
+            registerWatchSourceSubscription connection processId repositoryId branchId
+            prepare ()
+            let old = WatchPublicationAttempt()
+            Assert.That(read old 0, Is.EqualTo(Some connection))
+            prepare ()
+            old.Complete()
+            Assert.That(read (WatchPublicationAttempt()) 119, Is.EqualTo(Some connection))
+            Assert.That(read (WatchPublicationAttempt()) 120, Is.EqualTo(None))
+        finally
+            unregisterWatchSourceSubscription connection
+            removeWatchPublicationSource { RepositoryId = repositoryId; BranchId = branchId; ReferenceId = referenceId }
+
     /// Proves absent, unknown, cross-branch and cross-repository source bindings exclude no connection.
     [<Test>]
     member _.CurrentBranchDeliveryExcludesNothingWhenSourceBindingIsNotExactAndLive() =
@@ -1898,11 +2085,11 @@ type NotificationServerTests() =
 
         Assert.Multiple(
             Action (fun () ->
-                Assert.That(tryTakeWatchPublicationSourceConnectionAt now repositoryId branchId failedReferenceId, Is.EqualTo(None))
-                Assert.That(tryTakeWatchPublicationSourceConnectionAt now repositoryId branchId replacedByMissingReferenceId, Is.EqualTo(None))
+                Assert.That(WatchPublicationAttempt().SourceConnectionAt now repositoryId branchId failedReferenceId, Is.EqualTo(None))
+                Assert.That(WatchPublicationAttempt().SourceConnectionAt now repositoryId branchId replacedByMissingReferenceId, Is.EqualTo(None))
 
                 Assert.That(
-                    tryTakeWatchPublicationSourceConnectionAt (now + TimeSpan.FromMinutes(3.0)) repositoryId branchId expiredReferenceId,
+                    WatchPublicationAttempt().SourceConnectionAt (now + TimeSpan.FromMinutes(3.0)) repositoryId branchId expiredReferenceId,
                     Is.EqualTo(None)
                 ))
         )
