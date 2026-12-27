@@ -99,7 +99,7 @@ type Owner() =
         task {
             let! createdOwnerId = createOwnerAsync ()
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
-            let expectedDescription = $"Description set at {getCurrentInstantGeneral ()}."
+            let expectedDescription = $"Description set at {getCurrentInstantExtended ()}."
 
             parameters.Description <- expectedDescription
             parameters.OwnerId <- createdOwnerId
@@ -210,7 +210,7 @@ type Owner() =
         task {
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
 
-            parameters.Description <- $"Description set at {getCurrentInstantGeneral ()}."
+            parameters.Description <- $"Description set at {getCurrentInstantExtended ()}."
             parameters.OwnerId <- "this is not an owner id"
 
             let! response = Client.PostAsync("/owner/setDescription", createJsonContent parameters)
@@ -242,7 +242,7 @@ type Owner() =
     member public this.SetDescriptionWithEmptyOwnerId() =
         task {
             let parameters = Parameters.Owner.SetOwnerDescriptionParameters()
-            parameters.Description <- $"Description set at {getCurrentInstantGeneral ()}."
+            parameters.Description <- $"Description set at {getCurrentInstantExtended ()}."
             parameters.OwnerId <- ""
             let! response = Client.PostAsync("/owner/setDescription", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
