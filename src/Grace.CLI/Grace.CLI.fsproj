@@ -35,6 +35,7 @@
 		<Compile Include="Command\Common.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdate.Coordination.CLI.fs" />
 		<Compile Include="Command\WorkingDirectoryUpdate.CLI.fs" />
+		<Compile Include="..\Grace.Shared\ServerAddress.Shared.fs" Link="ServerAddress.Shared.fs" />
 		<Compile Include="Command\Auth.CLI.fs" />
 		<Compile Include="Command\Config.CLI.fs" />
 		<Compile Include="Command\Owner.CLI.fs" />

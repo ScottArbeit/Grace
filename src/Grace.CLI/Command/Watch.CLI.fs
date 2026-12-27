@@ -5604,20 +5604,31 @@ module Watch =
 
             if status.CanUseIncrementalStatus then 0 else -1
 
-    /// Renders json result results only when the selected output mode includes human-readable console text.
-    let private renderJsonResult parseResult started completed message =
+    /// Keeps the server used for notifications available for the completion report.
+    let internal resolveWatchServer () =
+        let server =
+            (ServerAddress.resolveGraceServerUri ())
+                .TrimEnd('/')
+
+        server, Uri($"{server}/notifications")
+
+    /// Reports the server selected when Watch opened its connection.
+    let internal watchResult server started completed message : LocalOutputDto.WatchResultDto =
         let configuration = Current()
 
-        let dto: LocalOutputDto.WatchResultDto =
-            {
-                Started = started
-                Completed = completed
-                Message = message
-                RootDirectory = configuration.RootDirectory
-                ServerUri = configuration.ServerUri
-                RepositoryId = configuration.RepositoryId
-                BranchId = configuration.BranchId
-            }
+        {
+            Started = started
+            Completed = completed
+            Message = message
+            RootDirectory = configuration.RootDirectory
+            ServerUri = server
+            RepositoryId = configuration.RepositoryId
+            BranchId = configuration.BranchId
+        }
+
+    /// Writes the completed Watch result as JSON.
+    let private renderJsonResult parseResult server =
+        let dto = watchResult server true true "Watch completed because cancellation was requested or the timer stopped."
 
         Ok(GraceReturnValue.Create dto (getCorrelationId parseResult))
         |> renderOutput parseResult
@@ -10517,7 +10528,7 @@ module Watch =
                     logToAnsiConsole Colors.Verbose $"The change processor timer will tick every {timerTimeSpan.TotalSeconds:F1} seconds."
 
                     // Open a SignalR connection to the server.
-                    let signalRUrl = Uri($"{operationalConfiguration.ServerUri}/notifications")
+                    let server, signalRUrl = resolveWatchServer ()
                     logToConsole $"signalRUrl: {signalRUrl}."
 
                     match! getSignalRAccessToken () with
@@ -10862,7 +10873,7 @@ module Watch =
                     setGraceWatchRuntimeMode GraceWatchRuntimeMode.Stopping
 
                     if parseResult |> json then
-                        return renderJsonResult parseResult true true "Watch completed because cancellation was requested or the timer stopped."
+                        return renderJsonResult parseResult server
                     else
                         return 0
                 with
