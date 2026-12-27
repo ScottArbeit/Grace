@@ -278,6 +278,7 @@ __all__ = [
     "ReferenceReplayReturnValue",
     "ReferenceReturnValue",
     "ReferenceType",
+    "ReferenceTypeName",
     "RegisterContentBlockUploadParameters",
     "RemoveLibraryParameters",
     "ReplayReferenceEventsParameters",
@@ -627,6 +628,7 @@ from grace_sdk._generated.openapi.models.reference_replay_event_api_dto import R
 from grace_sdk._generated.openapi.models.reference_replay_return_value import ReferenceReplayReturnValue as ReferenceReplayReturnValue
 from grace_sdk._generated.openapi.models.reference_return_value import ReferenceReturnValue as ReferenceReturnValue
 from grace_sdk._generated.openapi.models.reference_type import ReferenceType as ReferenceType
+from grace_sdk._generated.openapi.models.reference_type_name import ReferenceTypeName as ReferenceTypeName
 from grace_sdk._generated.openapi.models.register_content_block_upload_parameters import RegisterContentBlockUploadParameters as RegisterContentBlockUploadParameters
 from grace_sdk._generated.openapi.models.remove_library_parameters import RemoveLibraryParameters as RemoveLibraryParameters
 from grace_sdk._generated.openapi.models.replay_reference_events_parameters import ReplayReferenceEventsParameters as ReplayReferenceEventsParameters

@@ -6,9 +6,6 @@ open System.Net
 open System.Net.Http
 open System.Text
 open System.Text.Json
-open System.Collections.Generic
-open Azure.Storage.Blobs.Specialized
-open Grace.Actors
 open Grace.Server.Library
 open Grace.Server.Tests.LibraryHttp
 open Grace.Server.Tests.Services
@@ -16,9 +13,6 @@ open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open Grace.Types.Library
-open Grace.Types.ContentBlockMetadata
-open Grace.Types.UploadSession
-open Microsoft.Azure.Cosmos
 open NUnit.Framework
 
 /// Uses accepted Library uploads and namespace operations to prove lifetime declaration membership over HTTP.

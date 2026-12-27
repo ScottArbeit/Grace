@@ -17,9 +17,7 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.IO
-open System.Text
 open System.Text.Json
-open System.Threading
 open System.Threading.Tasks
 
 /// Captures the five independently authoritative durable projections compared across duplicate replay.

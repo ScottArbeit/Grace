@@ -1050,10 +1050,11 @@ type RepositoryContentCounterActorTests() =
             Assert.That(persisted, Is.False)
         }
 
-    /// Verifies the actor rejects a non-positive rebuilt count without changing logical state.
+    /// Verifies the actor rejects a non-positive or lower rebuilt count without changing logical state.
     [<TestCase(0L, "positive")>]
     [<TestCase(-1L, "positive")>]
-    member _.RepairRejectsNonPositiveCount(rebuiltCount, expectedMessage) =
+    [<TestCase(1L, "must not lower")>]
+    member _.RepairRejectsNonPositiveOrLowerCount(rebuiltCount, expectedMessage) =
         task {
             let current =
                 { RepositoryContentCounterDto.Default with

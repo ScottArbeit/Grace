@@ -187,7 +187,6 @@ type ArtifactSizeDiagnosisHttpTests() =
             Assert.That(stateZero.GetProperty("Size").GetInt64(), Is.Zero)
 
             let realEvents = decodeArtifactSizeDocument positiveDocument
-            let inserted = ResizeArray<string>()
 
             /// Seeds duplicate and lifecycle envelopes using the real public event shape; this does not execute actor cleanup.
             let seed grain events =
@@ -195,7 +194,6 @@ type ArtifactSizeDiagnosisHttpTests() =
                     let id = string (Guid.NewGuid())
                     let document = {| id = id; PartitionKey = string repository; PartitionKey2 = grain; PartitionKey3 = id; GrainType = grain; State = events |}
                     let! _ = container.CreateItemAsync(document, point grain id)
-                    inserted.Add id
                     return id
                 }
 

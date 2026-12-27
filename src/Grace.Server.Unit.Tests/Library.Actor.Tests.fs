@@ -1210,7 +1210,6 @@ type LibraryActorTests() =
     /// Directory moves reject a descendant path that exceeds the repository-relative UTF-8 limit.
     [<Test>]
     member _.MovedDescendantsMustStayWithinOwnedPortablePaths() =
-        let root = { Kind = "root"; LibraryPath = Some "Media"; ItemId = None }
         let movingId = Guid.Parse("66d071fb-435f-4d67-ad42-67a602691868")
 
         let catalog =

@@ -47,6 +47,11 @@ module ActorProxy =
             //logToConsole $"Created actor proxy: CorrelationId: {correlationId}; ActorType: {typeof<'T>.Name}; GrainIdentity: {grain.GetGrainId()}."
             grain
 
+        /// Creates a proxy for a grain whose key is its own ID plus the ID of the parent that owns its record.
+        member this.CreateActorProxyWithCorrelationId<'T when 'T :> IGrainWithGuidCompoundKey>(primaryKey: Guid, parentId: Guid, correlationId: string) =
+            RequestContext.Set(Constants.CorrelationId, correlationId)
+            orleansClient.GetGrain<'T>(primaryKey, $"{parentId}")
+
     /// Groups Orleans actor helpers for branch keys, proxies, state, or workflow transitions.
     module Branch =
         /// Creates an ActorProxy for a Branch actor with the correlationId and the RepositoryId that selects its partition.
@@ -299,10 +304,9 @@ module ActorProxy =
     module WorkItem =
         open Grace.Types.WorkItem
 
-        /// Creates an ActorProxy for a WorkItem actor with the correlationId and the RepositoryId that selects its partition.
+        /// Creates an ActorProxy for the WorkItem with this ID in this Repository. The same ID in another Repository is another actor.
         let CreateActorProxy (workItemId: WorkItemId) (repositoryId: RepositoryId) (correlationId: string) =
-            RequestContext.Set(nameof RepositoryId, repositoryId)
-            orleansClient.CreateActorProxyWithCorrelationId<IWorkItemActor>(workItemId, correlationId)
+            orleansClient.CreateActorProxyWithCorrelationId<IWorkItemActor>(workItemId, repositoryId, correlationId)
 
     /// Groups Orleans actor helpers for work item number keys, proxies, state, or workflow transitions.
     module WorkItemNumber =

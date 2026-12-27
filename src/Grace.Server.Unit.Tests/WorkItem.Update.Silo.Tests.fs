@@ -73,7 +73,7 @@ type WorkItemUpdateSiloTests() =
             let! silo = InProcessSilo.Start(TimeSpan.FromSeconds 30.0)
 
             try
-                let actor = silo.GrainFactory.GetGrain<IWorkItemActor> workItemId
+                let actor = silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId)
                 let grainId = GrainExtensions.GetGrainId actor
 
                 silo.Storage.Seed(

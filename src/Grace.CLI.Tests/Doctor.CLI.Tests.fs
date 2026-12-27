@@ -118,13 +118,15 @@ module DoctorCliTests =
     /// Reads trace needed by the test scenario.
     let private readTrace tracePath = if File.Exists(tracePath) then File.ReadAllText(tracePath) else String.Empty
 
-    /// Runs the supplied action with isolated home applied.
+    /// Runs the supplied action with a new home directory whose .grace directory is the user's Grace directory.
     let private withIsolatedHome (root: string) (action: string -> unit) =
         let home = Path.Combine(root, "home")
         Directory.CreateDirectory(home) |> ignore
 
         withEnv "USERPROFILE" (Some home) (fun () ->
-            withEnv "HOME" (Some home) (fun () -> withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () -> action home)))
+            withEnv "HOME" (Some home) (fun () ->
+                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
+                    TestUserDirectory.using (Path.Combine(home, Constants.GraceConfigDirectory)) (fun () -> action home))))
 
     /// Writes grace config needed by the test scenario.
     let private writeGraceConfig root serverUri =
@@ -687,26 +689,6 @@ module DoctorCliTests =
 
     /// Builds open exclusive read lock test data used to exercise CLI doctor behavior.
     let private openExclusiveReadLock path = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)
-
-    /// Runs the supplied action with user config temporarily missing applied.
-    let private withUserConfigTemporarilyMissing (action: string -> unit) =
-        let userConfigPath = UserConfiguration.getUserConfigurationPath ()
-        let backupPath = Path.Combine(Path.GetTempPath(), $"grace-userconfig-backup-{Guid.NewGuid():N}.json")
-        let existed = File.Exists(userConfigPath)
-        let userConfigDirectory = Path.GetDirectoryName(userConfigPath)
-
-        try
-            if existed then File.Move(userConfigPath, backupPath)
-
-            action userConfigPath
-        finally
-            if File.Exists(userConfigPath) then File.Delete(userConfigPath)
-
-            if existed then
-                Directory.CreateDirectory(userConfigDirectory)
-                |> ignore
-
-                File.Move(backupPath, userConfigPath)
 
     /// Parses json output for test assertions.
     let private parseJsonOutput (output: string) =
@@ -3683,41 +3665,41 @@ notes.txt # inline comment
     let ``doctor missing user config reports warning without creating user grace directory`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun home ->
-                withUserConfigTemporarilyMissing (fun userConfigPath ->
-                    let beforeHome = snapshotFiles home
-                    let beforeUserConfigExists = File.Exists(userConfigPath)
+                let userConfigPath = UserConfiguration.getUserConfigurationPath ()
+                let beforeHome = snapshotFiles home
+                let beforeUserConfigExists = File.Exists(userConfigPath)
 
-                    /// Verifies that the CLI doctor scenario exits with the expected process status.
-                    let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--check"
-                                                          "user-config.file.discover" |]
+                /// Verifies that the CLI doctor scenario exits with the expected process status.
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      "Json"
+                                                      "doctor"
+                                                      "--check"
+                                                      "user-config.file.discover" |]
 
-                    exitCode |> should equal 0
+                exitCode |> should equal 0
 
-                    use document = assertCleanJsonOutput standardOut standardError
+                use document = assertCleanJsonOutput standardOut standardError
 
-                    let check =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Checks")[0]
+                let check =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Checks")[0]
 
-                    check.GetProperty("Status").GetString()
-                    |> should equal "Warning"
+                check.GetProperty("Status").GetString()
+                |> should equal "Warning"
 
-                    check.GetProperty("Summary").GetString()
-                    |> should contain "no file was created"
+                check.GetProperty("Summary").GetString()
+                |> should contain "no file was created"
 
-                    snapshotFiles home |> should equal beforeHome
+                snapshotFiles home |> should equal beforeHome
 
-                    File.Exists(userConfigPath)
-                    |> should equal beforeUserConfigExists
+                File.Exists(userConfigPath)
+                |> should equal beforeUserConfigExists
 
-                    Directory.Exists(Path.Combine(home, Constants.GraceConfigDirectory))
-                    |> should equal false)))
+                Directory.Exists(Path.Combine(home, Constants.GraceConfigDirectory))
+                |> should equal false))
 
     /// Verifies that doctor invalid check emits grace error in json mode.
     [<Test>]

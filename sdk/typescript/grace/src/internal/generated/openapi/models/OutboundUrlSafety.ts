@@ -18,8 +18,8 @@
  * @export
  */
 export const OutboundUrlSafety = {
-    PublicHttps: 'PublicHttps',
-    LocalUnsafeDevOnly: 'LocalUnsafeDevOnly'
+    PublicHttps: 'publicHttps',
+    LocalUnsafeDevOnly: 'localUnsafeDevOnly'
 } as const;
 export type OutboundUrlSafety = typeof OutboundUrlSafety[keyof typeof OutboundUrlSafety];
 

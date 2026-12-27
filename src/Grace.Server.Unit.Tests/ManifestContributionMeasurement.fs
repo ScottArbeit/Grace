@@ -1395,7 +1395,6 @@ module ProducerInventoryDrain =
 /// Writes bounded complete records to one retained UTF-8-without-BOM NDJSON evidence file.
 type EvidenceWriter(directory: string, maximumRecordBytes: int) =
     let syncRoot = obj ()
-    let utf8 = UTF8Encoding(false)
     let path = Path.Combine(directory, "evidence.ndjson")
     let serializerOptions = JsonSerializerOptions(PropertyNamingPolicy = null, WriteIndented = false)
 

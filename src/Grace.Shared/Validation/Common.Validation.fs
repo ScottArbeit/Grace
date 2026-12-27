@@ -69,7 +69,7 @@ module Common =
 
         /// Validates that a string is either empty or a valid SHA-256 hash prefix value.
         ///
-        /// Regex: ^[0-9a-fA-F]{2,64}$
+        /// Regex: ^[0-9a-fA-F]{2,64}\z
         let isEmptyOrValidSha256Hash<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) =
             if
                 String.IsNullOrEmpty(s)
@@ -81,7 +81,7 @@ module Common =
 
         /// Validates that a string is a valid SHA-256 hash prefix value.
         ///
-        /// Regex: ^[0-9a-fA-F]{2,64}$
+        /// Regex: ^[0-9a-fA-F]{2,64}\z
         let isValidSha256Hash<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) =
             if Constants.Sha256Regex.IsMatch(s) then
                 Ok() |> returnValueTask
@@ -90,17 +90,17 @@ module Common =
 
         /// Validates that a string is either empty or a valid SHA-256 hash prefix value.
         ///
-        /// Regex: ^[0-9a-fA-F]{2,64}$
+        /// Regex: ^[0-9a-fA-F]{2,64}\z
         let isEmptyOrValidSha256HashPrefix<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) = isEmptyOrValidSha256Hash s error
 
         /// Validates that a string is a valid SHA-256 hash prefix value.
         ///
-        /// Regex: ^[0-9a-fA-F]{2,64}$
+        /// Regex: ^[0-9a-fA-F]{2,64}\z
         let isValidSha256HashPrefix<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) = isValidSha256Hash s error
 
         /// Validates that a string is a lowercase full SHA-256 version hash value.
         ///
-        /// Regex: ^[0-9a-f]{64}$
+        /// Regex: ^[0-9a-f]{64}\z
         let isValidSha256VersionHash<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) =
             if Constants.Sha256FullHashRegex.IsMatch(s) then
                 Ok() |> returnValueTask
@@ -109,7 +109,7 @@ module Common =
 
         /// Validates that a string is a valid BLAKE3 hash prefix value.
         ///
-        /// Regex: ^[0-9a-fA-F]{2,64}$
+        /// Regex: ^[0-9a-fA-F]{2,64}\z
         let isValidBlake3HashPrefix<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) =
             if Constants.Blake3HashPrefixRegex.IsMatch(s) then
                 Ok() |> returnValueTask
@@ -118,7 +118,7 @@ module Common =
 
         /// Validates that a string is either empty or a valid BLAKE3 hash prefix value.
         ///
-        /// Regex: ^[0-9a-fA-F]{2,64}$
+        /// Regex: ^[0-9a-fA-F]{2,64}\z
         let isEmptyOrValidBlake3HashPrefix<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) =
             if
                 String.IsNullOrEmpty(s)
@@ -130,16 +130,16 @@ module Common =
 
         /// Validates that a string is a lowercase full BLAKE3 version hash value.
         ///
-        /// Regex: ^[0-9a-f]{64}$
+        /// Regex: ^[0-9a-f]{64}\z
         let isValidBlake3VersionHash<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (error: 'T) =
             if Constants.Blake3FullHashRegex.IsMatch(s) then
                 Ok() |> returnValueTask
             else
                 Error error |> returnValueTask
 
-        /// Validates that a string is no longer than the specified length.
+        /// Validates that a string is not null, and is no longer than the specified length.
         let maxLength<'T when 'T :> IErrorDiscriminatedUnion> (s: string) (maxLength: int) (error: 'T) =
-            if s.Length > maxLength then
+            if isNull s || s.Length > maxLength then
                 Error error |> returnValueTask
             else
                 Ok() |> returnValueTask
@@ -166,11 +166,12 @@ module Common =
             else
                 Ok() |> returnValueTask
 
-        /// Validates that a list is non-empty.
+        /// Validates that a list is not null, and is non-empty.
         let listIsNonEmpty<'T, 'U when 'U :> IErrorDiscriminatedUnion> (list: IEnumerable<'T>) (error: 'U) =
-            let xs = List<'T>(list)
-
-            if xs.Count > 0 then Ok() |> returnValueTask else Error error |> returnValueTask
+            if isNull list || Seq.isEmpty list then
+                Error error |> returnValueTask
+            else
+                Ok() |> returnValueTask
 
         /// Validates that one of the values passed in the array is not null, if it's a string, it's not empty, and if it's a Guid, it's not Guid.Empty.
         let oneOfTheseValuesMustBeProvided<'T when 'T :> IErrorDiscriminatedUnion> (values: Object array) (error: 'T) =

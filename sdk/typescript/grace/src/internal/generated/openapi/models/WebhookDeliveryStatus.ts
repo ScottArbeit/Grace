@@ -18,11 +18,11 @@
  * @export
  */
 export const WebhookDeliveryStatus = {
-    Pending: 'Pending',
-    Succeeded: 'Succeeded',
-    RetryScheduled: 'RetryScheduled',
-    Failed: 'Failed',
-    DeadLettered: 'DeadLettered'
+    Pending: 'pending',
+    Succeeded: 'succeeded',
+    RetryScheduled: 'retryScheduled',
+    Failed: 'failed',
+    DeadLettered: 'deadLettered'
 } as const;
 export type WebhookDeliveryStatus = typeof WebhookDeliveryStatus[keyof typeof WebhookDeliveryStatus];
 

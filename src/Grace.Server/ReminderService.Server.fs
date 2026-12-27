@@ -9,11 +9,13 @@ open Grace.Shared
 open Grace.Types.Reminder
 open Grace.Types.Common
 open Grace.Shared.Utilities
+open Microsoft.Extensions.Configuration
 open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Collections.Generic
+open System.Globalization
 open System.Linq
 open System.Threading
 open System.Threading.Tasks
@@ -78,11 +80,25 @@ module ReminderService =
             return result
         }
 
+    /// How many due reminders one pass loads when `grace__reminder__batch__size` is unset.
+    [<Literal>]
+    let DefaultReminderBatchSize = 1000
+
+    /// Reads `grace__reminder__batch__size`: unset or blank uses the default; anything but a positive integer is an error.
+    let getReminderBatchSize (configuration: IConfiguration) : Result<int, string> =
+        let configured = configuration[getConfigKey EnvironmentVariables.GraceReminderBatchSize]
+
+        if String.IsNullOrWhiteSpace configured then
+            Ok DefaultReminderBatchSize
+        else
+            match Int32.TryParse(configured.Trim(), NumberStyles.None, CultureInfo.InvariantCulture) with
+            | true, value when value > 0 -> Ok value
+            | _ -> Error $"Configuration '{EnvironmentVariables.GraceReminderBatchSize}' must be a positive integer."
+
     /// Represents reminder service used by Grace Server APIs and background services.
     type ReminderService() =
         inherit BackgroundService()
 
-        let defaultReminderBatchSize = 1000
         let defaultReminderIntervalSeconds = 60
         let log = loggerFactory.CreateLogger("ReminderService.Server")
 
@@ -103,22 +119,17 @@ module ReminderService =
             else
                 TimeSpan.FromSeconds(float defaultReminderIntervalSeconds)
 
+        /// The most due reminders one pass loads. An invalid setting stops the server from starting.
         let reminderBatchSize =
-            let mutable reminderBatchSize = 0
-
-            let enviromentValue =
-                Configuration()
-                    .Item(EnvironmentVariables.GraceReminderBatchSize)
-
-            if Int32.TryParse(enviromentValue, &reminderBatchSize) then
-                reminderBatchSize
-            else
-                defaultReminderBatchSize
+            match getReminderBatchSize (Configuration()) with
+            | Ok batchSize -> batchSize
+            | Error error -> invalidOp error
 
         /// Retrieves reminders from storage.
         let retrieveReminders (cancellationToken: CancellationToken) =
             task {
-                let reminders = List<ReminderValue>(reminderBatchSize)
+                // Grows with the reminders found: the setting has no upper limit, so it can't size the list up front.
+                let reminders = List<ReminderValue>()
 
                 match actorStateStorageProvider with
                 | Unknown -> ()

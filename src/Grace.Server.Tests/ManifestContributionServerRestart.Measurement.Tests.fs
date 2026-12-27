@@ -7,7 +7,6 @@ open Grace.Shared
 open Grace.Types
 open Grace.Types.Common
 open Grace.Types.ContentBlockMetadata
-open Grace.Types.Events
 open Grace.Types.ManifestContributionAccounting
 open Grace.Types.ManifestContributionWorkflow
 open Grace.Types.RepositoryContentCounter
@@ -15,7 +14,6 @@ open NUnit.Framework
 open System
 open System.Collections.Generic
 open System.IO
-open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 

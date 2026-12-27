@@ -103,6 +103,7 @@ module WatchTests =
         for arg in args do
             startInfo.ArgumentList.Add(arg)
 
+        TestUserDirectory.addTo startInfo
         use proc = new Process()
         proc.StartInfo <- startInfo
 
@@ -183,6 +184,7 @@ module WatchTests =
             RepositoryName = RepositoryName current.RepositoryName
             BranchId = current.BranchId
             BranchName = BranchName current.BranchName
+            ConfigurationVersionId = current.ConfigurationVersionId
             RootDirectory = current.RootDirectory
             HasPendingWatchWork = false
             IsWorkingTreeClean = true
@@ -3178,9 +3180,9 @@ module WatchTests =
 
             branchAIpc |> File.Exists |> should equal true
 
-            let branchBIpc = Services.IpcFileNameForIdentity repositoryId repositoryName root branchBId branchBName
+            let branchBIpc = Services.IpcFileNameForRootDirectory root
 
-            branchBIpc |> File.Exists |> should equal false
+            branchBIpc |> should equal branchAIpc
 
             writeRepositoryConfiguration root repositoryId repositoryName branchBId branchBName
             Watch.setReadGraceStatusFileForTransitionCompletionForWatchTests (fun () -> Task.FromResult(statusB))
@@ -3221,15 +3223,14 @@ module WatchTests =
                 |> should equal true
             | None -> Assert.Fail("Expected branch B Watch IPC status after transition completion.")
 
-            branchAIpc |> File.Exists |> should equal false
-
             writeRepositoryConfiguration root repositoryId repositoryName branchAId branchAName
             resetConfiguration ()
             Current() |> ignore
 
             let branchAInspection = Services.inspectGraceWatchStatus().Result
 
-            branchAInspection.Exists |> should equal false
+            branchAInspection.HasCurrentRepositoryIdentity
+            |> should equal false
 
             Services.getGraceWatchStatus().Result
             |> should equal None
@@ -4992,7 +4993,7 @@ module WatchTests =
             let statusB = graceStatusTracking Array.empty<string> Array.empty<string>
             let directoryIdsA = HashSet<DirectoryVersionId>(statusA.Index.Keys)
             let branchAMarker = Services.updateInProgressFileName ()
-            let branchBIpc = Services.IpcFileNameForIdentity repositoryId repositoryName root branchBId branchBName
+            let branchBIpc = Services.IpcFileNameForRootDirectory root
 
             (Services.updateGraceWatchInterprocessFile statusA (Some directoryIdsA))
                 .GetAwaiter()
@@ -5001,7 +5002,6 @@ module WatchTests =
             let branchAIpc = Services.IpcFileName()
 
             branchAIpc |> File.Exists |> should equal true
-            branchBIpc |> File.Exists |> should equal false
 
             writeRepositoryConfiguration root repositoryId repositoryName branchBId branchBName
             Watch.setReadGraceStatusFileForTransitionCompletionForWatchTests (fun () -> Task.FromResult(statusB))
@@ -5010,8 +5010,10 @@ module WatchTests =
 
             Services.IpcFileName() |> should equal branchBIpc
 
-            branchAIpc |> File.Exists |> should equal false
             branchBIpc |> File.Exists |> should equal true
+
+            readWatchStatusJsonStringProperty "BranchId"
+            |> should equal $"{branchBId}"
 
             Watch.currentGraceWatchRuntimeModeForWatchTests ()
             |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
@@ -5095,7 +5097,6 @@ module WatchTests =
 
                 let branchBIpc = Services.IpcFileName()
 
-                branchAIpc |> File.Exists |> should equal false
                 branchBIpc |> File.Exists |> should equal true
 
                 readWatchStatusJsonStringProperty "BranchId"
@@ -5126,7 +5127,7 @@ module WatchTests =
             let statusA = graceStatusTracking Array.empty<string> Array.empty<string>
             let statusB = graceStatusTracking Array.empty<string> Array.empty<string>
             let directoryIdsA = HashSet<DirectoryVersionId>(statusA.Index.Keys)
-            let branchBIpc = Services.IpcFileNameForIdentity repositoryId repositoryName root branchBId branchBName
+            let branchBIpc = Services.IpcFileNameForRootDirectory root
 
             (Services.updateGraceWatchInterprocessFile statusA (Some directoryIdsA))
                 .GetAwaiter()
@@ -5278,8 +5279,8 @@ module WatchTests =
                 oldBranchInspection.Exists |> should equal true
                 oldBranchInspection.IsUsable |> should equal false
 
-                oldBranchInspection.EffectiveMode
-                |> should equal (Some Services.GraceWatchRuntimeMode.Resynchronizing)
+                oldBranchInspection.HasCurrentRepositoryIdentity
+                |> should equal false
 
                 Services.getGraceWatchStatus().Result
                 |> should equal None
@@ -6266,9 +6267,9 @@ module WatchTests =
             finally
                 Watch.resetBranchTransitionCompletionAfterRetireProbeForWatchTests ())
 
-    /// Verifies that transition completion cannot claim healthy incremental mode after an unverified branch IPC publish.
+    /// Verifies that Watch keeps the old Branch and asks for a resync while another program has the status file open.
     [<Test>]
-    let ``update marker deletion requests resync when new branch ipc publication is not verified`` () =
+    let ``update marker deletion waits to move to the new branch while the status file is locked`` () =
         withTempRepo (fun root ->
             let repositoryId = Guid.NewGuid()
             let branchAId = Guid.NewGuid()
@@ -6292,21 +6293,116 @@ module WatchTests =
                 .GetResult()
 
             let branchAIpc = Services.IpcFileName()
-            let branchBIpc = Services.IpcFileNameForIdentity repositoryId repositoryName root branchBId branchBName
-
-            Directory.CreateDirectory(Path.GetDirectoryName(branchBIpc))
-            |> ignore
 
             writeRepositoryConfiguration root repositoryId repositoryName branchBId branchBName
             Watch.setReadGraceStatusFileForTransitionCompletionForWatchTests (fun () -> Task.FromResult(statusB))
 
-            use lockedBranchBIpc = new FileStream(branchBIpc, FileMode.Create, FileAccess.ReadWrite, FileShare.None)
+            use lockedIpc = new FileStream(branchAIpc, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
-            recordCompletedUpdateMarkerDeletion (Services.updateInProgressFileName ()) DateTime.UtcNow
+            try
+                // Unix can delete a file that another program has open, so the failed deletion must be simulated there.
+                if not (OperatingSystem.IsWindows()) then
+                    Watch.setRetirePreviousBranchWatchIpcForTransitionCompletionForWatchTests (fun _ -> raise (IOException("The Watch status file is in use.")))
 
-            lockedBranchBIpc.Dispose()
+                Watch.setSignalRSubscriptionRefreshForWatchTests (fun () -> true)
 
-            branchAIpc |> File.Exists |> should equal false
+                recordCompletedUpdateMarkerDeletion (Services.updateInProgressFileName ()) DateTime.UtcNow
+
+                lockedIpc.Dispose()
+
+                Current().BranchId |> should equal branchAId
+
+                Watch.currentGraceWatchRuntimeModeForWatchTests ()
+                |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
+
+                Watch.hasPendingTransitionConfigurationReloadForWatchTests ()
+                |> should equal true
+
+                // A command loads the saved configuration, which now selects the new Branch. The old Branch's status is still
+                // healthy, and its Watch is running, but its ConfigurationVersionId no longer matches.
+                let watchConfiguration = Current()
+                resetConfiguration ()
+                Current().BranchId |> should equal branchBId
+                let commandInspection = Services.inspectGraceWatchStatus().Result
+
+                commandInspection.WatchIsRunning
+                |> should equal true
+
+                commandInspection.Status.Value.ConfigurationVersionId
+                |> should equal watchConfiguration.ConfigurationVersionId
+
+                commandInspection.IsFromCurrentWatchAndConfiguration
+                |> should equal false
+
+                Services.getGraceWatchStatus().Result
+                |> should equal None
+
+                // The next timer tick moves Watch to the new Branch.
+                let readStatus () = Task.FromResult(statusB)
+
+                (Watch.processChangedFilesWithClients
+                    readStatus
+                    readStatus
+                    (fun _ _ -> Task.FromResult(()))
+                    (fun status _ -> Task.FromResult(Some status))
+                    (fun _ -> Task.FromResult(List<FileSystemDifference>()))
+                    (fun status _ _ -> Task.FromResult(Some status))
+                    (fun _ _ _ -> Task.FromResult(()))
+                    Services.updateGraceWatchInterprocessFile)
+                    .GetAwaiter()
+                    .GetResult()
+
+                Watch.hasPendingTransitionConfigurationReloadForWatchTests ()
+                |> should equal false
+
+                Services.getGraceWatchStatus().Result
+                |> Option.map (fun status -> status.BranchId, status.RootDirectoryId)
+                |> should equal (Some(branchBId, statusB.RootDirectoryId))
+            finally
+                Watch.resetRetirePreviousBranchWatchIpcForTransitionCompletionForWatchTests ()
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
+
+    /// Verifies that transition completion cannot claim healthy incremental mode after an unverified branch IPC publish.
+    [<Test>]
+    let ``update marker deletion requests resync when new branch ipc publication is not verified`` () =
+        withTempRepo (fun root ->
+            let repositoryId = Guid.NewGuid()
+            let branchAId = Guid.NewGuid()
+            let branchBId = Guid.NewGuid()
+            let repositoryName = "transition-unverified-repo"
+
+            writeRepositoryConfiguration root repositoryId repositoryName branchAId "branch-a"
+            resetConfiguration ()
+            Current() |> ignore
+
+            Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
+
+            let statusA = graceStatusTracking Array.empty<string> Array.empty<string>
+            let statusB = graceStatusTracking Array.empty<string> Array.empty<string>
+
+            (Services.updateGraceWatchInterprocessFile statusA (Some(HashSet<DirectoryVersionId>(statusA.Index.Keys))))
+                .GetAwaiter()
+                .GetResult()
+
+            writeRepositoryConfiguration root repositoryId repositoryName branchBId "branch-b"
+            Watch.setReadGraceStatusFileForTransitionCompletionForWatchTests (fun () -> Task.FromResult(statusB))
+
+            let mutable lockedIpc: FileStream option = None
+
+            try
+                // Another program opens the status file after Watch deletes the old one and before it writes the new one.
+                Watch.setBranchTransitionCompletionAfterRetireProbeForWatchTests (fun () ->
+                    lockedIpc <- Some(new FileStream(Services.IpcFileName(), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None)))
+
+                recordCompletedUpdateMarkerDeletion (Services.updateInProgressFileName ()) DateTime.UtcNow
+                lockedIpc.IsSome |> should equal true
+            finally
+                lockedIpc
+                |> Option.iter (fun file -> file.Dispose())
+
+                Watch.resetBranchTransitionCompletionAfterRetireProbeForWatchTests ()
+
+            Current().BranchId |> should equal branchBId
 
             Watch.currentGraceWatchRuntimeModeForWatchTests ()
             |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
@@ -6357,7 +6453,6 @@ module WatchTests =
                 let branchBMarker = Services.updateInProgressFileName ()
                 let branchBIpc = Services.IpcFileName()
 
-                branchAIpc |> File.Exists |> should equal false
                 branchBIpc |> File.Exists |> should equal true
 
                 reboundMarkerFiles.ToArray()
@@ -6371,8 +6466,10 @@ module WatchTests =
                 let branchCMarker = Services.updateInProgressFileName ()
                 let branchCIpc = Services.IpcFileName()
 
-                branchBIpc |> File.Exists |> should equal false
                 branchCIpc |> File.Exists |> should equal true
+
+                readWatchStatusJsonStringProperty "BranchId"
+                |> should equal $"{branchCId}"
 
                 reboundMarkerFiles.ToArray()
                 |> should equal [| branchBMarker; branchCMarker |]
@@ -6419,7 +6516,7 @@ module WatchTests =
 
                 recordCompletedUpdateMarkerDeletion (Services.updateInProgressFileName ()) DateTime.UtcNow
 
-                let branchBIpc = Services.IpcFileNameForIdentity repositoryId repositoryName root branchBId branchBName
+                let branchBIpc = Services.IpcFileNameForRootDirectory root
 
                 Services.IpcFileName() |> should equal branchBIpc
 
@@ -14836,6 +14933,39 @@ module WatchTests =
             uploadCalls |> should equal 2
             updateCalls |> should equal 1)
 
+    /// Verifies that one new file is uploaded once however Watch finds it, and that deleting it cancels that upload.
+    [<Test>]
+    let ``file in a new nested directory is queued once from its event, its directory and startup`` () =
+        withTempRepo (fun root ->
+            let status = graceStatusTracking Array.empty<string> [| "src" |]
+            Watch.setGraceStatusForWatchTests status
+            Watch.setReadGraceStatusFileForWatchTests (fun () -> Task.FromResult(status))
+
+            let newDirectory = Path.Combine(root, "src", "new")
+            let filePath = Path.Combine(newDirectory, "file.txt")
+            Directory.CreateDirectory(newDirectory) |> ignore
+            File.WriteAllText(filePath, "new content")
+
+            // `grace watch` can start in a subdirectory, so a relative path belongs to the repository root.
+            Environment.CurrentDirectory <- Path.Combine(root, "src")
+
+            Watch.queueStartupDifferenceForWatch (FileSystemDifference.Create Add FileSystemEntryType.File "src/new/file.txt")
+            Watch.OnCreated(createdEvent newDirectory)
+            Watch.OnCreated(createdEvent filePath)
+
+            Watch
+                .pendingWatchWorkSnapshotForTests()
+                .FilesToProcess
+            |> should equal [| filePath |]
+
+            File.Delete(filePath)
+            Watch.OnDeleted(deletedEvent filePath)
+
+            Watch
+                .pendingWatchWorkSnapshotForTests()
+                .FilesToProcess
+            |> should equal Array.empty<string>)
+
     /// Verifies that a tracked renamed directory publishes dirty IPC even when the old path is ignored.
     [<Test>]
     let ``renamed directory add publishes dirty status when old path is ignored`` () =
@@ -16352,7 +16482,6 @@ module WatchTests =
             let childRelativePath = "unmatched-parent/child.txt"
             let directoryPath = Path.Combine(root, directoryRelativePath)
             let childPath = Path.Combine(directoryPath, "child.txt")
-            let requeuedChildPath = Path.Combine(root, childRelativePath)
 
             let status =
                 graceStatusTracking [| childRelativePath |] [|
@@ -16424,7 +16553,7 @@ module WatchTests =
             let afterRequeue = Watch.pendingWatchWorkSnapshotForTests ()
 
             afterRequeue.FilesToProcess
-            |> should equal [| requeuedChildPath |]
+            |> should equal [| childPath |]
 
             afterRequeue.StatusUpdateTriggers
             |> should equal [| directoryRelativePath |]
@@ -16578,8 +16707,9 @@ module WatchTests =
     /// Verifies that startup-derived file differences use the shared apply seam without rescanning.
     [<Test>]
     let ``startup file difference applies pre-derived differences without scan-oriented update`` () =
-        withTempRepo (fun _ ->
+        withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "offline-add.txt"
+            File.WriteAllText(Path.Combine(root, "offline-add.txt"), "offline content")
             /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable scanOrientedUpdateCalls = 0
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
@@ -16733,6 +16863,7 @@ module WatchTests =
     let ``startup apply retries failed status application without scan`` () =
         withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "retry-after-failed-status.txt"
+            File.WriteAllText(Path.Combine(root, "retry-after-failed-status.txt"), "startup content")
             let liveFilePath = Path.Combine(root, "live-upload-after-failed-status.txt")
             let liveUploadDifference = FileSystemDifference.Create Add FileSystemEntryType.File "live-upload-after-failed-status.txt"
             /// Tracks apply-from-differences Calls changes so this scenario can assert the resulting side effect explicitly.
@@ -16902,6 +17033,7 @@ module WatchTests =
     let ``startup apply preserves unrelated status-only trigger for later scan`` () =
         withTempRepo (fun root ->
             let startupDifference = FileSystemDifference.Create Add FileSystemEntryType.File "startup-add.txt"
+            File.WriteAllText(Path.Combine(root, "startup-add.txt"), "startup content")
             let unrelatedDeletedPath = Path.Combine(root, "unrelated-delete.txt")
             /// Tracks scan-oriented update Calls changes so this scenario can assert the resulting side effect explicitly.
             let mutable scanOrientedUpdateCalls = 0
@@ -16914,8 +17046,10 @@ module WatchTests =
             /// Reads status needed by the test scenario.
             let readStatus () = Task.FromResult(GraceStatus.Default)
 
-            /// Builds upload test data used to exercise CLI watch behavior.
-            let upload _ _ = Task.FromResult(())
+            /// Records the uploaded content for the startup file.
+            let upload _ filePath =
+                recordUploadedFileVersion $"{filePath}"
+                Task.FromResult(())
 
             /// Builds scan-oriented update test data used to exercise CLI watch behavior.
             let updateGraceStatus status _ =
@@ -17255,6 +17389,7 @@ module WatchTests =
         withTempRepo (fun _ ->
             clearWatchAuthEnv (fun () ->
                 let ipcFileName = writeLiveWatchStatusFile ()
+                SyntheticWatchLock.anotherWatchIsRunning <- true
                 let originalContents = readFileIfExists ipcFileName
                 /// Verifies that the CLI watch scenario exits with the expected process status.
                 let exitCode, output = runWithCapturedOutput [| "watch" |]
@@ -17504,7 +17639,10 @@ module WatchTests =
                 |> should equal true
 
                 Services.getGraceWatchStatus().Result
-                |> should equal None)
+                |> should equal None
+
+                // Stop this Watch, so the next status is one that a stopped Watch left behind.
+                Services.releaseGraceWatchLock ())
 
     /// Verifies that watch startup claim replaces malformed stale ipc file.
     [<Test>]
@@ -17735,6 +17873,43 @@ module WatchTests =
 
             File.ReadAllText(Services.IpcFileName())
             |> should equal dirtyJson)
+
+    /// Verifies that the next timer tick restores the pending status after another process overwrote it as clean.
+    [<Test>]
+    let ``watch pending status overwritten by another process is restored on the next tick`` () =
+        withTempRepo (fun root ->
+            let status = graceStatusTracking Array.empty<string> Array.empty<string>
+            let directoryIds = HashSet<DirectoryVersionId>(status.Index.Keys)
+
+            /// Writes the clean status another process would leave behind.
+            let writeCleanStatus () =
+                Services.setGraceWatchHasPendingWorkForStatus false
+
+                (Services.updateGraceWatchInterprocessFile status (Some directoryIds))
+                    .GetAwaiter()
+                    .GetResult()
+
+            Watch.setGraceStatusForWatchTests status
+            Watch.setReadGraceStatusFileForPendingWorkTransitionForWatchTests (fun () -> Task.FromResult(status))
+            Watch.setLocalObservationCandidateSchedulingForWatchTests true
+            writeCleanStatus ()
+
+            let filePath = Path.Combine(root, "overwritten-status.txt")
+            File.WriteAllText(filePath, "first content")
+            Watch.OnChanged(changedEvent filePath)
+
+            readWatchStatusJsonBooleanProperty "HasPendingWatchWork"
+            |> should equal true
+
+            writeCleanStatus ()
+            File.WriteAllText(filePath, "second content")
+            Watch.OnChanged(changedEvent filePath)
+
+            // A timer tick starts by draining the due candidates.
+            Watch.processDueLocalObservationCandidatesForWatchTests DateTime.UtcNow
+
+            readWatchStatusJsonBooleanProperty "HasPendingWatchWork"
+            |> should equal true)
 
     /// Verifies reason transitions remain diagnostic while an unchanged public dirty contract is not rewritten.
     [<Test; Category("WatchPendingReasons")>]
@@ -20470,6 +20645,79 @@ module WatchTests =
                 |> should equal false
             | None -> Assert.Fail("Expected existing dirty Watch IPC after swallowed clean recovery publication."))
 
+    /// Verifies that a configuration saved before ConfigurationVersionId existed does not make Watch scan on every tick after
+    /// one failed status write, and that commands still scan instead of using its status.
+    [<Test; Category("CurrentBranchMaterializationPublication")>]
+    let ``resync without a configuration version completes on retry and commands still refuse its status`` () =
+        withTempRepo (fun _ ->
+            Current().ConfigurationVersionId <- Guid.Empty
+            Watch.setGraceWatchPendingWorkStatusFlagForWatchTests true
+            Watch.requestGraceWatchExplicitResyncForWatchTests "materialization clean proof failed"
+
+            let status = graceStatusTracking Array.empty<string> Array.empty<string>
+            let mutable scans = 0
+            let mutable statusWritesFail = true
+            let readStatus () = Task.FromResult(status)
+
+            let scanForDifferences _ =
+                scans <- scans + 1
+                Task.FromResult(List<FileSystemDifference>())
+
+            let updateIpc graceStatus directoryIds =
+                if statusWritesFail then
+                    Task.FromResult(())
+                else
+                    Services.updateGraceWatchInterprocessFile graceStatus directoryIds
+
+            Watch.setReadGraceStatusFileForPendingWorkTransitionForWatchTests readStatus
+
+            /// Runs the local work of one Watch timer tick.
+            let tick () =
+                (Watch.processChangedFilesWithClients
+                    readStatus
+                    readStatus
+                    (fun _ _ -> Task.FromResult(()))
+                    (fun _ _ -> Task.FromResult(Some status))
+                    scanForDifferences
+                    (fun currentStatus _ _ -> Task.FromResult(Some currentStatus))
+                    (fun _ _ _ -> Task.FromResult(()))
+                    updateIpc)
+                    .GetAwaiter()
+                    .GetResult()
+
+            tick ()
+            scans |> should equal 1
+
+            Watch.isGraceWatchResyncPendingForWatchTests ()
+            |> should equal true
+
+            statusWritesFail <- false
+            tick ()
+            scans |> should equal 2
+
+            Watch.isGraceWatchResyncPendingForWatchTests ()
+            |> should equal false
+
+            Watch.hasManualPendingWatchWorkStatusFlagForWatchTests ()
+            |> should equal false
+
+            tick ()
+            scans |> should equal 2
+
+            let inspection = Services.inspectGraceWatchStatus().Result
+            inspection.WatchIsRunning |> should equal true
+
+            inspection.Status.Value.ConfigurationVersionId
+            |> should equal Guid.Empty
+
+            inspection.Status.Value.IsWorkingTreeClean
+            |> should equal true
+
+            inspection.IsUsable |> should equal false
+
+            Services.getGraceWatchStatus().Result
+            |> should equal None)
+
     /// Verifies new resync work observed during clean recovery publication keeps the IPC dirty and latch retained.
     [<Test; Category("CurrentBranchMaterializationPublication")>]
     let ``pending work during resync clean publication retains materialization latch`` () =
@@ -21967,7 +22215,7 @@ module WatchTests =
             .GetAwaiter()
             .GetResult()
 
-        { Exists = true; Status = Some status; PersistedMode = Some status.Mode; SafetyFlags = status.SafetyFlags; ReadError = None }
+        { Exists = true; Status = Some status; PersistedMode = Some status.Mode; SafetyFlags = status.SafetyFlags; ReadError = None; WatchIsRunning = true }
 
     /// Represents missing Watch IPC authority for deterministic degraded coordinator tests.
     let private missingWatchStatusInspection: Services.GraceWatchStatusInspection =
@@ -21981,6 +22229,7 @@ module WatchTests =
                     "requiresExplicitResync"
                 |]
             ReadError = None
+            WatchIsRunning = false
         }
 
     /// Creates a concrete current-branch Reference notification with complete remote root identity.
@@ -22841,17 +23090,56 @@ module WatchTests =
 
             let requestDegradedResync _ = Assert.Fail("New local work must wait for a safe point rather than request degraded resync.")
             let applyReference _ _ = Task.FromException<unit>(InvalidOperationException("post-pending local work must not apply"))
+            let diagnostics = ResizeArray<string>()
 
-            let outcome =
-                (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests inspectStatus requestDegradedResync applyReference notification)
-                    .GetAwaiter()
-                    .GetResult()
+            /// Processes the same notification and checks that it is still waiting.
+            let processAndExpectWaiting () =
+                let outcome =
+                    (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests inspectStatus requestDegradedResync applyReference notification)
+                        .GetAwaiter()
+                        .GetResult()
 
-            outcome.Value.Reason
-            |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
+                outcome.Value.Reason
+                |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.WaitingForSafePoint
 
-            inspectionCount
-            |> should be (greaterThanOrEqualTo 4))
+            try
+                Watch.setCurrentBranchWaitDiagnosticForWatchTests (fun _ waitKind reason -> diagnostics.Add($"{waitKind}: {reason}"))
+
+                // The first attempt is blocked at the final inspection. The retry is blocked at the first one.
+                processAndExpectWaiting ()
+
+                inspectionCount
+                |> should be (greaterThanOrEqualTo 4)
+
+                diagnostics.Count |> should equal 1
+
+                processAndExpectWaiting ()
+
+                diagnostics.ToArray()
+                |> should
+                    equal
+                    [|
+                        "safe local Watch point: local Watch status has dirty or pending work"
+                    |]
+            finally
+                Watch.resetCurrentBranchWaitDiagnosticForWatchTests ())
+
+    /// Verifies that connection messages handle SignalR's null exception and keep the text of a real error.
+    [<Test>]
+    let ``SignalR connection messages cover closes with and without an error`` () =
+        let error = InvalidOperationException("synthetic connection error")
+
+        Watch.signalRConnectionClosedMessage null
+        |> should contain "Live notifications have stopped"
+
+        Watch.signalRConnectionClosedMessage error
+        |> should contain error.Message
+
+        Watch.signalRConnectionReconnectingMessage null
+        |> should contain "reconnecting"
+
+        Watch.signalRConnectionReconnectingMessage error
+        |> should contain error.Message
 
     /// Verifies that dirty local Watch state blocks remote apply and leaves local files untouched.
     [<Test; Category("CurrentBranchMaterializationCoordinator")>]
@@ -23760,7 +24048,14 @@ module WatchTests =
 
             let inspectStatus () =
                 Task.FromResult<Services.GraceWatchStatusInspection>(
-                    { Exists = true; Status = Some status; PersistedMode = Some status.Mode; SafetyFlags = status.SafetyFlags; ReadError = None }
+                    {
+                        Exists = true
+                        Status = Some status
+                        PersistedMode = Some status.Mode
+                        SafetyFlags = status.SafetyFlags
+                        ReadError = None
+                        WatchIsRunning = true
+                    }
                 )
 
             let degradedRequests = ResizeArray<string>()
@@ -23791,6 +24086,7 @@ module WatchTests =
                     PersistedMode = Some Services.GraceWatchRuntimeMode.Suspended
                     SafetyFlags = [| "suspended" |]
                     ReadError = None
+                    WatchIsRunning = true
                 }
 
             let notification =

@@ -24,7 +24,7 @@
                 EventName: promotion-set.applied
                 EventVersion: 1
                 Url: https://hooks.example.net/grace
-                UrlSafety: PublicHttps
+                UrlSafety: publicHttps
                 AcknowledgeUnsafeLocalDevelopment: false
                 SigningSecretVersion: secret-v1
                 MaxAttempts: 8

@@ -1,32 +1,18 @@
 namespace Grace.Server.Tests
 
-open FSharp.Control
-open FSharpPlus
 open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Validation.Errors
 open Grace.Shared.Utilities
-open Microsoft.Extensions.Logging
 open NUnit.Framework
 open System
-open System.Net.Http.Json
 open System.Net
-open System.Threading.Tasks
-open System.IO
-open System.Text
-open System.Diagnostics
 open Grace.Types.Common
 open Grace.Types
-open System.Net.Http
 
 /// Captures owner values used by the test suite.
 [<Parallelizable(ParallelScope.All)>]
 type Owner() =
-
-    let log =
-        LoggerFactory
-            .Create(fun builder -> builder.AddConsole().AddDebug() |> ignore)
-            .CreateLogger("Owner.Server.Tests")
 
     /// Builds a deterministic owner for integration setup fixture for the server integration owner assertions.
     let createOwnerAsync () =
@@ -102,9 +88,6 @@ type Owner() =
             Assert.That(read.StatusCode, Is.EqualTo(HttpStatusCode.OK), $"The read after the listing must succeed. Body: {readText}")
             Assert.That(openedConnections (), Is.EqualTo 1, "The listing must leave its connection open for the read after it.")
         }
-
-    /// Exposes test context for test diagnostics.
-    member val public TestContext = TestContext.CurrentContext with get, set
 
     /// Verifies the set description with valid values scenario.
     [<Test>]

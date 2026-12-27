@@ -7,8 +7,6 @@ open Orleans
 open System
 open System.Security.Cryptography
 open System.Text
-open System.Threading
-open System.Threading.Tasks
 
 /// Defines the complete wire-safe remote Libraries contract.
 module Library =

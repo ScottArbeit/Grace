@@ -10,9 +10,6 @@
         <NoWarn>67;1057,3391</NoWarn>
         <WarningsAsErrors>FS0025</WarningsAsErrors>
         <Platforms>AnyCPU;x64</Platforms>
-        <OtherFlags>--test:GraphBasedChecking</OtherFlags>
-        <OtherFlags>--test:ParallelOptimization</OtherFlags>
-        <OtherFlags>--test:ParallelIlxGen</OtherFlags>
     </PropertyGroup>
     <ItemGroup>
         <Compile Include="Extensions.Shared.fs" />
@@ -75,6 +72,7 @@
         <Compile Include="Validation\Utilities.Validation.fs" />
         <Compile Include="Validation\Connect.Validation.fs" />
         <Compile Include="Validation\Repository.Validation.fs" />
+        <Compile Include="Validation\Branch.Validation.fs" />
         <Compile Include="Validation\LibraryNameIdentityTable.Validation.fs" />
         <Compile Include="Validation\Library.Validation.fs" />
     </ItemGroup>
@@ -113,6 +111,10 @@
 
     <ItemGroup>
         <ProjectReference Include="..\Grace.Types\Grace.Types.fsproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Grace.CLI.Tests" />
     </ItemGroup>
 
     <ItemGroup>
