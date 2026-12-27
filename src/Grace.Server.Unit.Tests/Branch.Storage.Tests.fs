@@ -50,6 +50,9 @@ type BranchStorageTests() =
     /// Reads a single event through the same options used for a Cosmos document.
     let read (json: string) = JsonSerializer.Deserialize<BranchEvent>(json, BranchStorage.options)
 
+    /// A new record forces the writer to encode the values instead of replaying the original entry.
+    let fresh (saved: BranchEvent) : BranchEvent = { Event = saved.Event; Metadata = saved.Metadata }
+
     /// Maps the replacement union to v1 without exposing it to production code.
     let encode audience =
         let choice, id =
@@ -59,6 +62,74 @@ type BranchStorageTests() =
 
         let saved: BranchEvent = { Event = BranchEventType.Revealed("op", choice, id); Metadata = (read all).Metadata }
         JsonSerializer.SerializeToElement(saved, BranchStorage.options)
+
+    [<Test>]
+    member _.RejectUnreadableValuesBeforeTheStoreOrPublisherReceivesThem() =
+        let saved = read disabled
+        let badName = { saved with Event = BranchEventType.NameSet null }
+        let badReason = { saved with Event = BranchEventType.LogicalDeleted(false, null, false, None) }
+        let badCreator =
+            { (read created) with
+                Event =
+                    BranchEventType.Created(
+                        branch, "demo", Guid.Empty, Guid.Empty, branch, branch, branch, [],
+                        Grace.Types.Visibility.ResourceVisibility.Private, Grace.Types.Visibility.ResourceOwnership.RepositoryOwned, null
+                    )
+            }
+
+        for invalid in
+            [
+                badName
+                badReason
+                badCreator
+                { saved with Metadata = { saved.Metadata with Principal = null } }
+                { saved with Metadata = { saved.Metadata with CorrelationId = null } }
+                { saved with Metadata = { saved.Metadata with ClientType = Some(ClientType.CLI null) } }
+            ] do
+            Assert.Throws<JsonException>(fun () -> BranchStorage.prepare invalid) |> ignore
+            Assert.Throws<JsonException>(fun () -> JsonSerializer.Serialize(invalid, BranchStorage.options) |> ignore) |> ignore
+
+    [<Test>]
+    member _.CosmosStoresVersionedEventsAndPublicationKeepsItsOwnShape() =
+        let deleted =
+            entry """{"logicalDeleted":{"force":false,"DeleteReason":"cleanup","reassignedChildBranches":false,"childrenReassignedTo":null}}"""
+            |> fun json -> json.Replace("\"ClientType\":null", "\"ClientType\":\"1.2.3\"")
+
+        let saved = read deleted |> fresh
+        Assert.That(saved.Event, Is.EqualTo(BranchEventType.LogicalDeleted(false, "cleanup", false, None)))
+        Assert.That(saved.Metadata.ClientType, Is.EqualTo(Some(ClientType.CLI "1.2.3")))
+        let serializer = (Grace.Server.ActorStorage.clientOptions ()).Serializer
+        let history = List<BranchEvent>([ read created |> fresh; read all |> fresh; saved ])
+        let raw = ActorTestHarness.toCosmosGrainDocumentWith serializer history
+        let state = (JsonElement.Parse raw).GetProperty "State"
+        Assert.That(JsonElement.DeepEquals(state[1], JsonElement.Parse all), Is.True)
+        Assert.That(JsonElement.DeepEquals(state[2], JsonElement.Parse deleted), Is.True)
+        let nested = state[0].GetProperty("Metadata").GetProperty("Properties").GetProperty("basedOnReferenceDto").GetString()
+        Assert.That(JsonElement.DeepEquals(JsonElement.Parse nested, JsonElement.Parse initialReference), Is.True)
+        let loaded = ActorTestHarness.fromCosmosGrainDocumentWith<List<BranchEvent>> serializer raw
+        Assert.That((Services.foldPersistedBranchEvents loaded).DeletedAt.IsSome, Is.True)
+
+        let message = Grace.Types.Events.GraceEvent.BranchEvent loaded[2]
+        let published = JsonSerializer.SerializeToElement(message, Grace.Shared.Constants.JsonSerializerOptions)
+        let expected =
+            """{"branchEvent":{"Event":{"logicalDeleted":{"force":false,"DeleteReason":"cleanup","reassignedChildBranches":false,"childrenReassignedTo":null}},"Metadata":"""
+            + metadata.Replace("\"ClientType\":null", "\"ClientType\":\"1.2.3\"") + "}}"
+        Assert.That(JsonElement.DeepEquals(published, JsonElement.Parse expected), Is.True)
+
+    [<Test>]
+    member _.CreatedRequiresAnUnambiguousStoredReference() =
+        for invalid in
+            [
+                initialReference.Replace("\"Class\":\"ReferenceDto\",", "")
+                initialReference.Replace("\"Class\":", "\"Class\":\"duplicate\",\"Class\":")
+                initialReference.Replace("\"Class\":", "\"future\":0,\"Class\":")
+                initialReference.Replace("\"ReferenceDto\"", "null")
+                "null"
+            ] do
+            let json = created.Replace(JsonSerializer.Serialize(initialReference), JsonSerializer.Serialize(invalid))
+            Assert.Throws<JsonException>(fun () -> read json |> ignore) |> ignore
+
+        Assert.Throws<JsonException>(fun () -> read (created.Replace("basedOnReferenceDto", "missing")) |> ignore) |> ignore
 
     [<Test>]
     member _.RevealKeepsItsMeaningAcrossDomainRefactoring() =
