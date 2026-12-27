@@ -600,6 +600,16 @@ module HelpDoesNotReadConfigTests =
 
         let stdout, stderr =
             captureStdoutAndStderr (fun () ->
+                // Spectre's default enrichers can turn ANSI codes back on in GitHub Actions.
+                let settings =
+                    AnsiConsoleSettings(
+                        Ansi = AnsiSupport.No,
+                        ColorSystem = ColorSystemSupport.NoColors,
+                        Out = AnsiConsoleOutput(Console.Out),
+                        Enrichment = ProfileEnrichment(UseDefaultEnrichers = false)
+                    )
+
+                AnsiConsole.Console <- AnsiConsole.Create(settings)
                 AnsiConsole.Profile.Width <- 512
 
                 command
