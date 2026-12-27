@@ -14,6 +14,7 @@
 	</PropertyGroup>
 	<ItemGroup>
         <Compile Include="ClientIdentity.SDK.fs" />
+        <Compile Include="..\Grace.Shared\ServerAddress.Shared.fs" Link="ServerAddress.Shared.fs" />
         <Compile Include="Auth.SDK.fs" />
         <Compile Include="Common.SDK.fs" />
         <Compile Include="PersonalAccessToken.SDK.fs" />
@@ -52,7 +53,6 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<InternalsVisibleTo Include="grace" />
 		<InternalsVisibleTo Include="Grace.CLI.Tests" />
 	</ItemGroup>
 

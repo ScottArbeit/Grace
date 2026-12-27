@@ -5606,7 +5606,7 @@ module Watch =
 
     /// Keeps the server used for notifications available for the completion report.
     let internal resolveWatchServer () =
-        let server = (resolveGraceServerUri ()).TrimEnd('/')
+        let server = (ServerAddress.resolveGraceServerUri ()).TrimEnd('/')
         server, Uri($"{server}/notifications")
 
     /// Reports the server selected when Watch opened its connection.
