@@ -313,7 +313,7 @@ module WorkingDirectoryUpdateWatchTests =
                         WatchSession.Free
                         WatchSession.Unknown
                     ] do
-                    Services.setWatchLockOperationsForTests { Observe = fun _ -> observation; TryTake = fun _ -> None }
+                    Services.setWatchLockOperationsForTests { Observe = (fun _ -> observation); TryTake = fun _ -> None }
 
                     (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None)
                         .GetAwaiter()
