@@ -182,7 +182,9 @@ module AuthTests =
                         let! read = stream.ReadAsync(buffer, 0, min buffer.Length remaining)
 
                         if read = 0 then streamOpen <- false else remaining <- remaining - read
-            return Encoding.ASCII.GetString(received.ToArray()).Split(' ')[1]
+
+            let requestLine = Encoding.ASCII.GetString(received.ToArray(), 0, headerEnd)
+            return requestLine.Split(' ')[1]
         }
 
     /// Records each request path before sending the scripted response.
@@ -259,21 +261,25 @@ module AuthTests =
             Environment.CurrentDirectory <- original
             root.Delete(true)
 
+    /// Writes the server to graceconfig.json so the caller must load it from disk.
+    let private configureServer uri =
+        let directory = Directory.CreateDirectory(Constants.GraceConfigDirectory)
+        let configuration = GraceConfiguration(ServerUri = uri, ObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage)
+        saveConfigFile (Path.Combine(directory.FullName, Constants.GraceConfigFileName)) configuration
+
+    /// Waits for one request so the recorded paths have a known order.
+    let private send (request: Task<_>) = request.GetAwaiter().GetResult() |> ignore
+
     /// Stops every storage request at the Grace endpoint, before any object storage transfer.
     [<Test>]
     let ``Storage requests use the environment server when the Repository names another server`` () =
         withServerSelection (fun () ->
             withRecordedResponses 401 "Unauthorized" String.Empty (fun uri paths ->
-                useDefaultConfiguration ()
-                Current().ServerUri <- $"{uri}/configured"
-                Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                configureServer $"{uri}/configured"
 
                 withEnv Constants.EnvironmentVariables.GraceServerUri (Some $" {uri}/override ") (fun () ->
                     let file = FileVersion.CreateWithHashes (RelativePath "a.txt") (Sha256Hash "sha") (Blake3Hash "blake") String.Empty false 1L
                     let metadata = GetUploadMetadataForFilesParameters(FileVersions = [| file |])
-
-                    /// Waits for one request so the recorded paths have a known order.
-                    let send (request: Task<_>) = request.GetAwaiter().GetResult() |> ignore
 
                     send (Grace.SDK.Storage.GetUploadMetadataForFiles metadata)
                     send (Grace.SDK.Storage.GetFileFromObjectStorage (GetDownloadUriParameters()) file "download")
@@ -299,9 +305,7 @@ module AuthTests =
     let ``Login discovers the configured server or the environment server outside a Repository`` (configured: bool) =
         withServerSelection (fun () ->
             withRecordedResponses 401 "Unauthorized" String.Empty (fun uri paths ->
-                if configured then
-                    useDefaultConfiguration ()
-                    Current().ServerUri <- uri
+                if configured then configureServer uri
 
                 let environment = if configured then None else Some uri
 
@@ -318,13 +322,9 @@ module AuthTests =
     let ``Personal access tokens use the configured server`` () =
         withServerSelection (fun () ->
             withRecordedResponses 401 "Unauthorized" String.Empty (fun uri paths ->
-                useDefaultConfiguration ()
-                Current().ServerUri <- uri
+                configureServer uri
 
                 withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
-                    /// Waits for the loopback response before issuing the next request.
-                    let send (request: Task<_>) = request.GetAwaiter().GetResult() |> ignore
-
                     send (Grace.SDK.PersonalAccessToken.Create(CreatePersonalAccessTokenParameters()))
                     send (Grace.SDK.PersonalAccessToken.List(ListPersonalAccessTokensParameters()))
                     send (Grace.SDK.PersonalAccessToken.Revoke(RevokePersonalAccessTokenParameters()))
@@ -337,8 +337,7 @@ module AuthTests =
     [<TestCase(" ", "https://configured.example.test")>]
     let ``Watch JSON reports the server used for notifications`` (environment: string, expected: string) =
         withServerSelection (fun () ->
-            useDefaultConfiguration ()
-            Current().ServerUri <- "https://configured.example.test"
+            configureServer "https://configured.example.test"
 
             withEnv Constants.EnvironmentVariables.GraceServerUri (Some environment) (fun () ->
                 let server, notifications = Watch.resolveWatchServer ()
@@ -347,7 +346,7 @@ module AuthTests =
                 withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
                     let dto = Watch.watchResult server true true "done"
                     use json = JsonDocument.Parse(JsonSerializer.Serialize(dto, Constants.JsonSerializerOptions))
-                    json.RootElement.GetProperty("serverUri").GetString() |> should equal expected)))
+                    json.RootElement.GetProperty("ServerUri").GetString() |> should equal expected)))
 
     /// Asserts that auth status json matches the expected contract.
     let private assertAuthStatusJson (output: string) =
