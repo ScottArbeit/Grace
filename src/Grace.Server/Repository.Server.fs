@@ -34,9 +34,7 @@ open System
 open System.Collections.Generic
 open System.Diagnostics
 open System.Globalization
-open System.Linq
 open System.Threading.Tasks
-open System.Text
 open System.Text.Json
 
 /// Contains Grace Server repository behavior and supporting helpers.
@@ -950,6 +948,29 @@ module Repository =
                             (GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId context))
             }
 
+    /// Count repeated IDs before any query deduplicates them. Read one extra entry to distinguish an oversized list from a full one.
+    let internal validateLookupIds (ids: Guid seq) (emptyError: RepositoryError) =
+        let limit = 1000
+        let listed = if isNull ids then [||] else ids |> Seq.truncate (limit + 1) |> Seq.toArray
+
+        if listed.Length = 0 then Error(RepositoryError.getErrorMessage emptyError)
+        elif listed.Length > limit then Error $"Provide at most {limit} IDs per lookup."
+        else Ok listed
+
+    /// Preserve the request metadata that processQuery adds when validation fails before a lookup.
+    let private lookupBadRequest<'T when 'T :> RepositoryParameters> (context: HttpContext) (parameters: 'T) message =
+        let graceIds = getGraceIds context
+
+        let graceError =
+            (GraceError.Create message (getCorrelationId context))
+                .enhance(getParametersAsDictionary parameters)
+                .enhance(nameof OwnerId, graceIds.OwnerId)
+                .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                .enhance ("Path", context.Request.Path.Value)
+
+        context |> result400BadRequest graceError
+
     /// Looks up References in the resolved Repository. Startup requires RepositoryRead once for the batch.
     let GetReferencesByReferenceId: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -958,37 +979,25 @@ module Repository =
                 let graceIds = getGraceIds context
 
                 try
-                    /// Implements validations for the server request pipeline.
-                    let validations (parameters: GetReferencesByReferenceIdParameters) =
-                        [|
-                            Input.listIsNonEmpty parameters.ReferenceIds ReferenceIdsAreRequired
-                            Number.isWithinRange parameters.MaxCount 1 1000 InvalidMaxCountValue
-                        |]
-
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) (maxCount: int) (actorProxy: IRepositoryActor) =
-                        task {
-                            let referenceIds = context.Items["ReferenceIds"] :?> IEnumerable<ReferenceId>
-
-                            log.LogDebug("In Repository.Server.GetReferencesByReferenceId: ReferenceIds: {referenceIds}", serialize referenceIds)
-
-                            return! getReferencesByReferenceId graceIds.RepositoryId referenceIds maxCount (getCorrelationId context)
-                        }
-
                     let! parameters =
                         context
                         |> parse<GetReferencesByReferenceIdParameters>
 
-                    if parameters.ReferenceIds
-                       |> Seq.exists (fun referenceId -> referenceId = ReferenceId.Empty) then
+                    match validateLookupIds parameters.ReferenceIds ReferenceIdsAreRequired with
+                    | Error message -> return! lookupBadRequest context parameters message
+                    | Ok referenceIds when Array.contains ReferenceId.Empty referenceIds ->
                         return!
                             context
                             |> result400BadRequest (
                                 GraceError.Create (ReferenceError.getErrorMessage ReferenceError.InvalidReferenceId) (getCorrelationId context)
                             )
-                    else
-                        context.Items.Add("ReferenceIds", parameters.ReferenceIds)
-                        let! result = processQuery context parameters validations parameters.MaxCount query
+                    | Ok referenceIds ->
+                        /// Query the validated IDs in the order the caller supplied them.
+                        let query (context: HttpContext) maxCount (_: IRepositoryActor) =
+                            log.LogDebug("In Repository.Server.GetReferencesByReferenceId: ReferenceIds: {referenceIds}", serialize referenceIds)
+                            getReferencesByReferenceId graceIds.RepositoryId referenceIds maxCount (getCorrelationId context)
+
+                        let! result = processQuery context parameters (fun _ -> [||]) referenceIds.Length query
 
                         let duration_ms = getDurationRightAligned_ms startTime
 
@@ -1033,41 +1042,20 @@ module Repository =
                 let graceIds = context.Items[nameof GraceIds] :?> GraceIds
 
                 try
-                    /// Implements validations for the server request pipeline.
-                    let validations (parameters: GetBranchesByBranchIdParameters) =
-                        [|
-                            Input.listIsNonEmpty parameters.BranchIds BranchIdsAreRequired
-                            Number.isWithinRange parameters.MaxCount 1 1000 InvalidMaxCountValue
-                        |]
-
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) (maxCount: int) (actorProxy: IRepositoryActor) =
-                        task {
-                            let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
-                            let branchIdsFromContext = (context.Items["BranchIds"] :?> string)
-
-                            let branchIds =
-                                branchIdsFromContext
-                                    .Split(',', StringSplitOptions.TrimEntries)
-                                    .Select(fun branchId -> Guid.Parse(branchId))
-
-                            let includeDeleted = context.Items["IncludeDeleted"] :?> bool
-                            let! branches = getBranchesByBranchId repositoryId branchIds maxCount includeDeleted (getCorrelationId context)
-                            return! filterObservableBranches context maxCount branches
-                        }
-
                     let! parameters = context |> parse<GetBranchesByBranchIdParameters>
 
-                    let branchIdList = parameters.BranchIds.ToList() // We need .Count below, so may as well materialize it once here.
-                    let sb = stringBuilderPool.Get()
+                    match validateLookupIds parameters.BranchIds BranchIdsAreRequired with
+                    | Error message -> return! lookupBadRequest context parameters message
+                    | Ok branchIds ->
+                        /// Apply the existing Branch visibility check to the matching Branches.
+                        let query (context: HttpContext) maxCount (_: IRepositoryActor) =
+                            task {
+                                let repositoryId = Guid.Parse(graceIds.RepositoryIdString)
+                                let! branches = getBranchesByBranchId repositoryId branchIds maxCount parameters.IncludeDeleted (getCorrelationId context)
+                                return! filterObservableBranches context maxCount branches
+                            }
 
-                    try
-                        let branchIds = branchIdList.Aggregate(sb, (fun sb branchId -> sb.Append($"{branchId},")))
-
-                        context.Items.Add("BranchIds", (branchIds.ToString())[0..^1])
-                        context.Items.Add("IncludeDeleted", parameters.IncludeDeleted)
-
-                        let! result = processQuery context parameters validations (branchIdList.Count) query
+                        let! result = processQuery context parameters (fun _ -> [||]) branchIds.Length query
 
                         let duration_ms = getDurationRightAligned_ms startTime
 
@@ -1082,8 +1070,6 @@ module Repository =
                         )
 
                         return result
-                    finally
-                        stringBuilderPool.Return(sb)
                 with
                 | ex ->
                     let duration_ms = getDurationRightAligned_ms startTime

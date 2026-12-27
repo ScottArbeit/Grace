@@ -126,7 +126,6 @@ module private RepositoryReadHelpers =
                 OrganizationId = organizationId,
                 RepositoryId = repo,
                 ReferenceIds = ids,
-                MaxCount = ids.Length,
                 CorrelationId = generateCorrelationId ()
             )
 
