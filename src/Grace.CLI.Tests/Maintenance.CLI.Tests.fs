@@ -684,14 +684,26 @@ module MaintenanceCliTests =
             let arguments =
                 match command with
                 | "repository" -> [ "repository"; "init" ]
-                | _ -> [ "branch"; "save"; "--message"; "changed"; "--output"; "Json" ]
+                | _ ->
+                    [
+                        "branch"
+                        "save"
+                        "--message"
+                        "changed"
+                        "--output"
+                        "Json"
+                    ]
 
             /// Compare the working files and all object bytes, including any newly created files.
             let snapshot () =
                 Directory.GetFiles(root, "*", SearchOption.AllDirectories)
                 |> Array.filter (fun path ->
                     Path.GetDirectoryName path = root
-                    || path.StartsWith(configuration.ObjectDirectory + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    || path.StartsWith(
+                        configuration.ObjectDirectory
+                        + string Path.DirectorySeparatorChar,
+                        StringComparison.OrdinalIgnoreCase
+                    ))
                 |> Array.sort
                 |> Array.map (fun path -> path, File.ReadAllBytes path)
 

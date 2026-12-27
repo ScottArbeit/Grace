@@ -6760,7 +6760,11 @@ module Watch =
                     cancellationToken.ThrowIfCancellationRequested()
 
                     // LocalFileVersion drops the manifest. Select the original FileVersions from the validated response.
-                    let writes = HashSet<RelativePath>(plan.FileWrites |> Seq.map (fun file -> file.RelativePath))
+                    let writes =
+                        HashSet<RelativePath>(
+                            plan.FileWrites
+                            |> Seq.map (fun file -> file.RelativePath)
+                        )
 
                     let downloads =
                         remoteDirectories

@@ -465,7 +465,11 @@ module Repository =
                         let! repositoryIsEmpty = Repository.IsEmpty isEmptyParameters
 
                         match repositoryIsEmpty with
-                        | Ok isEmpty when isEmpty.ReturnValue && Current().ObjectStorageProvider <> AzureBlobStorage ->
+                        | Ok isEmpty when
+                            isEmpty.ReturnValue
+                            && Current().ObjectStorageProvider
+                               <> AzureBlobStorage
+                            ->
                             let message = unsupportedStorageMessage (Current().ObjectStorageProvider)
                             return Error(GraceError.Create message (getCorrelationId parseResult))
                         | Ok isEmpty ->

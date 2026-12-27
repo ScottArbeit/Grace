@@ -25234,7 +25234,7 @@ module WatchTests =
                 if scenario = "missing" && calls.Count = 1 then
                     Task.FromResult(Error(GraceError.Create "offline" correlationId))
                 else
-                    File.WriteAllText(cache, if calls.Count = 1 then "damaged!" else "incoming")
+                    File.WriteAllText(cache, (if calls.Count = 1 then "damaged!" else "incoming"))
                     Task.FromResult(Ok(GraceReturnValue.Create "downloaded" correlationId))
 
             /// Stub only block reconstruction. The shared downloader still publishes the file.
@@ -25276,7 +25276,12 @@ module WatchTests =
                 Assert.That((boundary ()).DirectoryId, Is.EqualTo previousId)
 
             replay ()
-            let expectedCalls = if retry then 2 elif scenario = "complete" then 0 else 1
+
+            let expectedCalls =
+                if retry then 2
+                elif scenario = "complete" then 0
+                else 1
+
             Assert.That(calls.ToArray(), Is.EqualTo(Array.create expectedCalls payload.ReferenceId))
             Assert.That(File.ReadAllText path, Is.EqualTo "incoming")
             Assert.That(File.ReadAllText cache, Is.EqualTo "incoming")

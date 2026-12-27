@@ -387,18 +387,22 @@ type ManifestDownloadSdkTests() =
                 let payload = [| 65uy; 66uy; 67uy |]
                 let blake3 = if binary then ContentAddress.computeBlake3Hex payload else String.Empty
 
-                let version =
-                    FileVersion.CreateWithHashes "abc" (ManifestDownloadSdkTests.ComputeSha256Hash payload) (Blake3Hash blake3) String.Empty binary 3L
+                let version = FileVersion.CreateWithHashes "abc" (ManifestDownloadSdkTests.ComputeSha256Hash payload) (Blake3Hash blake3) String.Empty binary 3L
 
                 let file = Services.objectStorageDownloadFileFromLocal (version.ToLocalFileVersion DateTime.UtcNow)
                 let path = file.LocalFileVersion.FullObjectPath
-                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+
+                Directory.CreateDirectory(Path.GetDirectoryName path)
+                |> ignore
+
                 File.WriteAllText(path, "XYZ")
                 let calls = ref 0
 
                 /// Stand in for the SDK publishing a completed file.
                 let download _ _ correlationId =
-                    System.Threading.Interlocked.Increment calls |> ignore
+                    System.Threading.Interlocked.Increment calls
+                    |> ignore
+
                     File.WriteAllBytes(path, payload)
                     Task.FromResult(Ok(GraceReturnValue.Create "downloaded" correlationId))
 
@@ -425,12 +429,18 @@ type ManifestDownloadSdkTests() =
         ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
             task {
                 let payload = ManifestDownloadSdkTests.PseudoRandomBytes 220000
-                let plan = LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+
+                let plan =
+                    LocalPlanner.analyzeBytes { LocalPlanner.Options.Default with EligibilityPolicy = ManifestDownloadSdkTests.BinaryPolicy 1024L } payload
+
                 let manifest = ManifestDownloadSdkTests.ManifestFor plan
                 let version = ManifestDownloadSdkTests.CreateManifestFileVersion "retry.bin" payload manifest
                 let file = Services.objectStorageDownloadFileFromFileVersion version
                 let path = file.LocalFileVersion.FullObjectPath
-                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+
+                Directory.CreateDirectory(Path.GetDirectoryName path)
+                |> ignore
+
                 File.WriteAllText(path, "partial")
                 let mutable attempts = 0
 
@@ -458,7 +468,12 @@ type ManifestDownloadSdkTests() =
 
                 /// Request this manifest without allowing whole-file fallback.
                 let fetch () =
-                    Services.downloadFilesFromObjectStorageWithClients download (fun _ _ _ -> failwith "Unexpected fallback.") (GetDownloadUriParameters()) [| file |] "retry"
+                    Services.downloadFilesFromObjectStorageWithClients
+                        download
+                        (fun _ _ _ -> failwith "Unexpected fallback.")
+                        (GetDownloadUriParameters())
+                        [| file |]
+                        "retry"
 
                 let! failed = fetch ()
                 Assert.That(Result.isError failed, Is.True)
@@ -479,11 +494,10 @@ type ManifestDownloadSdkTests() =
     member _.CliNeedsProviderOnlyForTransfers(name: string) =
         ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
             task {
-                Current().ObjectStorageProvider <-
-                    match name with
-                    | "AWSS3" -> ObjectStorageProvider.AWSS3
-                    | "GoogleCloudStorage" -> ObjectStorageProvider.GoogleCloudStorage
-                    | _ -> ObjectStorageProvider.Unknown
+                Current().ObjectStorageProvider <- match name with
+                                                   | "AWSS3" -> ObjectStorageProvider.AWSS3
+                                                   | "GoogleCloudStorage" -> ObjectStorageProvider.GoogleCloudStorage
+                                                   | _ -> ObjectStorageProvider.Unknown
 
                 let payload = [| 42uy |]
                 let hash = Blake3Hash(ContentAddress.computeBlake3Hex payload)
@@ -494,7 +508,9 @@ type ManifestDownloadSdkTests() =
 
                 /// No transfer should start, even for a cache miss.
                 let unexpected () =
-                    System.Threading.Interlocked.Increment calls |> ignore
+                    System.Threading.Interlocked.Increment calls
+                    |> ignore
+
                     failwith "Unexpected storage call."
 
                 /// Repeat the same request with missing, damaged and complete cache content.
@@ -515,7 +531,10 @@ type ManifestDownloadSdkTests() =
                 let! missing = fetch ()
                 checkFailure missing
                 Assert.That(File.Exists path, Is.False)
-                Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
+
+                Directory.CreateDirectory(Path.GetDirectoryName path)
+                |> ignore
+
                 File.WriteAllBytes(path, [| 43uy |])
                 let! corrupt = fetch ()
                 checkFailure corrupt

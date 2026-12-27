@@ -2493,7 +2493,8 @@ module Services =
         =
         let provider = Current().ObjectStorageProvider
 
-        if parameters.FileVersions.Length > 0 && provider <> AzureBlobStorage then
+        if parameters.FileVersions.Length > 0
+           && provider <> AzureBlobStorage then
             Task.FromResult(Error(GraceError.Create (unsupportedStorageMessage provider) parameters.CorrelationId))
         else
             let manifestClient = guardManifestUploadClient stillAllowed manifestClient
@@ -2510,8 +2511,7 @@ module Services =
         uploadFilesToObjectStorageWithStorageClientsWhile stillAllowed ManifestUpload.serverClient uploadWholeFilesToObjectStorageWhile parameters
 
     /// Uploads all new or changed files from a directory to object storage.
-    let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
-        uploadFilesToObjectStorageWhile (fun () -> true) parameters
+    let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) = uploadFilesToObjectStorageWhile (fun () -> true) parameters
 
     /// Reads uploaded file version identity data needed by the command workflow without changing remote state.
     let private uploadedFileVersionIdentity (fileVersion: FileVersion) = (fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash)
@@ -5314,7 +5314,8 @@ module Services =
             // Save and Diff stage the files before they ask for upload URLs. Refuse before the first cache write.
             let provider = Current().ObjectStorageProvider
 
-            if provider <> AzureBlobStorage && relativePathsOfUpdatedFiles.Any() then
+            if provider <> AzureBlobStorage
+               && relativePathsOfUpdatedFiles.Any() then
                 invalidOp (unsupportedStorageMessage provider)
 
             // Create new LocalFileVersion instances for each updated file.
