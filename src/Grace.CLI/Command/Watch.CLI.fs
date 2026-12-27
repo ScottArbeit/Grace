@@ -7189,9 +7189,7 @@ module Watch =
             | LatestCurrentBranchReferenceDecisionReason.ReferenceIdUnavailable
             | LatestCurrentBranchReferenceDecisionReason.ReferenceRootIdentityUnavailable ->
                 return outcome CurrentBranchMaterializationCoordinatorOutcomeReason.ProtocolRejected decision
-            | LatestCurrentBranchReferenceDecisionReason.LocalStatusUnavailable
-            | LatestCurrentBranchReferenceDecisionReason.LocalStatusIdentityMismatch
-            | LatestCurrentBranchReferenceDecisionReason.LocalStatusRequiresResync ->
+            | LatestCurrentBranchReferenceDecisionReason.LocalStatusIdentityMismatch ->
                 let! inspection = clients.InspectLocalStatus()
 
                 match currentBranchMaterializationStatusGate false None payload inspection with
