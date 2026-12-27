@@ -334,7 +334,7 @@ function Get-WebFailureInfo(
   $statusCode = Get-HttpStatusCode -ErrorRecord $ErrorRecord
   $classification = "unknown"
   $retryable = $false
-  $hint = "Check AppHost logs and runtime metadata snapshot for details."
+  $hint = "Check the AppHost logs for details."
 
   if ($null -ne $statusCode) {
     if ($statusCode -in @(401, 403)) {
@@ -560,33 +560,7 @@ function Write-LogTail([string] $LogPath, [int] $TailLines = 20) {
   }
 }
 
-function Save-RuntimeMetadataSnapshot(
-  [string] $RepoRoot,
-  [string] $ScriptDirectory,
-  [string] $LogRoot,
-  [string] $RunId,
-  [System.Collections.Generic.List[string]] $DiagnosticsNotes
-) {
-  $metadataScriptPath = Join-Path $ScriptDirectory "collect-runtime-metadata.ps1"
-  if (-not (Test-Path $metadataScriptPath)) {
-    $DiagnosticsNotes.Add("Runtime metadata script was not found at '$metadataScriptPath'.")
-    return $null
-  }
-
-  $metadataPath = Join-Path $LogRoot "start-debuglocal-$RunId.runtime-metadata.json"
-  try {
-    & $metadataScriptPath -WorkspacePath $RepoRoot -OutputFormat Json -OutputPath $metadataPath | Out-Null
-    $DiagnosticsNotes.Add("Runtime metadata snapshot written to '$metadataPath'.")
-    return $metadataPath
-  } catch {
-    $DiagnosticsNotes.Add("Failed to write runtime metadata snapshot: $($_.Exception.Message)")
-    return $null
-  }
-}
-
 function Write-FailureDiagnostics(
-  [string] $RepoRoot,
-  [string] $ScriptDirectory,
   [string] $LogRoot,
   [string] $RunId,
   [string] $GraceServerUri,
@@ -613,7 +587,7 @@ function Write-FailureDiagnostics(
       -StatusCode $null `
       -Retryable $false `
       -Message $fallbackMessage `
-      -Hint "Inspect logs and runtime metadata for root cause."
+      -Hint "Check the AppHost logs for startup errors."
   }
 
   Write-Detail "Failure stage: $($script:LastFailureInfo.Stage)" "Red"
@@ -623,17 +597,6 @@ function Write-FailureDiagnostics(
     Write-Detail "HTTP status: $($script:LastFailureInfo.StatusCode)" "Red"
   }
   Write-Detail "Suggested next step: $($script:LastFailureInfo.Hint)" "Yellow"
-
-  $runtimeMetadataPath = Save-RuntimeMetadataSnapshot `
-    -RepoRoot $RepoRoot `
-    -ScriptDirectory $ScriptDirectory `
-    -LogRoot $LogRoot `
-    -RunId $RunId `
-    -DiagnosticsNotes $CleanupNotes
-
-  if (-not [string]::IsNullOrWhiteSpace($runtimeMetadataPath)) {
-    Write-Detail "Runtime metadata: $runtimeMetadataPath" "Yellow"
-  }
 
   if (-not [string]::IsNullOrWhiteSpace($StdoutLog)) {
     Write-Detail "AppHost stdout log: $StdoutLog" "Yellow"
@@ -657,7 +620,6 @@ function Write-FailureDiagnostics(
     hint = $script:LastFailureInfo.Hint
     stdout_log = $StdoutLog
     stderr_log = $StderrLog
-    runtime_metadata = $runtimeMetadataPath
     cleanup_notes = @($CleanupNotes)
   }
 
@@ -1356,8 +1318,6 @@ try {
     }
 
     Write-FailureDiagnostics `
-      -RepoRoot $repoRoot `
-      -ScriptDirectory $scriptDir `
       -LogRoot $logRoot `
       -RunId $runId `
       -GraceServerUri $GraceServerUri `
