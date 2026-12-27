@@ -6269,6 +6269,8 @@ module BranchDeleteCascadeStorage =
             RepositoryReads: int
             /// The Branch activations a delivery made: the subscriber reads the Branch's history before and after.
             BranchActivationsWhileDelivering: int
+            /// Physical deletion reaches name release before clearing the Branch document.
+            BranchNameLookups: int
         }
 
 /// Drives the real Branch grain's logical delete through its child-branch cascade, and the subscriber's Reference
@@ -6431,6 +6433,7 @@ type BranchDeleteReferenceCascadeTests() =
             let repositoryReads = ref 0
             let delivering = ref false
             let branchActivationsWhileDelivering = ref 0
+            let branchNameLookups = ref 0
 
             let exactRelationships =
                 ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
@@ -6521,6 +6524,9 @@ type BranchDeleteReferenceCascadeTests() =
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor>
                          || grainInterface = typeof<Grace.Actors.BranchRelationships.IStep> then
                         box (activateBranch (unbox<Guid> key))
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchNameActor> then
+                        lock gate (fun () -> branchNameLookups.Value <- branchNameLookups.Value + 1)
+                        failwith "Branch name release unavailable."
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
                         box (activateReference (unbox<Guid> key))
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IReminderActor> then
@@ -6670,6 +6676,7 @@ type BranchDeleteReferenceCascadeTests() =
                     Queries = container.Received.Length
                     RepositoryReads = repositoryReads.Value
                     BranchActivationsWhileDelivering = branchActivationsWhileDelivering.Value
+                    BranchNameLookups = branchNameLookups.Value
                 }
 
             return run
@@ -6685,6 +6692,16 @@ type BranchDeleteReferenceCascadeTests() =
 
     /// What a step that succeeded answers.
     let answeredOk: Result<string, string> = Ok "Ok"
+
+    /// The coordinator asks for redelivery without exposing the name release exception.
+    let assertBranchEraseBlocked (run: BranchDeleteCascadeStorage.CascadeRun) index =
+        Assert.That(run.BranchNameLookups, Is.EqualTo(1))
+
+        match run.Answers[index] with
+        | Error message ->
+            Assert.That(message, Does.Contain "IsRetryable: true")
+            Assert.That(message, Does.Not.Contain "Branch name release unavailable.")
+        | Ok _ -> Assert.Fail("The reminder succeeded despite the failed name release.")
 
     /// How many logical deletes a stored Reference document holds.
     let referenceDeletes (document: StoredGrainDocument<List<ReferenceEvent>>) =
@@ -7019,13 +7036,15 @@ type BranchDeleteReferenceCascadeTests() =
                     Assert.That(referenceDeletionHistory failingDocument, Is.EqualTo expectedFailing, "The reminder doesn't delete the Reference itself.")
                     Assert.That(referenceDeletionHistory healthyDocument, Is.EqualTo deletedOnce)
 
-                    match reminded.Answers[0] with
-                    | Error message when cascadeFails ->
-                        Assert.That(message, Does.Contain "1 of its References still need its delete", "The reminder keeps the Branch.")
-                    | answer ->
-                        // With nothing pending the reminder enters EraseBranch, which stops at the IBranchNameActor this
-                        // harness doesn't provide. The Branch's stored state isn't cleared here.
-                        Assert.That(answer, Is.EqualTo(Result<string, string>.Error "Unexpected grain IBranchNameActor.")))
+                    if cascadeFails then
+                        Assert.That(reminded.BranchNameLookups, Is.Zero)
+
+                        match reminded.Answers[0] with
+                        | Error message ->
+                            Assert.That(message, Does.Contain "1 of its References still need its delete", "The reminder keeps the Branch.")
+                        | Ok _ -> Assert.Fail("The reminder succeeded with a pending Reference.")
+                    else
+                        assertBranchEraseBlocked reminded 0)
             )
         }
 
@@ -7796,11 +7815,12 @@ type BranchDeleteReferenceCascadeTests() =
                     Assert.That(late.Answers, Is.EqualTo([| answeredOk; answeredOk; answeredOk |]))
                     Assert.That(lateWrites, Is.Zero, "The late undelete restores nothing while the second delete is current.")
                     Assert.That(lateClears, Is.Zero, "The first delete's reminders erase nothing.")
+                    Assert.That(late.BranchNameLookups, Is.Zero)
 
                     // The second delete's reminders aren't kept: each goes on to erase, and reaches an erase dependency
                     // this harness doesn't provide.
                     Assert.That(current.Answers[0], Is.EqualTo(Result<string, string>.Error "Unexpected exact relationship call EnsureAbsentAsync."))
-                    Assert.That(current.Answers[1], Is.EqualTo(Result<string, string>.Error "Unexpected grain IBranchNameActor.")))
+                    assertBranchEraseBlocked current 1)
             )
         }
 

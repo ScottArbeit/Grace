@@ -1184,8 +1184,14 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     else
                         unbox<Guid> key
 
-                if grainInterface = typeof<IBranchActor>
-                   && key = branchId then
+                if grainInterface = typeof<Grace.Actors.BranchRelationships.ICoordinator>
+                   && key = repositoryId then
+                    box (siloFactory.GetGrain(grainInterface, key))
+                elif grainInterface = typeof<Grace.Actors.BranchRelationships.IStep>
+                     && key = branchId then
+                    box (siloFactory.GetGrain(grainInterface, key))
+                elif grainInterface = typeof<IBranchActor>
+                     && key = branchId then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor>
                      && (key = appliedSetId || key = otherSetId) then
