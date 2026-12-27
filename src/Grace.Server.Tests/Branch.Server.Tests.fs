@@ -4615,7 +4615,8 @@ type BranchServer() =
                                 Grace.CLI.Command.Repository.setBeforeRepositoryInitializationSaveForTests (fun () ->
                                     invalidOp "forced repository initialization publication failure")
 
-                            let initExitCode, initOutput =
+                            /// Repeat the same command after a failed or successful Save.
+                            let runInit () =
                                 BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "repository"
                                                                                              "init"
                                                                                              "--directory"
@@ -4623,6 +4624,7 @@ type BranchServer() =
                                                                                              "--output"
                                                                                              outputMode |]
 
+                            let initExitCode, initOutput = runInit ()
                             Grace.CLI.Command.Repository.resetBeforeRepositoryInitializationSaveForTests ()
 
                             if outputMode = "Json" then
@@ -4676,6 +4678,25 @@ type BranchServer() =
                                     BranchServerTestHelpers.getBranchReferencesAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
 
                                 Assert.That(referencesAfterFailure.Length, Is.EqualTo(referencesBeforeInitialization.Length))
+
+                                let retryExitCode, retryOutput = runInit ()
+                                Assert.That(retryExitCode, Is.EqualTo(0), retryOutput)
+
+                                let! afterRetry =
+                                    BranchServerTestHelpers.getBranchReferencesAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
+
+                                Assert.That(afterRetry.Length, Is.EqualTo(referencesBeforeInitialization.Length + 1))
+
+                                let repeatExitCode, repeatOutput = runInit ()
+                                Assert.That(repeatExitCode, Is.EqualTo(-1), repeatOutput)
+                                use refusal = System.Text.Json.JsonDocument.Parse(repeatOutput)
+                                let expected = RepositoryError.getErrorMessage RepositoryError.RepositoryIsAlreadyInitialized
+                                Assert.That(refusal.RootElement.GetProperty("Error").GetString(), Does.Contain(expected))
+
+                                let! afterRefusal =
+                                    BranchServerTestHelpers.getBranchReferencesAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
+
+                                Assert.That(afterRefusal.Length, Is.EqualTo(afterRetry.Length))
                             else
                                 Assert.That(initExitCode, Is.EqualTo(0))
                                 let! initializedStatus = Grace.CLI.Services.readGraceStatusFile ()
