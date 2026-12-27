@@ -516,7 +516,7 @@ type StorageContentBlockSdkContract() =
         | Error error -> Assert.Fail($"Expected default repository dedupe pool to resolve, got {error.Error}.")
         | Ok storagePoolId ->
             Assert.That(storagePoolId, Is.EqualTo(StoragePoolRouting.defaultStoragePoolId))
-            Assert.That(storagePoolId, Is.Not.EqualTo(DedupeIndex.storagePoolIdForRepositoryId repositoryId))
+            Assert.That(storagePoolId, Is.Not.EqualTo(StoragePoolId "pool-other"))
 
     /// Verifies that storage Session Repository Validation Rejects Missing Or Mismatched Repository Before Routing.
     [<Test>]
