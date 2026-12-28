@@ -152,7 +152,11 @@ module internal StorageByteTime =
         (pending: StorageChange list)
         =
         match opening with
-        | Some (openingKey, start) when coverageVerified && openingKey = key && List.forall (fun (rowKey, _) -> rowKey = key) recorded ->
+        | Some (openingKey, start) when
+            coverageVerified
+            && openingKey = key
+            && List.forall (fun (rowKey, _) -> rowKey = key) recorded
+            ->
             let changes =
                 pending @ List.map snd recorded
                 |> List.distinct
@@ -178,9 +182,12 @@ module internal StorageByteTime =
                 change.Revision > 0L
                 && change.Revision <= current.AtRevision
                 && logicalSize > 0L
-                && (change.LogicalBytesDelta = logicalSize || change.LogicalBytesDelta = -logicalSize)
+                && (change.LogicalBytesDelta = logicalSize
+                    || change.LogicalBytesDelta = -logicalSize)
 
-            let included, later = changes |> List.partition (fun change -> change.Revision <= start.AtRevision)
+            let included, later =
+                changes
+                |> List.partition (fun change -> change.Revision <= start.AtRevision)
 
             // Earlier rows can shift later timestamps. Check any supplied rows against the verified opening.
             let consistentOpening =
@@ -190,14 +197,22 @@ module internal StorageByteTime =
                     let retained = if first.LogicalBytesDelta > 0L then logicalSize else 0L
                     matches start first.Revision retained rest
 
-            if (logicalSize > 0L || (logicalSize = 0L && current.AtRevision = 0L))
+            if (logicalSize > 0L
+                || (logicalSize = 0L && current.AtRevision = 0L))
                && start.AtRevision >= 0L
                && start.AtRevision <= current.AtRevision
-               && (start.RetainedBytes = 0L || (start.AtRevision > 0L && start.RetainedBytes = logicalSize))
+               && (start.RetainedBytes = 0L
+                   || (start.AtRevision > 0L
+                       && start.RetainedBytes = logicalSize))
                && List.forall valid changes
                && consistentOpening
                && matches current start.AtRevision start.RetainedBytes later then
-                calculateDay day true [ { Opening = Some start; Changes = changes } ]
+                calculateDay
+                    day
+                    true
+                    [
+                        { Opening = Some start; Changes = changes }
+                    ]
             else
                 Unknown
         | _ -> Unknown

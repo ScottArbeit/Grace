@@ -54,8 +54,18 @@ type StorageByteTimeTests() =
     /// The recorded release moves the pending add forward to noon. Each cycle retains 40 bytes for ten seconds.
     [<Test>]
     member _.ClockReversalAcrossTheOpeningPreservesBothCycles() =
-        let recorded = [ key, change 1L 40L day 11 59 50; key, change 2L -40L day 12 0 0 ]
-        let pending = [ change 3L 40L day 11 0 0; change 4L -40L day 12 0 10 ]
+        let recorded =
+            [
+                key, change 1L 40L day 11 59 50
+                key, change 2L -40L day 12 0 0
+            ]
+
+        let pending =
+            [
+                change 3L 40L day 11 0 0
+                change 4L -40L day 12 0 10
+            ]
+
         let start = Some(key, { zero with AtRevision = 2L })
         let usage = reconcileDay day true key 40L { zero with AtRevision = 4L } start
         Assert.That(usage recorded pending, Is.EqualTo(byteSeconds 800L))
@@ -80,10 +90,38 @@ type StorageByteTimeTests() =
         let usage = reconcileDay day true key 40L { AtRevision = 1L; RetainedBytes = 40L }
         Assert.That(usage (Some(other, zero)) [ key, added ] [], Is.EqualTo(Unknown))
         Assert.That(usage opening [ other, added ] [], Is.EqualTo(Unknown))
-        Assert.That(usage opening [ (repositoryId, "other", manifest), added ] [], Is.EqualTo(Unknown))
+
+        Assert.That(
+            usage
+                opening
+                [
+                    (repositoryId, "other", manifest), added
+                ]
+                [],
+            Is.EqualTo(Unknown)
+        )
+
         Assert.That(usage opening [ (repositoryId, pool, "other"), added ] [], Is.EqualTo(Unknown))
-        Assert.That(usage opening [ key, added ] [ { added with RecordedAtNanoseconds = 1 } ], Is.EqualTo(Unknown))
-        Assert.That(usage opening [ key, added ] [ { added with LogicalBytesDelta = 41L } ], Is.EqualTo(Unknown))
+
+        Assert.That(
+            usage
+                opening
+                [ key, added ]
+                [
+                    { added with RecordedAtNanoseconds = 1 }
+                ],
+            Is.EqualTo(Unknown)
+        )
+
+        Assert.That(
+            usage
+                opening
+                [ key, added ]
+                [
+                    { added with LogicalBytesDelta = 41L }
+                ],
+            Is.EqualTo(Unknown)
+        )
 
     /// A verified retained balance carries forward even when no rows arrive during the day.
     [<Test>]
@@ -99,7 +137,13 @@ type StorageByteTimeTests() =
     member _.RetainedCounterCanAdvanceWithoutACrossingButSqlCannotLeadTheSnapshot() =
         let retained = { AtRevision = 7L; RetainedBytes = 40L }
         let usage = reconcileDay day true key 40L { retained with AtRevision = 9L } (Some(key, retained))
-        let future = [ key, change 10L -40L day 12 0 0; key, change 11L 40L day 12 0 10 ]
+
+        let future =
+            [
+                key, change 10L -40L day 12 0 0
+                key, change 11L 40L day 12 0 10
+            ]
+
         Assert.That(usage [] [], Is.EqualTo(byteSeconds 3_456_000L))
         Assert.That(usage future [], Is.EqualTo(Unknown))
 
