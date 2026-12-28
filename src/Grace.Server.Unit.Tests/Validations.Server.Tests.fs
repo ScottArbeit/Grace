@@ -1249,3 +1249,94 @@ type DiffOwnershipTests() =
                     Is.EqualTo(matches)
                 )
             })
+
+    /// A second ordinary request must reuse the saved Diff without reading either root or scheduling cleanup again.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.NormalRequestsSaveAndScheduleOnceWithoutRereadingRoots() =
+        let document = StoredGrainDocument<Grace.Types.Diff.DiffDto>(box, unbox, (fun () -> Grace.Types.Diff.DiffDto.Default))
+        let reminders = ResizeArray<Grace.Types.Reminder.ReminderDto>()
+        let reads = ResizeArray<DirectoryVersionId>()
+        let turns = SimulatedGrainTurns("diff-cache", TimeSpan.FromSeconds 30.)
+        let repository =
+            { Grace.Types.Repository.RepositoryDto.Default with
+                RepositoryId = repositoryId
+                ObjectStorageProvider = ObjectStorageProvider.Unknown
+            }
+
+        /// Only the first root contains the file, so a default or empty Diff cannot satisfy the request.
+        let directory id =
+            let root = DirectoryVersion()
+            root.DirectoryVersionId <- id
+            root.RepositoryId <- repositoryId
+            root.RelativePath <- Grace.Shared.Constants.RootDirectoryPath
+
+            if id = first then
+                let hash = String('a', 64)
+                root.Files.Add(FileVersion.CreateWithHashes "only.txt" hash hash String.Empty false 1L)
+
+            let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
+
+            let proxy =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetRecursiveDirectoryVersions" ->
+                        reads.Add id
+                        box (Task.FromResult(Orleans.Concurrency.Immutable [| dto |]))
+                    | name -> failwith $"Unexpected directory call {name}")
+
+            box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns (GrainId.Create("directoryversion", string id)) proxy)
+
+        let factory =
+            ActorTestHarness.grainFactory (fun grainInterface key ->
+                if grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
+                    directory (unbox<Guid> key)
+                elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
+                    ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun _ _ -> box (Task.FromResult repository))
+                    |> box
+                elif grainInterface = typeof<Grace.Actors.Interfaces.IReminderActor> then
+                    ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReminderActor> (fun methodInfo arguments ->
+                        match methodInfo.Name with
+                        | "Create" ->
+                            reminders.Add(unbox arguments[0])
+                            box Task.CompletedTask
+                        | name -> failwith $"Unexpected Reminder call {name}")
+                    |> box
+                else
+                    failwith $"Unexpected grain {grainInterface.Name}")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let grain = Grace.Actors.Diff.DiffActor(document.Activate())
+                let key = Grace.Actors.Extensions.ActorProxy.Diff.GetPrimaryKey first second
+                let grainId = GrainId.Create("diffactor", key)
+                ActorTestHarness.attachGrain grain grainId factory ignore
+                do! grain.OnActivateAsync System.Threading.CancellationToken.None
+                let actor = grain :> Grace.Actors.Interfaces.IDiffActor
+                let! initial = actor.GetDiff repositoryId correlationId
+                Assert.That(document.Writes, Is.EqualTo(1))
+                Assert.That(reminders.Count, Is.EqualTo(1))
+                Assert.That(reads, Is.EquivalentTo([| first; second |]))
+
+                /// Check the saved and returned values independently of object identity.
+                let checkDiff (diff: Grace.Types.Diff.DiffDto) =
+                    Assert.That(diff.RepositoryId, Is.EqualTo(repositoryId))
+                    Assert.That(diff.DirectoryVersionId1, Is.EqualTo(min first second))
+                    Assert.That(diff.DirectoryVersionId2, Is.EqualTo(max first second))
+                    Assert.That(diff.Differences |> Seq.map (fun change -> change.RelativePath), Does.Contain("only.txt"))
+
+                checkDiff (unbox document.Document.Value)
+                initial |> Option.get |> Result.defaultWith (fun error -> failwith error.Error) |> checkDiff
+                Assert.That(reminders[0].ActorName, Is.EqualTo(Grace.Actors.Constants.ActorName.Diff))
+                Assert.That(reminders[0].ActorId, Is.EqualTo(string grainId))
+                Assert.That(reminders[0].ReminderType, Is.EqualTo(ReminderTypes.DeleteCachedState))
+                match reminders[0].State with
+                | Grace.Types.Reminder.ReminderState.DiffDeleteCachedState _ -> ()
+                | _ -> Assert.Fail("Expected a Diff cleanup reminder.")
+
+                let! repeated = actor.GetDiff repositoryId "diff-cache-hit"
+                repeated |> Option.get |> Result.defaultWith (fun error -> failwith error.Error) |> checkDiff
+                Assert.That(reads, Is.EquivalentTo([| first; second |]))
+                Assert.That(document.Writes, Is.EqualTo(1))
+                Assert.That(reminders.Count, Is.EqualTo(1))
+            }
+            :> Task)
