@@ -3496,13 +3496,26 @@ module Branch =
                 && referenceDto.DirectoryId = selectedRootDirectoryId)
             |> Option.map (fun referenceDto -> referenceDto.ReferenceId)
 
-    /// Builds the hash-selected switch download request. When a visible current-branch Reference has the selected root,
-    /// its id goes in ReferenceId as the reachability proof the server requires before it issues a download URI.
-    let internal buildHashSwitchDownloadUriParameters
-        (graceIds: GraceIds)
-        (directoryIds: IEnumerable<DirectoryVersionId>)
-        (currentBranchReferences: ReferenceDto array)
-        =
+    /// Use the Reference that GetVersion confirmed for this root. Never use the echoed request or search Branch history.
+    let internal hashSwitchReferenceId (version: GraceReturnValue<IEnumerable<DirectoryVersionId>>) =
+        let mutable referenceId = ReferenceId.Empty
+
+        match version.Properties.TryGetValue(nameof ReferenceId) with
+        | true, value when
+            Guid.TryParse(string value, &referenceId)
+            && referenceId <> ReferenceId.Empty
+            && not (Seq.isEmpty version.ReturnValue)
+            ->
+            Ok referenceId
+        | _ ->
+            Error(
+                GraceError.Create
+                    "Branch switch could not resolve a visible reference for file downloads from the selected directory version."
+                    version.CorrelationId
+            )
+
+    /// Supply the selected ReferenceId for the server's download checks.
+    let private buildHashSwitchDownloadUriParameters (graceIds: GraceIds) (referenceId: ReferenceId) =
         Storage.GetDownloadUriParameters(
             OwnerId = graceIds.OwnerIdString,
             OwnerName = graceIds.OwnerName,
@@ -3510,9 +3523,7 @@ module Branch =
             OrganizationName = graceIds.OrganizationName,
             RepositoryId = graceIds.RepositoryIdString,
             RepositoryName = graceIds.RepositoryName,
-            ReferenceId =
-                (trySelectSwitchDownloadReference directoryIds currentBranchReferences
-                 |> Option.defaultValue ReferenceId.Empty),
+            ReferenceId = referenceId,
             CorrelationId = graceIds.CorrelationId
         )
 
@@ -3974,30 +3985,10 @@ module Branch =
                                     | Ok targetStatus ->
                                         let targetDirectories = targetStatus.Index.Values |> Seq.toArray
 
-                                        let getReferencesParameters =
-                                            GetReferencesParameters(
-                                                OwnerId = graceIds.OwnerIdString,
-                                                OwnerName = graceIds.OwnerName,
-                                                OrganizationId = graceIds.OrganizationIdString,
-                                                OrganizationName = graceIds.OrganizationName,
-                                                RepositoryId = graceIds.RepositoryIdString,
-                                                RepositoryName = graceIds.RepositoryName,
-                                                BranchId = $"{currentBranch.BranchId}",
-                                                MaxCount = Int32.MaxValue,
-                                                CorrelationId = graceIds.CorrelationId
-                                            )
-
-                                        let! currentBranchReferences =
-                                            task {
-                                                match! Branch.GetReferences getReferencesParameters with
-                                                | Ok referencesReturnValue -> return Ok referencesReturnValue.ReturnValue
-                                                | Error error -> return Error error
-                                            }
-
-                                        match currentBranchReferences with
+                                        match hashSwitchReferenceId versionResult with
                                         | Error error -> return renderOutput parseResult (GraceResult.Error error)
-                                        | Ok currentBranchReferences ->
-                                            let getDownloadUriParameters = buildHashSwitchDownloadUriParameters graceIds directoryIds currentBranchReferences
+                                        | Ok referenceId ->
+                                            let getDownloadUriParameters = buildHashSwitchDownloadUriParameters graceIds referenceId
 
                                             let targetFiles =
                                                 targetDirectories
@@ -4972,7 +4963,7 @@ module Branch =
                                 let directoryIds = returnValue.ReturnValue
                                 t |> setProgressTaskValue showOutput 100.0
 
-                                match! resolveDownloadReferenceForDirectoryIds currentBranch directoryIds parseResult with
+                                match hashSwitchReferenceId returnValue with
                                 | Error error -> return Error error
                                 | Ok downloadReferenceId ->
                                     return Ok(showOutput, parseResult, parameters, currentBranch, currentBranch, directoryIds, downloadReferenceId)

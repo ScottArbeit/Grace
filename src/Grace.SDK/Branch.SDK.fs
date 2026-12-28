@@ -177,7 +177,7 @@ type Branch() =
     static member public GetParentBranch(parameters: BranchParameters) =
         postServer<BranchParameters, BranchDto> (parameters |> ensureCorrelationIdIsSet, $"branch/{nameof (Branch.GetParentBranch)}")
 
-    /// Gets a specific version of a branch from the server.
+    /// Returns root-first DirectoryVersionIds and the selected ReferenceId in Properties. A miss returns an empty sequence without that property.
     static member public GetVersion(parameters: GetBranchVersionParameters) =
         postServer<GetBranchVersionParameters, IEnumerable<DirectoryVersionId>> (parameters |> ensureCorrelationIdIsSet, $"branch/{nameof (Branch.GetVersion)}")
 

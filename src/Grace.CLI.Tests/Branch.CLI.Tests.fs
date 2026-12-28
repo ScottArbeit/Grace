@@ -936,13 +936,17 @@ module BranchCommandTests =
                             elif line.Contains("/branch/GetVersion ") then
                                 200,
                                 "application/json",
-                                envelope (
+                                (let ids =
                                     Array.append
                                         (selectedDirectories
                                          |> Array.map (fun directory -> directory.DirectoryVersionId))
                                         unreadableIds
                                     |> Array.distinct
-                                )
+
+                                 (GraceReturnValue.Create ids correlationId)
+                                     .enhance (nameof ReferenceId, selectedReference.ReferenceId)
+                                 |> serialize
+                                 |> Encoding.UTF8.GetBytes)
                             elif line.Contains("/branch/GetReferences ") then
                                 200, "application/json", envelope Array.empty<ReferenceDto>
                             elif line.Contains("/storage/getDownloadUri ") then
@@ -1858,8 +1862,9 @@ module BranchCommandTests =
 
     /// Proves a hash switch replaces changed directories, keeps unchanged ones, adds new ones, and removes the rest,
     /// and that normal output does not list each directory it processed.
-    [<Test>]
-    let ``Hash switch command applies changed added and removed directories without verbose lines`` () =
+    [<TestCase("--sha256-hash")>]
+    [<TestCase("--blake3-hash")>]
+    let ``Hash switch command applies changed added and removed directories without verbose lines`` (selector: string) =
         withTempBranchSwitchRepo (fun () ->
             let configuration = Current()
             let originalServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
@@ -1930,16 +1935,24 @@ module BranchCommandTests =
                         RepositoryId = configuration.RepositoryId
                     }
 
+                let selected = { ReferenceDto.Default with ReferenceId = ReferenceId.NewGuid(); DirectoryId = targetRoot.DirectoryVersionId }
+
+                let hash =
+                    if selector = "--sha256-hash" then
+                        string targetRoot.Sha256Hash
+                    else
+                        string targetRoot.Blake3Hash
+
                 withSaveSwitchLoopback
                     currentBranch
                     currentBranch
-                    ReferenceDto.Default
+                    selected
                     targetDirectories
                     Array.empty
                     Array.empty<byte>
                     targetBytes
                     (fun () -> ())
-                    (fun serverUri requests _ _ ->
+                    (fun serverUri requests _ bodies ->
                         configuration.ServerUri <- serverUri
                         Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri, serverUri)
 
@@ -1949,8 +1962,8 @@ module BranchCommandTests =
                                     .InvokeAsync(
                                         parse [| "branch"
                                                  "switch"
-                                                 "--blake3-hash"
-                                                 $"{targetRoot.Blake3Hash}" |],
+                                                 selector
+                                                 hash |],
                                         CancellationToken.None
                                     )
                                     .GetAwaiter()
@@ -1958,6 +1971,28 @@ module BranchCommandTests =
 
                         if exitCode <> 0 then
                             Assert.Fail($"{output}{Environment.NewLine}{String.Join(Environment.NewLine, requests)}")
+
+                        requests
+                        |> Seq.exists (fun line -> line.Contains("/branch/GetReferences "))
+                        |> should equal false
+
+                        let downloads =
+                            Seq.zip requests bodies
+                            |> Seq.filter (fun (line, _) -> line.Contains("/storage/getDownloadUri "))
+                            |> Seq.toArray
+
+                        Assert.That(downloads, Is.Not.Empty)
+
+                        for _, body in downloads do
+                            use request = System.Text.Json.JsonDocument.Parse(Encoding.UTF8.GetString(body))
+
+                            Assert.That(
+                                request
+                                    .RootElement
+                                    .GetProperty("ReferenceId")
+                                    .GetGuid(),
+                                Is.EqualTo selected.ReferenceId
+                            )
 
                         File.ReadAllBytes(onDisk "kept/file.bin")
                         |> should equal oldBytes
@@ -3620,39 +3655,19 @@ module BranchCommandTests =
         Branch.trySelectSwitchDownloadReference [| selectedRootId |] references
         |> should equal None
 
-    /// Verifies that a hash-selected switch sends the visible current-branch Reference for the selected root as the
-    /// download proof, so the server can issue whole-file download URIs.
+    /// A missing match must not turn the echoed request ReferenceId into download permission.
     [<Test>]
-    let ``hash switch download request carries the visible reference that owns the selected root`` () =
-        let selectedRootId = DirectoryVersionId.NewGuid()
-        let childDirectoryId = DirectoryVersionId.NewGuid()
-        let selectedReferenceId = ReferenceId.NewGuid()
+    let ``hashSwitchReferenceId helper returns the existing download error for a missing version`` () =
+        let version = GraceReturnValue.Create (Seq.empty<DirectoryVersionId>) "missing"
 
-        let references =
-            [|
-                { referenceDto (ReferenceId.NewGuid()) with DirectoryId = DirectoryVersionId.NewGuid() }
-                { referenceDto selectedReferenceId with DirectoryId = selectedRootId }
-            |]
+        version.enhance ("parameter:ReferenceId", ReferenceId.NewGuid())
+        |> ignore
 
-        let parameters = Branch.buildHashSwitchDownloadUriParameters GraceIds.Default [| selectedRootId; childDirectoryId |] references
-
-        parameters.ReferenceId
-        |> should equal selectedReferenceId
-
-    /// Verifies that a hash-selected switch sends no proof when no visible current-branch Reference has the selected root.
-    [<Test>]
-    let ``hash switch download request has no reference when no visible reference owns the selected root`` () =
-        let selectedRootId = DirectoryVersionId.NewGuid()
-
-        let references =
-            [|
-                { referenceDto (ReferenceId.NewGuid()) with DirectoryId = DirectoryVersionId.NewGuid() }
-            |]
-
-        let parameters = Branch.buildHashSwitchDownloadUriParameters GraceIds.Default [| selectedRootId |] references
-
-        parameters.ReferenceId
-        |> should equal ReferenceId.Empty
+        match Branch.hashSwitchReferenceId version with
+        | Ok _ -> Assert.Fail("A missing version cannot supply a ReferenceId.")
+        | Error error ->
+            error.Error
+            |> should equal "Branch switch could not resolve a visible reference for file downloads from the selected directory version."
 
     /// Builds branch directory with file test data used to exercise CLI branch behavior.
     let private branchDirectoryWithFile () =
