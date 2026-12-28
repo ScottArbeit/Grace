@@ -6858,7 +6858,7 @@ module WatchTests =
                 guardedCopyAndUpload
                 (fun status _ -> Task.FromResult(Some status))
                 scannerHostileDifferenceDiscovery
-                (fun status _ _ -> Task.FromResult(Some status))
+                (fun _ status _ _ -> Task.FromResult(Some status))
                 (fun _ _ _ -> Task.FromResult(()))
                 (fun _ _ -> Task.FromResult(())))
                 .GetAwaiter()
@@ -21467,6 +21467,156 @@ module WatchTests =
                 .pendingWatchWorkSnapshotForTests()
                 .FilesToProcess
             |> should equal Array.empty<string>)
+
+    /// Exercises the runtime HTTP wrapper without opening a socket or reading credentials.
+    [<Test>]
+    let ``SDK recognizes dropped DirectoryVersion replies only on the two retryable routes`` () =
+        use handler = new System.Net.Http.SocketsHttpHandler(UseProxy = false)
+        handler.ConnectCallback <- fun _ _ ->
+            let stream =
+                { new MemoryStream() with
+                    override _.ReadAsync(_: Memory<byte>, _: CancellationToken) =
+                        ValueTask.FromException<int>(IOException("synthetic reset")) }
+            ValueTask<Stream>(stream :> Stream)
+        use client = new System.Net.Http.HttpClient(handler)
+        use body = new System.Net.Http.StringContent("synthetic")
+        let dropped = Assert.ThrowsAsync<System.Net.Http.HttpRequestException>(fun () -> client.PostAsync("http://test.invalid/", body) :> Task).GetAwaiter().GetResult()
+        dropped.HttpRequestError |> should equal System.Net.Http.HttpRequestError.Unknown
+        Assert.That(dropped.InnerException, Is.InstanceOf<IOException>())
+        for route in ["directory/GetDirectoryVersionsRecursive"; "directory/SaveDirectoryVersions"] do
+            let error = Grace.SDK.Common.postException route "test" dropped
+            error.Properties["TransportFailure"] |> should equal (box "true")
+            let unrelated = Grace.SDK.Common.postException route "test" (System.Net.Http.HttpRequestException("unknown"))
+            unrelated.Properties.ContainsKey("TransportFailure") |> should equal false
+        (Grace.SDK.Common.postException "branch/Save" "test" dropped).Properties.ContainsKey("TransportFailure") |> should equal false
+
+    /// Drives a deletion through the real Watch Save and timer paths with an in-memory server and clock.
+    [<TestCase("ServiceUnavailable")>]
+    [<TestCase("TooManyRequests")>]
+    [<TestCase("transport")>]
+    [<TestCase("Forbidden")>]
+    [<TestCase("lost-reply")>]
+    [<TestCase("timeout")>]
+    [<TestCase("changed")>]
+    [<TestCase("queued")>]
+    [<TestCase("superseded")>]
+    let ``resync deletion retries only a recoverable Save before Reference creation`` (failure: string) =
+        withTempRepo (fun temp ->
+            let queued = Path.Combine(temp, "queued.txt")
+            let stored = HashSet<DirectoryVersionId>()
+            let mutable uploads = 0
+            let mutable heartbeats = 0
+            let before = graceStatusTrackingFileVersions [| localFileVersion "deleted.txt" |]
+            let after = graceStatusTrackingFileVersions Array.empty
+            let changed = graceStatusTrackingFileVersions Array.empty
+            changed.Index[changed.RootDirectoryId].Sha256Hash <- Sha256Hash "changed-root"
+            let deletion = FileSystemDifference.Create Delete FileSystemEntryType.File "deleted.txt"
+            let mutable now = DateTime.UtcNow
+            let mutable scans = 0
+            let mutable saves = 0
+            let mutable references = 0
+            let applied = ResizeArray<DirectoryVersionId>()
+            let delays = if failure = "TooManyRequests" then [5;10;20;40;80;160;300;300] elif failure = "timeout" then [5;10] else [5]
+            Watch.setStableFileIdentityNowForWatchTests (fun () -> now)
+            Watch.requestGraceWatchExplicitResyncForWatchTests "deletion"
+            /// Refuses the upload before the server can create a Reference.
+            let save (versions: List<DirectoryVersion>) =
+                saves <- saves + 1
+                if failure = "timeout" then
+                    for version in versions do stored.Add version.DirectoryVersionId |> ignore
+                if failure = "queued" && saves = 1 then
+                    File.WriteAllText(queued,"pending")
+                    Watch.OnChanged(changedEvent queued)
+                if failure = "superseded" && saves = 1 then
+                    Watch.requestGraceWatchExplicitResyncForWatchTests "new overflow"
+                if saves > delays.Length || failure = "lost-reply" then Task.FromResult(Ok ())
+                elif failure = "timeout" || failure = "changed" then
+                    Task.FromResult(Error(Grace.SDK.Common.postException "directory/SaveDirectoryVersions" "test" (TaskCanceledException("timeout",TimeoutException()))))
+                else
+                    let error = GraceError.Create "synthetic Save failure" "test"
+                    if failure = "transport" then error.enhance("TransportFailure", "true") |> ignore
+                    else error.enhance("StatusCode", if failure = "superseded" || failure = "queued" then "ServiceUnavailable" else failure) |> ignore
+                    Task.FromResult(Error error)
+            let clients: Watch.WatchSaveClients =
+                { BuildUpdatedGraceStatus = fun _ _ ->
+                      let fresh =
+                          if failure = "timeout" && saves > 0 then graceStatusTrackingFileVersions Array.empty
+                          elif failure = "changed" && saves > 0 then changed
+                          else after
+                      Task.FromResult(fresh, List([fresh.Index[fresh.RootDirectoryId]]))
+                  Recovery =
+                    { SaveDirectoryVersions = save
+                      EnsureLocalFileContent = fun _ -> failwith "unexpected file"
+                      UploadFileVersions = fun _ -> failwith "unexpected upload"
+                      NewDirectoryVersionId = Guid.NewGuid
+                      GetDirectoryVersion = fun _ -> failwith "unexpected lookup" }
+                  ReadSavedTree = fun _ -> Task.FromResult(Ok Array.empty)
+                  CreateSaveReference = fun _ _ ->
+                      references <- references + 1
+                      if failure = "lost-reply" then
+                          Task.FromResult(Error((GraceError.Create "lost reply" "test").enhance("StatusCode", "ServiceUnavailable")))
+                      else Task.FromResult(Ok(GraceReturnValue.Create (string (Guid.NewGuid())) "test"))
+                  UpdateObjectCache = fun _ -> Task.FromResult(())
+                  ApplyGraceStatusIncremental = fun status _ _ ->
+                      applied.Add status.RootDirectoryId
+                      Task.FromResult(()) }
+            /// Reports the deletion until Watch applies it.
+            let scan _ =
+                scans <- scans + 1
+                Services.setLastScanForDifferencesSuccessfulForWatchTests true
+                Task.FromResult(List([deletion]))
+            /// Runs a timer tick without starting Watch.
+            let tick () =
+                let read () = Task.FromResult(before)
+                let upload _ _ path =
+                    uploads <- uploads + 1
+                    recordUploadedFileVersion $"{path}"
+                    Task.FromResult(())
+                let publish _ _ =
+                    if Watch.currentGraceWatchRuntimeModeForWatchTests () = Services.GraceWatchRuntimeMode.Resynchronizing then heartbeats <- heartbeats + 1
+                    Task.FromResult(())
+                (Watch.processChangedFilesWithGuardedClients read read upload
+                    (fun _ _ -> failwith "unexpected incremental update") scan
+                    (Watch.updateGraceStatusFromDifferencesWith clients)
+                    (fun _ _ _ -> Task.FromResult(())) publish).GetAwaiter().GetResult()
+            tick ()
+            applied.Count |> should equal 0
+            if failure = "queued" then
+                tick ()
+                uploads |> should equal 1
+                scans |> should equal 1
+            Watch.pendingWatchWorkSnapshotForTests().FilesToProcess |> should equal Array.empty<string>
+            if failure = "Forbidden" || failure = "lost-reply" then
+                now <- now.AddHours(1)
+                tick ()
+                Watch.currentGraceWatchRuntimeModeForWatchTests () |> should equal Services.GraceWatchRuntimeMode.Suspended
+                scans |> should equal 1
+                references |> should equal (if failure = "lost-reply" then 1 else 0)
+                applied.Count |> should equal 0
+            else
+                if failure = "superseded" then tick ()
+                else
+                    for delay in delays do
+                        let prior = scans
+                        let priorHeartbeats = heartbeats
+                        if delay = 300 then Services.graceWatchStatusUpdateTime <- Instant.MinValue
+                        now <- now.AddSeconds(float delay).AddTicks(-1L)
+                        tick ()
+                        if delay = 300 then heartbeats |> should equal (priorHeartbeats + 1)
+                        scans |> should equal prior
+                        references |> should equal 0
+                        applied.Count |> should equal 0
+                        Watch.isGraceWatchResyncPendingForWatchTests () |> should equal true
+                        Watch.currentGraceWatchRuntimeModeForWatchTests () |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
+                        now <- now.AddTicks(1L)
+                        tick ()
+                        scans |> should equal (prior + 1)
+                tick ()
+                references |> should equal 1
+                if failure = "timeout" then stored.Count |> should equal 1
+                applied.ToArray() |> should equal [|if failure = "changed" then changed.RootDirectoryId else after.RootDirectoryId|]
+                Watch.isGraceWatchResyncPendingForWatchTests () |> should equal false
+                Watch.currentGraceWatchRuntimeModeForWatchTests () |> should equal Services.GraceWatchRuntimeMode.HealthyIncremental)
 
     /// Verifies that a swallowed scan failure cannot complete resync as a clean empty scan.
     [<Test>]

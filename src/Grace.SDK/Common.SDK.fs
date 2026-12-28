@@ -101,6 +101,24 @@ module Common =
                     |> ClientIdentity.enhanceWithLifecycleDiagnostics response
         }
 
+    /// Keeps dropped replies distinct from unrelated SDK errors without parsing exception text.
+    let internal postException route correlationId (ex: Exception) =
+        let error = GraceError.Create (string (Utilities.ExceptionResponse.Create ex)) correlationId
+        if route = "directory/SaveDirectoryVersions" || route = "directory/GetDirectoryVersionsRecursive" then
+            let transient =
+                match ex with
+                | :? HttpRequestException as request ->
+                    match request.HttpRequestError with
+                    | HttpRequestError.NameResolutionError
+                    | HttpRequestError.ConnectionError
+                    | HttpRequestError.ResponseEnded -> true
+                    | HttpRequestError.Unknown -> request.InnerException :? IO.IOException
+                    | _ -> false
+                | :? TaskCanceledException -> ex.InnerException :? TimeoutException
+                | _ -> false
+            if transient then error.enhance("TransportFailure", "true") |> ignore
+        error
+
     /// <summary>
     /// Sends POST commands to Grace Server, waiting longer than usual for the response.
     /// </summary>
@@ -126,8 +144,7 @@ module Common =
                 return! readPostResponse<'U> parameters.CorrelationId route (endTime - startTime) response
             with
             | ex ->
-                let exceptionResponse = Utilities.ExceptionResponse.Create ex
-                return Error(GraceError.Create ($"{exceptionResponse}") parameters.CorrelationId)
+                return Error(postException route parameters.CorrelationId ex)
         }
 
     /// <summary>
