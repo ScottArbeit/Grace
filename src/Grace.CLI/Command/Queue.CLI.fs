@@ -316,9 +316,9 @@ module QueueCommand =
             AnsiConsole.MarkupLine(successMarkup)
         | _ -> ()
 
-    /// Prints a pause or resume result. The server answers a skipped one with 200 but without the event type a stored event carries,
-    /// so that answer prints the server's message in place of the success line.
-    let private writePauseOrResumeResult (parseResult: ParseResult) (successMarkup: string) (result: GraceResult<string>) =
+    /// A skipped pause, resume or enqueue succeeds without storing an event. When the event type is absent,
+    /// print the server's message instead of claiming the queue changed.
+    let private writeQueueActivityResult (parseResult: ParseResult) (successMarkup: string) (result: GraceResult<string>) =
         match result with
         | Ok returnValue when not (returnValue.Properties.ContainsKey(nameof PromotionQueueEventType)) ->
             writeActionResult parseResult (Markup.Escape(returnValue.ReturnValue)) result
@@ -350,7 +350,7 @@ module QueueCommand =
 
                     let! result = send parameters
 
-                    writePauseOrResumeResult parseResult "[green]Queue paused.[/]" result
+                    writeQueueActivityResult parseResult "[green]Queue paused.[/]" result
 
                     return result
             with
@@ -394,7 +394,7 @@ module QueueCommand =
 
                     let! result = send parameters
 
-                    writePauseOrResumeResult parseResult "[green]Queue resumed.[/]" result
+                    writeQueueActivityResult parseResult "[green]Queue resumed.[/]" result
 
                     return result
             with
@@ -461,7 +461,7 @@ module QueueCommand =
 
                             let! result = send parameters
 
-                            writeActionResult parseResult $"[green]Enqueued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
+                            writeQueueActivityResult parseResult $"[green]Enqueued promotion set[/] {Markup.Escape(promotionSetId.ToString())}" result
 
                             return result
         }

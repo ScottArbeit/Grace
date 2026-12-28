@@ -99,10 +99,13 @@ module QueueCommandTests =
                 .enhance (nameof PromotionQueueEventType, getDiscriminatedUnionFullName eventType)
         )
 
-    /// Builds the answer Grace Server gives when it skips a pause or resume.
+    /// Builds the server's answer when it skips a queue action without storing an event.
     let private skipped (command: string) : GraceResult<string> =
-        let commandName = if command = "resume" then "Resume" else "Pause"
-        Ok(GraceReturnValue.Create $"{commandName} skipped because no caller-visible queue work exists." "queue-output")
+        if command = "enqueue" then
+            Ok((GraceReturnValue.Create "The PromotionSet is already queued." "queue-output").enhance (nameof BranchId, branchId))
+        else
+            let commandName = if command = "resume" then "Resume" else "Pause"
+            Ok(GraceReturnValue.Create $"{commandName} skipped because no caller-visible queue work exists." "queue-output")
 
     let private rejected: GraceResult<string> = Error(GraceError.Create "The server said no." "queue-output")
 
@@ -210,10 +213,10 @@ module QueueCommandTests =
         lines stdout |> should equal [| line |]
         exitCode |> should equal 0
 
-    /// Verifies that a skipped pause or resume prints the server's own message and still exits with 0.
+    /// Verifies that a skipped pause, resume or enqueue prints the server's own message and still exits with 0.
     [<Test>]
-    let ``queue pause and resume print the server message when it skips them``
-        ([<Values("pause", "resume")>] command: string)
+    let ``queue prints the server message when it skips an action``
+        ([<Values("pause", "resume", "enqueue")>] command: string)
         ([<Values("Normal", "Minimal")>] output: string)
         =
         let answer = skipped command
