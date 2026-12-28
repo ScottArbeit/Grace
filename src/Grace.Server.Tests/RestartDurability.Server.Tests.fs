@@ -3130,6 +3130,67 @@ module internal BranchDeletionResendRestartScenario =
             named "restart-nothing-dead-lettered" deadLettered.IsEmpty $"dead-lettered={deadLettered.Length}"
         }
 
+/// Checks SaveEnabled and its event across the shared restart using API version 2023-10-01.
+module internal BranchSaveRestartScenario =
+    /// Pins each request independently so other scenarios retain their own client defaults.
+    let private postAsync<'T> (route: string) (correlationId: string) (parameters: obj) =
+        task {
+            use request = new HttpRequestMessage(HttpMethod.Post, route)
+            request.Headers.Add(Constants.ServerApiVersionHeaderKey, "2023-10-01")
+            request.Headers.Add(Constants.CorrelationIdHeaderKey, correlationId)
+            request.Content <- createJsonContent parameters
+            use! response = Client.SendAsync(request)
+            let! body = RestartDurabilityHelpers.requireOkAsync response
+            return (deserialize<GraceReturnValue<'T>> body).ReturnValue
+        }
+
+    /// Retains the ordered history before changing SaveEnabled on a new child Branch.
+    let prepareAsync () =
+        task {
+            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "restart-save-setting"
+            let! branches = BranchServerTestHelpers.getRepositoryBranchesAsync repositoryId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId (Seq.head branches) "save-setting"
+            let branchId = string branch.BranchId
+
+            /// Reads the serialized events in the order returned by the Branch actor.
+            let historyAsync () =
+                let query = BranchServerTestHelpers.getBranchParameters repositoryId branchId
+                postAsync<string array> "/branch/getEvents" query.CorrelationId query
+
+            let! prior = historyAsync ()
+            Assert.That(prior, Is.Not.Empty)
+            let change = Parameters.Branch.EnableFeatureParameters()
+            change.OwnerId <- ownerId
+            change.OrganizationId <- organizationId
+            change.RepositoryId <- repositoryId
+            change.BranchId <- branchId
+            change.Enabled <- not branch.SaveEnabled
+            change.CorrelationId <- generateCorrelationId ()
+            let! _ = postAsync<string> "/branch/enableSave" change.CorrelationId change
+
+            /// Resolve each key independently and check the prior events and the one appended by this command.
+            let verifyAsync () =
+                task {
+                    for id, name in [ branchId, ""; "", branch.BranchName ] do
+                        let query = BranchServerTestHelpers.getBranchParameters repositoryId id
+                        query.BranchName <- name
+                        let! actual = postAsync<Branch.BranchDto> "/branch/get" query.CorrelationId query
+                        Assert.That(actual.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
+                        Assert.That(actual.BranchId, Is.EqualTo(branch.BranchId))
+                        Assert.That(actual.BranchName, Is.EqualTo(branch.BranchName))
+                        Assert.That(actual.SaveEnabled, Is.EqualTo(change.Enabled))
+
+                    let! events = historyAsync ()
+                    Assert.That(events.Length, Is.EqualTo(prior.Length + 1))
+                    Assert.That(events |> Array.take prior.Length, Is.EqualTo(prior))
+                    let appended = deserialize<Branch.BranchEvent> events[prior.Length]
+                    Assert.That(appended.Metadata.CorrelationId, Is.EqualTo(change.CorrelationId))
+                    Assert.That(appended.Event, Is.EqualTo(Branch.BranchEventType.EnabledSave change.Enabled))
+                }
+
+            return verifyAsync
+        }
+
 /// Exercises ordinary restart expectations around one deliberate Grace.Server stop/start window.
 [<TestFixture>]
 [<NonParallelizable>]
@@ -3149,6 +3210,7 @@ type SharedGraceServerRestartScenarios() =
     let mutable lostOkContext: PhysicalDeletionRestartScenarios.Context option = None
     let mutable failedPassContext: PhysicalDeletionRestartScenarios.Context option = None
     let mutable wideReclaimContext: WideReclaimRestartScenario.Context option = None
+    let mutable branchSaveAfterRestart: (unit -> System.Threading.Tasks.Task<unit>) option = None
     let mutable accessControlAfterRestart: (unit -> System.Threading.Tasks.Task<unit>) option = None
     let mutable branchDeletionResendContext: BranchDeletionResendRestartScenario.Context option = None
 
@@ -3218,6 +3280,12 @@ type SharedGraceServerRestartScenarios() =
             with
             | ex -> accessControlAfterRestart <- Some(fun () -> System.Threading.Tasks.Task.FromException<unit>(ex))
 
+            try
+                let! verifyBranchSave = BranchSaveRestartScenario.prepareAsync ()
+                branchSaveAfterRestart <- Some verifyBranchSave
+            with
+            | ex -> branchSaveAfterRestart <- Some(fun () -> System.Threading.Tasks.Task.FromException<unit>(ex))
+
             let! preparedBranchDeletionResend = BranchDeletionResendRestartScenario.prepareAsync ()
             branchDeletionResendContext <- Some preparedBranchDeletionResend
 
@@ -3251,6 +3319,10 @@ type SharedGraceServerRestartScenarios() =
 
             restartEvidence <- Some observedRestart
         }
+
+    /// Checks both Branch lookups and ordered event history after restart using API version 2023-10-01.
+    [<Test>]
+    member _.V1BranchSaveSettingSurvivesRestartByIdAndName() = (requireContext "v1 Branch Save setting" branchSaveAfterRestart) ()
 
     /// Verifies persisted Branch grants and the paged query after the shared server restart.
     [<Test>]
