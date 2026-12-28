@@ -489,8 +489,10 @@ module Diff =
                                                         let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                         let! savedDirectoryVersionsResult =
-                                                            getSavedDirectoryVersionsForRootDirectory
-                                                                previousGraceStatus.RootDirectoryId
+                                                            getSavedDirectoryVersionsForSave
+                                                                previousGraceStatus
+                                                                newDirectoryVersions
+                                                                uploadedFileVersions
                                                                 (getCorrelationId parseResult)
 
                                                         let savedDirectoryVersions =
@@ -506,7 +508,7 @@ module Diff =
                                                                 newDirectoryVersions
 
                                                         match! DirectoryVersion.SaveDirectoryVersions saveParameters with
-                                                        | Ok returnValue -> ()
+                                                        | Ok returnValue -> retainSavedReferences newDirectoryVersions saveParameters.DirectoryVersions
                                                         | Error error ->
                                                             raise (InvalidOperationException($"Failed to upload new directory versions. {error.Error}"))
                                                     })
@@ -886,8 +888,10 @@ module Diff =
                                                     let saveParameters = directoryWriteParameters graceIds (getCorrelationId parseResult)
 
                                                     let! savedDirectoryVersionsResult =
-                                                        getSavedDirectoryVersionsForRootDirectory
-                                                            previousGraceStatus.RootDirectoryId
+                                                        getSavedDirectoryVersionsForSave
+                                                            previousGraceStatus
+                                                            newDirectoryVersions
+                                                            uploadedFileVersions
                                                             (getCorrelationId parseResult)
 
                                                     let savedDirectoryVersions =
@@ -903,7 +907,7 @@ module Diff =
                                                             newDirectoryVersions
 
                                                     match! DirectoryVersion.SaveDirectoryVersions saveParameters with
-                                                    | Ok returnValue -> ()
+                                                    | Ok returnValue -> retainSavedReferences newDirectoryVersions saveParameters.DirectoryVersions
                                                     | Error error ->
                                                         raise (InvalidOperationException($"Failed to upload new directory versions. {error.Error}"))
                                                 })

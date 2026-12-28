@@ -244,7 +244,9 @@ module Services =
     /// Prepare the in-memory batch.
     let directoryWriteParameters _ _ = SaveDirectoryVersionsParameters()
     /// The stand-in needs no previously uploaded files.
-    let getSavedDirectoryVersionsForRootDirectory _ _ : Task<GraceResult<unit>> = Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+    let getSavedDirectoryVersionsForSave _ _ _ _ : Task<GraceResult<unit>> = Task.FromResult(Ok(GraceReturnValue.Create () "selectors"))
+    /// The selector stand-in stores only root identities.
+    let retainSavedReferences _ _ = ()
     /// Preserve the rebuilt root.
     let applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions _ _ versions = versions
     /// The test compares roots by ID.
