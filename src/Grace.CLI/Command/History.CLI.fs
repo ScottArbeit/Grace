@@ -683,7 +683,9 @@ module History =
                     Some ordered[number - 1]
 
             let exitCode =
-                match HistoryStorage.readHistoryEntries () |> Result.map findEntry with
+                match HistoryStorage.readHistoryEntries ()
+                      |> Result.map findEntry
+                    with
                 | Error error ->
                     GraceError.Create error (getCorrelationId parseResult)
                     |> Error

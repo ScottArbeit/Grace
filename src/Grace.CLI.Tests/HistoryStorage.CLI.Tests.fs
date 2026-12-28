@@ -104,15 +104,24 @@ module HistoryStorageTests =
 
     /// Dispatches show without recording the test command in the file being checked.
     let private showHistory () =
-        let history: GraceCommand.InvocationHistory =
-            { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> ()) }
+        let history: GraceCommand.InvocationHistory = { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> ()) }
 
         use writer = new StringWriter()
         let original = Console.Out
 
         try
             Console.SetOut(writer)
-            let code = GraceCommand.runWithHistory history [| "--output"; "Json"; "history"; "show" |]
+
+            let code =
+                GraceCommand.runWithHistory
+                    history
+                    [|
+                        "--output"
+                        "Json"
+                        "history"
+                        "show"
+                    |]
+
             code, writer.ToString()
         finally
             Console.SetOut(original)
