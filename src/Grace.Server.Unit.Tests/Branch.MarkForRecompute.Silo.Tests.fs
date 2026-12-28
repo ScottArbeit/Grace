@@ -99,6 +99,69 @@ type SiloGrainStorage() =
         | true, struct (_, json) -> Some(deserialize<'T> json)
         | _ -> Option.None
 
+    /// Pause after copying child IDs, while the coordinator still owns the Repository turn.
+    member val AfterChildQuery: Guid -> Task = (fun _ -> Task.CompletedTask) with get, set
+
+    interface Grace.Actors.BranchRelationships.IStore with
+        member this.Read(repository, id) =
+            let grain =
+                Grace
+                    .Actors
+                    .Context
+                    .orleansClient
+                    .GetGrain<IBranchActor>(id)
+                    .GetGrainId()
+
+            let key = struct (this.PartitionOf Grace.Actors.Constants.StateName.Branch grain, grain)
+
+            let version, events =
+                match documents.TryGetValue key with
+                | true, struct (version, json) -> version, deserialize<BranchEvent array> json
+                | _ -> null, Array.empty
+
+            let row = Grace.Actors.BranchRelationships.fold repository id version events
+
+            let fence original =
+                let next = string (Guid.NewGuid())
+                let replacement = struct (next, serialize events)
+
+                let changed =
+                    if isNull original then
+                        documents.TryAdd(key, replacement)
+                    else
+                        documents.TryUpdate(key, replacement, struct (original, serialize events))
+
+                if not changed then invalidOp "The Branch changed."
+                Task.FromResult next
+
+            Task.FromResult((row, events, fence))
+
+        member this.Children(repository, id) =
+            task {
+                let grain =
+                    Grace
+                        .Actors
+                        .Context
+                        .orleansClient
+                        .GetGrain<IBranchActor>(id)
+                        .GetGrainId()
+
+                let partition = this.PartitionOf Grace.Actors.Constants.StateName.Branch grain
+
+                let children =
+                    this.Documents
+                    |> List.choose (fun (scope, key, json) ->
+                        if partition <> scope || key.Type <> grain.Type then
+                            Option.None
+                        else
+                            let events = deserialize<BranchEvent array> json
+                            let row = Grace.Actors.BranchRelationships.fold repository (key.GetGuidKey()) null events
+                            if row.Parent = id && not row.Deleted then Some row.Id else Option.None)
+
+                do! this.AfterChildQuery id
+                return children
+            }
+
     interface IGrainStorage with
         member this.ReadStateAsync<'T>(stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             this.BeforeRead grainId
@@ -415,6 +478,9 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
                     Grace.Shared.Constants.GraceActorStorage
                     (List.replicate (InProcessSilo.PermissionSaveTries - 1) TimeSpan.Zero)
                     (fun _ -> storage)
+
+                silo.Services.AddSingleton<Grace.Actors.BranchRelationships.IStore>(storage)
+                |> ignore
 
                 silo.Services.AddSingleton<Grace.Actors.IExactRelationshipStore>(
                     ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
@@ -1261,8 +1327,14 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     else
                         unbox<Guid> key
 
-                if grainInterface = typeof<IBranchActor>
-                   && key = branchId then
+                if grainInterface = typeof<Grace.Actors.BranchRelationships.ICoordinator>
+                   && key = repositoryId then
+                    box (siloFactory.GetGrain(grainInterface, key))
+                elif grainInterface = typeof<Grace.Actors.BranchRelationships.IStep>
+                     && key = branchId then
+                    box (siloFactory.GetGrain(grainInterface, key))
+                elif grainInterface = typeof<IBranchActor>
+                     && key = branchId then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor>
                      && (key = appliedSetId || key = otherSetId) then

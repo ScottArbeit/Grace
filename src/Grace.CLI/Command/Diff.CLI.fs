@@ -539,7 +539,6 @@ module Diff =
 
                                     if referenceType <> Save then do! prepareWorkingTree ()
 
-                                    // GetTags has no name filter. A matching Tag can predate the newest one.
                                     t6.StartTask()
 
                                     let getReferencesParameters =
@@ -552,7 +551,7 @@ module Diff =
                                             RepositoryName = graceIds.RepositoryName,
                                             BranchId = graceIds.BranchIdString,
                                             BranchName = graceIds.BranchName,
-                                            MaxCount = (if referenceType = Tag then Int32.MaxValue else 1),
+                                            MaxCount = 1,
                                             CorrelationId = graceIds.CorrelationId
                                         )
 
@@ -562,7 +561,9 @@ module Diff =
                                             | Commit -> return! Branch.GetCommits getReferencesParameters
                                             | Checkpoint -> return! Branch.GetCheckpoints getReferencesParameters
                                             | Save -> return! Branch.GetSaves getReferencesParameters
-                                            | Tag -> return! Branch.GetTags getReferencesParameters
+                                            | Tag ->
+                                                getReferencesParameters.TagName <- parseResult.GetValue(Options.tag)
+                                                return! Branch.GetTags getReferencesParameters
                                             | External -> return! Branch.GetExternals getReferencesParameters
                                             | Rebase -> return! Branch.GetRebases getReferencesParameters
 
@@ -599,13 +600,15 @@ module Diff =
                                         match getAReferenceResult with
                                         | Ok returnValue ->
                                             let selected =
-                                                if referenceType = Tag then
-                                                    let name = parseResult.GetValue(Options.tag)
-                                                    // GetTags returns the selected window oldest first, with ReferenceId breaking ties.
-                                                    returnValue.ReturnValue
-                                                    |> Array.tryFindBack (fun reference -> reference.ReferenceText = name)
-                                                else
-                                                    returnValue.ReturnValue |> Array.tryHead
+                                                returnValue.ReturnValue
+                                                |> Array.tryHead
+                                                |> Option.filter (fun reference ->
+                                                    referenceType <> Tag
+                                                    || String.Equals(
+                                                        reference.ReferenceText,
+                                                        getReferencesParameters.TagName,
+                                                        StringComparison.OrdinalIgnoreCase
+                                                    ))
 
                                             if selected.IsNone && firstError.Value.IsNone then
                                                 let message =

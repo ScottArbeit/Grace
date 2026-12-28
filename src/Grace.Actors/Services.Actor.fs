@@ -3790,8 +3790,14 @@ module Services =
             | _ -> return (Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>), Array.empty
         }
 
-    /// Gets the latest reference for a given ReferenceType in a branch.
-    let getLatestReferenceByType (referenceType: ReferenceType) (repositoryId: RepositoryId) (branchId: BranchId) =
+    /// Reads newest-first pages for one Reference type, optionally restricted to an exact Tag name.
+    let private readLatestReference
+        (referenceType: ReferenceType)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        (tagName: string option)
+        (search: ReferencePageSource -> Task<ReferenceDto option>)
+        =
         task {
             match actorStateStorageProvider with
             | Unknown -> return None
@@ -3813,13 +3819,20 @@ module Services =
                             return results
                         }
 
+                    let nameFilter =
+                        if tagName.IsSome then
+                            "AND STRINGEQUALS(c.State[0].Event.created.ReferenceText, @tagName, true)"
+                        else
+                            String.Empty
+
                     let queryDefinition =
                         QueryDefinition(
-                            """
+                            $"""
                             SELECT c.State
                             FROM c
                             WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
                                 AND STRINGEQUALS(c.State[0].Event.created.ReferenceType, @referenceType, true)
+                                {nameFilter}
                                 AND c.PartitionKey2 = @grainType
                                 AND c.PartitionKey = @partitionKey
                             ORDER BY c.State[0].Metadata.Timestamp DESC
@@ -3830,8 +3843,12 @@ module Services =
                             .WithParameter("@grainType", StateName.Reference)
                             .WithParameter("@partitionKey", repositoryId)
 
-                    let! latestReference =
-                        findNewestQualifyingReferenceAsync isNotDeletedReference (openLatestReferenceQuery repositoryId readPage queryDefinition)
+                    tagName
+                    |> Option.iter (fun name ->
+                        queryDefinition.WithParameter("@tagName", name)
+                        |> ignore)
+
+                    let! latestReference = search (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                     if (indexMetrics.Length >= 2)
                        && (requestCharge.Length >= 2)
@@ -3848,6 +3865,27 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> return None
         }
+
+    /// Gets the latest reference for a given ReferenceType in a branch.
+    let getLatestReferenceByType referenceType repositoryId branchId =
+        readLatestReference referenceType repositoryId branchId None (findNewestQualifyingReferenceAsync isNotDeletedReference)
+
+    /// Continue past hidden and deleted matches until the newest visible Tag's entire second has been read.
+    let internal findNewestNamedTagAsync name canObserve source =
+        findNewestQualifyingReferenceWithAsync
+            (fun reference ->
+                if
+                    isNotDeletedReference reference
+                    && String.Equals(reference.ReferenceText, name, StringComparison.OrdinalIgnoreCase)
+                then
+                    canObserve reference
+                else
+                    Task.FromResult(false))
+            source
+
+    /// Restrict the storage query before paging so unrelated Tags never occupy the requested window.
+    let getLatestNamedTag repositoryId branchId name canObserve =
+        readLatestReference ReferenceType.Tag repositoryId branchId (Some name) (findNewestNamedTagAsync name canObserve)
 
     /// Gets the latest promotion from a branch using a caller-supplied authority predicate.
     let getLatestPromotionByPredicate (repositoryId: RepositoryId) (branchId: BranchId) referenceIsVisible =
@@ -5255,67 +5293,6 @@ module Services =
                     .ToArray()
         }
 
-    /// Gets a list of child BranchDtos for a given parent branch.
-    let getChildBranches (repositoryId: RepositoryId) (parentBranchId: BranchId) (maxCount: int) includeDeleted correlationId =
-        task {
-            let childBranchIds = List<BranchId>()
-
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                let mutable requestCharge = 0.0
-
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            $"""
-                            SELECT TOP @maxCount c.State[0].Event.created.branchId
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.parentBranchId, @parentBranchId, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                                {includeDeletedEntitiesClause includeDeleted}
-                            """
-                        )
-                            .WithParameter("@maxCount", maxCount)
-                            .WithParameter("@parentBranchId", $"{parentBranchId}")
-                            .WithParameter("@grainType", StateName.Branch)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let iterator = cosmosContainer.GetItemQueryIterator<BranchIdValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                    while iterator.HasMoreResults do
-                        addTiming TimingFlag.BeforeStorageQuery "getChildBranches" correlationId
-                        let! results = iterator.ReadNextAsync()
-                        addTiming TimingFlag.AfterStorageQuery "getChildBranches" correlationId
-                        requestCharge <- requestCharge + results.RequestCharge
-
-                        results.Resource
-                        |> Seq.iter (fun branchIdValue -> childBranchIds.Add(branchIdValue.branchId))
-
-                    if (Activity.Current <> null) then
-                        Activity
-                            .Current
-                            .SetTag("childBranches.Count", $"{childBranchIds.Count}")
-                            .SetTag("totalRequestCharge", $"{requestCharge}")
-                        |> ignore
-                with
-                | ex ->
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Error in getChildBranches. CorrelationId: {correlationId}.",
-                        getCurrentInstantExtended (),
-                        correlationId
-                    )
-            | MongoDB -> ()
-
-            let! childBranches = getPublicBranchDtos repositoryId childBranchIds correlationId
-
-            return
-                childBranches
-                    .OrderBy(fun branchDto -> branchDto.BranchName)
-                    .ToArray()
-        }
 
     /// The Orleans document id includes a prefix. The third key contains the grain GUID, then '+' and the parent's ID when the
     /// grain has one.
