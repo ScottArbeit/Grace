@@ -5440,11 +5440,22 @@ module Services =
                 |> List.filter (fun v -> v.RequiredForApply)
                 |> List.map (fun v -> dto.CreatedAt, dto.ValidationSetId, v))
 
+        // Match names as Pass results do, while keeping the existing trimmed, lowercase version key.
+        let namesByVersion = Dictionary<string, HashSet<string>>(StringComparer.Ordinal)
+
         (current @ previous)
         |> List.sortWith (fun (a, idA, _) (b, idB, _) ->
             let time = compare b a
             if time <> 0 then time else compare idA idB)
-        |> List.distinctBy (fun (_, _, v) -> $"{v.Name.Trim().ToLowerInvariant()}::{v.Version.Trim().ToLowerInvariant()}")
+        |> List.filter (fun (_, _, v) ->
+            let version = v.Version.Trim().ToLowerInvariant()
+
+            match namesByVersion.TryGetValue version with
+            | true, names -> names.Add(v.Name.Trim())
+            | false, _ ->
+                let names = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                namesByVersion.Add(version, names)
+                names.Add(v.Name.Trim()))
 
     /// Share one Repository scan between the two caller-specific folds.
     let private foldValidationSets (repositoryId: RepositoryId) fold correlationId =
