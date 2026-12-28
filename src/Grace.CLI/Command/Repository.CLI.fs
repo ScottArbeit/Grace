@@ -122,7 +122,7 @@ module Repository =
 
         let status =
             (new Option<String>(OptionName.Status, Required = true, Description = "The status of the repository.", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong(RepositoryStatus.Names)
+            |> Selector.option RepositoryStatus.Names
 
         // Nullable<bool> makes Required work. System.CommandLine gives Option<bool> an implicit default of false.
         let recordSaves =
@@ -140,7 +140,7 @@ module Repository =
                 Description = "The default version of the server API that clients should use when accessing this repository.",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(ServerApiVersions.Names)
+            |> Selector.option ServerApiVersions.Names
 
         let saveDays =
             new Option<single>(
@@ -260,7 +260,7 @@ module Repository =
                 Description = "The repository's resolution conflict policy when conflicts are detected in a PromotionSet.",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(ConflictResolutionPolicy.Names)
+            |> Selector.option ConflictResolutionPolicy.Names
 
         let confidenceThreshold =
             new Option<float32>(
