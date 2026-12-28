@@ -37,6 +37,9 @@ module Context =
     /// Cosmos client instance
     let mutable internal cosmosClient: CosmosClient = null
 
+    /// Only the client configured by Grace Server for its local emulator may use ordinary Gateway reads.
+    let mutable internal localEmulatorClient: CosmosClient = null
+
     /// Setter for Cosmos client
     let setCosmosClient (client: CosmosClient) = cosmosClient <- client
 

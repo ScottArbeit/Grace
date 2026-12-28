@@ -18,7 +18,6 @@ open Grace.Server.Middleware
 open Grace.Server.ReminderService
 open Grace.Server.Security
 open Grace.Server.Security.TestAuth
-open Grace.Shared.Converters
 open Grace.Shared.Parameters
 open Grace.Shared.Parameters.Library
 open Grace.Types.Automation
@@ -1786,10 +1785,7 @@ module Application =
                                |> addMetadata typeof<Review.ReviewCheckpointParameters>
 
                                route "/resolve" Review.ResolveFinding
-                               |> addMetadata typeof<Review.ResolveFindingParameters>
-
-                               route "/deepen" Review.Deepen
-                               |> addMetadata typeof<Review.DeepenReviewParameters> ]
+                               |> addMetadata typeof<Review.ResolveFindingParameters> ]
                     ]
                 subRoute
                     "/queue"
@@ -2245,8 +2241,6 @@ module Application =
 
                         traceBuilder.AddOtlpExporter(fun options -> options.Endpoint <- Uri(tracingOtlpEndpoint))
                         |> ignore
-                    else
-                        traceBuilder.AddConsoleExporter() |> ignore
 
                     if
                         not
@@ -2417,7 +2411,7 @@ module Application =
                 let options = CosmosClientOptions()
                 options.ApplicationName <- "Grace.Server"
                 options.LimitToEndpoint <- false
-                options.UseSystemTextJsonSerializerWithOptions <- Constants.JsonSerializerOptions
+                options.UseSystemTextJsonSerializerWithOptions <- Grace.Actors.BranchStorage.options
 
                 if isLocal
                    && not

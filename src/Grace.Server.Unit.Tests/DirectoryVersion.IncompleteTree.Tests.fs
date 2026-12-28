@@ -415,11 +415,19 @@ type IncompleteTreeFixture() =
                 with
                 | :? Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException)
 
+    // The receiving Branch calls back into the activation that is waiting for publication.
+    let mutable activePromotionSet = Unchecked.defaultof<IPromotionSetActor>
+
     let branchGrain =
         ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo arguments ->
             match methodInfo.Name with
             | "Exists" -> box (Task.FromResult true)
             | "Get" -> box (Task.FromResult branch)
+            | "GetLatestPromotion" -> box (Task.FromResult ReferenceDto.Default)
+            | "PublishPromotionSet" when unbox<PromotionSetId> arguments[0] = promotionSetId ->
+                let attempt = unbox<Guid> arguments[1]
+                let terminal = unbox<ReferenceDto> arguments[4]
+                box (activePromotionSet.CommitApplied(attempt, terminal.ReferenceId))
             | "MarkForRecompute" -> box Task.CompletedTask
             | "HandleWithDirectoryPermissions" ->
                 branchCommands.Enqueue(arguments[0] :?> BranchCommand)
@@ -701,6 +709,7 @@ type IncompleteTreeFixture() =
             let grain = Grace.Actors.PromotionSet.PromotionSetActor(document.Activate())
             ActorTestHarness.attachGrain grain (GrainId.Create("promotionset", string promotionSetId)) factory.Value ignore
             do! grain.OnActivateAsync CancellationToken.None
+            activePromotionSet <- grain
             return grain :> IPromotionSetActor
         }
 

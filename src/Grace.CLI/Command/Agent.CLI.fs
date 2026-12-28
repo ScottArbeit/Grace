@@ -70,15 +70,6 @@ module AgentCommand =
                 Arity = ArgumentArity.ExactlyOne
             )
 
-        let promptOrigin =
-            new Option<string>(
-                "--prompt-origin",
-                [| "--promptOrigin" |],
-                Required = false,
-                Description = "Optional prompt origin metadata.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
         let addSummaryPromotionSetId =
             new Option<string>(
                 "--promotion-set-id",
@@ -89,14 +80,20 @@ module AgentCommand =
             )
 
         let agentId =
-            new Option<string>("--agent-id", [| "--agentId" |], Required = true, Description = "The agent ID <Guid>.", Arity = ArgumentArity.ExactlyOne)
+            new Option<string>(
+                "--agent-id",
+                [| "--agentId" |],
+                Required = false,
+                Description = "The agent ID <Guid> to save. Requires --display-name.",
+                Arity = ArgumentArity.ExactlyOne
+            )
 
         let displayName =
             new Option<string>(
                 "--display-name",
                 [| "--displayName" |],
-                Required = true,
-                Description = "The agent display name.",
+                Required = false,
+                Description = "The agent display name to save. Requires --agent-id.",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -499,10 +496,6 @@ module AgentCommand =
             let workItemIdRaw = parseResult.GetValue(Options.addSummaryWorkItemId)
             let summaryFilePath = parseResult.GetValue(Options.summaryFile)
 
-            let promptOrigin =
-                tryGetOptionString parseResult Options.promptOrigin
-                |> Option.defaultValue String.Empty
-
             let promotionSetIdOption = tryGetOptionString parseResult Options.addSummaryPromotionSetId
 
             let promptFilePath =
@@ -523,11 +516,6 @@ module AgentCommand =
                         && not <| File.Exists(promptFilePath)
                     then
                         return Error(GraceError.Create $"Prompt file does not exist: {promptFilePath}" (getCorrelationId parseResult))
-                    elif
-                        not (String.IsNullOrWhiteSpace(promptOrigin))
-                        && String.IsNullOrWhiteSpace(promptFilePath)
-                    then
-                        return Error(GraceError.Create "Prompt origin can only be provided when --prompt-file is provided." (getCorrelationId parseResult))
                     else
                         match tryNormalizePromotionSetId promotionSetIdOption parseResult with
                         | Error error -> return Error error
@@ -555,7 +543,6 @@ module AgentCommand =
                                                      String.Empty
                                                  else
                                                      inferMimeType promptFilePath),
-                                            PromptOrigin = promptOrigin,
                                             PromotionSetId = promotionSetId,
                                             OwnerId = graceIds.OwnerIdString,
                                             OwnerName = graceIds.OwnerName,
@@ -625,8 +612,8 @@ module AgentCommand =
                                         return Ok(GraceReturnValue.Create result graceIds.CorrelationId)
         }
 
-    /// Routes the bootstrap command from parsed options through validation, the SDK call, and result rendering.
-    let private bootstrapHandler (parseResult: ParseResult) =
+    /// Saves the agent's identity in the local agent session state.
+    let private saveIdentityHandler (parseResult: ParseResult) =
         task {
             let correlationId = getCorrelationId parseResult
             let stateFilePath = getLocalStateFilePath ()
@@ -1109,7 +1096,52 @@ module AgentCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Executes the bootstrap command by binding ParseResult values to the SDK request and CLI output contract.
+    /// Prints the guide for agents. When the options give an agent identity, saves that first.
+    let private bootstrapHandler (parseResult: ParseResult) =
+        task {
+            let correlationId = getCorrelationId parseResult
+
+            /// Prints the guide in the text output modes, and returns it with the identity result.
+            let guideResult configuration (identity: AgentSessionOperationResult) =
+                let guide = AgentGuide.build configuration
+
+                // Spectre.Console would wrap the commands to the console width, so write the guide as plain text.
+                if
+                    not (parseResult |> json)
+                    && not (parseResult |> silent)
+                then
+                    Console.Out.WriteLine(guide)
+
+                let result: AgentGuide.BootstrapResult =
+                    {
+                        Guide = guide
+                        Session = identity.Session
+                        Message = identity.Message
+                        OperationId = identity.OperationId
+                        WasIdempotentReplay = identity.WasIdempotentReplay
+                    }
+
+                Ok(GraceReturnValue.Create result correlationId)
+
+            /// Saves the identity when the options give one, then adds the guide.
+            let run configuration =
+                task {
+                    if isNull (parseResult.GetResult(Options.agentId)) then
+                        return guideResult configuration AgentSessionOperationResult.Default
+                    else
+                        match! saveIdentityHandler parseResult with
+                        | Ok saved -> return guideResult configuration saved.ReturnValue
+                        | Error error -> return Error error
+                }
+
+            match tryCurrent () with
+            | Ok configuration -> return! run (Some configuration)
+            | Error (ConfigurationFileNotFound _) -> return! run None
+            | Error (ConfigurationFileMalformed (path, message)) ->
+                return Error(GraceError.Create $"Could not read the Grace configuration file '{path}'. {message}" correlationId)
+        }
+
+    /// Renders the local guide and any requested identity update in the selected output format.
     type Bootstrap() =
         inherit AsynchronousCommandLineAction()
 
@@ -1153,6 +1185,21 @@ module AgentCommand =
                 return result |> renderOutput parseResult
             }
 
+    /// Rejects a partial agent identity, so bootstrap never prints the guide while ignoring an identity option.
+    let private requireCompleteIdentity (commandResult: CommandResult) =
+        /// Checks whether the user typed the option.
+        let isGiven (option: Option) =
+            let result = commandResult.GetResult(option)
+            not (isNull result) && not result.Implicit
+
+        if commandResult.Command.Options
+           |> Seq.exists isGiven then
+            let required: Option list = [ Options.agentId; Options.displayName ]
+
+            for option in required do
+                if not (isGiven option) then
+                    commandResult.AddError($"Option '{option.Name}' is required.")
+
     let Build =
         /// Adds options or child commands to a command definition.
         let addCommonOptions (command: Command) =
@@ -1167,11 +1214,12 @@ module AgentCommand =
         let agentCommand = new Command("agent", Description = "Agent workflow commands.")
 
         let bootstrapCommand =
-            new Command("bootstrap", Description = "Bootstrap local agent identity for deterministic session workflows.")
+            new Command("bootstrap", Description = "Print a short guide to using Grace here. Can also save the agent's identity.")
             |> addOption Options.agentId
             |> addOption Options.displayName
             |> addOption Options.source
 
+        bootstrapCommand.Validators.Add(requireCompleteIdentity)
         bootstrapCommand.Action <- new Bootstrap()
 
         let workCommand = new Command("work", Description = "Manage agent work sessions.")
@@ -1213,7 +1261,6 @@ module AgentCommand =
             |> addOption Options.addSummaryWorkItemId
             |> addOption Options.summaryFile
             |> addOption Options.promptFile
-            |> addOption Options.promptOrigin
             |> addOption Options.addSummaryPromotionSetId
             |> addCommonOptions
 

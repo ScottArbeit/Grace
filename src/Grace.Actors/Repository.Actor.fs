@@ -10,7 +10,6 @@ open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Services
 open Grace.Actors.Types
 open Grace.Shared
-open Grace.Shared.Combinators
 open Grace.Shared.Constants
 open Grace.Shared.Resources.Text
 open Grace.Shared.Resources.Utilities
@@ -301,7 +300,7 @@ module Repository =
                         // Add the new event to the list of events, and write the state to storage.
                         state.State.Add repositoryEvent
                         lastEventIsUncommitted <- true
-                        do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                        do! state.WriteStateAsync()
                         lastEventIsUncommitted <- false
 
                         if Option.isSome (PhysicalDeletionGuard.repositoryDeletionEvent repositoryEvent) then
@@ -543,10 +542,6 @@ module Repository =
         /// (#1219 decision 5). Reads at most one document from the repository's partition, and raises when the read fails.
         member private this.HasLiveBranch(correlationId: CorrelationId) =
             repositoryHasLiveBranch repositoryDto.OwnerId repositoryDto.OrganizationId repositoryDto.RepositoryId correlationId
-
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Repository actor state.
-            member this.GetRepositoryId correlationId = repositoryDto.RepositoryId |> returnTask
 
         interface IGraceReminderWithGuidKey with
             /// Schedules a Grace reminder.
@@ -813,11 +808,6 @@ module Repository =
                     repositoryDto |> returnTask
                 else
                     RepositoryDto.Default |> returnTask
-
-            /// Returns object storage provider data from the Repository actor state or related storage.
-            member this.GetObjectStorageProvider correlationId =
-                this.correlationId <- correlationId
-                repositoryDto.ObjectStorageProvider |> returnTask
 
             /// Reports whether this Repository actor has persisted state.
             member this.Exists correlationId =
