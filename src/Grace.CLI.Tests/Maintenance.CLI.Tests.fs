@@ -547,6 +547,8 @@ module MaintenanceCliTests =
                                     response.Headers[ "ETag" ] <- "\"loopback\""
                                     response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
                                     String.Empty
+                                | None when route.EndsWith("/isEmpty", StringComparison.OrdinalIgnoreCase) ->
+                                    serialize (GraceReturnValue.Create true "loopback")
                                 | None when route.EndsWith("/getUploadMetadataForFiles", StringComparison.OrdinalIgnoreCase) ->
                                     let request =
                                         deserialize<Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters> (
@@ -765,6 +767,37 @@ module MaintenanceCliTests =
 
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Not.Contain("failed to upload"))
+
+    /// A partial copy left by an interrupted run has the right name and the wrong bytes. The next run must replace it, because uploads read
+    /// their bytes from the object cache and object storage keeps the first upload of each name.
+    [<TestCase("Normal", "maintenance", "update-index")>]
+    [<TestCase("Silent", "maintenance", "update-index")>]
+    [<TestCase("Normal", "repository", "init")>]
+    let ``a damaged file in the object cache is replaced before it is uploaded`` (outputMode: string) (group: string) (command: string) =
+        withLoopbackServer
+            ignore
+            (fun _ -> None)
+            (fun root run ->
+                let indexed, indexOutput, indexError = run [ "maintenance"; "update-index" ]
+                Assert.That(indexed, Is.Zero, indexOutput + indexError)
+
+                let cachedFile =
+                    Directory.GetFiles(Path.Combine(Current().ObjectDirectory, "second.txt"))
+                    |> Array.exactlyOne
+
+                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content")
+                File.WriteAllText(cachedFile, "second con")
+
+                let _, output, error =
+                    run [ "--output"
+                          outputMode
+                          group
+                          command
+                          if group = "repository" then
+                              "--directory"
+                              root ]
+
+                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content", output + error))
 
     /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
     /// one JSON document that names the problem, or nothing for Silent.
