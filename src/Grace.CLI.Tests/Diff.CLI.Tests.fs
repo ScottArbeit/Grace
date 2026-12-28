@@ -295,8 +295,10 @@ type DiffWithReferenceCommandTests() =
             match route.ToLowerInvariant() with
             | "/branch/getsaves"
             | "/branch/getcommits"
-            | "/branch/getcheckpoints"
-            | "/branch/gettags" -> 200, serialize (GraceReturnValue.Create [| reference |] "server")
+            | "/branch/getcheckpoints" -> 200, serialize (GraceReturnValue.Create [| reference |] "server")
+            | "/branch/gettags" ->
+                let tag = { reference with ReferenceType = Tag; ReferenceText = "v1" }
+                200, serialize (GraceReturnValue.Create [| tag |] "server")
             | "/branch/get" -> 200, serialize (GraceReturnValue.Create { BranchDto.Default with BasedOn = reference } "server")
             | "/diff/getdiff" -> 200, serialize (GraceReturnValue.Create expectedDiff "server")
             | "/storage/getuploadmetadataforfiles" ->

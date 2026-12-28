@@ -1853,12 +1853,10 @@ module AspireTestHost =
 
     /// Describes a resource's state while Aspire is still starting it. A health check's description and exception can hold
     /// anything, including a secret this process can't recognize, so only its name and status are included.
-    let private describeStartingResource (notificationService: ResourceNotificationService) (resourceName: string) =
-        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
-
-        if notificationService.TryGetCurrentState(resourceName, &resourceEvent) then
-            let snapshot = resourceEvent.Snapshot
-
+    let internal describeStartingResource (states: Map<string, CustomResourceSnapshot>) (resource: IResource) =
+        match states.TryFind resource.Name with
+        | None -> "State unavailable."
+        | Some snapshot ->
             let healthChecks =
                 snapshot.HealthReports
                 |> Seq.map (fun report ->
@@ -1866,9 +1864,34 @@ module AspireTestHost =
                     $"{report.Name}={status}")
                 |> String.concat "; "
 
-            $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthChecks=[{healthChecks}]"
-        else
-            "State unavailable."
+            // An exited dependency already has its own startup failure and cleanup path.
+            let runningUnhealthy name =
+                match states.TryFind name with
+                | Some dependency ->
+                    not (isNull dependency.State)
+                    && dependency.State.Text = KnownResourceStates.Running
+                    && dependency.HealthStatus = Nullable Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+                | None -> false
+
+            let dependencies =
+                if
+                    not (isNull snapshot.State)
+                    && (snapshot.State.Text = KnownResourceStates.Starting
+                        || snapshot.State.Text = KnownResourceStates.Waiting)
+                then
+                    resource.Annotations
+                    |> Seq.choose (function
+                        | :? WaitAnnotation as wait when
+                            wait.WaitType = WaitType.WaitUntilHealthy
+                            && runningUnhealthy wait.Resource.Name
+                            ->
+                            Some $"; Health dependency [{wait.Resource.Name}] is Running/Unhealthy"
+                        | _ -> None)
+                    |> String.concat ""
+                else
+                    ""
+
+            $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthChecks=[{healthChecks}]{dependencies}"
 
     /// Describes the logs of every resource and the status of this run's containers while Aspire is still starting them.
     /// Grace.Server's settings can't be read yet, so the secrets to hide come from the topic's connection string and
@@ -1954,9 +1977,21 @@ module AspireTestHost =
                     let model = app.Services.GetRequiredService<DistributedApplicationModel>()
                     let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
 
+                    // Read each snapshot once so the report uses the same status wherever a resource appears.
+                    let snapshots =
+                        model.Resources
+                        |> Seq.choose (fun resource ->
+                            let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+                            if notifications.TryGetCurrentState(resource.Name, &resourceEvent) then
+                                Some(resource.Name, resourceEvent.Snapshot)
+                            else
+                                None)
+                        |> Map.ofSeq
+
                     let states =
                         model.Resources
-                        |> Seq.map (fun resource -> $"[{resource.Name}] {describeStartingResource notifications resource.Name}")
+                        |> Seq.map (fun resource -> $"[{resource.Name}] {describeStartingResource snapshots resource}")
                         |> String.concat Environment.NewLine
 
                     // The states name what the start is waiting for, so they are written before anything that can fail.

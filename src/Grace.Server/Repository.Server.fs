@@ -29,10 +29,8 @@ open Microsoft.AspNetCore.Mvc
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open NodaTime
-open OpenTelemetry.Trace
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Threading.Tasks
@@ -44,8 +42,6 @@ module Repository =
 
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> RepositoryParameters> = 'T -> ValueTask<Result<unit, RepositoryError>> array
-
-    let activitySource = new ActivitySource("Repository")
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Repository.Server")
 
@@ -79,7 +75,6 @@ module Repository =
         (postSuccess: unit -> Task<Result<unit, CreatorScopeAdminGrant.CreatorAdminGrantFailure>>)
         =
         task {
-            use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
             let graceIds = getGraceIds context
             let parameterDictionary = Dictionary<string, obj>()
 
@@ -234,7 +229,6 @@ module Repository =
         (query: QueryResult<IRepositoryActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters

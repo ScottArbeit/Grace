@@ -64,7 +64,6 @@ module Orleans =
                             | StateName.DedupeBlockWindows -> grainId.Key.ToString()
                             | StateName.DedupeTokenPosting -> grainId.Key.ToString()
                             | StateName.FileAppearance -> repositoryId ()
-                            | StateName.NamedSection -> repositoryId ()
                             | StateName.Organization -> StateName.Organization
                             | StateName.Owner -> StateName.Owner
                             | StateName.PersonalAccessToken -> grainId.Key.ToString()

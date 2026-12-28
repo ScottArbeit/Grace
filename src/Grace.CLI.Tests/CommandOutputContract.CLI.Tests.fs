@@ -24,6 +24,7 @@ module CommandOutputContractRegistryTests =
         | "--after" -> "+15m"
         | "--allows-large-files"
         | "--anonymous-access"
+        | "--enabled"
         | "--record-saves" -> "true"
         | "--branch-name"
         | "--display-name"
@@ -170,6 +171,70 @@ module CommandOutputContractRegistryTests =
 
         document.RootElement.ValueKind
         |> should equal JsonValueKind.Object
+
+    /// Captures the introspection response in process without reading user configuration or writing history.
+    let private introspect args =
+        let history: GraceCommand.InvocationHistory =
+            { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> Assert.Fail("Introspection must not record an invocation.")) }
+
+        captureStdout (fun () -> GraceCommand.runWithHistory history args)
+
+    /// Exercises both documents for each setting without supplying a value to store.
+    let private settingIntrospectionCases =
+        [
+            for group, command, _ in BooleanSettingParsingTests.settings do
+                for kind in [ "schema"; "examples" ] do
+                    TestCaseData(group, command, kind)
+        ]
+
+    /// System.CommandLine translates the missing option error into Spanish. Neither document needs that option.
+    [<SetUICulture("es-ES")>]
+    [<TestCaseSource(nameof settingIntrospectionCases)>]
+    let ``setting introspection needs no boolean`` (group: string, command: string, kind: string) =
+        let exitCode, output =
+            introspect [| group
+                          command
+                          $"--{kind}" |]
+
+        Assert.That(exitCode, Is.Zero, output)
+        use document = parseJsonDocument output
+        let root = document.RootElement
+        Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
+
+        Assert.That(
+            root
+                .GetProperty("Command")
+                .GetProperty("Id")
+                .GetString(),
+            Is.EqualTo($"{group}.{command}")
+        )
+
+    /// Only the absent setting is optional. Bad input and other required options still block introspection.
+    [<TestCase("branch", "enable-save", "--schema", "--enabled=invalid", "invalid")>]
+    [<TestCase("repository", "set-record-saves", "--examples", "--record-saves=invalid", "invalid")>]
+    [<TestCase("repository", "set-anonymous-access", "--schema", "--anonymous-access", "--anonymous-access")>]
+    [<TestCase("branch", "enable-save", "--examples", "--unknown", "--unknown")>]
+    [<TestCase("repository", "set-visibility", "--schema", "", "--visibility")>]
+    let ``setting introspection reports other parse errors`` (group: string, command: string, mode: string, extra: string, expected: string) =
+        let args =
+            [|
+                group
+                command
+                mode
+                if extra <> "" then extra
+            |]
+
+        let exitCode, output = introspect args
+        Assert.That(exitCode, Is.EqualTo(-1), output)
+        use document = parseJsonDocument output
+
+        Assert.That(
+            document
+                .RootElement
+                .GetProperty("Error")
+                .GetString(),
+            Does.Contain(expected)
+        )
 
     /// Lists the dotted IDs of commands whose JSON output matches the predicate.
     let private commandIdsWith predicate =

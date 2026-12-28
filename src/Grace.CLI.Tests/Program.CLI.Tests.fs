@@ -1664,6 +1664,59 @@ module HelpDoesNotReadConfigTests =
             rootElement.GetProperty("Error").GetString()
             |> should contain "Bogus")
 
+    /// File names and URLs must remain copyable in the message and in Verbose details.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``renderOutput preserves percent escapes and literal brackets in ordinary errors`` (mode: string) =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; mode |])
+        let message = "Cannot read [red]my%20file[/] at https://example.test/a%2Fb"
+        let error = GraceError.Create message "corr-file"
+
+        error.enhance ("Path", "docs/[id]/part%231")
+        |> ignore
+
+        let output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 160
+
+                Common.renderOutput parseResult (Error error)
+                |> should equal -1)
+
+        use lines = new StringReader(Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty))
+        lines.ReadLine() |> should equal message
+
+        if mode = "Verbose" then
+            let details = lines.ReadToEnd()
+            details |> should contain message
+            details |> should contain "docs/[id]/part%231"
+
+    /// The SDK supplies either a serialized ExceptionResponse or its formatted text. Verbose also prints the original input.
+    [<TestCase("Normal", true)>]
+    [<TestCase("Minimal", false)>]
+    [<TestCase("Verbose", true)>]
+    [<TestCase("Verbose", false)>]
+    let ``renderOutput preserves literal percent escapes in exception messages and stack traces`` (mode: string, serialized: bool) =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; mode |])
+        let message = "Message: Cannot read [id]/my%20file\n\nStack trace:\n   at Sample.Read() in my%20file:line 7\n"
+        let response: ExceptionResponse = { ``exception`` = message; innerException = "Missing part%2F2" }
+        let formatted = $"Exception: {message}\n\nInner exception: {response.innerException}\n"
+        let input = if serialized then serialize response else formatted
+        let error = GraceError.Create input "corr-stack"
+
+        let output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 160
+
+                Common.renderOutput parseResult (Error error)
+                |> should equal -1)
+
+        let text = Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+        let expected = if mode = "Verbose" then $"{formatted}\n\n{input}" else formatted
+
+        text.ReplaceLineEndings("\n").TrimEnd()
+        |> should equal (expected.ReplaceLineEndings("\n").TrimEnd())
+
     /// Verifies that render output json success writes one stdout document and no stderr.
     [<Test>]
     let ``renderOutput json success writes one stdout document and no stderr`` () =
@@ -2588,7 +2641,7 @@ module HelpDoesNotReadConfigTests =
     [<Test>]
     let ``renderOutput json error writes GraceError envelope with shared field names`` () =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; "Json" |])
-        let error = GraceError.Create "central writer error" "corr-json-error"
+        let error = GraceError.Create "Cannot read [id]/my%20file" "corr-json-error"
 
         /// Builds standard out test data used to exercise CLI program behavior.
         let standardOut, standardError =
@@ -2602,7 +2655,7 @@ module HelpDoesNotReadConfigTests =
         let rootElement = document.RootElement
 
         rootElement.GetProperty("Error").GetString()
-        |> should equal "central writer error"
+        |> should equal "Cannot read [id]/my%20file"
 
         rootElement
             .GetProperty("CorrelationId")
@@ -3967,3 +4020,151 @@ module ClientIdentityTests =
             | other -> Assert.Fail($"Expected CLI client identity, got {other}.")
         finally
             Grace.SDK.ClientIdentity.clear ()
+
+namespace Grace.CLI.Tests
+
+open FsUnit
+open Grace.Shared
+open Grace.Shared.Client.Configuration
+open Grace.Types.Common
+open NUnit.Framework
+open System
+
+/// Checks the local switch after repository create using only in-memory values.
+module RepositoryCreateConfigurationTests =
+    let private ownerId = Guid.NewGuid()
+    let private organizationId = Guid.NewGuid()
+    let private repositoryId = Guid.NewGuid()
+    let private branchId = Guid.NewGuid()
+
+    /// Includes names that the server ignores when resolving a parent by ID.
+    let private request () =
+        Parameters.Repository.CreateRepositoryParameters(
+            OwnerId = string ownerId,
+            OwnerName = "OwnerB",
+            OrganizationId = string organizationId,
+            OrganizationName = "OrganizationB",
+            RepositoryId = string repositoryId,
+            RepositoryName = "RepoB"
+        )
+
+    /// Supplies the properties returned when the Repository and its initial Branch were created.
+    let private response () =
+        (GraceReturnValue.Create "ok" "test")
+            .enhance(nameof OwnerId, ownerId)
+            .enhance(nameof OrganizationId, organizationId)
+            .enhance(nameof RepositoryId, repositoryId)
+            .enhance(nameof RepositoryName, "RepoB")
+            .enhance(nameof BranchId, branchId)
+            .enhance (nameof BranchName, "main")
+
+    /// Starts in a different Organization under another Owner.
+    let private current () =
+        GraceConfiguration(OwnerId = Guid.NewGuid(), OwnerName = "OwnerA", OrganizationId = Guid.NewGuid(), OrganizationName = "OrganizationA")
+
+    /// Captures the single configuration passed to the writer.
+    let private switch configuration parameters =
+        let saved = ResizeArray<GraceConfiguration>()
+
+        Grace.CLI.Command.Repository.saveCreatedRepository false (fun () -> configuration) saved.Add parameters (response ())
+        |> should equal (Ok(): Result<unit, string>)
+
+        saved.Count |> should equal 1
+        saved[0]
+
+    /// A switch by ID drops both stale names and unchecked request names.
+    [<Test>]
+    let ``repository create saves both changed parents with the Repository and Branch`` () =
+        let saved = switch (current ()) (request ())
+        saved.OwnerId |> should equal ownerId
+        saved.OwnerName |> should equal String.Empty
+
+        saved.OrganizationId
+        |> should equal organizationId
+
+        saved.OrganizationName
+        |> should equal String.Empty
+
+        saved.RepositoryId |> should equal repositoryId
+        saved.RepositoryName |> should equal "RepoB"
+        saved.BranchId |> should equal branchId
+        saved.BranchName |> should equal "main"
+        saved.DefaultBranchName |> should equal "main"
+
+        saved.ObjectStorageProvider
+        |> should equal ObjectStorageProvider.AzureBlobStorage
+
+    /// Creating in another Organization can leave the Owner unchanged.
+    [<Test>]
+    let ``repository create keeps the configured Owner name when only the Organization changes`` () =
+        let configuration = current ()
+        configuration.OwnerId <- ownerId
+        let saved = switch configuration (request ())
+        saved.OwnerName |> should equal "OwnerA"
+
+        saved.OrganizationId
+        |> should equal organizationId
+
+        saved.OrganizationName
+        |> should equal String.Empty
+
+    /// Names supplied alongside unchanged IDs must not replace the configured names.
+    [<Test>]
+    let ``repository create keeps both configured names when neither parent changes`` () =
+        let configuration = current ()
+        configuration.OwnerId <- ownerId
+        configuration.OrganizationId <- organizationId
+        let saved = switch configuration (request ())
+        saved.OwnerId |> should equal ownerId
+        saved.OwnerName |> should equal "OwnerA"
+
+        saved.OrganizationId
+        |> should equal organizationId
+
+        saved.OrganizationName
+        |> should equal "OrganizationA"
+
+        saved.RepositoryId |> should equal repositoryId
+        saved.BranchId |> should equal branchId
+
+    /// Name-only requests identify the parents by the supplied names.
+    [<Test>]
+    let ``repository create saves names used to resolve changed parents`` () =
+        let parameters = request ()
+        parameters.OwnerId <- String.Empty
+        parameters.OrganizationId <- String.Empty
+        let saved = switch (current ()) parameters
+        saved.OwnerName |> should equal "OwnerB"
+
+        saved.OrganizationName
+        |> should equal "OrganizationB"
+
+    /// Refuse an incomplete or inconsistent response before touching the shared configuration.
+    [<TestCase("OwnerId", "invalid")>]
+    [<TestCase("OrganizationId", "00000000-0000-0000-0000-000000000000")>]
+    [<TestCase("RepositoryId", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("BranchId", "")>]
+    [<TestCase("OwnerId", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("OrganizationId", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("OrganizationId", null)>]
+    [<TestCase("BranchName", null)>]
+    [<TestCase("RepositoryName", "")>]
+    let ``repository create rejects unusable identities before switching`` (key: string) (value: string) =
+        let returned = response ()
+
+        if isNull value then
+            returned.Properties.Remove(key) |> ignore
+        else
+            returned.Properties[ key ] <- value
+
+        match Grace.CLI.Command.Repository.saveCreatedRepository false (fun () -> failwith "read") (fun _ -> failwith "write") (request ()) returned with
+        | Error message -> message |> should haveSubstring key
+        | Ok () -> Assert.Fail("Expected the switch to fail.")
+
+    /// The caller can opt out even if the response has no configuration properties.
+    [<Test>]
+    let ``repository create do-not-switch skips the configuration update`` () =
+        let returned = GraceReturnValue.Create "ok" "test"
+
+        Grace.CLI.Command.Repository.saveCreatedRepository true (fun () -> failwith "read") (fun _ -> failwith "write") (request ()) returned
+        |> should equal (Ok(): Result<unit, string>)

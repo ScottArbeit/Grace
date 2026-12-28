@@ -304,10 +304,6 @@ module Artifact =
                                 return Ok()
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Artifact actor state.
-            member this.GetRepositoryId correlationId = artifact.RepositoryId |> returnTask
-
         interface IArtifactActor with
             /// Schedules an Artifact reminder through the shared durable reminder actor.
             member this.ScheduleReminderAsync reminderType delay state correlationId =

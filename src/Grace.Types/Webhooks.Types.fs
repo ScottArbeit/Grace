@@ -19,8 +19,6 @@ module Webhooks =
     type ApprovalPolicyId = Guid
     /// Represents approval request id.
     type ApprovalRequestId = Guid
-    /// Represents approval notification delivery id.
-    type ApprovalNotificationDeliveryId = Guid
     /// Represents external webhook event name.
     type ExternalWebhookEventName = string
     /// Represents external webhook event version.
@@ -121,18 +119,6 @@ module Webhooks =
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<ApprovalTimeoutAction>()
-
-    /// Represents approval notification delivery status.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type ApprovalNotificationDeliveryStatus =
-        | Pending
-        | Succeeded
-        | RetryScheduled
-        | Failed
-        | DeadLettered
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<ApprovalNotificationDeliveryStatus>()
 
     /// Represents promotion set approval state.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -483,41 +469,6 @@ module Webhooks =
     /// Represents the approval request index event contract.
     [<CLIMutable; GenerateSerializer>]
     type ApprovalRequestIndexEvent = { Event: ApprovalRequestIndexEventType; Metadata: EventMetadata }
-
-    /// Represents approval notification delivery.
-    [<CLIMutable; GenerateSerializer>]
-    type ApprovalNotificationDelivery =
-        {
-            Class: string
-            ApprovalNotificationDeliveryId: ApprovalNotificationDeliveryId
-            ApprovalRequestId: ApprovalRequestId
-            ApprovalPolicyId: ApprovalPolicyId
-            Url: ScopedOutboundUrl
-            Status: ApprovalNotificationDeliveryStatus
-            AttemptCount: int
-            LastAttemptAt: Instant option
-            NextAttemptAt: Instant option
-            LastStatusCode: int option
-            LastError: string option
-            CreatedAt: Instant
-        }
-
-        /// Represents the deterministic default instance used when callers need an initialized contract value.
-        static member Default =
-            {
-                Class = nameof ApprovalNotificationDelivery
-                ApprovalNotificationDeliveryId = ApprovalNotificationDeliveryId.Empty
-                ApprovalRequestId = ApprovalRequestId.Empty
-                ApprovalPolicyId = ApprovalPolicyId.Empty
-                Url = ScopedOutboundUrl.Default
-                Status = ApprovalNotificationDeliveryStatus.Pending
-                AttemptCount = 0
-                LastAttemptAt = None
-                NextAttemptAt = None
-                LastStatusCode = None
-                LastError = None
-                CreatedAt = Constants.DefaultTimestamp
-            }
 
     /// Represents promotion set approval summary.
     [<CLIMutable; GenerateSerializer>]

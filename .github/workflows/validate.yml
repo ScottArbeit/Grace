@@ -65,7 +65,15 @@ jobs:
               dotnet tool restore
               pushd src >/dev/null
               mapfile -t files <<< "${changed_fs}"
-              dotnet tool run fantomas --check "${files[@]}"
+              check_status=0
+              dotnet tool run fantomas --check "${files[@]}" || check_status=$?
+              if [ "${check_status}" -ne 0 ]; then
+                # Show the edits Fantomas wants in the checked files, then fail with the check's own exit code.
+                echo "Fantomas check failed. Formatting changes for the checked files:"
+                dotnet tool run fantomas "${files[@]}" || true
+                git --no-pager diff -- "${files[@]}" || true
+                exit "${check_status}"
+              fi
               popd >/dev/null
             else
               echo "No changed F# files in this PR."

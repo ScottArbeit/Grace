@@ -15,7 +15,6 @@ open Grace.Types.Events
 open Grace.Types.Policy
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
-open NodaTime
 open Orleans
 open Orleans.Runtime
 open System
@@ -135,10 +134,6 @@ module Policy =
 
                     return Error graceError
             }
-
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Policy actor state.
-            member this.GetRepositoryId correlationId = repositoryId |> returnTask
 
         interface IPolicyActor with
             /// Returns current data from the Policy actor state or related storage.

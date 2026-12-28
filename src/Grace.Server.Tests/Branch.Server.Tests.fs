@@ -1601,35 +1601,6 @@ module BranchServerTestHelpers =
     /// Creates a real PAT for hosted public CLI command tests that configure authentication from the process environment.
     let createPublicCliTokenAsync () = createPersonalAccessTokenAsync ()
 
-    /// Gets first annotatable file from the running test server.
-    let getFirstAnnotatableFileAsync (repositoryId: string) (branch: Branch.BranchDto) =
-        task {
-            let parameters = Parameters.Branch.ListContentsParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryId
-            parameters.BranchId <- $"{branch.BranchId}"
-            parameters.ReferenceId <- $"{branch.BasedOn.ReferenceId}"
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = Client.PostAsync("/branch/listContents", createJsonContent parameters)
-            do! assertOk response
-            let! returnValue = deserializeContent<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> response
-
-            let fileVersion =
-                returnValue.ReturnValue
-                |> Array.collect (fun directoryVersionDto ->
-                    directoryVersionDto.DirectoryVersion.Files
-                    |> Seq.toArray)
-                |> Array.tryFind (fun fileVersion -> not fileVersion.IsBinary && fileVersion.Size > 0L)
-
-            match fileVersion with
-            | Some fileVersion -> return fileVersion
-            | None ->
-                Assert.Fail($"Repository {repositoryId} branch {branch.BranchId} did not expose a non-empty text file for annotate tests.")
-                return Unchecked.defaultof<FileVersion>
-        }
-
     /// Builds annotate parameters for route calls.
     let annotateParameters (repositoryId: string) (branch: Branch.BranchDto) (fileVersion: FileVersion) =
         let parameters = Parameters.Branch.AnnotateParameters()

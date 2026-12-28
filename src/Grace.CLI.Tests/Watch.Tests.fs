@@ -1828,6 +1828,69 @@ module WatchTests =
             File.Exists(Services.IpcFileName())
             |> should equal false)
 
+    /// Both sides of a rename must respect Library ownership while ordinary callbacks are suppressed.
+    [<TestCase(true); TestCase(false); Category("WatchPathClassification")>]
+    let ``Library edits stay queued during an update or suspension while ordinary edits stay suppressed`` useMarker =
+        withTempRepo (fun root ->
+            use policy = Services.beginLibraryPolicy [| "Library" |]
+            activateWatchIgnoreSnapshot ()
+            Watch.setLocalObservationCandidateSchedulingForWatchTests true
+            let marker = Services.updateInProgressFileName ()
+
+            let library =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, "Library")
+                    )
+                    .FullName
+
+            let created = Path.Combine(library, "created.txt")
+            let changed = Path.Combine(library, "changed.txt")
+            let deleted = Path.Combine(library, "deleted.txt")
+            let movedIn = Path.Combine(library, "in.txt")
+            let movedOut = Path.Combine(library, "out.txt")
+            let ordinary = Path.Combine(root, "ordinary.txt")
+            let previousMode = Watch.currentGraceWatchRuntimeModeForWatchTests ()
+
+            try
+                if useMarker then
+                    Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(marker))
+                    |> ignore
+
+                    File.WriteAllText(marker, "update")
+                else
+                    Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.Suspended
+
+                Watch.OnCreated(createdEvent created)
+                Watch.OnChanged(changedEvent changed)
+                Watch.OnDeleted(deletedEvent deleted)
+                Watch.OnCreated(createdEvent ordinary)
+                Watch.OnChanged(changedEvent ordinary)
+                Watch.OnDeleted(deletedEvent ordinary)
+                Watch.OnRenamed(RenamedEventArgs(WatcherChangeTypes.Renamed, root, Path.GetRelativePath(root, movedIn), "ordinary.txt"))
+                Watch.OnRenamed(RenamedEventArgs(WatcherChangeTypes.Renamed, root, "ordinary.txt", Path.GetRelativePath(root, movedOut)))
+
+                Watch.libraryObservedPathsForWatchTests ()
+                |> Array.sort
+                |> should
+                    equal
+                    (Array.sort [| created
+                                   changed
+                                   deleted
+                                   movedIn
+                                   movedOut |])
+
+                Watch.localObservationCandidateSnapshotForWatchTests ()
+                |> should equal Array.empty<Watch.WatchObservationCandidate>
+
+                Watch.pendingWatchWorkEvidenceForWatchTests ()
+                |> should equal (false, false)
+            finally
+                Watch.setGraceWatchRuntimeModeForWatchTests previousMode
+                if useMarker && File.Exists(marker) then File.Delete(marker))
+
     /// After a catalog change, Watch keeps both the old and the new Library roots out of version control.
     [<Test; Category("WatchPathClassification")>]
     let ``catalog change widens Watch Library exclusion to old and new roots`` () =
@@ -1890,7 +1953,9 @@ module WatchTests =
             |> Array.sort
             |> should equal ([| added; ordinary |] |> Array.sort)
 
+            Watch.takeLibraryWake () |> ignore
             Watch.widenWatchLibraryExclusionForWatchTests [| "Added" |]
+            Watch.takeLibraryWake () |> should equal true
 
             (Watch.pendingWatchWorkSnapshotForTests ())
                 .FilesToProcess
@@ -1906,6 +1971,7 @@ module WatchTests =
             use policy = Services.beginLibraryPolicy [| "Library" |]
             activateWatchIgnoreSnapshot ()
             Watch.widenWatchLibraryExclusionForWatchTests [| "library" |]
+            Watch.takeLibraryWake () |> should equal false
 
             Watch.isGraceWatchResyncPendingForWatchTests ()
             |> should equal false)
@@ -1970,11 +2036,14 @@ module WatchTests =
         verifyRename "ignored.tmp" "eligible.txt" "eligible.txt" Watch.CreatedOrChanged
         verifyRename "eligible.txt" "ignored.tmp" "eligible.txt" Watch.Deleted
 
-    /// Verifies that explicit filesystem watcher failures remain visible while discarded observations become silent.
+    /// A watcher overflow can lose Library edits as well as version-controlled edits.
     [<Test; Category("WatchInternalAdmission"); Category("WatchSilentObservation")>]
     let ``filesystem watcher errors retain explicit resync diagnostics`` () =
         withTempRepo (fun _ ->
+            Watch.takeLibraryWake () |> ignore
             let output = captureAnsiConsoleOutput (fun () -> Watch.OnError(ErrorEventArgs(InternalBufferOverflowException("watch buffer overflow"))))
+            Watch.takeLibraryWake () |> should equal true
+            Watch.takeLibraryWake () |> should equal false
 
             output
             |> should contain "FileSystemWatcher threw an"
@@ -2489,7 +2558,7 @@ module WatchTests =
             pending.StatusUpdateTriggers
             |> should equal Array.empty<string>)
 
-    /// Verifies every filesystem callback shape inside an active marker window is terminal Grace-owned noise.
+    /// An active update marker suppresses ordinary version-controlled callbacks.
     [<Test>]
     let ``update marker suppresses create change delete and rename callback paths without local work`` () =
         withTempRepo (fun root ->
@@ -4075,6 +4144,92 @@ module WatchTests =
             (fun () -> Task.FromResult status)
             (fun (_: GraceStatus) -> task { processed.Add(label, Watch.signalRAutomationEventTargetsWatchedParentBranchForWatchTests parentId) })
             (promotionAppliedEnvelope parentId terminalReferenceId)
+
+    /// A running Watch on C trusts B only after a fresh lookup and a successful grant, and stops using A immediately.
+    [<TestCase("granted")>]
+    [<TestCase("refused")>]
+    [<TestCase("disconnected")>]
+    [<TestCase("switched")>]
+    let ``signalr parent update refreshes only the parent of the watched branch`` (outcome: string) =
+        withTempRepo (fun root ->
+            let repositoryId, branchC, parentA, parentB = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+            try
+                let initial = configureBranchRegistration root repositoryId branchC parentA "parent-update"
+                let connection = FakeSignalRConnection("watch-c")
+                let mutable parent = initial
+                let lookups = ResizeArray<string>()
+                let processed = ResizeArray<string * bool>()
+
+                /// The lookup answers from the current Branch, independently of the notification.
+                let getParent (parameters: GetBranchParameters) =
+                    lookups.Add parameters.BranchId
+                    Task.FromResult(Ok(GraceReturnValue.Create parent "parent-update"))
+
+                /// Deliver a repository-wide terminal Promotion.
+                let promote id label =
+                    connection.SendToRepositoryGroup(fun () -> deliverPromotionRecording processed id label (Guid.NewGuid()))
+                    |> should equal true
+
+                /// Deliver a Branch change without restarting Watch.
+                let notify repository branch =
+                    (Watch.handleParentBranchUpdated
+                        (fun () -> connection.ConnectionId)
+                        getParent
+                        connection.RegisterParentBranch
+                        CancellationToken.None
+                        repository
+                        branch)
+                        .GetAwaiter()
+                        .GetResult()
+
+                match registerWithoutExit connection getParent with
+                | Ok (Watch.Registered _) -> ()
+                | other -> Assert.Fail($"Expected C to register with A, got {other}.")
+
+                parent <- { initial with BranchId = parentB; BranchName = BranchName "release" }
+                notify (Guid.NewGuid()) branchC
+                notify repositoryId (Guid.NewGuid())
+                promote parentA "before"
+                promote parentB "unregistered"
+                lookups.Count |> should equal 1
+
+                connection.RefuseEveryParent <- (outcome = "refused")
+
+                connection.BeforeNextParentBranch <-
+                    Some (fun () ->
+                        promote parentA "pending A"
+                        promote parentB "pending B"
+
+                        match outcome with
+                        | "disconnected" -> Watch.invalidateSignalRRegistrationForConnectionLossForWatchTests ()
+                        | "switched" -> Watch.clearSignalRBranchSubscriptionForTransitionForWatchTests ()
+                        | _ -> ())
+
+                notify repositoryId branchC
+                promote parentB "after B"
+                promote parentA "after A"
+
+                let expected =
+                    if outcome = "granted" then
+                        [| "before", true; "after B", true |]
+                    else
+                        [| "before", true |]
+
+                processed.ToArray() |> should equal expected
+
+                lookups.ToArray()
+                |> should equal [| string branchC; string branchC |]
+
+                connection.RepositoryRegistrations
+                |> should equal [| "watch-c" |]
+
+                if outcome = "refused" then
+                    (Watch.signalRRegistrationForWatchTests ())
+                        .RegistrationCompleted
+                    |> should equal true
+            finally
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
     /// #1244: a promotion of the parent that arrives while the hub has not yet granted the parent registration finds no
     /// trusted parent and starts no auto-rebase, even after the grant succeeds; the next promotion after the grant does.
