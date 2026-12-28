@@ -74,8 +74,7 @@ module PublishedApi =
         node[ name ].AsObject()
 
     /// Adds the generated schemas to the handwritten document. Returns every reason to refuse it instead: a path without a
-    /// route, a route that doesn't declare its 200 body, a handwritten copy of a generated schema, or a request example that
-    /// the server's own request type doesn't describe.
+    /// route, a route without a path, a route that doesn't declare its 200 body, or a handwritten copy of a generated schema.
     let describe (routes: RouteEndpoint list) (prose: JsonObject) =
         let document = prose.DeepClone().AsObject()
         let schemas = JsonSchemas.SchemaSet()
@@ -93,36 +92,6 @@ module PublishedApi =
             else
                 body["schema"] <- schema
 
-        /// Compares an example's properties and enum values with the generated request schema.
-        let checkExample location (requestType: Type) (example: JsonObject) =
-            let schema = schemas.Schemas[JsonSchemas.nameOf requestType]
-
-            for property in example do
-                match schema["properties"][property.Key] with
-                | null -> refusals.Add $"{location} has '{property.Key}', which {requestType.Name} doesn't have."
-                | propertySchema when not (isNull propertySchema["$ref"]) ->
-                    let name = propertySchema[ "$ref" ].GetValue<string>()
-
-                    match schemas.Schemas[name.Substring(name.LastIndexOf '/' + 1)]["enum"] with
-                    | null -> ()
-                    | allowed ->
-                        if
-                            not
-                                (
-                                    allowed.AsArray()
-                                    |> Seq.exists (fun value -> JsonNode.DeepEquals(value, property.Value))
-                                )
-                        then
-                            refusals.Add $"{location} sets {property.Key} to {property.Value}, which isn't in {allowed.ToJsonString()}."
-                | _ -> ()
-
-            match schema["required"] with
-            | null -> ()
-            | required ->
-                for name in required.AsArray() do
-                    if not (example.ContainsKey(name.GetValue<string>())) then
-                        refusals.Add $"{location} leaves out the required property '{name}'."
-
         /// Adds the request and 200 schemas of one published operation.
         let describeOperation location (operation: JsonObject) (route: RouteEndpoint) =
             match route.Metadata.GetMetadata<Type>() with
@@ -131,12 +100,6 @@ module PublishedApi =
                 let request = operation |> child "requestBody"
                 request["required"] <- JsonValue.Create true
                 setSchema $"The request of {location}" request (schemas.Request requestType)
-
-                match request["content"].["application/json"].["examples"] with
-                | null -> ()
-                | examples ->
-                    for example in examples.AsObject() do
-                        checkExample $"Example '{example.Key}' of {location}" requestType (example.Value[ "value" ].AsObject())
 
             match box (route.Metadata.GetMetadata<ResponseBody>()), operation["responses"].["200"] with
             | null, _ -> refusals.Add $"{location} doesn't declare its 200 body. Add returns to its route."
@@ -160,6 +123,20 @@ module PublishedApi =
                     |> function
                         | None -> refusals.Add $"{location} has no route."
                         | Some route -> describeOperation location (operation.Value.AsObject()) route
+
+        for route in routes do
+            let path = route.RoutePattern.RawText
+
+            if isGenerated path then
+                for method_ in
+                    route
+                        .Metadata
+                        .GetMetadata<HttpMethodMetadata>()
+                        .HttpMethods do
+                    match document["paths"].[path] with
+                    | null -> refusals.Add $"{method_} {path} isn't in the description."
+                    | operations when isNull operations[method_.ToLowerInvariant()] -> refusals.Add $"{method_} {path} isn't in the description."
+                    | _ -> ()
 
         // Every documented JSON error is a GraceError, including those a person describes.
         schemas.Reference typeof<GraceError> |> ignore

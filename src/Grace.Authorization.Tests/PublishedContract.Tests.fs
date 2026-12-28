@@ -12,6 +12,7 @@ open NUnit.Framework
 open System
 open System.Collections
 open System.Collections.Generic
+open System.ComponentModel.DataAnnotations
 open System.Reflection
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -25,7 +26,8 @@ module SampleValues =
 
     /// Values of the types written as one JSON value.
     let private scalars: IDictionary<Type, obj list> =
-        dict [ typeof<string>, [ box "text" ]
+        // Sixty-four letters that are also hexadecimal digits fit every pattern the published types declare.
+        dict [ typeof<string>, [ box (String('a', 64)) ]
                typeof<obj>, [ box true; box 7 ]
                typeof<Guid>, [ box (Guid.NewGuid()); box Guid.Empty ]
                typeof<Uri>, [ box (Uri "https://example.invalid/") ]
@@ -52,6 +54,12 @@ module SampleValues =
                 choices
                 |> Array.map (fun values -> values[index % values.Length])
         ]
+
+    /// The one value a property allows, or samples of the type it is given.
+    let private allowed (property: PropertyInfo) samples =
+        match property.GetCustomAttribute<AllowedValuesAttribute>() with
+        | null -> samples property.PropertyType
+        | values -> List.ofArray values.Values
 
     /// Samples of a type. Below a depth of eight, options are None and collections are empty, so recursive types end.
     let rec ofType depth (sampled: Type) : obj list =
@@ -112,7 +120,7 @@ module SampleValues =
             ]
         | _ when FSharpType.IsRecord(sampled, flags) ->
             FSharpType.GetRecordFields(sampled, flags)
-            |> Array.map (fun field -> nested field.PropertyType)
+            |> Array.map (fun field -> allowed field nested)
             |> together
             |> List.map (fun values -> FSharpValue.MakeRecord(sampled, values, flags))
         | _ when
@@ -144,7 +152,7 @@ module SampleValues =
                 match property.GetCustomAttributes<CasesOfAttribute>()
                       |> Seq.tryHead
                     with
-                | None -> nested property.PropertyType
+                | None -> allowed property nested
                 | Some cases ->
                     nested cases.Union
                     |> List.map (fun case ->
@@ -293,17 +301,47 @@ type PublishedApiTests() =
                 + String.Join(Environment.NewLine, found)
             )
 
+    /// A person writes the examples, so each one is compared with the schema published beside it.
+    [<Test>]
+    member _.OwnerAndCacheExamplesFitTheirSchemas() =
+        let document = PublishedSchema.load "Grace.OpenAPI.yaml"
+
+        /// Lists where the examples of one request or response don't fit its schema.
+        let problems path (body: JsonNode) =
+            [
+                match body["content"] with
+                | null -> ()
+                | content ->
+                    for media in content.AsObject() do
+                        match media.Value["examples"] with
+                        | null -> ()
+                        | examples ->
+                            for example in examples.AsObject() do
+                                for difference in PublishedSchema.differences document media.Value["schema"] (example.Value.Item "value") do
+                                    $"{path} example '{example.Key}': {difference}"
+            ]
+
+        let found =
+            [
+                for path in document[ "paths" ].AsObject() do
+                    if PublishedApi.isGenerated path.Key then
+                        for operation in path.Value.AsObject() do
+                            if not (isNull operation.Value["requestBody"]) then
+                                yield! problems path.Key operation.Value["requestBody"]
+
+                            for response in operation.Value[ "responses" ].AsObject() do
+                                yield! problems path.Key (PublishedSchema.resolve document response.Value)
+            ]
+            |> List.distinct
+
+        Assert.That(found, Is.Empty, String.Join(Environment.NewLine, found))
+
     /// Each mistake a person can still make in the prose or on a route stops the description.
     [<TestCase("""{ "/owner/missing": { "post": { "responses": { "200": {} } } } }""", "has no route")>]
     [<TestCase("""{ "/owner/bare": { "post": { "responses": { "200": {} } } } }""", "doesn't declare its 200 body")>]
+    [<TestCase("""{}""", "POST /owner/delete isn't in the description")>]
     [<TestCase("""{ "/owner/get": { "post": { "responses": { "400": {} } } } }""", "doesn't describe its 200 answer")>]
     [<TestCase("""{ "/owner/get": { "post": { "responses": { "200": { "content": { "application/json": { "schema": {} } } } } } } }""", "handwritten schema")>]
-    [<TestCase("""{ "/owner/setType": { "post": { "requestBody": { "content": { "application/json": { "examples": { "x": { "value": { "OwnerType": "Public" } } } } } }, "responses": { "200": {} } } } }""",
-               "isn't in")>]
-    [<TestCase("""{ "/owner/get": { "post": { "requestBody": { "content": { "application/json": { "examples": { "x": { "value": { "Name": "alice" } } } } } }, "responses": { "200": {} } } } }""",
-               "doesn't have")>]
-    [<TestCase("""{ "/cache/redeemDirectoryVersionZipFill": { "post": { "requestBody": { "content": { "application/json": { "examples": { "x": { "value": { "Permit": "p" } } } } } }, "responses": { "200": {} } } } }""",
-               "leaves out the required property")>]
     member _.DescribeRefuses(paths: string, reason: string) =
         let undeclared = PublishedApi.mapRoutes [ POST [ route "/owner/bare" (text "bare") ] ]
         let prose = JsonObject()

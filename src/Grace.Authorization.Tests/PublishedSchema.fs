@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Text.Json
 open System.Text.Json.Nodes
+open System.Text.RegularExpressions
 open YamlDotNet.Core
 open YamlDotNet.RepresentationModel
 
@@ -66,6 +67,9 @@ module PublishedSchema =
               "oneOf"
               "type"
               "enum"
+              "const"
+              "maxLength"
+              "pattern"
               "properties"
               "required"
               "additionalProperties"
@@ -114,12 +118,22 @@ module PublishedSchema =
                     let allowed = String.Join(" or ", types)
                     $"{path}: sends {kind}, but the schema says {allowed}"
 
-                match texts schema["enum"] with
+                match texts schema["enum"] @ texts schema["const"] with
                 | [] -> ()
                 | allowed when List.contains (string json) allowed -> ()
                 | allowed ->
                     let allowed = String.Join(", ", allowed)
                     $"{path}: sends '{json}', but the schema allows {allowed}"
+
+                match schema["maxLength"], kind with
+                | null, _ -> ()
+                | limit, "string" when (string json).Length > int (string limit) -> $"{path}: is longer than {limit} characters"
+                | _ -> ()
+
+                match schema["pattern"], kind with
+                | null, _ -> ()
+                | pattern, "string" when not (Regex.IsMatch(string json, string pattern)) -> $"{path}: doesn't match {pattern}"
+                | _ -> ()
 
                 for keyword, isRight in
                     [
@@ -171,11 +185,12 @@ module PublishedSchema =
         match document["paths"].[path] with
         | null -> [ "the description has no such path" ]
         | operations ->
-            let operation = operations.Item(method_.ToLowerInvariant())
-
-            match operation["responses"].[string status] with
+            match operations.Item(method_.ToLowerInvariant()) with
+            // The server refuses another method with a 405, which no operation describes.
             | null -> []
-            | response ->
+            | operation when isNull (operation["responses"].[string status]) -> []
+            | operation ->
+                let response = operation["responses"].[string status]
                 let content = (resolve document response).Item("content")
 
                 match content[mediaType] with

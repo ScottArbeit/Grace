@@ -4,6 +4,7 @@ open Grace.Shared
 open Grace.Shared.Parameters.Common
 open Grace.Types.Common
 open System
+open System.ComponentModel.DataAnnotations
 open Orleans
 
 /// Contains owner helpers.
@@ -13,8 +14,11 @@ module Owner =
     [<GenerateSerializer>]
     type OwnerParameters() =
         inherit CommonParameters()
+
         /// The Id of the owner.
+        [<DataType("uuid")>]
         member val public OwnerId: string = String.Empty with get, set
+
         /// The name of the owner.
         member val public OwnerName: string = String.Empty with get, set
 
@@ -48,7 +52,9 @@ module Owner =
     /// Parameters for the /owner/setDescription endpoint.
     type SetOwnerDescriptionParameters() =
         inherit OwnerParameters()
+
         /// The new description for the owner.
+        [<MaxLength(2048)>]
         member val public Description: string = String.Empty with get, set
 
     /// Parameters for the /owner/get endpoint.

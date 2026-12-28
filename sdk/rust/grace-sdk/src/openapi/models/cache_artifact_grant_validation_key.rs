@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CacheArtifactGrantValidationKey {
     #[serde(rename = "Issuer")]
-    pub issuer: String,
+    pub issuer: Issuer,
     #[serde(rename = "Audience")]
-    pub audience: String,
+    pub audience: Audience,
     #[serde(rename = "Algorithm")]
-    pub algorithm: String,
+    pub algorithm: Algorithm,
     #[serde(rename = "KeyId")]
     pub key_id: String,
     #[serde(rename = "PublicJwk")]
@@ -26,7 +26,7 @@ pub struct CacheArtifactGrantValidationKey {
 }
 
 impl CacheArtifactGrantValidationKey {
-    pub fn new(issuer: String, audience: String, algorithm: String, key_id: String, public_jwk: models::P256PublicJwk) -> CacheArtifactGrantValidationKey {
+    pub fn new(issuer: Issuer, audience: Audience, algorithm: Algorithm, key_id: String, public_jwk: models::P256PublicJwk) -> CacheArtifactGrantValidationKey {
         CacheArtifactGrantValidationKey {
             issuer,
             audience,
@@ -34,5 +34,41 @@ impl CacheArtifactGrantValidationKey {
             key_id,
             public_jwk: Box::new(public_jwk),
         }
+    }
+}
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Issuer {
+    #[serde(rename = "Grace.Server.CacheArtifactGrant.v1")]
+    GraceServerCacheArtifactGrantV1,
+}
+
+impl Default for Issuer {
+    fn default() -> Issuer {
+        Self::GraceServerCacheArtifactGrantV1
+    }
+}
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Audience {
+    #[serde(rename = "Grace.Cache.Artifact.v1")]
+    GraceCacheArtifactV1,
+}
+
+impl Default for Audience {
+    fn default() -> Audience {
+        Self::GraceCacheArtifactV1
+    }
+}
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+pub enum Algorithm {
+    #[serde(rename = "ES256")]
+    Es256,
+}
+
+impl Default for Algorithm {
+    fn default() -> Algorithm {
+        Self::Es256
     }
 }

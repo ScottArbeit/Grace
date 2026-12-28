@@ -739,4 +739,7 @@ module Program =
                     .Endpoints)
                 inputPath
                 outputPath
+        | _ when args |> Array.contains "--describe-api" ->
+            eprintfn "Usage: Grace.Server --describe-api <input.json> <output.json>"
+            1
         | _ -> startServer args

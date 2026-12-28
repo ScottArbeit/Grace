@@ -12,10 +12,10 @@ module Cache =
     type PrepareDirectoryVersionZipParameters() =
         inherit CommonParameters()
 
-        [<Required>]
+        [<Required; DataType("uuid")>]
         member val RepositoryId = String.Empty with get, set
 
-        [<Required>]
+        [<Required; DataType("uuid")>]
         member val DirectoryVersionId = String.Empty with get, set
 
         [<Required>]
@@ -45,7 +45,13 @@ module Cache =
 
     /// Returns one fresh read-only source to Cache after authorization and binding revalidation.
     [<CLIMutable>]
-    type DirectoryVersionZipFillSource = { Artifact: DirectoryVersionZipCacheArtifact; SourceUri: string; SourceExpiresAt: DateTimeOffset }
+    type DirectoryVersionZipFillSource =
+        {
+            Artifact: DirectoryVersionZipCacheArtifact
+            [<DataType("uri")>]
+            SourceUri: string
+            SourceExpiresAt: DateTimeOffset
+        }
 
     /// Identifies a typed Cache failure without returning secrets or managed filesystem paths.
     [<CLIMutable>]

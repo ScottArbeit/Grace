@@ -134,7 +134,7 @@ module Services =
                     }
                 ))
 
-        let client = new HttpClient(handler, BaseAddress = Client.BaseAddress)
+        let client = new HttpClient(new PublishedAnswerCheck(handler), BaseAddress = Client.BaseAddress)
         client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
         client, (fun () -> Volatile.Read(&opened.contents))
 

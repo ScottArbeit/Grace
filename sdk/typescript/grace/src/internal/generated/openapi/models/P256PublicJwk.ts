@@ -21,16 +21,16 @@ import { mapValues } from '../runtime.js';
 export interface P256PublicJwk {
     /**
      *
-     * @type {string}
+     * @type {P256PublicJwkKtyEnum}
      * @memberof P256PublicJwk
      */
-    Kty: string;
+    Kty: P256PublicJwkKtyEnum;
     /**
      *
-     * @type {string}
+     * @type {P256PublicJwkCrvEnum}
      * @memberof P256PublicJwk
      */
-    Crv: string;
+    Crv: P256PublicJwkCrvEnum;
     /**
      *
      * @type {string}
@@ -44,6 +44,24 @@ export interface P256PublicJwk {
      */
     Y: string;
 }
+
+
+/**
+ * @export
+ */
+export const P256PublicJwkKtyEnum = {
+    Ec: 'EC'
+} as const;
+export type P256PublicJwkKtyEnum = typeof P256PublicJwkKtyEnum[keyof typeof P256PublicJwkKtyEnum];
+
+/**
+ * @export
+ */
+export const P256PublicJwkCrvEnum = {
+    P256: 'P-256'
+} as const;
+export type P256PublicJwkCrvEnum = typeof P256PublicJwkCrvEnum[keyof typeof P256PublicJwkCrvEnum];
+
 
 /**
  * Check if a given object implements the P256PublicJwk interface.

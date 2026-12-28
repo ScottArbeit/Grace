@@ -439,13 +439,13 @@ module Owner =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
                 /// Implements validations for the server request pipeline.
-                let validations (parameters: OwnerParameters) =
+                let validations (parameters: UndeleteOwnerParameters) =
                     [|
                         Owner.ownerIsDeleted context parameters.CorrelationId OwnerError.OwnerIsNotDeleted
                     |]
 
                 /// Implements command for the server request pipeline.
-                let command (parameters: OwnerParameters) = OwnerCommand.Undelete |> returnValueTask
+                let command (parameters: UndeleteOwnerParameters) = OwnerCommand.Undelete |> returnValueTask
 
                 context.Items.Add("Command", nameof Undelete)
                 return! processCommand context validations command

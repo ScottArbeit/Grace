@@ -1,6 +1,7 @@
 namespace Grace.Types
 
 open System
+open System.ComponentModel.DataAnnotations
 open Orleans
 
 /// Defines the Product V1 contract for Server-signed Cache artifact grants.
@@ -44,9 +45,9 @@ module ArtifactGrant =
     [<CLIMutable; GenerateSerializer>]
     type P256PublicJwk =
         {
-            [<Id(0u)>]
+            [<Id(0u); AllowedValues("EC")>]
             Kty: string
-            [<Id(1u)>]
+            [<Id(1u); AllowedValues("P-256")>]
             Crv: string
             [<Id(2u)>]
             X: string
@@ -61,11 +62,11 @@ module ArtifactGrant =
     [<CLIMutable; GenerateSerializer>]
     type DirectoryVersionZipCacheArtifact =
         {
-            [<Id(0u)>]
+            [<Id(0u); DataType("uuid")>]
             RepositoryId: string
-            [<Id(1u)>]
+            [<Id(1u); DataType("uuid")>]
             DirectoryVersionId: string
-            [<Id(2u)>]
+            [<Id(2u); RegularExpression("^[0-9a-f]{64}$")>]
             Blake3Hash: string
         }
 
@@ -118,11 +119,11 @@ module ArtifactGrant =
     [<CLIMutable; GenerateSerializer>]
     type CacheArtifactGrantValidationKey =
         {
-            [<Id(0u)>]
+            [<Id(0u); AllowedValues(CacheArtifactGrantContract.Issuer)>]
             Issuer: string
-            [<Id(1u)>]
+            [<Id(1u); AllowedValues(CacheArtifactGrantContract.Audience)>]
             Audience: string
-            [<Id(2u)>]
+            [<Id(2u); AllowedValues(CacheArtifactGrantContract.Algorithm)>]
             Algorithm: string
             [<Id(3u)>]
             KeyId: string

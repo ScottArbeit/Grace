@@ -20,6 +20,7 @@ import json
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
+from uuid import UUID
 from grace_sdk._generated.openapi.models.p256_public_jwk import P256PublicJwk
 from typing import Optional, Set
 from typing_extensions import Self
@@ -29,8 +30,8 @@ class PrepareDirectoryVersionZipParameters(BaseModel):
     """
     PrepareDirectoryVersionZipParameters
     """ # noqa: E501
-    repository_id: StrictStr = Field(alias="RepositoryId")
-    directory_version_id: StrictStr = Field(alias="DirectoryVersionId")
+    repository_id: UUID = Field(alias="RepositoryId")
+    directory_version_id: UUID = Field(alias="DirectoryVersionId")
     cache_public_key: P256PublicJwk = Field(alias="CachePublicKey")
     correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
     principal: Optional[StrictStr] = Field(default=None, alias="Principal")

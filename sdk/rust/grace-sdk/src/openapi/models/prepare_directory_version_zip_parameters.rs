@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrepareDirectoryVersionZipParameters {
     #[serde(rename = "RepositoryId")]
-    pub repository_id: String,
+    pub repository_id: uuid::Uuid,
     #[serde(rename = "DirectoryVersionId")]
-    pub directory_version_id: String,
+    pub directory_version_id: uuid::Uuid,
     #[serde(rename = "CachePublicKey")]
     pub cache_public_key: Box<models::P256PublicJwk>,
     #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
@@ -26,7 +26,7 @@ pub struct PrepareDirectoryVersionZipParameters {
 }
 
 impl PrepareDirectoryVersionZipParameters {
-    pub fn new(repository_id: String, directory_version_id: String, cache_public_key: models::P256PublicJwk) -> PrepareDirectoryVersionZipParameters {
+    pub fn new(repository_id: uuid::Uuid, directory_version_id: uuid::Uuid, cache_public_key: models::P256PublicJwk) -> PrepareDirectoryVersionZipParameters {
         PrepareDirectoryVersionZipParameters {
             repository_id,
             directory_version_id,

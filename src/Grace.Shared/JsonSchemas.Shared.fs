@@ -4,6 +4,7 @@ open Microsoft.FSharp.Reflection
 open NodaTime
 open System
 open System.Collections.Generic
+open System.ComponentModel.DataAnnotations
 open System.Reflection
 open System.Runtime.CompilerServices
 open System.Text.Json
@@ -121,7 +122,21 @@ module JsonSchemas =
             schema["type"] <- texts [ name; "null" ]
             schema
 
-    /// Collects a named schema for every record, union, enum and class in the types it is asked about.
+    /// Adds the rules a property declares with .NET's data annotations. They only describe the property. The handler still
+    /// enforces them. [<DataType "uuid">] names a JSON Schema format for text.
+    let private constrain (declaration: MemberInfo) (schema: JsonObject) =
+        for annotation in declaration.GetCustomAttributes<ValidationAttribute>() do
+            match annotation with
+            | :? DataTypeAttribute as format -> schema["format"] <- text format.CustomDataType
+            | :? MaxLengthAttribute as limit -> schema["maxLength"] <- JsonValue.Create limit.Length
+            | :? RegularExpressionAttribute as expression -> schema["pattern"] <- text expression.Pattern
+            | :? AllowedValuesAttribute as allowed when allowed.Values.Length = 1 -> schema["const"] <- text (string allowed.Values[0])
+            | :? RequiredAttribute -> ()
+            | _ -> invalidOp $"The published schemas can't describe {annotation.GetType().Name} on {declaration.Name}."
+
+        schema
+
+    /// Collects a named schema for every record, union and class in the types it is asked about.
     type SchemaSet() =
         let schemas = SortedDictionary<string, JsonNode>(StringComparer.Ordinal)
         let described = Dictionary<string, Type>()
@@ -149,7 +164,7 @@ module JsonSchemas =
                 |> List.filter (fun (name, _, declaration) ->
                     (written.Contains name && not isRequest)
                     || (not (isNull declaration)
-                        && declaration.IsDefined(typeof<ComponentModel.DataAnnotations.RequiredAttribute>, true)))
+                        && declaration.IsDefined(typeof<RequiredAttribute>, true)))
                 |> List.map (fun (name, _, _) -> name)
 
             jsonObject [ "type", text "object"
@@ -169,16 +184,6 @@ module JsonSchemas =
                              | Some format -> "format", text format
                              | None -> () ]
             | _ when schemaType = typeof<obj> -> JsonObject()
-            // A Skippable field is written as its value or left out.
-            | _ when isGeneric typedefof<System.Text.Json.Serialization.Skippable<_>> schemaType -> this.Reference(schemaType.GetGenericArguments()[0])
-            | _ when FSharpType.IsTuple schemaType ->
-                let items =
-                    FSharpType.GetTupleElements schemaType
-                    |> Array.distinct
-                    |> Array.map (fun item -> this.Reference item :> JsonNode)
-
-                jsonObject [ "type", text "array"
-                             "items", (if items.Length = 1 then items[0] else jsonObject [ "anyOf", JsonArray items ]) ]
             | _ when
                 isGeneric typedefof<option<_>> schemaType
                 || isGeneric typedefof<Nullable<_>> schemaType
@@ -236,16 +241,9 @@ module JsonSchemas =
                 described[name] <- schemaType
 
                 /// A record field as objectSchema takes it.
-                let propertyOf (property: PropertyInfo) = property.Name, this.Reference property.PropertyType, property :> MemberInfo
+                let propertyOf (property: PropertyInfo) = property.Name, constrain property (this.Reference property.PropertyType), property :> MemberInfo
 
-                schemas[name] <- if schemaType.IsEnum then
-                                     jsonObject [ "type", text "string"
-                                                  "enum",
-                                                  Enum.GetValues schemaType
-                                                  |> Seq.cast<obj>
-                                                  |> Seq.map (fun value -> (write schemaType value).GetValue<string>())
-                                                  |> texts ]
-                                 elif FSharpType.IsUnion(schemaType, flags) then
+                schemas[name] <- if FSharpType.IsUnion(schemaType, flags) then
                                      this.UnionSchema schemaType
                                  elif FSharpType.IsRecord(schemaType, flags) then
                                      let fields =
@@ -276,7 +274,7 @@ module JsonSchemas =
                                                          |> Option.map (fun cases -> cases.Union)
                                                          |> Option.defaultValue property.PropertyType
 
-                                                     property.Name, this.Reference propertyType, declaration
+                                                     property.Name, constrain declaration (this.Reference propertyType), declaration
                                          ]
 
                                      // The constructor's text and collections stay, because a computed property may read them.

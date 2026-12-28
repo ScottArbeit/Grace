@@ -20,6 +20,7 @@ import json
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
+from uuid import UUID
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -30,7 +31,7 @@ class DeleteOwnerParameters(BaseModel):
     """ # noqa: E501
     force: Optional[StrictBool] = Field(default=None, alias="Force")
     delete_reason: Optional[StrictStr] = Field(default=None, alias="DeleteReason")
-    owner_id: Optional[StrictStr] = Field(default=None, alias="OwnerId")
+    owner_id: Optional[UUID] = Field(default=None, alias="OwnerId")
     owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
     correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
     principal: Optional[StrictStr] = Field(default=None, alias="Principal")

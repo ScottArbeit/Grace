@@ -972,15 +972,13 @@ type EndpointAuthorizationTests() =
 
     /// Builds a deterministic client with user ID for integration setup fixture for the server integration access assertions.
     let createClientWithUserId (userId: string) =
-        let client = new HttpClient()
-        client.BaseAddress <- Client.BaseAddress
+        let client = PublishedAnswerCheck.CreateClient Client.BaseAddress
         client.DefaultRequestHeaders.Add("x-grace-user-id", userId)
         client
 
     /// Builds a deterministic unauthenticated client for integration setup fixture for the server integration access assertions.
     let createUnauthenticatedClient () =
-        let client = new HttpClient()
-        client.BaseAddress <- Client.BaseAddress
+        let client = PublishedAnswerCheck.CreateClient Client.BaseAddress
         client
 
     /// Grants role needed by authorization-sensitive tests.

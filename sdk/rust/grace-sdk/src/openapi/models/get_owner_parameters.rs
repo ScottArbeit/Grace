@@ -16,7 +16,7 @@ pub struct GetOwnerParameters {
     #[serde(rename = "IncludeDeleted", skip_serializing_if = "Option::is_none")]
     pub include_deleted: Option<bool>,
     #[serde(rename = "OwnerId", skip_serializing_if = "Option::is_none")]
-    pub owner_id: Option<String>,
+    pub owner_id: Option<uuid::Uuid>,
     #[serde(rename = "OwnerName", skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
     #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]

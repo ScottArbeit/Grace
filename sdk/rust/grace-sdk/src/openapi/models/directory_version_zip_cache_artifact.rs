@@ -14,15 +14,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DirectoryVersionZipCacheArtifact {
     #[serde(rename = "RepositoryId")]
-    pub repository_id: String,
+    pub repository_id: uuid::Uuid,
     #[serde(rename = "DirectoryVersionId")]
-    pub directory_version_id: String,
+    pub directory_version_id: uuid::Uuid,
     #[serde(rename = "Blake3Hash")]
     pub blake3_hash: String,
 }
 
 impl DirectoryVersionZipCacheArtifact {
-    pub fn new(repository_id: String, directory_version_id: String, blake3_hash: String) -> DirectoryVersionZipCacheArtifact {
+    pub fn new(repository_id: uuid::Uuid, directory_version_id: uuid::Uuid, blake3_hash: String) -> DirectoryVersionZipCacheArtifact {
         DirectoryVersionZipCacheArtifact {
             repository_id,
             directory_version_id,

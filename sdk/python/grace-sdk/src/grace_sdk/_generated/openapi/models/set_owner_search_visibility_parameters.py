@@ -20,6 +20,7 @@ import json
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
+from uuid import UUID
 from grace_sdk._generated.openapi.models.search_visibility import SearchVisibility
 from typing import Optional, Set
 from typing_extensions import Self
@@ -30,7 +31,7 @@ class SetOwnerSearchVisibilityParameters(BaseModel):
     SetOwnerSearchVisibilityParameters
     """ # noqa: E501
     search_visibility: Optional[SearchVisibility] = Field(default=None, alias="SearchVisibility")
-    owner_id: Optional[StrictStr] = Field(default=None, alias="OwnerId")
+    owner_id: Optional[UUID] = Field(default=None, alias="OwnerId")
     owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
     correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
     principal: Optional[StrictStr] = Field(default=None, alias="Principal")

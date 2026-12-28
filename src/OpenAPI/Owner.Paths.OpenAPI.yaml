@@ -147,6 +147,13 @@
       responses:
         '200':
           description: OK
+          content:
+            application/json:
+              examples:
+                organizations:
+                  summary: Owner organization id-to-name dictionary
+                  value:
+                    e35d64a9-b990-44f5-bf02-32ad7d15630c: alice-org
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '500':

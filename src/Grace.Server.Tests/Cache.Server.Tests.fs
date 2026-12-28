@@ -262,7 +262,7 @@ type CacheServerIntegrationTests() =
 
     /// Creates a Server client for the caller whose access is bound into the permit.
     let createCallerClient (userId: string) =
-        let client = new HttpClient(new PublishedAnswerCheck(new SocketsHttpHandler()), BaseAddress = Client.BaseAddress)
+        let client = PublishedAnswerCheck.CreateClient Client.BaseAddress
         client.DefaultRequestHeaders.Add("x-grace-user-id", userId)
         client
 

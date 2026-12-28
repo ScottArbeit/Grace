@@ -2982,6 +2982,11 @@ paths:
           description: OK
           content:
             application/json:
+              examples:
+                organizations:
+                  summary: Owner organization id-to-name dictionary
+                  value:
+                    e35d64a9-b990-44f5-bf02-32ad7d15630c: alice-org
               schema:
                 type: object
                 additionalProperties:
@@ -7117,6 +7122,10 @@ components:
         - CorrelationId
         - Properties
       example:
+        Exception:
+          Message: ''
+          StackTrace: ''
+          InnerException: null
         Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
         EventTime: '2026-06-04T18:15:00Z'
         CorrelationId: cli-20260604T181500Z-0001
@@ -9948,10 +9957,13 @@ components:
       properties:
         Issuer:
           type: string
+          const: Grace.Server.CacheArtifactGrant.v1
         Audience:
           type: string
+          const: Grace.Cache.Artifact.v1
         Algorithm:
           type: string
+          const: ES256
         KeyId:
           type: string
         PublicJwk:
@@ -9967,6 +9979,7 @@ components:
       properties:
         OwnerId:
           type: string
+          format: uuid
         OwnerName:
           type: string
         CorrelationId:
@@ -9982,6 +9995,7 @@ components:
           type: string
         OwnerId:
           type: string
+          format: uuid
         OwnerName:
           type: string
         CorrelationId:
@@ -9993,10 +10007,13 @@ components:
       properties:
         RepositoryId:
           type: string
+          format: uuid
         DirectoryVersionId:
           type: string
+          format: uuid
         Blake3Hash:
           type: string
+          pattern: ^[0-9a-f]{64}$
       required:
         - RepositoryId
         - DirectoryVersionId
@@ -10008,6 +10025,7 @@ components:
           $ref: '#/components/schemas/DirectoryVersionZipCacheArtifact'
         SourceUri:
           type: string
+          format: uri
         SourceExpiresAt:
           type: string
           format: date-time
@@ -10061,6 +10079,7 @@ components:
           type: boolean
         OwnerId:
           type: string
+          format: uuid
         OwnerName:
           type: string
         CorrelationId:
@@ -10162,6 +10181,7 @@ components:
       properties:
         OwnerId:
           type: string
+          format: uuid
         OwnerName:
           type: string
         CorrelationId:
@@ -10215,8 +10235,10 @@ components:
       properties:
         Kty:
           type: string
+          const: EC
         Crv:
           type: string
+          const: P-256
         X:
           type: string
         'Y':
@@ -10231,8 +10253,10 @@ components:
       properties:
         RepositoryId:
           type: string
+          format: uuid
         DirectoryVersionId:
           type: string
+          format: uuid
         CachePublicKey:
           $ref: '#/components/schemas/P256PublicJwk'
         CorrelationId:
@@ -10262,8 +10286,10 @@ components:
       properties:
         Description:
           type: string
+          maxLength: 2048
         OwnerId:
           type: string
+          format: uuid
         OwnerName:
           type: string
         CorrelationId:
@@ -10277,6 +10303,7 @@ components:
           type: string
         OwnerId:
           type: string
+          format: uuid
         OwnerName:
           type: string
         CorrelationId:
@@ -10290,6 +10317,7 @@ components:
           $ref: '#/components/schemas/SearchVisibility'
         OwnerId:
           type: string
+          format: uuid
         OwnerName:
           type: string
         CorrelationId:
@@ -10303,6 +10331,7 @@ components:
           $ref: '#/components/schemas/OwnerType'
         OwnerId:
           type: string
+          format: uuid
         OwnerName:
           type: string
         CorrelationId:
@@ -10314,6 +10343,7 @@ components:
       properties:
         OwnerId:
           type: string
+          format: uuid
         OwnerName:
           type: string
         CorrelationId:
@@ -10450,6 +10480,10 @@ components:
             domainValidation:
               summary: Grace domain validation error
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: OwnerId is required.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -10487,6 +10521,10 @@ components:
             domainException:
               summary: Grace domain exception envelope
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: Object storage provider failed.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -10512,6 +10550,10 @@ components:
             entityNotFound:
               summary: Missing or hidden organization, repository, or branch
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
                 EventTime: '2026-12-07T18:15:00Z'
                 CorrelationId: cli-20261207T181500Z-0001
@@ -10648,6 +10690,10 @@ components:
             missingDirectoryVersions:
               summary: DirectoryVersions the server does not have
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -11068,6 +11114,10 @@ components:
             preparedContentExpired:
               summary: The operation's prepared content expired
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: The prepared Library content expired. Prepare it again under a new operation.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -11089,6 +11139,10 @@ components:
             entityNotFound:
               summary: Missing or hidden organization or repository
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
                 EventTime: '2026-12-07T18:15:00Z'
                 CorrelationId: cli-20261207T181500Z-0001

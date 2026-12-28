@@ -20,6 +20,8 @@ import json
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
+from typing_extensions import Annotated
+from uuid import UUID
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -28,8 +30,8 @@ class SetOwnerDescriptionParameters(BaseModel):
     """
     SetOwnerDescriptionParameters
     """ # noqa: E501
-    description: Optional[StrictStr] = Field(default=None, alias="Description")
-    owner_id: Optional[StrictStr] = Field(default=None, alias="OwnerId")
+    description: Optional[Annotated[str, Field(strict=True, max_length=2048)]] = Field(default=None, alias="Description")
+    owner_id: Optional[UUID] = Field(default=None, alias="OwnerId")
     owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
     correlation_id: Optional[StrictStr] = Field(default=None, alias="CorrelationId")
     principal: Optional[StrictStr] = Field(default=None, alias="Principal")

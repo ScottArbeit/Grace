@@ -58,7 +58,7 @@ module ZipDownloadTests =
                 key.SignData(Encoding.UTF8.GetBytes(permit), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)
                 |> encode
 
-            use cache = new HttpClient(BaseAddress = Client.BaseAddress)
+            use cache = PublishedAnswerCheck.CreateClient Client.BaseAddress
             use! redeemed = cache.PostAsync("/cache/redeemDirectoryVersionZipFill", createJsonContent redemption)
             Assert.That(redeemed.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             let! source = deserializeContent<GraceReturnValue<DirectoryVersionZipFillSource>> redeemed
