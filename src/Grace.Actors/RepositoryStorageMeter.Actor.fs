@@ -270,6 +270,43 @@ module RepositoryStorageMeter =
                 return targets |> Seq.toList
         }
 
+    /// The most rows one page of the pending Repository query returns.
+    [<Literal>]
+    let PendingRepositoryPageSize = 256
+
+    /// One page of the pending Repository query: the Repository of each counter that holds pending changes, repeated once
+    /// per counter, and the request units Cosmos DB charged for the page.
+    type PendingRepositoryPage = { RepositoryIds: RepositoryId list; RequestCharge: float }
+
+    /// Finds every Repository with a counter that still holds pending meter changes, and hands each page to `onPage` as it
+    /// arrives, so a later page that fails doesn't lose earlier ones. It reads the whole container, so its idle cost follows
+    /// the number of physical partitions and not the number of Repositories. The pages aren't one snapshot: a counter that
+    /// changes during the query may be missed. A container that was never initialized throws, as in `queryPendingCounters`.
+    let queryPendingRepositories (container: Container) (onPage: PendingRepositoryPage -> unit) (cancellationToken: CancellationToken) : Task =
+        task {
+            if isNull container then
+                invalidOp "The storage meter cannot query pending Repositories: the Cosmos container is not initialized."
+
+            let query =
+                QueryDefinition("SELECT c.PartitionKey FROM c WHERE c.PartitionKey2 = @grainType AND c.State.PendingMeterChangeCount > 0")
+                    .WithParameter("@grainType", StateName.RepositoryContentCounter)
+
+            let options = QueryRequestOptions(MaxItemCount = Nullable PendingRepositoryPageSize)
+            use iterator = container.GetItemQueryIterator<JsonElement>(query, requestOptions = options)
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync cancellationToken
+
+                onPage
+                    {
+                        RepositoryIds =
+                            page.Resource
+                            |> Seq.map (fun row -> Guid.ParseExact(row.GetProperty("PartitionKey").GetString(), "N"))
+                            |> Seq.toList
+                        RequestCharge = page.RequestCharge
+                    }
+        }
+
     /// How a read's drain ended.
     type ReadDrain =
         | Drained

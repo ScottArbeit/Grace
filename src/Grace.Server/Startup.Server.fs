@@ -2396,6 +2396,7 @@ module Application =
                 .AddRouting()
                 .AddLogging()
                 .AddHostedService<ReminderService>()
+                .AddHostedService<StorageUsageRecovery.StorageUsageRecoveryService>()
                 .AddHostedService<Notification.Subscriber.GraceEventSubscriptionService>()
                 .AddSingleton<WebhookDispatch.IOutboundWebhookTransport, WebhookDispatch.HttpOutboundWebhookTransport>()
                 .AddHostedService<WebhookRetryHostedService>()
