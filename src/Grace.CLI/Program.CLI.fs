@@ -504,6 +504,8 @@ module GraceCommand =
                         "candidate"
                         "queue"
                         "promotion-set"
+                        "validation-set"
+                        "validation-result"
                         "approval"
                         "webhook"
                         "agent"
@@ -920,6 +922,8 @@ module GraceCommand =
             [| "webhook" |], (fun () -> WebhookCommand.Build)
             [| "approval" |], (fun () -> ApprovalCommand.Build)
             [| "promotion-set"; "prset" |], (fun () -> PromotionSetCommand.Build)
+            [| "validation-set" |], (fun () -> ValidationCommand.BuildValidationSet)
+            [| "validation-result" |], (fun () -> ValidationCommand.BuildValidationResult)
             [| "agent" |], (fun () -> AgentCommand.Build)
             [| "admin" |], (fun () -> Admin.Build)
             [| "authorize"; "authz" |], (fun () -> Access.Build)

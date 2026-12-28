@@ -4,6 +4,7 @@ open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Client.Configuration
 open Grace.Shared.Utilities
+open Grace.Shared.Validation.Errors
 open NUnit.Framework
 open System
 open System.Diagnostics
@@ -43,8 +44,7 @@ module internal OwnedTestDirectory =
 type internal NamedScope = { OwnerId: string; OwnerName: string; OrganizationId: string; RepositoryId: string }
 
 /// Shows that organization and repository names resolve to the named owner's own records after the server has already
-/// resolved the same names for another owner (#1176). Each test creates two owners of the test user's own, each holding
-/// `sandbox/hello`, resolves the first owner's names, then resolves the second owner's names.
+/// resolved the same names for another owner (#1176). Also checks which names resolve after a rename (#1683).
 [<Parallelizable(ParallelScope.Self)>]
 type NameResolutionAspireTests() =
 
@@ -103,7 +103,7 @@ type NameResolutionAspireTests() =
             .GetProperty(name)
             .GetString()
 
-    /// Writes one line naming the checks a test passed. Each test calls it as its last statement, so it is written only
+    /// Writes one line naming the checks a test passed. The two scope tests call it last, so it is written only
     /// when every assertion before it held; Validate's console otherwise lists only failed and skipped tests. Like
     /// AspireTestHost's logProgress, it also writes to standard error, which the default console logger shows for a
     /// passing test. Callers pass only fixed text, never names, identifiers or process output.
@@ -128,6 +128,71 @@ type NameResolutionAspireTests() =
             Assert.That(returnValueProperty body "RepositoryId", Is.EqualTo(scope.RepositoryId).IgnoreCase, body)
             Assert.That(returnValueProperty body "OrganizationId", Is.EqualTo(scope.OrganizationId).IgnoreCase, body)
             Assert.That(returnValueProperty body "OwnerId", Is.EqualTo(scope.OwnerId).IgnoreCase, body)
+        }
+
+    /// Renames the scope's owner, organization or repository, identified by its IDs, and requires 200. `kind` is "Owner",
+    /// "Organization" or "Repository", as in Grace's property names.
+    let renameAsync (kind: string) (scope: NamedScope) (newName: string) =
+        match kind with
+        | "Owner" ->
+            requireOkAsync
+                "/owner/setName"
+                (Parameters.Owner.SetOwnerNameParameters(OwnerId = scope.OwnerId, NewName = newName, CorrelationId = generateCorrelationId ()))
+        | "Organization" ->
+            requireOkAsync
+                "/organization/setName"
+                (Parameters.Organization.SetOrganizationNameParameters(
+                    OwnerId = scope.OwnerId,
+                    OrganizationId = scope.OrganizationId,
+                    NewName = newName,
+                    CorrelationId = generateCorrelationId ()
+                ))
+        | "Repository" ->
+            requireOkAsync
+                "/repository/setName"
+                (Parameters.Repository.SetRepositoryNameParameters(
+                    OwnerId = scope.OwnerId,
+                    OrganizationId = scope.OrganizationId,
+                    RepositoryId = scope.RepositoryId,
+                    NewName = newName,
+                    CorrelationId = generateCorrelationId ()
+                ))
+        | _ -> invalidArg (nameof kind) $"Unknown kind {kind}."
+
+    /// Gets an owner, organization or repository by `requestedName` without its own ID, and requires the scope's own
+    /// entity, showing `currentName` in its exact letter case. Parents are identified by ID, so only one name is looked up.
+    let assertFoundByNameAsync (kind: string) (scope: NamedScope) (requestedName: string) (currentName: string) =
+        task {
+            let expectedId, request =
+                match kind with
+                | "Owner" ->
+                    scope.OwnerId,
+                    requireOkAsync "/owner/get" (Parameters.Owner.GetOwnerParameters(OwnerName = requestedName, CorrelationId = generateCorrelationId ()))
+                | "Organization" ->
+                    scope.OrganizationId,
+                    requireOkAsync
+                        "/organization/get"
+                        (Parameters.Organization.GetOrganizationParameters(
+                            OwnerId = scope.OwnerId,
+                            OrganizationName = requestedName,
+                            CorrelationId = generateCorrelationId ()
+                        ))
+                | "Repository" ->
+                    scope.RepositoryId,
+                    requireOkAsync
+                        "/repository/get"
+                        (Parameters.Repository.GetRepositoryParameters(
+                            OwnerId = scope.OwnerId,
+                            OrganizationId = scope.OrganizationId,
+                            RepositoryName = requestedName,
+                            CorrelationId = generateCorrelationId ()
+                        ))
+                | _ -> invalidArg (nameof kind) $"Unknown kind {kind}."
+
+            let! body = request
+
+            Assert.That(returnValueProperty body $"{kind}Id", Is.EqualTo(expectedId).IgnoreCase, body)
+            Assert.That(returnValueProperty body $"{kind}Name", Is.EqualTo(currentName), body)
         }
 
     [<Test>]
@@ -277,6 +342,131 @@ type NameResolutionAspireTests() =
             writeReceipt
                 "POST repository get by names"
                 "first owner answered with its own IDs, then second owner answered 200 with the second owner's OwnerId, OrganizationId and RepositoryId"
+        }
+
+    /// After a rename, a request that uses only the new name finds the same entity, in any letter case (#1683).
+    [<TestCase("Owner")>]
+    [<TestCase("Organization")>]
+    [<TestCase("Repository")>]
+    member _.``a renamed entity is found by its current name``(kind: string) =
+        task {
+            let! scope = createNamedScopeAsync ()
+            let newName = $"renamed-{Guid.NewGuid():N}"
+            let! _ = renameAsync kind scope newName
+
+            do! assertFoundByNameAsync kind scope newName newName
+            do! assertFoundByNameAsync kind scope (newName.ToUpperInvariant()) newName
+        }
+
+    /// Changing only the letter case of a name is accepted, and either casing finds the same entity (#1683).
+    [<TestCase("Owner")>]
+    [<TestCase("Organization")>]
+    [<TestCase("Repository")>]
+    member _.``a case-only rename is accepted and found in either case``(kind: string) =
+        task {
+            let! scope = createNamedScopeAsync ()
+
+            let createdName =
+                match kind with
+                | "Owner" -> scope.OwnerName
+                | "Organization" -> organizationName
+                | "Repository" -> repositoryName
+                | _ -> invalidArg (nameof kind) $"Unknown kind {kind}."
+
+            let recasedName = createdName.ToUpperInvariant()
+            let! _ = renameAsync kind scope recasedName
+
+            do! assertFoundByNameAsync kind scope recasedName recasedName
+            do! assertFoundByNameAsync kind scope createdName recasedName
+        }
+
+    /// The name an organization was created with still finds it after a rename while nobody else holds that name (#1683).
+    /// PhysicalDeletion.Server.Tests covers the same behavior for a repository.
+    [<Test>]
+    member _.``a renamed organization is still found by its created name while nobody else holds it``() =
+        task {
+            let! scope = createNamedScopeAsync ()
+            let newName = $"renamed-{Guid.NewGuid():N}"
+            let! _ = renameAsync "Organization" scope newName
+
+            do! assertFoundByNameAsync "Organization" scope organizationName newName
+        }
+
+    /// A new holder must replace the cached created-name fallback in the same scope.
+    [<TestCase("Organization")>]
+    [<TestCase("Repository")>]
+    member _.``a new holder replaces a cached created name``(kind: string) =
+        task {
+            let! scope = createNamedScopeAsync ()
+            let name = if kind = "Organization" then organizationName else repositoryName
+            let newName = $"renamed-{Guid.NewGuid():N}"
+            let! _ = renameAsync kind scope newName
+            do! assertFoundByNameAsync kind scope name newName
+
+            let id = $"{Guid.NewGuid()}"
+
+            let holder, create =
+                if kind = "Organization" then
+                    { scope with OrganizationId = id },
+                    requireOkAsync
+                        "/organization/create"
+                        (Parameters.Organization.CreateOrganizationParameters(
+                            OwnerId = scope.OwnerId,
+                            OrganizationId = id,
+                            OrganizationName = name,
+                            CorrelationId = generateCorrelationId ()
+                        ))
+                else
+                    { scope with RepositoryId = id },
+                    requireOkAsync
+                        "/repository/create"
+                        (Parameters.Repository.CreateRepositoryParameters(
+                            OwnerId = scope.OwnerId,
+                            OrganizationId = scope.OrganizationId,
+                            RepositoryId = id,
+                            RepositoryName = name,
+                            CorrelationId = generateCorrelationId ()
+                        ))
+
+            let! _ = create
+            do! assertFoundByNameAsync kind holder (name.ToUpperInvariant()) name
+            do! assertFoundByNameAsync kind scope newName newName
+        }
+
+    /// Both Owner commands must refuse a name another Owner acquired by rename.
+    [<TestCase("create")>]
+    [<TestCase("setName")>]
+    member _.``a renamed Owner keeps its name when another Owner asks for it``(command: string) =
+        task {
+            let! scope = createNamedScopeAsync ()
+            let name = $"renamed-{Guid.NewGuid():N}"
+            let! _ = renameAsync "Owner" scope name
+            let requested = name.ToUpperInvariant()
+
+            let! parameters =
+                task {
+                    if command = "create" then
+                        return
+                            Parameters.Owner.CreateOwnerParameters(
+                                OwnerId = $"{Guid.NewGuid()}",
+                                OwnerName = requested,
+                                CorrelationId = generateCorrelationId ()
+                            )
+                            :> obj
+                    else
+                        let! other = createNamedScopeAsync ()
+
+                        return
+                            Parameters.Owner.SetOwnerNameParameters(OwnerId = other.OwnerId, NewName = requested, CorrelationId = generateCorrelationId ())
+                            :> obj
+                }
+
+            use! response = Client.PostAsync($"/owner/{command}", createJsonContent parameters)
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, body)
+            use error = JsonDocument.Parse body
+            Assert.That(error.RootElement.GetProperty("Error").GetString(), Is.EqualTo(OwnerError.getErrorMessage OwnerError.OwnerNameAlreadyExists))
+            do! assertFoundByNameAsync "Owner" scope name name
         }
 
 namespace Grace.Server.TestDiagnostics

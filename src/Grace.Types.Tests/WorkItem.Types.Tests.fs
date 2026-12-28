@@ -21,6 +21,47 @@ type WorkItemTypesTests() =
             Properties = Dictionary<string, string>()
         }
 
+    /// Applies a synthetic tag event through the same reducer used during replay.
+    let applyTag event state = WorkItemState.UpdateState { Event = event; Metadata = metadata (Instant.FromUtc(2026, 1, 1, 0, 0)) } state
+
+    /// Repeating a tag moves it to the front with its original spelling.
+    [<Test>]
+    member _.TagAdditionKeepsFirstSpelling() =
+        let state =
+            WorkItemState.Default
+            |> applyTag (TagAdded "Bug")
+            |> applyTag (TagAdded "Bugfix")
+            |> applyTag (TagAdded "bug")
+
+        Assert.That(state.WorkItem.Tags, Is.EqualTo([ "Bug"; "Bugfix" ]))
+
+    /// Removal matches the whole tag regardless of case.
+    [<Test>]
+    member _.TagRemovalIgnoresCase() =
+        let state =
+            WorkItemState.Default
+            |> applyTag (TagAdded "Bug")
+            |> applyTag (TagAdded "Bugfix")
+            |> applyTag (TagRemoved "BUG")
+
+        Assert.That(state.WorkItem.Tags, Is.EqualTo([ "Bugfix" ]))
+
+    /// Replays earlier case variants and starts a new spelling after removal.
+    [<Test>]
+    member _.TagReplayPreservesEventsAndUsesNewSpellingAfterRemoval() =
+        let history =
+            [
+                TagAdded "Bug"
+                TagAdded "bug"
+                TagRemoved "BUG"
+                TagAdded "bUg"
+            ]
+
+        let state = List.fold (fun current event -> applyTag event current) WorkItemState.Default history
+
+        Assert.That(state.WorkItem.Tags, Is.EqualTo([ "bUg" ]))
+        Assert.That(history[0], Is.Not.EqualTo(history[1]))
+
     /// Verifies that update dto preserves created fields.
     [<Test>]
     member _.UpdateDtoPreservesCreatedFields() =

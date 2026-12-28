@@ -16,6 +16,17 @@ open System.Threading.Tasks
 /// Contains services helpers.
 module Services =
 
+    /// Checks one snapshot's explicit file and directory paths without changing the spelling used for storage and hashing.
+    let tryFindRepositoryPathCollision (paths: seq<RelativePath>) =
+        let slots = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+        paths
+        |> Seq.tryPick (fun path ->
+            if slots.Add(path.Replace('\\', '/')) then
+                None
+            else
+                Some $"Repository contains colliding entries at '{path}'.")
+
     /// Adds a property to a GraceResult instance.
     let enhance<'T> key value (result: GraceResult<'T>) =
         if not <| String.IsNullOrEmpty(key) then

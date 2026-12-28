@@ -206,6 +206,8 @@ module ApplicationContext =
             cosmosClientOptions.LimitToEndpoint <- true
             cosmosClientOptions.ConnectionMode <- ConnectionMode.Gateway
 
+        useLocalEmulatorSettings
+
     /// Resolves resolve setting data from request or repository state.
     let private resolveSetting (config: IConfiguration) (name: string) =
         match tryGetConfigValue config name with
@@ -437,7 +439,7 @@ module ApplicationContext =
                 if isNull configuration then
                     invalidOp "Configuration must be set before initializing ApplicationContext."
 
-                applyLocalEmulatorSettings configuration
+                let emulatorConfigured = applyLocalEmulatorSettings configuration
 
                 let cosmosDatabaseName = resolveSetting configuration EnvironmentVariables.AzureCosmosDBDatabaseName
                 let cosmosContainerName = resolveSetting configuration EnvironmentVariables.AzureCosmosDBContainerName
@@ -460,6 +462,7 @@ module ApplicationContext =
 
                 // Inject things into Actor Services.
                 setCosmosClient cosmosClient
+                Grace.Actors.Context.localEmulatorClient <- if emulatorConfigured then cosmosClient else null
                 setCosmosContainer cosmosContainer
                 setTimings timings
 

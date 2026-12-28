@@ -280,6 +280,22 @@ function Remove-EmptyTestResultsDirectory([string]$ResultsDirectory) {
     }
 }
 
+# Only the grain parent writes the validated child rows. Keep all other tests at normal output settings.
+function Invoke-UnitTests([string]$SolutionFilter, [string]$Configuration, [string[]]$TestArguments = @()) {
+    $parent = "Grace.Server.Tests.InProcessGrainProcessTests.GrainTestsPassInTheirOwnProcess"
+    $project = "src/Grace.Server.Unit.Tests/Grace.Server.Unit.Tests.fsproj"
+    $common = @("-c", $Configuration, "--no-build", "--no-restore") + $TestArguments
+    $PSNativeCommandUseErrorActionPreference = $false
+
+    # Run both commands even when the first fails. Preserve the first failure for the caller.
+    & (Join-Path $PSScriptRoot "dotnet-test.ps1") $project @common --filter "FullyQualifiedName=$parent" "--" RunConfiguration.TreatNoTestsAsError=true NUnit.ConsoleOut=2
+    $parentExit = $LASTEXITCODE
+    & (Join-Path $PSScriptRoot "dotnet-test.ps1") $SolutionFilter @common --filter "FullyQualifiedName!=$parent"
+    $remainingExit = $LASTEXITCODE
+    Write-Host "Grain parent exit code $parentExit. Remaining unit tests exit code $remainingExit."
+    $script:nativeExitCode = if ($parentExit -ne 0) { $parentExit } else { $remainingExit }
+}
+
 function Invoke-FullSolutionTests([string]$Configuration) {
     $runName = "{0:yyyyMMdd-HHmmss}-{1}" -f (Get-Date), [guid]::NewGuid().ToString("N").Substring(0, 8)
     $resultsDirectory = Join-Path (Get-Location).Path (Join-Path "TestResults/validate-full" $runName)
@@ -294,11 +310,16 @@ function Invoke-FullSolutionTests([string]$Configuration) {
         if ($testPart.Filter) { $hangArguments += @("--filter", $testPart.Filter, "--", "RunConfiguration.TreatNoTestsAsError=true") }
     }
 
-    Write-Host ("Running: ./scripts/dotnet-test.ps1 `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
-    # The exit code is read here, never through an exception, whatever the caller's preference.
-    $PSNativeCommandUseErrorActionPreference = $false
-    & (Join-Path $PSScriptRoot "dotnet-test.ps1") $target -c $Configuration --no-build --no-restore @hangArguments
-    $testExitCode = $LASTEXITCODE
+    if ($Part -ceq "unit") {
+        Invoke-UnitTests $target $Configuration $hangArguments
+        $testExitCode = $script:nativeExitCode
+    } else {
+        Write-Host ("Running: ./scripts/dotnet-test.ps1 `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
+        # The exit code is read here, never through an exception, whatever the caller's preference.
+        $PSNativeCommandUseErrorActionPreference = $false
+        & (Join-Path $PSScriptRoot "dotnet-test.ps1") $target -c $Configuration --no-build --no-restore @hangArguments
+        $testExitCode = $LASTEXITCODE
+    }
     if ($ReportHostedTestNames) {
         try {
             & (Join-Path $PSScriptRoot "write-hosted-test-results.ps1") -ResultsDirectory $resultsDirectory -Checkout $env:GraceSourceRevisionId -PullRequestHead $env:GRACE_TEST_RESULTS_HEAD_SHA
@@ -322,14 +343,13 @@ function Invoke-FullSolutionTests([string]$Configuration) {
     Remove-EmptyTestResultsDirectory $resultsDirectory
 }
 
-# -Fast runs the unit part from test-part.ps1 with no filter, exactly as Validate's fast job does, so the two always run
-# the same projects. That part leaves out Grace.Server.Tests, the only project that starts Aspire.
+# -Fast and the unit part both leave out Grace.Server.Tests, the only project that starts Aspire.
 function Invoke-SolutionTests([string]$Configuration, [bool]$RunFast) {
     $fastTarget = if ($RunFast) { (& (Join-Path $PSScriptRoot "test-part.ps1") -Part unit).Target } else { $null }
 
     if ($Part) { Write-Host "Test part: $Part" } else { Write-Host ("Test target: {0}" -f ($RunFast ? $fastTarget : "src/Grace.slnx")) }
     if ($RunFast) {
-        Write-Host "Test filter: none (-Fast runs every test project in src/Grace.slnx except Grace.Server.Tests)."
+        Write-Host "Running every non-hosted project with the grain parent in a separate test run."
     } elseif (-not $Part) {
         Write-Host "Test filter: none (-Full runs every test project in src/Grace.slnx)."
         Write-Host "Progress note: VSTest may buffer test-host progress output; wait for the Grace.Server.Tests summary before treating quiet output as a hang."
@@ -346,9 +366,9 @@ function Invoke-SolutionTests([string]$Configuration, [bool]$RunFast) {
 
     try {
         if ($RunFast) {
-            Write-Host ("Running: ./scripts/dotnet-test.ps1 `"{0}`" -c {1} --no-build --no-restore" -f $fastTarget, $Configuration)
-            Invoke-External "Grace unit tests" {
-                & (Join-Path $PSScriptRoot "dotnet-test.ps1") $fastTarget -c $Configuration --no-build --no-restore
+            Invoke-UnitTests $fastTarget $Configuration
+            if ($script:nativeExitCode -ne 0) {
+                throw "Grace unit tests failed with exit code $script:nativeExitCode."
             }
         } else {
             Invoke-FullSolutionTests $Configuration
@@ -382,7 +402,6 @@ try {
 #        Write-Host "Skipped (temporarily disabled pending full repo formatting)."
     } elseif (-not $SkipFormat) {
         Write-Section "Format"
-        #Invoke-External "dotnet tool restore" { dotnet tool restore }
 
         $formatTargets = Get-FormatTargets
         if (-not $formatTargets -or $formatTargets.Length -eq 0) {
@@ -396,10 +415,10 @@ try {
 
             Push-Location "src"
             try {
-                & dotnet tool run fantomas --check @relativeTargets
+                & pwsh -NoProfile -File "$PSScriptRoot/fantomas.ps1" Check @relativeTargets
                 if ($LASTEXITCODE -ne 0) {
-                    if ($LASTEXITCODE -eq 1) {
-                        throw "Formatting drift detected. Run 'dotnet tool run fantomas --recurse .' from ./src to apply formatting."
+                    if ($LASTEXITCODE -eq 99) {
+                        throw "Formatting drift detected. Run 'pwsh ../scripts/fantomas.ps1 Format <files>' from ./src."
                     }
 
                     throw "Fantomas failed with exit code $LASTEXITCODE."

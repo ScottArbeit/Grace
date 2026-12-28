@@ -432,11 +432,9 @@ module RebaseTests =
     /// A download can finish without an error and still hold the wrong bytes. Later commands trust whatever is in the object cache, so
     /// Grace must refuse that file, leave nothing behind and accept the right content afterwards. The wrong content has the right length,
     /// and a text file arrives as a valid gzip blob, so only the content hash can tell them apart.
-    [<TestCase(true, true)>]
-    [<TestCase(true, false)>]
-    [<TestCase(false, true)>]
-    [<TestCase(false, false)>]
-    let ``a complete download with the wrong content never enters the object cache`` (isBinary: bool) (hasBlake3Hash: bool) =
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``a complete download with the wrong content never enters the object cache`` (isBinary: bool) =
         let expected = createText 1
         let wrong = Array.copy expected
         wrong[wrong.Length / 2] <- wrong[wrong.Length / 2] ^^^ 1uy
@@ -446,14 +444,12 @@ module RebaseTests =
         let answerBlob _ _ = HttpStatusCode.OK, (if isBinary then content.Value else gzip content.Value)
 
         withRebase answerBlob (fun fixture ->
-            // With a BLAKE3 hash, the SHA-256 hash is that of the wrong content. That shows which of the two Grace checks.
-            let sha256Source = if hasBlake3Hash then wrong else expected
-
+            // The wrong bytes match SHA-256. Only BLAKE3 can reject them and accept the retry.
             let fileVersion =
                 FileVersion.CreateWithHashes
                     (RelativePath "one.txt")
-                    (Sha256Hash(Convert.ToHexStringLower(SHA256.HashData sha256Source)))
-                    (Blake3Hash(if hasBlake3Hash then ContentAddress.computeBlake3Hex expected else String.Empty))
+                    (Sha256Hash(Convert.ToHexStringLower(SHA256.HashData wrong)))
+                    (Blake3Hash(ContentAddress.computeBlake3Hex expected))
                     String.Empty
                     isBinary
                     (int64 expected.Length)

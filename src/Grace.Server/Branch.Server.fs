@@ -4558,16 +4558,25 @@ module Branch =
                             Number.isPositiveOrZero parameters.MaxCount BranchError.ValueMustBePositive
                         |]
 
-                    /// Implements query for the server request pipeline.
+                    let! parameters = context |> parse<GetReferencesParameters>
+
+                    /// Keep ordinary listing bounded. A named lookup must continue past hidden duplicates.
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getVisibleReferencesByType context branchDto ReferenceType.Tag maxCount
-                            return results
+
+                            if isNull parameters.TagName then
+                                return! getVisibleReferencesByType context branchDto ReferenceType.Tag maxCount
+                            elif maxCount = 0 then
+                                return Array.empty
+                            else
+                                let canObserve = BranchAudience.canObserveReferenceInBranch context branchDto
+                                let! latest = getLatestNamedTag branchDto.RepositoryId branchDto.BranchId parameters.TagName canObserve
+
+                                return latest |> Option.toArray
                         }
 
-                    let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations parameters.MaxCount query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 

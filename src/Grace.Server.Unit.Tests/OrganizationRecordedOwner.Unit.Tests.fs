@@ -4,6 +4,7 @@ open Giraffe
 open Grace.Actors.Interfaces
 open Grace.Server
 open Grace.Shared
+open Grace.Shared.Validation.Errors
 open Grace.Types
 open Grace.Types.Common
 open Microsoft.Extensions.DependencyInjection
@@ -65,8 +66,8 @@ module OrganizationRecordedOwnerChild =
         }
 
     /// A rename naming the owner Grace recorded for the organization, then a rename naming no owner, as Grace's own
-    /// internal callers send. Returns each answer, the name after each, and how many events storage holds.
-    let private actorCommandsAsync () =
+    /// internal callers send. Returns the answers, resulting names, stored event count and cleared name keys.
+    let private actorCommandsAsync (cleared: ResizeArray<string>) =
         task {
             let created: Organization.OrganizationEvent =
                 { Event = Organization.OrganizationEventType.Created(organizationId, "recorded", recordedOwner); Metadata = EventMetadata.New "created" "test" }
@@ -99,6 +100,7 @@ module OrganizationRecordedOwnerChild =
                     NoOwner = noOwnerAnswer
                     NameAtEnd = atEnd.OrganizationName
                     StoredAtEnd = state.DurableEvents.Count
+                    ClearedNames = cleared.ToArray()
                 |}
                 |> box
         }
@@ -112,7 +114,25 @@ module OrganizationRecordedOwnerChild =
 
             let outcome =
                 match scenario with
-                | ActorCommands -> actorCommandsAsync().GetAwaiter().GetResult()
+                | ActorCommands ->
+                    let cleared = ResizeArray<string>()
+
+                    let factory =
+                        Grace.Server.Tests.ActorTestHarness.grainFactory (fun kind key ->
+                            if kind <> typeof<IOrganizationNameActor> then
+                                failwith $"Unexpected grain {kind.Name}."
+
+                            Grace.Server.Tests.ActorTestHarness.clearingNameGrain<IOrganizationNameActor> key "ClearOrganizationId" cleared.Add)
+
+                    let previous = Grace.Actors.Context.orleansClient
+                    Grace.Actors.Context.setOrleansClient factory
+
+                    try
+                        actorCommandsAsync(cleared)
+                            .GetAwaiter()
+                            .GetResult()
+                    finally
+                        Grace.Actors.Context.setOrleansClient previous
                 | other -> failwith $"Unknown scenario {other}."
 
             Console.WriteLine(
@@ -210,6 +230,17 @@ type OrganizationRecordedOwnerTests() =
         Assert.That(root.GetProperty("NameAtEnd").GetString(), Is.EqualTo "renamed-unbound")
         Assert.That(root.GetProperty("StoredAtEnd").GetInt32(), Is.EqualTo 3)
 
+        let owner = OrganizationRecordedOwnerChild.recordedOwner
+
+        Assert.That(
+            root.GetProperty("ClearedNames").EnumerateArray()
+            |> Seq.map (fun key -> key.GetString()),
+            Is.EqualTo [ $"{owner}|recorded"
+                         $"{owner}|renamed-by-owner"
+                         $"{owner}|renamed-by-owner"
+                         $"{owner}|renamed-unbound" ]
+        )
+
 /// The Organization grain interface plus IGrainBase, so Orleans helpers can read a test grain's identity.
 type IGatedOrganizationActor =
     inherit IOrganizationActor
@@ -226,7 +257,7 @@ type OrganizationRecordedOwnerHandoffTests() =
 
     /// Sends `parameters` to `route` on a request that names `ownerId`, with a synthetic Organization grain that records
     /// the owner each command's metadata carries ("<none>" when it carries none). Returns the status, body and owners.
-    let sendAsync (route: HttpHandler) (organizationId: Guid) (isDeleted: bool) (parameters: obj) =
+    let sendAsync (container: RecordingCosmosContainer) (route: HttpHandler) (organizationId: Guid) (isDeleted: bool) (parameters: obj) =
         task {
             let sentOwners = Collections.Generic.List<string>()
 
@@ -291,8 +322,17 @@ type OrganizationRecordedOwnerHandoffTests() =
                 do!
                     Grace.Server.Tests.ActorTestHarness.withActorContext factory (fun () ->
                         task {
-                            let! _ = route (fun context -> Task.FromResult(Some context)) context
-                            ()
+                            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                            let previousContainer = Grace.Actors.Context.cosmosContainer
+
+                            try
+                                Grace.Actors.Context.setCosmosContainer container
+                                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                                let! _ = route (fun context -> Task.FromResult(Some context)) context
+                                ()
+                            finally
+                                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                                Grace.Actors.Context.setCosmosContainer previousContainer
                         }
                         :> Task)
             finally
@@ -319,7 +359,31 @@ type OrganizationRecordedOwnerHandoffTests() =
                 ]
 
             for name, route, isDeleted, parameters in routes do
-                let! status, body, sentOwners = sendAsync route (Guid.NewGuid()) isDeleted parameters
+                let container = RecordingCosmosContainer(fun _ -> [ Ok [||] ])
+                let! status, body, sentOwners = sendAsync container route (Guid.NewGuid()) isDeleted parameters
                 Assert.That(status, Is.EqualTo 200, $"{name}: {body}")
                 Assert.That(sentOwners, Is.EqualTo [| string ownerId |], $"{name} passes the request's owner to the actor.")
+        }
+
+    /// Another Organization's current name prevents the route from sending a rename command.
+    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``setName refuses another Organization's renamed name regardless of case before sending a command``() =
+        task {
+            let holder = Grace.Actors.Services.OrganizationEventValue()
+
+            holder.State <-
+                [|
+                    { Event = Organization.OrganizationEventType.Created(Guid.NewGuid(), "Original", ownerId); Metadata = EventMetadata.New "created" "test" }
+                    { Event = Organization.OrganizationEventType.NameSet "Reserved"; Metadata = EventMetadata.New "renamed" "test" }
+                |]
+
+            let container = RecordingCosmosContainer(fun _ -> [ Ok [| box holder |] ])
+            let parameters = Parameters.Organization.SetOrganizationNameParameters()
+            parameters.NewName <- "RESERVED"
+            let! status, body, sentOwners = sendAsync container Grace.Server.Organization.SetName (Guid.NewGuid()) false parameters
+            Assert.That(status, Is.EqualTo 400, body)
+            let error = Utilities.deserialize<GraceError> body
+            Assert.That(error.Error, Is.EqualTo(OrganizationError.getErrorMessage OrganizationError.OrganizationNameAlreadyExists), body)
+            Assert.That(sentOwners, Is.Empty)
+            Assert.That(container.PagesRead, Is.EqualTo 1)
         }
