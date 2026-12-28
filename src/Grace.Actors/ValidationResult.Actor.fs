@@ -139,10 +139,6 @@ module ValidationResult =
                         )
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this ValidationResult actor state.
-            member this.GetRepositoryId correlationId = validationResult.RepositoryId |> returnTask
-
         interface IValidationResultActor with
             /// Reports whether this ValidationResult actor has persisted state.
             member this.Exists correlationId =

@@ -708,7 +708,6 @@ module PromotionSet =
         static let actorName = ActorName.PromotionSet
         let log = loggerFactory.CreateLogger("PromotionSet.Actor")
 
-        let mutable currentCommand = String.Empty
         let mutable promotionSetDto = PromotionSetDto.Default
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
@@ -3053,10 +3052,6 @@ module PromotionSet =
                                     | Error applyFailureError -> return Error applyFailureError
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this PromotionSet actor state.
-            member this.GetRepositoryId correlationId = promotionSetDto.RepositoryId |> returnTask
-
         interface IPromotionSetActor with
             /// Consume the waiting Apply callback once. A late or duplicate call cannot append Applied.
             member _.CommitApplied(attempt, terminal) =
@@ -3095,11 +3090,6 @@ module PromotionSet =
                 not
                 <| promotionSetDto.PromotionSetId.Equals(PromotionSetId.Empty)
                 |> returnTask
-
-            /// Reports whether this PromotionSet actor state is marked logically deleted.
-            member this.IsDeleted correlationId =
-                this.correlationId <- correlationId
-                promotionSetDto.DeletedAt.IsSome |> returnTask
 
             /// Returns the current PromotionSet actor state snapshot.
             member this.Get correlationId =
@@ -3219,7 +3209,6 @@ module PromotionSet =
                             creatorUserId
                         )
 
-                    currentCommand <- getDiscriminatedUnionCaseName command
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
@@ -3336,7 +3325,6 @@ module PromotionSet =
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 

@@ -103,15 +103,6 @@ module Maintenance =
                 DefaultValueFactory = (fun _ -> true)
             )
 
-        let path =
-            new Option<string>(
-                "path",
-                Required = false,
-                Description = "The relative path to list. Wildcards ? and * are permitted. [default: *.*]",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> "*.*")
-            )
-
         let journalState =
             new Option<string>(
                 "--state",
@@ -793,15 +784,12 @@ module Maintenance =
 
                                     let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Computing root directory SHA-256 value.[/]", autoStart = false)
 
-                                    t0.Increment(0.0)
                                     let! previousGraceStatus = readGraceStatusFile ()
                                     t0.Increment(100.0)
                                     t1.StartTask()
-                                    t1.Increment(0.0)
                                     let! differences = scanForDifferences previousGraceStatus
                                     t1.Increment(100.0)
                                     t2.StartTask()
-                                    t2.Increment(0.0)
 
                                     let! (newGraceIndex, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
 

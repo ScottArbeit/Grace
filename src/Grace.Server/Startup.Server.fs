@@ -18,7 +18,6 @@ open Grace.Server.Middleware
 open Grace.Server.ReminderService
 open Grace.Server.Security
 open Grace.Server.Security.TestAuth
-open Grace.Shared.Converters
 open Grace.Shared.Parameters
 open Grace.Shared.Parameters.Library
 open Grace.Types.Automation
@@ -2412,7 +2411,7 @@ module Application =
                 let options = CosmosClientOptions()
                 options.ApplicationName <- "Grace.Server"
                 options.LimitToEndpoint <- false
-                options.UseSystemTextJsonSerializerWithOptions <- Constants.JsonSerializerOptions
+                options.UseSystemTextJsonSerializerWithOptions <- Grace.Actors.BranchStorage.options
 
                 if isLocal
                    && not

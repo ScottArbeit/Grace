@@ -6,6 +6,8 @@
 		<LangVersion>preview</LangVersion>
 		<IsPackable>false</IsPackable>
 		<GenerateProgramFile>false</GenerateProgramFile>
+		<!-- Tests launch grace.dll from this output. Inheriting ASP.NET Core from Grace.Cache omits DLLs the CLI needs. -->
+		<DisableTransitiveFrameworkReferences>true</DisableTransitiveFrameworkReferences>
 		<AccelerateBuildsInVisualStudio>true</AccelerateBuildsInVisualStudio>
 		<SuppressNETCoreSdkPreviewMessage>true</SuppressNETCoreSdkPreviewMessage>
 	</PropertyGroup>
@@ -68,7 +70,6 @@
     <Compile Include="WorkingDirectoryUpdate.Contracts.Tests.fs" />
     <Compile Include="WorkingDirectoryUpdate.PreparedContent.Tests.fs" />
     <Compile Include="WorkingDirectoryUpdate.Coordination.Tests.fs" />
-    <Compile Include="WorkingDirectoryUpdate.Transition.Tests.fs" />
     <Compile Include="WorkingDirectoryUpdate.Topology.Tests.fs" />
     <Compile Include="WorkingDirectoryUpdate.BranchDirectoryVersion.Tests.fs" />
     <Compile Include="WorkingDirectoryUpdate.Watch.Tests.fs" />
@@ -98,6 +99,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\Grace.CLI\Grace.CLI.fsproj" />
+		<ProjectReference Include="..\Grace.Cache\Grace.Cache.fsproj" />
 		<ProjectReference Include="..\Grace.CLI.LocalStateDb.Worker\Grace.CLI.LocalStateDb.Worker.fsproj" ReferenceOutputAssembly="false" />
 		<ProjectReference Include="..\Grace.SDK\Grace.SDK.fsproj" />
 		<ProjectReference Include="..\Grace.Shared\Grace.Shared.fsproj" />

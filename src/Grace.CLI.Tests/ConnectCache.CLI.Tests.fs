@@ -17,6 +17,9 @@ open System.Threading
 open System.Threading.Tasks
 open Blake3
 open Grace.Types.ArtifactGrant
+open Grace.Cache
+open Grace.Cache.Storage
+open System.IO.Compression
 
 /// Covers Cache-required Connect selection and loopback endpoint validation.
 module ConnectCacheTests =
@@ -278,6 +281,7 @@ module ConnectCacheTests =
             let wrongBytes = [| 4uy; 5uy; 6uy |]
             let preparation = createPreparation repositoryId directoryVersionId "unused-integrity-permit" expectedBytes
             let mutable consumed = false
+            let mutable reports = 0
 
             let dependencies: ConnectCache.Dependencies =
                 {
@@ -285,6 +289,9 @@ module ConnectCacheTests =
                         fun request _ ->
                             if request.RequestUri.AbsolutePath = "/fill-public-key" then
                                 Task.FromResult(jsonResponse HttpStatusCode.OK cachePublicKey)
+                            elif request.Method = HttpMethod.Post then
+                                reports <- reports + 1
+                                Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent))
                             else
                                 Task.FromResult(zipResponse wrongBytes)
                     Prepare = fun _ -> Task.FromResult(Ok(GraceReturnValue.Create preparation "cache-integrity"))
@@ -312,6 +319,145 @@ module ConnectCacheTests =
                 |> should contain "BLAKE3 verification failed"
 
             consumed |> should equal false
+            reports |> should equal 2
+        }
+
+    /// A mismatch uses the same permit-only request as a miss. Only the verified retry can reach the consumer.
+    [<TestCase("hit")>]
+    [<TestCase("post-fill")>]
+    [<TestCase("denied")>]
+    [<TestCase("changed-hash")>]
+    [<TestCase("budget")>]
+    [<TestCase("source-budget")>]
+    [<TestCase("interrupted")>]
+    let ``Connect reports the exact ZIP and bounds recovery`` (scenario: string) =
+        task {
+            let repository = Guid.NewGuid()
+            let version = Guid.NewGuid()
+            let path = $"/repositories/{repository}/directory-version-zips/{version}"
+            let expected = [| 11uy; 12uy; 13uy |]
+            let wrong = [| 11uy; 12uy; 14uy |]
+            let mutable preparations = 0
+            let mutable gets = 0
+            let mutable fills = 0
+            let mutable consumed = 0
+            let mutable timers = 0
+            let mutable elapsed = TimeSpan.Zero
+
+            let dependencies: ConnectCache.Dependencies =
+                {
+                    Prepare =
+                        fun _ ->
+                            preparations <- preparations + 1
+                            let bytes = if scenario = "changed-hash" && preparations > 1 then wrong else expected
+                            let prepared = createPreparation repository version $"permit-{preparations}" bytes
+                            Task.FromResult(Ok(GraceReturnValue.Create prepared "recovery"))
+                    Send =
+                        fun request token ->
+                            task {
+                                if request.RequestUri.AbsolutePath = "/fill-public-key" then
+                                    return jsonResponse HttpStatusCode.OK cachePublicKey
+                                elif request.Method = HttpMethod.Post then
+                                    request.RequestUri.AbsolutePath
+                                    |> should equal (path + "/fill")
+
+                                    let! body = request.Content.ReadAsStringAsync(token)
+                                    body |> should contain $"permit-{preparations}"
+                                    fills <- fills + 1
+
+                                    if scenario = "denied" then
+                                        return new HttpResponseMessage(HttpStatusCode.Forbidden)
+                                    elif scenario = "source-budget" then
+                                        elapsed <- TimeSpan.FromSeconds(59.95)
+                                        return jsonResponse HttpStatusCode.ServiceUnavailable { Code = "CacheSourceUnavailable"; Detail = "retry" }
+                                    elif scenario = "budget" then
+                                        elapsed <- TimeSpan.FromSeconds(59.95)
+                                        return jsonResponse HttpStatusCode.TooManyRequests { Code = "CacheFillCapacityExceeded"; Detail = "full" }
+                                    else
+                                        return new HttpResponseMessage(HttpStatusCode.NoContent)
+                                else
+                                    request.RequestUri.AbsolutePath
+                                    |> should equal path
+
+                                    request.Headers.Authorization.Parameter
+                                    |> should equal $"grant-permit-{preparations}"
+
+                                    gets <- gets + 1
+
+                                    if scenario = "interrupted" then
+                                        return raise (IOException("interrupted"))
+                                    elif scenario = "post-fill" && gets = 1 then
+                                        return new HttpResponseMessage(HttpStatusCode.NotFound)
+                                    elif gets = (if scenario = "post-fill" then 2 else 1) then
+                                        return zipResponse wrong
+                                    else
+                                        return zipResponse expected
+                            }
+                    StartTimer =
+                        fun () ->
+                            timers <- timers + 1
+                            fun () -> elapsed
+                    Delay =
+                        fun delay _ ->
+                            elapsed <- elapsed + delay
+                            Task.CompletedTask
+                    UtcNow = fun () -> DateTimeOffset.UnixEpoch
+                }
+
+            /// Record every attempt to consume a ZIP, including one made before recovery.
+            let run () =
+                ConnectCache.useVerifiedZipWith
+                    dependencies
+                    (Uri("http://localhost:5341/"))
+                    (string repository)
+                    (string version)
+                    "recovery"
+                    CancellationToken.None
+                    (fun stream ->
+                        consumed <- consumed + 1
+                        readBytes stream)
+
+            if scenario = "interrupted" then
+                try
+                    let! _ = run ()
+                    Assert.Fail("Expected the Cache GET to be interrupted.")
+                with
+                | :? IOException -> ()
+
+                fills |> should equal 0
+                consumed |> should equal 0
+            else
+                let! result = run ()
+                timers |> should equal 1
+                preparations |> should equal 2
+
+                match scenario, result with
+                | ("hit"
+                  | "post-fill"),
+                  Ok bytes ->
+                    bytes |> should equal expected
+                    consumed |> should equal 1
+
+                    fills
+                    |> should equal (if scenario = "hit" then 1 else 2)
+                | ("denied"
+                  | "budget"
+                  | "source-budget"
+                  | "changed-hash"),
+                  Error error ->
+                    if scenario = "budget" || scenario = "source-budget" then
+                        error.Error
+                        |> should contain "expired after 60 seconds"
+
+                        elapsed
+                        |> should equal (TimeSpan.FromSeconds(60.0))
+
+                    consumed |> should equal 0
+                    gets |> should equal 1
+
+                    fills
+                    |> should equal (if scenario = "changed-hash" then 0 else 1)
+                | _ -> Assert.Fail($"Unexpected {scenario} result {result}.")
         }
 
     /// A Cache miss binds one Server permit to the Cache key, fills with only that permit, then performs an independent GET.
@@ -490,11 +636,14 @@ module ConnectCacheTests =
                 |]
         }
 
-    /// Each client gets two fresh source retries even when capacity rejections intervene.
+    /// A failed source and a mismatched GET share two retries, even across successful fills.
     [<TestCase("source,capacity,source,success", true)>]
     [<TestCase("source,source,source", false)>]
     [<TestCase("source,capacity,source,capacity,source", false)>]
-    let ``cache fill bounds source retries separately from capacity`` (sequence: string) (succeeds: bool) =
+    [<TestCase("source,capacity,bad-get,success", true)>]
+    [<TestCase("bad-get,capacity,source,source", false)>]
+    [<TestCase("source,bad-get,bad-get", false)>]
+    let ``cache fill bounds source and integrity retries separately from capacity`` (sequence: string) (succeeds: bool) =
         task {
             let repositoryId = Guid.NewGuid()
             let directoryVersionId = Guid.NewGuid()
@@ -516,16 +665,16 @@ module ConnectCacheTests =
                                 elif request.Method = HttpMethod.Get then
                                     gets <- gets + 1
 
-                                    if gets = 1 then
-                                        return new HttpResponseMessage(HttpStatusCode.NotFound)
-                                    else
-                                        return zipResponse bytes
+                                    if gets = 1 then return new HttpResponseMessage(HttpStatusCode.NotFound)
+                                    elif replies[posts - 1] = "bad-get" then return zipResponse [| 5uy; 9uy |]
+                                    else return zipResponse bytes
                                 else
                                     let! body = request.Content.ReadAsStringAsync(token)
                                     posts <- posts + 1
                                     body |> should contain $"permit-{posts}"
 
                                     match replies[posts - 1] with
+                                    | "bad-get"
                                     | "success" -> return new HttpResponseMessage(HttpStatusCode.NoContent)
                                     | "capacity" -> return jsonResponse HttpStatusCode.TooManyRequests { Code = "CacheFillCapacityExceeded"; Detail = "Full." }
                                     | _ ->
@@ -562,18 +711,25 @@ module ConnectCacheTests =
             timers |> should equal 1
             delays.Count |> should equal (posts - 1)
 
+            let mismatches =
+                replies
+                |> Array.filter ((=) "bad-get")
+                |> Array.length
+
+            gets
+            |> should equal (1 + mismatches + (if succeeds then 1 else 0))
+
             delays[0]
             |> should equal (TimeSpan.FromMilliseconds(100.0))
 
             match result with
-            | Ok actual when succeeds ->
-                actual |> should equal bytes
-                gets |> should equal 2
+            | Ok actual when succeeds -> actual |> should equal bytes
+            | Error error when not succeeds && Array.last replies = "bad-get" ->
+                error.Error
+                |> should contain "BLAKE3 verification failed"
             | Error error when not succeeds ->
                 error.Error
                 |> should contain $"CacheSourceUnavailable: Failure {posts}."
-
-                gets |> should equal 1
             | _ -> Assert.Fail($"Unexpected result for {sequence}.")
         }
 
@@ -847,6 +1003,167 @@ module ConnectCacheTests =
             requestNumber |> should equal 1
             zipStagingCount |> should equal 0
             workingDirectoryUpdateCount |> should equal 0
+        }
+
+    /// Exercise Connect, the fill coordinator and storage together. Only Server replies and HTTP transport are synthetic.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``Connect repairs a ZIP with a fresh grant or cancels during mismatch backoff`` (cancel: bool) =
+        task {
+            let repository = Guid.NewGuid()
+            let version = Guid.NewGuid()
+            use buffer = new MemoryStream()
+
+            do
+                use archive = new ZipArchive(buffer, ZipArchiveMode.Create, true)
+                use writer = new StreamWriter(archive.CreateEntry("example.txt").Open())
+                writer.Write("verified content")
+
+            let bytes = buffer.ToArray()
+            let original = createPreparation repository version "permit-1" bytes
+            let artifact = original.Artifact
+
+            let tuple =
+                {
+                    Kind = CacheArtifactGrantContract.ArtifactKind
+                    CanonicalIdentity = CacheArtifactStore.canonicalIdentity artifact.RepositoryId artifact.DirectoryVersionId artifact.Blake3Hash
+                    RepositoryId = artifact.RepositoryId
+                    DirectoryVersionId = artifact.DirectoryVersionId
+                    ExpectedBlake3 = artifact.Blake3Hash
+                }
+
+            let root = Directory.CreateTempSubdirectory("connect-repair-")
+            let database = Path.Combine(root.FullName, "cache.db")
+
+            let store =
+                match CacheStore.openStore database with
+                | Opened store -> store
+                | CacheDatabaseInUse -> failwith "The isolated Cache database is already in use."
+
+            try
+                let artifacts = CacheArtifactStore.create store (Path.Combine(root.FullName, "managed"))
+                use initial = new MemoryStream(bytes, false)
+
+                CacheArtifactStore.commit artifacts tuple initial
+                |> should equal Filled
+
+                let path = CacheArtifactStore.finalPathForTest artifacts tuple
+                let damaged = Array.copy bytes
+                damaged[0] <- damaged[0] ^^^ 1uy
+                File.WriteAllBytes(path, damaged)
+                let mutable sources = 0
+                let mutable preparations = 0
+                let mutable posts = 0
+                let mutable gets = 0
+                let mutable consumed = 0
+                let mutable now = original.ArtifactGrantExpiresAt.AddSeconds(-1.0)
+                use cancellation = new CancellationTokenSource()
+
+                use handler =
+                    { new HttpMessageHandler() with
+                        override _.SendAsync(request, _) =
+                            task {
+                                match request.RequestUri.AbsolutePath with
+                                | "/cache/redeemDirectoryVersionZipFill" ->
+                                    let source = { Artifact = artifact; SourceUri = "https://source.invalid/file.zip"; SourceExpiresAt = now.AddMinutes(5.0) }
+                                    return jsonResponse HttpStatusCode.OK (GraceReturnValue.Create source "repair")
+                                | "/file.zip" ->
+                                    sources <- sources + 1
+
+                                    if sources = 1 then
+                                        return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                                    else
+                                        now <- original.ArtifactGrantExpiresAt
+                                        return zipResponse bytes
+                                | route -> return failwith $"Unexpected route {route}."
+                            }
+                    }
+
+                use client = new HttpClient(handler, false)
+                use key = CacheProcessKey.Create()
+                use coordinator = new CacheFillCoordinator(artifacts, key, Uri("https://server.invalid/"), client, 1)
+
+                let dependencies: ConnectCache.Dependencies =
+                    {
+                        Prepare =
+                            fun _ ->
+                                preparations <- preparations + 1
+                                let value = createPreparation repository version $"permit-{preparations}" bytes
+                                let prepared = { value with ArtifactGrantExpiresAt = now.AddSeconds(1.0) }
+                                Task.FromResult(Ok(GraceReturnValue.Create prepared "repair"))
+                        Send =
+                            fun request token ->
+                                task {
+                                    if request.RequestUri.AbsolutePath = "/fill-public-key" then
+                                        return jsonResponse HttpStatusCode.OK key.PublicJwk
+                                    elif request.Method = HttpMethod.Post then
+                                        posts <- posts + 1
+                                        let! fill = request.Content.ReadFromJsonAsync<Grace.Cache.CacheFillRequest>(Constants.JsonSerializerOptions, token)
+                                        fill.Permit |> should equal $"permit-{posts + 1}"
+
+                                        match! coordinator.Fill(artifact.RepositoryId, artifact.DirectoryVersionId, fill.Permit, token) with
+                                        | Ok _ -> return new HttpResponseMessage(HttpStatusCode.NoContent)
+                                        | Error SourceUnavailable ->
+                                            return jsonResponse HttpStatusCode.ServiceUnavailable { Code = "CacheSourceUnavailable"; Detail = "retry" }
+                                        | Error error -> return failwith $"Unexpected fill error {error}."
+                                    else
+                                        gets <- gets + 1
+
+                                        request.Headers.Authorization.Parameter
+                                        |> should equal (if gets = 1 then "grant-permit-1" else "grant-permit-4")
+
+                                        match CacheArtifactStore.locateForGet artifacts tuple with
+                                        | Ok stream -> return new HttpResponseMessage(HttpStatusCode.OK, Content = new StreamContent(stream))
+                                        | Error error -> return failwith $"Unexpected GET error {error}."
+                                }
+                        StartTimer = fun () -> fun () -> TimeSpan.Zero
+                        Delay =
+                            fun _ token ->
+                                if cancel then cancellation.Cancel()
+                                Task.Delay(TimeSpan.Zero, token)
+                        UtcNow = fun () -> now
+                    }
+
+                /// Consumption must start at the beginning of the verified archive.
+                let consume (stream: Stream) =
+                    task {
+                        consumed <- consumed + 1
+                        stream.Position |> should equal 0L
+                        use archive = new ZipArchive(stream, ZipArchiveMode.Read, true)
+                        use reader = new StreamReader(archive.GetEntry("example.txt").Open())
+                        return! reader.ReadToEndAsync()
+                    }
+
+                try
+                    let! result =
+                        ConnectCache.useVerifiedZipWith
+                            dependencies
+                            (Uri("http://localhost:5341/"))
+                            artifact.RepositoryId
+                            artifact.DirectoryVersionId
+                            "repair"
+                            cancellation.Token
+                            consume
+
+                    if cancel then Assert.Fail("Expected cancellation during mismatch recovery.")
+
+                    match result with
+                    | Ok content -> content |> should equal "verified content"
+                    | Error error -> Assert.Fail(error.Error)
+                with
+                | :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
+
+                (preparations, gets, posts, sources, consumed)
+                |> should equal (if cancel then (1, 1, 0, 0, 0) else (4, 2, 2, 2, 1))
+
+                File.ReadAllBytes(path)
+                |> should equal (if cancel then damaged else bytes)
+            finally
+                use connection = CacheStore.openConnection database
+                connection.Close()
+                Microsoft.Data.Sqlite.SqliteConnection.ClearPool(connection)
+                CacheStore.disposeStore store
+                root.Delete(true)
         }
 
     /// An expired grant is replaced before the required independent post-fill GET.

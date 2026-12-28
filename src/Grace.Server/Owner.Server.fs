@@ -24,7 +24,6 @@ open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Linq
 open System.Threading.Tasks
 
@@ -35,8 +34,6 @@ module Owner =
     type Validations<'T when 'T :> OwnerParameters> = 'T -> ValueTask<Result<unit, OwnerError>> array
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Owner.Server")
-
-    let activitySource = new ActivitySource("Owner")
 
     /// Generic processor for all Owner commands.
     let processCommandWithPostSuccess<'T when 'T :> OwnerParameters>
@@ -52,7 +49,6 @@ module Owner =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -62,12 +58,6 @@ module Owner =
                 /// Coordinates handle command processing for Grace Server.
                 let handleCommand (ownerId: string) cmd =
                     task {
-                        let t = cmd.GetType()
-
-                        let isSupported =
-                            not <| (isNull t.Namespace)
-                            && t.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)
-
                         let ownerGuid = Guid.Parse(ownerId)
                         let actorProxy = Owner.CreateActorProxy ownerGuid (getCorrelationId context)
                         let metadata = createMetadata context
@@ -202,7 +192,6 @@ module Owner =
         (answer: 'U -> HttpContext -> Task<HttpContext option>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters

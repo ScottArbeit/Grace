@@ -20,9 +20,7 @@ open Microsoft.AspNetCore.Mvc
 open Microsoft.Extensions.Logging
 open NodaTime
 open System
-open OpenTelemetry.Trace
 open System.Globalization
-open System.Diagnostics
 open System.Threading.Tasks
 open System.Text.Json
 
@@ -31,11 +29,8 @@ module Diff =
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> DiffParameters> = 'T -> ValueTask<Result<unit, DiffError>> array
 
-    let activitySource = new ActivitySource("Diff")
-
     //    task {
     //        try
-    //            use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
     //            let! parameters = context |> parse<'T>
     //            let validationResults = validations parameters context
     //            let! validationsPassed = validationResults |> areValid
@@ -103,7 +98,6 @@ module Diff =
             let graceIds = getGraceIds context
 
             try
-                use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
                 let validationResults = validations parameters
                 let! validationsPassed = validationResults |> allPass
 
