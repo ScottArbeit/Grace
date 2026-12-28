@@ -347,6 +347,9 @@ jobs:
             pwsh -NoProfile -File "./scripts/tests/diagnose-$kind-size.Tests.ps1"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+          pwsh -NoProfile -File ./scripts/tests/repair-manifest-contribution.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # See the same steps in the full job.
       - name: Save the test times
         if: github.event_name == 'pull_request'
