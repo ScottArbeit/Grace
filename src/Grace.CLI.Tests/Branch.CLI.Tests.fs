@@ -996,7 +996,8 @@ module BranchCommandTests =
             |> fst
 
         let read = deserialize<Grace.Shared.Parameters.DirectoryVersion.GetParameters> (Encoding.UTF8.GetString(bodies[readIndex]))
-        Guid.Parse(read.DirectoryVersionId) |> should equal selectedRootId
+        let requestedRootId = Guid.Parse(read.DirectoryVersionId)
+        requestedRootId |> should equal selectedRootId
 
         requests
         |> Seq.filter (fun request -> request.StartsWith("GET /authenticate/oidc/", StringComparison.Ordinal))
