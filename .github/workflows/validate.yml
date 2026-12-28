@@ -34,6 +34,9 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: 'true'
+      DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -55,29 +58,37 @@ jobs:
         uses: actions/setup-dotnet@v5
         with:
           global-json-file: global.json
+          dotnet-version: '10.0.x'
+      - name: Restore and test the pinned formatter
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet tool restore
+          pwsh -NoProfile -File scripts/fantomas.ps1 Version
+          pwsh -NoProfile -File scripts/test-fantomas.ps1
       - name: Check Fantomas formatting on changed F# files
         shell: bash
         run: |
           set -euo pipefail
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_SHA:-}" ]; then
-            changed_fs=$(git diff --name-only --diff-filter=ACMR "${GITHUB_BASE_SHA}" HEAD -- 'src/**/*.fs' 'src/**/*.fsi' 'src/**/*.fsx' | sed 's|^src/||')
-            if [ -n "${changed_fs}" ]; then
-              dotnet tool restore
-              pushd src >/dev/null
-              mapfile -t files <<< "${changed_fs}"
+            pushd src >/dev/null
+            git diff --relative --name-only -z --diff-filter=ACMR "${GITHUB_BASE_SHA}" HEAD -- '*.fs' '*.fsi' '*.fsx' > "$RUNNER_TEMP/fantomas-files"
+            mapfile -d '' -t files < "$RUNNER_TEMP/fantomas-files"
+            if [ "${#files[@]}" -ne 0 ]; then
               check_status=0
-              dotnet tool run fantomas --check "${files[@]}" || check_status=$?
+              pwsh -NoProfile -File ../scripts/fantomas.ps1 Check "${files[@]/#/./}" || check_status=$?
               if [ "${check_status}" -ne 0 ]; then
                 # Show the edits Fantomas wants in the checked files, then fail with the check's own exit code.
                 echo "Fantomas check failed. Formatting changes for the checked files:"
-                dotnet tool run fantomas "${files[@]}" || true
+                pwsh -NoProfile -File ../scripts/fantomas.ps1 Format "${files[@]/#/./}" || true
                 git --no-pager diff -- "${files[@]}" || true
                 exit "${check_status}"
               fi
-              popd >/dev/null
             else
               echo "No changed F# files in this PR."
             fi
+            popd >/dev/null
           else
             echo "Skipping PR-scoped Fantomas check on non-PR trigger."
           fi
