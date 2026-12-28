@@ -3,11 +3,9 @@ namespace Grace.Shared
 open Blake3
 open Grace.Types.Common
 open Grace.Shared.Utilities
-open Microsoft.Extensions.Logging
 open Microsoft.Extensions.ObjectPool
 open System
 open System.Buffers
-open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
 open System.Linq
@@ -17,6 +15,17 @@ open System.Threading.Tasks
 
 /// Contains services helpers.
 module Services =
+
+    /// Checks one snapshot's explicit file and directory paths without changing the spelling used for storage and hashing.
+    let tryFindRepositoryPathCollision (paths: seq<RelativePath>) =
+        let slots = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+        paths
+        |> Seq.tryPick (fun path ->
+            if slots.Add(path.Replace('\\', '/')) then
+                None
+            else
+                Some $"Repository contains colliding entries at '{path}'.")
 
     /// Adds a property to a GraceResult instance.
     let enhance<'T> key value (result: GraceResult<'T>) =
@@ -328,21 +337,6 @@ module Services =
         let preimageBytes = Encoding.UTF8.GetBytes preimage
         let sha256Bytes = SHA256.HashData preimageBytes
         Sha256Hash(byteArrayToString sha256Bytes)
-
-    /// Computes the SHA-256 value for a given relative directory.
-    ///
-    /// Sha256Hash values for directories are computed from a versioned DirectoryVersion preimage.
-    let computeSha256ForDirectory (relativeDirectoryPath: RelativePath) (directories: List<LocalDirectoryVersion>) (files: List<LocalFileVersion>) =
-        let directoryEntries =
-            directories
-            |> Seq.map (fun directory ->
-                DirectoryVersionPreimageEntry.Directory directory.RelativePath directory.Size (Blake3Hash String.Empty) directory.Sha256Hash)
-
-        let fileEntries =
-            files
-            |> Seq.map (fun file -> DirectoryVersionPreimageEntry.File file.RelativePath file.Size (Blake3Hash String.Empty) file.Sha256Hash)
-
-        computeSha256ForDirectoryEntries relativeDirectoryPath (Seq.append directoryEntries fileEntries)
 
     /// Gets the total size of the files contained within this specific directory. This does not include the size of any subdirectories.
     let getDirectorySize (files: IList<FileVersion>) =

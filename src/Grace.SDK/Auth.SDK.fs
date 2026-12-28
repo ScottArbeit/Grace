@@ -108,7 +108,7 @@ module Auth =
                 use httpClient = ClientIdentity.getHttpClient correlationId
                 let startTime = getCurrentInstant ()
 
-                let graceServerUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
+                let graceServerUri = ServerAddress.resolveGraceServerUri ()
                 let serverUri = Uri($"{graceServerUri}/authenticate/oidc/config")
 
                 let! response = Constants.DefaultAsyncRetryPolicy.ExecuteAsync(fun _ -> httpClient.GetAsync(serverUri))

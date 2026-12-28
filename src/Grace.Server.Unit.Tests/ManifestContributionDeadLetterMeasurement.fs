@@ -74,12 +74,6 @@ module DeadLetter =
         not (String.IsNullOrWhiteSpace boundedReason)
         && boundedReason.Length <= MaximumReasonCharacters
 
-    /// Requires the exact witness to appear in the DLQ on delivery eleven with inspectable broker diagnostics.
-    let deadLetterObservationPasses expectedMessageId observedMessageId deliveryCount brokerReason =
-        identityMatches expectedMessageId observedMessageId
-        && deliveryCount = DeadLetterDeliveryCount
-        && brokerReasonPasses brokerReason
-
     /// Requires terminal cleanup to remove the exact witness from both active and dead-letter subqueues.
     let cleanupComplete expectedMessageId (activeMessageIds: string array) (deadLetterMessageIds: string array) =
         Array.append activeMessageIds deadLetterMessageIds

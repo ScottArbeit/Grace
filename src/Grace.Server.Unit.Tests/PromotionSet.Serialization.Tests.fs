@@ -1103,7 +1103,6 @@ type PromotionSetSerializationTests() =
             :> Task)
 
 open Grace.Types.Queue
-open Grace.Types.Visibility
 
 /// Supplies Orleans identity for the terminal lookup control.
 type IPromotionLookupBranch =
