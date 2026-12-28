@@ -3,8 +3,10 @@ namespace Grace.Cache
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Net
 open System.Net.Http
 open System.Net.Http.Json
+open System.Net.Sockets
 open System.Security.Cryptography
 open System.Text
 open System.Threading
@@ -53,6 +55,7 @@ type CacheFillError =
     | CapacityExceeded
     | RedemptionFailed
     | SourceFailed
+    | SourceUnavailable
     | IntegrityFailed
     | TupleConflict
     | RecoveryRequired
@@ -85,39 +88,77 @@ type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey
 
         operation.Value
 
-    /// Recheck after joining so late redemptions reuse verified bytes. Only a new download takes one of the limited places, and
-    /// callers that join it share its result. Publication owns recovery decisions.
+    /// Only transient source statuses warrant preparing a new permit and trying the download again.
+    let sourceError status =
+        match status with
+        | HttpStatusCode.RequestTimeout
+        | HttpStatusCode.TooManyRequests
+        | HttpStatusCode.InternalServerError
+        | HttpStatusCode.BadGateway
+        | HttpStatusCode.ServiceUnavailable
+        | HttpStatusCode.GatewayTimeout -> SourceUnavailable
+        | _ -> SourceFailed
+
+    /// The initiating fill POST is already waiting when the source GET starts. Use the 15-second connectivity
+    /// timeout from Utilities.getHttpClient for headers only, so the Cache can reply before the POST times out.
+    let getSourceHeaders (uri: Uri) =
+        task {
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
+
+            try
+                let! response = httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                return Some response
+            with
+            | :? OperationCanceledException as ex when
+                timeout.IsCancellationRequested
+                || (ex.InnerException :? TimeoutException)
+                ->
+                return None
+        }
+
+    /// A fill after a failed GET checks the stored ZIP once. Reports that overlap share this check and any replacement.
     let retrieve (source: DirectoryVersionZipFillSource) tuple =
         task {
             let artifact = source.Artifact
 
-            match CacheArtifactStore.inspect store tuple with
+            let outcome, damaged = CacheArtifactStore.inspectForFill store tuple
+
+            match outcome with
             | Hit _ -> return Ok artifact
-            | _ ->
+            | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
+            | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
+            | Rejected _
+            | Filled -> return Error IntegrityFailed
+            | Absent ->
                 if not (capacity.Wait(0)) then
                     return Error CapacityExceeded
                 else
                     try
                         try
-                            use! sourceResponse = httpClient.GetAsync(Uri(source.SourceUri), HttpCompletionOption.ResponseHeadersRead)
+                            match! getSourceHeaders (Uri(source.SourceUri)) with
+                            | None -> return Error SourceUnavailable
+                            | Some response ->
+                                use sourceResponse = response
 
-                            if not sourceResponse.IsSuccessStatusCode then
-                                return Error SourceFailed
-                            else
-                                use! sourceStream = sourceResponse.Content.ReadAsStreamAsync()
+                                if not sourceResponse.IsSuccessStatusCode then
+                                    return Error(sourceError sourceResponse.StatusCode)
+                                else
+                                    use! sourceStream = sourceResponse.Content.ReadAsStreamAsync()
 
-                                match CacheArtifactStore.stage store tuple sourceStream with
-                                | Error _ -> return Error IntegrityFailed
-                                | Ok staged ->
-                                    match CacheArtifactStore.publishStaged store staged with
-                                    | Filled
-                                    | Hit _ -> return Ok artifact
-                                    | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
-                                    | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
-                                    | CacheArtifactOutcome.Rejected _
-                                    | CacheArtifactOutcome.Absent -> return Error IntegrityFailed
+                                    match CacheArtifactStore.stage store tuple sourceStream with
+                                    | Error _ -> return Error IntegrityFailed
+                                    | Ok staged ->
+                                        match CacheArtifactStore.publishAfterInspection store damaged staged with
+                                        | Filled
+                                        | Hit _ -> return Ok artifact
+                                        | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
+                                        | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
+                                        | CacheArtifactOutcome.Rejected _
+                                        | CacheArtifactOutcome.Absent -> return Error IntegrityFailed
                         with
                         | :? HttpRequestException
+                        | :? HttpIOException -> return Error SourceUnavailable
+                        | :? IOException as ex when (ex.InnerException :? SocketException) -> return Error SourceUnavailable
                         | :? IOException -> return Error SourceFailed
                     finally
                         capacity.Release() |> ignore

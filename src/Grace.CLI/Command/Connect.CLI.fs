@@ -745,7 +745,7 @@ module Connect =
         let mutable duplicateDirectoryId = None
 
         for directoryVersionDto in directoryVersionDtos do
-            let directory = directoryVersionDto.DirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow
+            let directory = Grace.CLI.Services.confirmedLocalDirectoryVersion directoryVersionDto.DirectoryVersion DateTime.UtcNow
 
             if not (targetIndex.TryAdd(directory.DirectoryVersionId, directory)) then
                 duplicateDirectoryId <- Some directory.DirectoryVersionId

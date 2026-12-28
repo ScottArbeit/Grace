@@ -466,6 +466,42 @@ module LocalStateDbTests =
                 Assert.That(storedStatus.RootDirectoryBlake3Hash, Is.EqualTo(rootBlake3))
             })
 
+    /// Both local snapshots keep the confirmed reference, including after an incremental status write.
+    [<Test>]
+    let ``saved file metadata survives status and object cache writes`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let id = Guid.NewGuid()
+                let file = createFileVersion "a" "sha" false 1L (getCurrentInstant ()) DateTime.UtcNow
+                let root = createDirectoryVersion configuration id Constants.RootDirectoryPath "root" Array.empty [| file |] 1L DateTime.UtcNow
+                let saved = Grace.CLI.Services.confirmedLocalDirectoryVersion root.ToDirectoryVersion DateTime.UtcNow
+                let status = { createTestStatus id root.Sha256Hash 123L with Index = GraceIndex(); RootDirectoryBlake3Hash = root.Blake3Hash }
+                status.Index[ id ] <- saved
+                do! LocalStateDb.replaceStatusSnapshot path status
+                let! first = LocalStateDb.readStatusSnapshot path
+
+                Grace.CLI.Services.trySavedContentReference id first.Index[id].Files[0]
+                |> should equal (Some FileContentReference.WholeFileContent)
+
+                do! LocalStateDb.applyStatusIncremental path status [ saved ] Seq.empty
+                do! LocalStateDb.upsertObjectCache path [ saved ]
+                let! second = LocalStateDb.readStatusSnapshot path
+                use connection = openRawConnection path
+                use command = connection.CreateCommand()
+                command.CommandText <- "SELECT saved_content_reference FROM object_cache_directory_files WHERE relative_path = 'a';"
+
+                Assert.That(
+                    command.ExecuteScalar(),
+                    Is.EqualTo(
+                        second.Index[id].Files[0]
+                            .SavedContentReference
+                            .Value
+                    )
+                )
+            })
+
+
     /// Missing-cursor recovery inserts a boundary only while the complete materialized status root remains current.
     [<Test; Category("CurrentBranchCursorReplay")>]
     let ``missing remote reference boundary is established by exact local root CAS`` () =
@@ -492,7 +528,11 @@ module LocalStateDbTests =
                         EventCursor = "branch-event-v1:4"
                     }
 
-                let! stored = LocalStateDb.establishRemoteReferenceBoundaryIfAbsent configuration.GraceStatusFile status boundary CancellationToken.None
+                // `grace branch create` passes only the root identity, so the saved root row must be checked by the insert.
+                let statusWithoutIndex = { status with Index = GraceIndex() }
+
+                let! stored =
+                    LocalStateDb.establishRemoteReferenceBoundaryIfAbsent configuration.GraceStatusFile statusWithoutIndex boundary CancellationToken.None
 
                 let! durable = LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
 
@@ -3725,6 +3765,37 @@ module LocalStateDbTests =
 
         executeScalarInt connection "SELECT COUNT(*) FROM pragma_foreign_key_check;" |> should equal 0
 
+    /// A Branch switch must copy or clear a confirmed reference even when the file and its parent keep the same hashes and IDs.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``Branch switch matches a full rewrite when only the saved content reference changes`` (saveReference: bool) =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let expectedPath = Path.Combine(root, "full.db")
+                let id = Guid.NewGuid()
+                let sha = String.replicate 64 "a"
+                let blake = String.replicate 64 "b"
+                let status, directory = completionStatus configuration id sha blake 1L
+                let file = createFileVersion "a" "sha" false 1L (getCurrentInstant ()) directory.LastWriteTimeUtc
+                directory.Files.Add(file)
+                let confirmed = Grace.CLI.Services.confirmedLocalDirectoryVersion directory.ToDirectoryVersion directory.LastWriteTimeUtc
+                let reference = confirmed.Files[0].SavedContentReference.Value
+                let saved = { file with SavedContentReference = Some reference }
+                directory.Files[0] <- if saveReference then file else saved
+                do! writeFullSnapshot dbPath status
+                do! writeFullSnapshot expectedPath status
+
+                directory.Files[0] <- if saveReference then saved else file
+                do! writeFullSnapshot expectedPath status
+                let target, operation, details = completionTargetAndOperation configuration id sha blake
+                let! _ = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath status status.Index.Values details target operation
+
+                let! actual = LocalStateDb.readStatusSnapshot dbPath
+                actual.Index[id].Files[0].SavedContentReference |> should equal directory.Files[0].SavedContentReference
+                assertSwitchSnapshot dbPath expectedPath
+            })
+
     /// Counts actual SQLite changes outside the one DirectoryVersion whose files acquire a different parent ID.
     [<Test>]
     let ``Branch switch with one changed file leaves unrelated rows untouched among 10000 files`` () =
@@ -4807,6 +4878,101 @@ module LocalStateDbTests =
                     let row = String.Join("|", values)
                     $"{table}: {row}"
         |]
+
+    /// An upgrade keeps both file rows and leaves the representation unknown until Save reads the previous tree.
+    [<Test>]
+    let ``adding saved content references preserves existing status and cache rows and falls back on Save`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let id = Guid.NewGuid()
+
+                let file =
+                    createFileVersionWithHashes
+                        "kept.bin"
+                        (String.replicate 64 "a")
+                        (String.replicate 64 "b")
+                        true
+                        37L
+                        (Instant.FromUnixTimeTicks(123L))
+                        DateTime.UtcNow
+
+                let entries =
+                    [|
+                        Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+                    |]
+
+                let sha = Grace.Shared.Services.computeSha256ForDirectoryEntries Constants.RootDirectoryPath entries
+                let blake = Grace.Shared.Services.computeBlake3ForDirectory Constants.RootDirectoryPath entries
+                let status, root = completionStatus configuration id sha blake 123L
+                root.Files.Add file
+                root.Size <- file.Size
+                do! LocalStateDb.replaceStatusSnapshot path status
+                do! LocalStateDb.upsertObjectCache path [ root ]
+
+                /// Compare every stored field in the two populated tables before and after the upgrade.
+                let fileRows db =
+                    readAllRows db
+                    |> Array.filter (fun row ->
+                        row.StartsWith("status_files: ")
+                        || row.StartsWith("object_cache_directory_files: "))
+
+                let original = fileRows path
+                original.Length |> should equal 2
+
+                // A fresh path makes the first read run initialization against the previous schema.
+                let legacy = Path.ChangeExtension(path, "legacy.db")
+
+                do
+                    use source = openRawConnection path
+                    use destination = openRawConnection legacy
+                    source.BackupDatabase(destination)
+                    executeNonQuery destination "ALTER TABLE status_files DROP COLUMN saved_content_reference;"
+                    executeNonQuery destination "ALTER TABLE object_cache_directory_files DROP COLUMN saved_content_reference;"
+
+                let! previous = LocalStateDb.readStatusSnapshot legacy
+                fileRows legacy |> should equal original
+
+                LocalStateDb.validateCompleteStatusTree previous
+                |> Result.isOk
+                |> should equal true
+
+                previous.Index[id].Files[0].SavedContentReference
+                |> Option.isNone
+                |> should equal true
+
+                use connection = openRawConnection legacy
+
+                for table in
+                    [
+                        "status_files"
+                        "object_cache_directory_files"
+                    ] do
+                    executeScalarInt connection $"SELECT COUNT(*) FROM {table} WHERE saved_content_reference IS NULL;"
+                    |> should equal 1
+
+                let operations: Grace.CLI.Services.MissingDirectoryVersionRecoveryOperations =
+                    {
+                        SaveDirectoryVersions = fun _ -> failwith "Unexpected Save during lookup"
+                        EnsureLocalFileContent = fun _ -> failwith "Unexpected local file read"
+                        UploadFileVersions = fun _ -> failwith "Unexpected upload"
+                        NewDirectoryVersionId = fun () -> failwith "Unexpected rebuild"
+                        GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read"
+                    }
+
+                let reads = List<DirectoryVersionId>()
+
+                /// Supply the complete previous tree to the production Save resolver.
+                let readTree rootId =
+                    reads.Add rootId
+                    Task.FromResult(Ok [| root.ToDirectoryVersion |])
+
+                let changed = previous.Index[ id ].CopyForUpdate()
+                changed.DirectoryVersionId <- Guid.NewGuid()
+                let! result = Grace.CLI.Services.resolveSaveInputs operations previous readTree [ changed ] Array.empty
+                reads |> Seq.toList |> should equal [ id ]
+                result |> Result.isOk |> should equal true
+            })
 
     /// Verifies that a write reports SQLite's own error, and changes nothing, when SQLite has already cancelled the transaction.
     [<TestCase("replace status", "AFTER INSERT ON meta WHEN NEW.key = 'LocalStatusRevision'")>]

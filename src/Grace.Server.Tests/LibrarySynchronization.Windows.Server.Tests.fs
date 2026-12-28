@@ -3861,7 +3861,7 @@ module LibrarySynchronizationWindowsServerTests =
                             "Json"
                         |]
 
-                // Watch starts a sync run at least every 5 seconds; allow three intervals.
+                // Both waits rely on prompt notifications. The 60-second idle fallback exceeds both timeouts.
                 let! folders =
                     within (TimeSpan.FromSeconds 15.0) (fun () ->
                         Directory.Exists(Path.Combine(copyA, "Second"))

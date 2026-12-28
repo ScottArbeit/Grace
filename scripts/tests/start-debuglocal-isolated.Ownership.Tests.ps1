@@ -1013,7 +1013,7 @@ function New-FakeGet($Status, [string] $Content, [string] $Throw) {
 # - Auth.Me returns GraceReturnValue.Create of AuthInfo (Auth.Server.fs:92-112, Common.Types.fs:1098-1112), so the
 #   envelope is ReturnValue, EventTime, CorrelationId, and an empty Properties, and AuthInfo is GraceUserId, Claims, and
 #   RawClaims (Auth.Server.fs:25), all PascalCase: Grace sets no naming policy (Constants.Shared.fs:56).
-# - Giraffe writes it with Constants.JsonSerializerOptions (Startup.Server.fs:2266-2267, Services.Server.fs:131), which
+# - Giraffe writes it with Constants.JsonSerializerOptions (Startup.Server.fs:2266-2267, Services.returnResult), which
 #   adds FSharp.SystemTextJson's converter, writing each (string * string) tuple as a two-string array, and NodaTime's,
 #   writing EventTime as an ISO-8601 UTC Instant (Constants.Shared.fs:45-63).
 # - TestAuth adds only grace_user_id for a request with no x-grace-claims or x-grace-groups header (TestAuth.Server.fs:39-61),

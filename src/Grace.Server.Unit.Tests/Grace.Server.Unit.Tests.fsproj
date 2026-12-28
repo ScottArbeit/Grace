@@ -60,6 +60,7 @@
     <Compile Include="Notification.Server.Tests.fs" />
     <Compile Include="PromotionSet.CommandValidation.Tests.fs" />
     <Compile Include="PromotionSet.DirectoryHash.Tests.fs" />
+    <Compile Include="PromotionSet.OverrideContent.Tests.fs" />
     <Compile Include="Diff.Actor.Tests.fs" />
     <Compile Include="PersonalAccessToken.Actor.Tests.fs" />
     <Compile Include="UploadSession.Actor.Tests.fs" />
@@ -97,6 +98,7 @@
     <Compile Include="Reminder.Actor.Tests.fs" />
     <Compile Include="CosmosTestContainer.fs" />
     <Compile Include="RefusedField.Server.Tests.fs" />
+    <Compile Include="ReminderList.Server.Tests.fs" />
     <Compile Include="EventPublication.Continuation.Server.Tests.fs" />
     <Compile Include="EventPublication.NoSendRecovery.Tests.fs" />
     <Compile Include="AccessControlBranchRead.Tests.fs" />
@@ -126,15 +128,18 @@
     <Compile Include="WebhookDispatch.Server.Tests.fs" />
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
+    <Compile Include="Branch.Relationship.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
+    <Compile Include="Branch.Storage.Tests.fs" />
     <Compile Include="PromotionQueue.RepeatedEnqueue.Tests.fs" />
     <Compile Include="DirectoryVersion.Notification.Actor.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
     <Compile Include="Branch.PromotionMode.Routes.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
+    <Compile Include="Branch.Relationship.Silo.Tests.fs" />
     <Compile Include="DirectoryVersion.IncompleteTree.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
     <Compile Include="PromotionSet.RecomputeTrees.Tests.fs" />
@@ -150,9 +155,13 @@
     <Compile Include="Artifact.DeletionRetry.Silo.Tests.fs" />
     <Compile Include="ArtifactSizeDiagnosis.Silo.Tests.fs" />
     <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
+    <Compile Include="WorkItem.Update.Silo.Tests.fs" />
     <Compile Include="WorkItem.RepositoryKey.Silo.Tests.fs" />
     <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />
+    <Compile Include="ManifestContributionWorkflow.Silo.Tests.fs" />
+    <Compile Include="RetireOnFailedSave.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
+    <Compile Include="WebhookRules.Actor.Tests.fs" />
     <Compile Include="ValidationSet.Actor.Tests.fs" />
     <Compile Include="Validations.Server.Tests.fs" />
     <Compile Include="ProjectBoundary.Unit.Tests.fs" />
@@ -163,8 +172,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
-    <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
     <PackageReference Include="FsCheck" Version="3.6.0" />
     <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
     <PackageReference Include="FsUnit" Version="8.0.0" />
