@@ -1287,7 +1287,11 @@ type DiffOwnershipTests() =
         /// Fail once, before the reminder is stored.
         let create reminder =
             reminders.Add reminder
-            if reminders.Count = 1 then Task.FromException(TimeoutException()) else Task.CompletedTask
+
+            if reminders.Count = 1 then
+                Task.FromException(TimeoutException())
+            else
+                Task.CompletedTask
 
         runScenario ignore None Guid.Empty Guid.Empty create (fun document activate ->
             task {
@@ -1328,8 +1332,11 @@ type DiffOwnershipTests() =
                 document.EnforceEtag <- true
                 let mutable retired = false
                 let! actor = activate (fun () -> retired <- true)
-                if committed then document.AfterCommit <- fun _ -> raise (TimeoutException())
-                else document.BeforeCommit <- fun _ -> raise (TimeoutException())
+
+                if committed then
+                    document.AfterCommit <- fun _ -> raise (TimeoutException())
+                else
+                    document.BeforeCommit <- fun _ -> raise (TimeoutException())
 
                 let! failed = actor.Compute repositoryId correlationId
                 Assert.That(failed |> Option.exists Result.isError, Is.True)

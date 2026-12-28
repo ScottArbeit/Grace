@@ -215,8 +215,7 @@ module Diff =
 
         interface IDiffActor with
             /// Schedule a reminder for the currently published Diff.
-            member this.ScheduleReminderAsync reminderType delay state correlationId =
-                this.ScheduleReminderFor diffDto reminderType delay state correlationId
+            member this.ScheduleReminderAsync reminderType delay state correlationId = this.ScheduleReminderFor diffDto reminderType delay state correlationId
 
             /// Receives a Grace reminder.
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
