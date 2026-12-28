@@ -3917,7 +3917,11 @@ module LocalStateDbTests =
                 // Status compares all columns. The cache currently upserts every DirectoryVersion unconditionally.
                 let statusUpdates = if refreshTimes then 99 else 0
 
-                for table, expected in [ "status_directories", statusUpdates; "object_cache_directories", 99 ] do
+                for table, expected in
+                    [
+                        "status_directories", statusUpdates
+                        "object_cache_directories", 99
+                    ] do
                     executeScalarInt observer $"SELECT COUNT(DISTINCT path) FROM retained_writes WHERE source = '{table}' AND action = 'UPDATE';"
                     |> should equal expected
 
