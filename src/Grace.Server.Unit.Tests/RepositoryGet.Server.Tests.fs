@@ -208,42 +208,17 @@ type RepositoryCreatedNameCheck() =
     /// After a rename, the created (old) name still answers, as it does today through the cold lookup.
     [<Test>]
     member _.``a renamed repository still matches its created name``() =
-        Assert.That(
-            matches
-                [
-                    created "alpha-repo"
-                    NameSet(RepositoryName "beta-repo")
-                ]
-                "alpha-repo",
-            Is.True
-        )
+        Assert.That(matches [ created "alpha-repo"; NameSet(RepositoryName "beta-repo") ] "alpha-repo", Is.True)
 
     /// The current name also answers, including when the caller uses a different case.
     [<Test>]
     member _.``a renamed repository matches its current name``() =
-        Assert.That(
-            matches
-                [
-                    created "alpha-repo"
-                    NameSet(RepositoryName "beta-repo")
-                ]
-                "BETA-repo",
-            Is.True
-        )
+        Assert.That(matches [ created "alpha-repo"; NameSet(RepositoryName "beta-repo") ] "BETA-repo", Is.True)
 
     /// Only the created and current names can answer after successive renames.
     [<Test>]
     member _.``a renamed repository does not match an intermediate name``() =
-        Assert.That(
-            matches
-                [
-                    created "alpha-repo"
-                    NameSet "beta-repo"
-                    NameSet "gamma-repo"
-                ]
-                "beta-repo",
-            Is.False
-        )
+        Assert.That(matches [ created "alpha-repo"; NameSet "beta-repo"; NameSet "gamma-repo" ] "beta-repo", Is.False)
 
     /// A repository that reuses an erased repository's ID under another name doesn't answer for the erased name.
     [<Test>]
@@ -256,12 +231,4 @@ type RepositoryCreatedNameCheck() =
     /// A current name alone cannot establish that this record was created.
     [<Test>]
     member _.``a history that does not start with Created does not match``() =
-        Assert.That(
-            matches
-                [
-                    NameSet(RepositoryName "old-repo")
-                    created "old-repo"
-                ]
-                "old-repo",
-            Is.False
-        )
+        Assert.That(matches [ NameSet(RepositoryName "old-repo"); created "old-repo" ] "old-repo", Is.False)
