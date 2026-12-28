@@ -794,19 +794,21 @@ module PromotionSetCommand =
                 )
         | _ -> Error(GraceError.Create "A Branch is required. Use --branch to provide its ID or name." graceIds.CorrelationId)
 
-    /// Resolves the Branch from --branch, or from the current configuration when that option is omitted.
-    let private resolveTargetBranchId
+    /// Resolves the Branch from the given --branch option, or from the current configuration when that option is omitted.
+    /// Returns BranchId.Empty when the option was given a blank value.
+    let internal resolveTargetBranchId
         (getBranch: Parameters.Branch.GetBranchParameters -> Task<GraceResult<Grace.Types.Branch.BranchDto>>)
+        (branchOption: Option<string>)
         (parseResult: ParseResult)
         (graceIds: GraceIds)
         =
         task {
             let branchRaw =
-                parseResult.GetValue(Options.branch)
+                parseResult.GetValue(branchOption)
                 |> Option.ofObj
                 |> Option.defaultValue String.Empty
 
-            if isNull (parseResult.GetResult(Options.branch)) then
+            if isNull (parseResult.GetResult(branchOption)) then
                 return getCurrentBranchId graceIds
             elif String.IsNullOrWhiteSpace branchRaw then
                 // An explicit blank value, such as an empty script variable, is a mistake and must not select a Branch.
@@ -848,7 +850,7 @@ module PromotionSetCommand =
             try
                 if parseResult |> verbose then printParseResult parseResult
                 let graceIds = parseResult |> getNormalizedIdsAndNames
-                let! targetBranchIdResult = resolveTargetBranchId getBranch parseResult graceIds
+                let! targetBranchIdResult = resolveTargetBranchId getBranch Options.branch parseResult graceIds
 
                 match targetBranchIdResult with
                 | Error error -> return Error error

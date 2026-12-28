@@ -30,7 +30,6 @@ module Text =
         | DescriptionIsTooLong
         | DirectoryAlreadyExists
         | DirectoryDoesNotExist
-        | DirectorySha256HashAlreadyExists
         | DuplicateCorrelationId
         | EitherBranchIdOrBranchNameIsRequired
         | EitherDirectoryVersionIdOrSha256HashRequired
@@ -38,26 +37,20 @@ module Text =
         | EitherOwnerIdOrOwnerNameIsRequired
         | EitherRepositoryIdOrRepositoryNameIsRequired
         | EitherToBranchIdOrToBranchNameIsRequired
-        | ExceptionCaught
         | ExternalIsDisabled
         | FailedCommunicatingWithObjectStorage
         | FailedCreatingEmptyDirectoryVersion
         | FailedCreatingInitialBranch
-        | FailedRebasingInitialBranch
         | FailedCreatingInitialPromotion
-        | FailedToAddReference
         | FailedToGetUploadUrls
-        | FailedToRetrieveBranch
         | FailedUploadingFilesToObjectStorage
         | FailedWhileApplyingEvent
-        | FailedWhileSavingEvent
         | FileNotFoundInObjectStorage
         | FileSha256HashDoesNotMatch
         | FilesMustNotBeEmpty
         | GettingLatestVersion
         | GettingCurrentBranch
         | GraceConfigFileNotFound
-        | IndexFileNotFound
         | InitialPromotionMessage
         | InterprocessFileDeleted
         | InvalidBranchId
@@ -72,7 +65,6 @@ module Text =
         | InvalidLogicalDeleteDaysValue
         | InvalidMaxCountValue
         | InvalidNewName
-        | InvalidObjectStorageProvider
         | InvalidOrganizationId
         | InvalidOrganizationName
         | InvalidOrganizationType
@@ -89,25 +81,21 @@ module Text =
         | InvalidServerApiVersion
         | InvalidSha256Hash
         | InvalidSha256VersionHash
-        | InvalidSize
         | InvalidVisibilityValue
         | PromotionIsDisabled
         | PromotionNotAvailableBecauseThereAreNoPromotableReferences
         | MessageIsRequired
         | NotImplemented
-        | ObjectCacheFileNotFound
         | ObjectStorageException
         | Organization
         | OrganizationIdAlreadyExists
         | OrganizationNameAlreadyExists
         | OrganizationContainsRepositories
-        | OrganizationDoesNotExist
         | OrganizationIdDoesNotExist
         | OrganizationIdIsRequired
         | OrganizationIsDeleted
         | OrganizationIsNotDeleted
         | OrganizationNameIsRequired
-        | OrganizationTypeIsRequired
         | Owner
         | OwnerContainsOrganizations
         | OwnerDoesNotExist
@@ -136,18 +124,13 @@ module Text =
         | RepositoryIsAlreadyInitialized
         | RepositoryIsDeleted
         | RepositoryIsNotDeleted
-        | RepositoryIsNotEmpty
         | RepositoryNameIsRequired
         | RepositoryNameAlreadyExists
         | SaveIsDisabled
         | SavingDirectoryVersions
         | ScanningWorkingDirectory
         | SearchVisibilityIsRequired
-        | ServerRequestsMustIncludeXCorrelationIdHeader
-        | Sha256HashDoesNotExist
-        | Sha256HashDoesNotMatch
         | Sha256HashIsRequired
-        | Sha256VersionHashIsRequired
         | StringIsTooLong
         | TagIsDisabled
         | TestFailed

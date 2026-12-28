@@ -139,17 +139,23 @@ module Storage =
     let internal contentBlockPlacementFromUri (blobUriWithSasToken: Uri) etag =
         contentBlockPlacementFromUriUsingConfiguredEndpoint null String.Empty blobUriWithSasToken etag
 
-    /// Builds the local object-cache file name, including Blake3 when the FileVersion carries one.
-    let internal getLocalObjectCacheFileName (fileVersion: FileVersion) =
-        if String.IsNullOrWhiteSpace(string fileVersion.Blake3Hash) then
-            fileVersion.GetObjectFileName
-        else
-            let file = FileInfo($"{fileVersion.RelativePath}")
+    /// Deserialized FileVersions can bypass CreateWithHashes. Check syntax before using a digest in a path or request.
+    let internal hasValidFileBlake3 (fileVersion: FileVersion) =
+        not (isNull (box fileVersion))
+        && not (isNull fileVersion.Blake3Hash)
+        && Constants.Blake3FullHashRegex.IsMatch fileVersion.Blake3Hash
 
-            if file.Extension = String.Empty then
-                $"{file.Name}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}"
-            else
-                $"{file.Name.Replace(file.Extension, String.Empty)}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}{file.Extension}"
+    /// Builds the current cache name only for a FileVersion with a full BLAKE3 digest.
+    let internal getLocalObjectCacheFileName (fileVersion: FileVersion) =
+        if not (hasValidFileBlake3 fileVersion) then
+            invalidArg (nameof fileVersion) "Expected a BLAKE3 hash of 64 lowercase hexadecimal characters."
+
+        let file = FileInfo($"{fileVersion.RelativePath}")
+
+        if file.Extension = String.Empty then
+            $"{file.Name}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}"
+        else
+            $"{file.Name.Replace(file.Extension, String.Empty)}_{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}{file.Extension}"
 
     /// Reads a string response and attaches SDK lifecycle diagnostics to either success or error results.
     let internal readStringResponseWithLifecycle (response: HttpResponseMessage) correlationId errorPrefix =
@@ -189,18 +195,13 @@ module Storage =
             do! gzStream.CopyToAsync(fileWriter)
         }
 
-    /// Reads a completed local file and returns true when its content hash is the one in the FileVersion. That is the BLAKE3 hash when
-    /// the FileVersion has one. An older FileVersion may have only a SHA-256 hash.
+    /// Checks the downloaded bytes against the recorded BLAKE3 digest before publishing the file.
     let private hasExpectedContent (fileVersion: FileVersion) (path: string) =
         task {
             use stream = File.Open(path, fileStreamOptionsRead)
 
-            if String.IsNullOrWhiteSpace fileVersion.Blake3Hash then
-                let! sha256Hash = computeSha256ForFile stream fileVersion.RelativePath
-                return String.Equals(sha256Hash, fileVersion.Sha256Hash, StringComparison.OrdinalIgnoreCase)
-            else
-                let! blake3Hash = computeBlake3ForFile stream
-                return String.Equals(blake3Hash, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)
+            let! blake3Hash = computeBlake3ForFile stream
+            return blake3Hash = fileVersion.Blake3Hash
         }
 
     /// Deletes a temporary file if it exists. One that can't be deleted is harmless, because its name is never used again.
@@ -211,10 +212,19 @@ module Storage =
         | :? IOException
         | :? UnauthorizedAccessException -> ()
 
-    /// Gets a file from object storage and saves it to the local object directory.
-    let GetFileFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId =
+    /// Reject invalid file metadata before the transfer can request a download URI.
+    let internal downloadWithTransfer fileVersion correlationId transfer =
+        if hasValidFileBlake3 fileVersion then
+            transfer ()
+        else
+            Task.FromResult(Error(GraceError.Create "A valid FileVersion BLAKE3 hash is required." correlationId))
+
+    /// Downloads a validated FileVersion into the local object cache.
+    let private transferFile (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId () =
         task {
             try
+                let objectFileName = getLocalObjectCacheFileName fileVersion
+
                 match Current().ObjectStorageProvider with
                 | AzureBlobStorage ->
                     // Get the URI to use when downloading the file. This includes a SAS token.
@@ -229,7 +239,7 @@ module Storage =
                         let blobUriWithSasToken = downloadUriReturnValue.ReturnValue
                         //logToConsole $"response.StatusCode: {response.StatusCode}; blobUriWithSasToken: {blobUriWithSasToken}"
 
-                        let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, getLocalObjectCacheFileName fileVersion)
+                        let objectFilePath = Path.Combine(Current().ObjectDirectory, fileVersion.RelativePath, objectFileName)
 
                         Directory.CreateDirectory(Path.GetDirectoryName(objectFilePath))
                         |> ignore
@@ -283,9 +293,13 @@ module Storage =
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
             with
             | ex ->
-                logToConsole $"Exception downloading {fileVersion.GetObjectFileName}: {ex.Message}"
+                logToConsole $"Exception downloading file: {ex.Message}"
                 return Error(GraceError.Create (getErrorMessage StorageError.ObjectStorageException) correlationId)
         }
+
+    /// Gets a file from object storage and saves it to the local object directory.
+    let GetFileFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (fileVersion: FileVersion) correlationId =
+        downloadWithTransfer fileVersion correlationId (transferFile getDownloadUriParameters fileVersion correlationId)
 
     /// Gets upload metadata (including upload URLs with SAS tokens) for a list of files to be uploaded to object storage.
     let GetUploadMetadataForFiles (parameters: GetUploadMetadataForFilesParameters) =
@@ -293,7 +307,12 @@ module Storage =
             let correlationId = parameters.CorrelationId
 
             try
-                if parameters.FileVersions.Length > 0 then
+                if
+                    parameters.FileVersions
+                    |> Array.exists (hasValidFileBlake3 >> not)
+                then
+                    return Error(GraceError.Create "A valid FileVersion BLAKE3 hash is required." correlationId)
+                elif parameters.FileVersions.Length > 0 then
                     match Current().ObjectStorageProvider with
                     | AzureBlobStorage ->
                         let httpClient = ClientIdentity.getHttpClient correlationId
@@ -344,7 +363,7 @@ module Storage =
         =
         task {
             try
-                //logToConsole $"In SDK.Storage.SaveFileToObjectStorageWithMetadata: fileVersion.RelativePath: {fileVersion.RelativePath}."
+                let objectFileName = getLocalObjectCacheFileName fileVersion
                 let fileInfo = FileInfo(Path.Combine(Current().RootDirectory, fileVersion.RelativePath))
 
                 metadata[nameof CorrelationId] <- correlationId
@@ -384,7 +403,7 @@ module Storage =
                                     $"""attachment; creation-date="{fileVersion.CreatedAt.ToString(InstantPattern.General.PatternText, CultureInfo.InvariantCulture)}" """
                             )
 
-                        let objectFilePath = Path.Combine(Current().ObjectDirectory, string fileVersion.RelativePath, getLocalObjectCacheFileName fileVersion)
+                        let objectFilePath = Path.Combine(Current().ObjectDirectory, string fileVersion.RelativePath, objectFileName)
 
                         let normalizedObjectFilePath = Path.GetFullPath(objectFilePath)
 

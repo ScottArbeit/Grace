@@ -56,6 +56,7 @@ module Selectors =
     let private runWithOutput json reject (arguments: string array) =
         jsonOutput <- json
         requests.Clear()
+        tagRequests.Clear()
         workingTreeAccesses <- 0
         rejectDiff <- reject
         let parsed = Diff.Build.Parse arguments
@@ -218,10 +219,12 @@ module Selectors =
 
             Assert.That(requests.ToArray(), Is.EqualTo expected))
 
-    /// Reusing a Tag name selects its most recent occurrence, even in JSON output.
-    [<Test>]
-    let ``JSON selects the newest exact match and returns the server diff`` () =
-        let code, output = runWithOutput true false [| "tag"; "--tag"; "v1" |]
+    /// A newer v1 wins even when the caller supplies the older Tag's spelling V1.
+    [<TestCase("v1")>]
+    [<TestCase("V1")>]
+    let ``JSON selects the newest exact match and returns the server diff`` (name: string) =
+        let code, output = runWithOutput true false [| "tag"; "--tag"; name |]
+        Assert.That(tagRequests.ToArray(), Is.EqualTo [| (name, 1) |])
         Assert.That(requests.ToArray(), Is.EqualTo [| ById(v1.DirectoryId, rootId) |])
         Assert.That(code, Is.Zero, output)
         use document = System.Text.Json.JsonDocument.Parse output
@@ -234,10 +237,11 @@ module Selectors =
             Does.Contain "from-diff.txt"
         )
 
-    /// A different spelling must return one error without submitting a comparison.
+    /// A prefix cannot select a Tag or submit a comparison.
     [<Test>]
-    let ``JSON reports a missing case-sensitive Tag`` () =
-        let code, output = runWithOutput true false [| "tag"; "--tag"; "V1" |]
+    let ``JSON reports a missing Tag for a prefix`` () =
+        let code, output = runWithOutput true false [| "tag"; "--tag"; "V" |]
+        Assert.That(tagRequests.ToArray(), Is.EqualTo [| ("V", 1) |])
         Assert.That(requests, Is.Empty)
         Assert.That(code, Is.EqualTo(-1), output)
         use document = System.Text.Json.JsonDocument.Parse output
@@ -247,7 +251,7 @@ module Selectors =
                 .RootElement
                 .GetProperty("Error")
                 .GetString(),
-            Does.Contain "V1"
+            Does.Contain "No Tag named 'V'"
         )
 
     /// A success must send precisely one comparison and print the reply from that comparison.

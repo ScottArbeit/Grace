@@ -5,17 +5,12 @@ open Grace.Shared
 open Grace.Types.Common
 open Grace.Shared.Utilities
 open System
-open System.Collections.Generic
-open System.Diagnostics
 open System.IO
 open System.Text.Json
 open System.Text.Json.Serialization
-open System.Runtime.InteropServices
 
 /// Contains configuration helpers.
 module Configuration =
-
-    let writeNewConfiguration = false
 
     // GraceConfiguration is implemented as a class, rather than a record, to allow for less brittle JSON serialization and deserialization of the configuration file.
     // Records don't handle missing values well during deserialization.

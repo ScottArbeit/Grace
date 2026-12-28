@@ -30,6 +30,11 @@ module Validation =
         inherit ValidationParameters()
         member val public ValidationSetId = String.Empty with get, set
 
+    /// Parameters for /validation-set/list.
+    type ListValidationSetsParameters() =
+        inherit ValidationParameters()
+        member val public TargetBranchId = String.Empty with get, set
+
     /// Parameters for /validation-set/update.
     type UpdateValidationSetParameters() =
         inherit ValidationParameters()
