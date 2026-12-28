@@ -2131,7 +2131,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 changedPath
                 (Sha256Hash "changed-file-sha")
-                (Blake3Hash "changed-file-blake3")
+                (Blake3Hash(String.replicate 64 "a"))
                 true
                 42L
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2142,7 +2142,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 unchangedPath
                 (Sha256Hash "unchanged-file-sha")
-                (Blake3Hash "unchanged-file-blake3")
+                (Blake3Hash(String.replicate 64 "b"))
                 true
                 43L
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2187,7 +2187,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 changedPath
                 (Sha256Hash "changed-file-sha")
-                (Blake3Hash "changed-file-blake3")
+                (Blake3Hash(String.replicate 64 "a"))
                 false
                 12L
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2339,12 +2339,11 @@ module CurrentStateCaptureCliTests =
             |> should equal FileContentReferenceType.FileManifest
         | Error error -> Assert.Fail($"Expected auto-save success, got: {error.Error}")
 
-    /// Verifies that local changes preserve trusted manifest reference when unchanged sibling blake3 is unknown.
+    /// An unchanged file without BLAKE3 cannot borrow a saved manifest using only its path and SHA-256.
     [<Test>]
-    let ``local changes preserve trusted manifest reference when unchanged sibling BLAKE3 is unknown`` () =
+    let ``local changes refuse an unchanged sibling without BLAKE3 before saving`` () =
         let updatedRootId = Guid.NewGuid()
         let updatedRootSha = Sha256Hash "updated-root-sha"
-        let createdSaveId = Guid.NewGuid()
         let changedPath = RelativePath "src/changed.txt"
         let unchangedPath = RelativePath "src/unknown-blake3-large.bin"
         let changedPayload = Encoding.UTF8.GetBytes("changed whole-file payload")
@@ -2361,17 +2360,6 @@ module CurrentStateCaptureCliTests =
                 true
                 DateTime.UtcNow
 
-        let unchangedLocalFile =
-            LocalFileVersion.CreateWithHashes
-                unchangedPath
-                (sha256Hash unchangedPayload)
-                (Blake3Hash String.Empty)
-                true
-                (int64 unchangedPayload.Length)
-                (Grace.Shared.Utilities.getCurrentInstant ())
-                true
-                DateTime.UtcNow
-
         let trustedUnchangedFile =
             LocalFileVersion.CreateWithHashes
                 unchangedPath
@@ -2384,6 +2372,7 @@ module CurrentStateCaptureCliTests =
                 DateTime.UtcNow
 
         let uploadedChangedFile = changedFile.ToFileVersion
+        let unchangedLocalFile = { trustedUnchangedFile with Blake3Hash = String.Empty }
         let savedManifestFile = trustedUnchangedFile.ToFileVersion
         savedManifestFile.ContentReference <- manifestReferenceFor unchangedPayload
 
@@ -2400,8 +2389,6 @@ module CurrentStateCaptureCliTests =
                 (List<FileVersion>([| savedManifestFile |]))
                 trustedUnchangedFile.Size
 
-        /// Tracks saved Directory Files changes so this scenario can assert the resulting side effect explicitly.
-        let mutable savedDirectoryFiles = List<FileVersion>()
 
         let differences =
             List<FileSystemDifference>(
@@ -2432,32 +2419,18 @@ module CurrentStateCaptureCliTests =
                 BuildUpdatedGraceStatus = fun _ _ -> Task.FromResult(updatedStatus, List<LocalDirectoryVersion>([| updatedRoot |]))
                 UploadFileVersions = fun _ -> Task.FromResult(Ok [| uploadedChangedFile |])
                 GetSavedDirectoryVersions = fun _ -> Task.FromResult(Ok [| savedRoot |])
-                UploadDirectoryVersions =
-                    fun directoryVersions ->
-                        savedDirectoryFiles <- directoryVersions[0].Files
-                        Task.FromResult(Ok())
-                CreateSaveReference = fun _ _ -> Task.FromResult(Ok(createdSaveId))
+                UploadDirectoryVersions = fun _ -> failwith "Uploaded a DirectoryVersion with an invalid file."
+                CreateSaveReference = fun _ _ -> failwith "Created a Save with an invalid file."
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let error =
+            Assert.Throws<ArgumentException> (fun () ->
+                (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
 
-        match result with
-        | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
-
-            let unchangedSavedFile =
-                savedDirectoryFiles
-                |> Seq.find (fun fileVersion -> fileVersion.RelativePath = unchangedPath)
-
-            unchangedSavedFile.Blake3Hash
-            |> should equal trustedUnchangedFile.Blake3Hash
-
-            unchangedSavedFile.ContentReference.ReferenceType
-            |> should equal FileContentReferenceType.FileManifest
-        | Error error -> Assert.Fail($"Expected unknown local BLAKE3 manifest preservation success, got: {error.Error}")
+        Assert.That(error.ParamName, Is.EqualTo "blake3Hash")
 
     /// Verifies that local changes do not preserve trusted manifest reference when populated blake3 conflicts.
     [<Test>]
@@ -2485,7 +2458,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 unchangedPath
                 (sha256Hash unchangedPayload)
-                (Blake3Hash "conflicting-local-blake3")
+                (Blake3Hash(String.replicate 64 "c"))
                 true
                 (int64 unchangedPayload.Length)
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2797,7 +2770,7 @@ module CurrentStateCaptureCliTests =
                 LocalFileVersion.CreateWithHashes
                     relativePath
                     (sha256Hash payload)
-                    (Blake3Hash "stale-or-wrong-blake3")
+                    (Blake3Hash(String.replicate 64 "d"))
                     false
                     fileInfo.Length
                     (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2853,8 +2826,8 @@ module CurrentStateCaptureCliTests =
         withTempRepo (fun root configuration ->
             let relativePath = RelativePath "collision.txt"
             let sharedSha256Hash = Sha256Hash "same-sha256"
-            let previousBlake3Hash = Blake3Hash "previous-blake3"
-            let updatedBlake3Hash = Blake3Hash "updated-blake3"
+            let previousBlake3Hash = Blake3Hash(String.replicate 64 "e")
+            let updatedBlake3Hash = Blake3Hash(String.replicate 64 "f")
             let previousBytes = Encoding.UTF8.GetBytes("old-bytes")
             let updatedBytes = Encoding.UTF8.GetBytes("new-bytes")
             let workingFilePath = Path.Combine(root, string relativePath)
@@ -2955,17 +2928,18 @@ module CurrentStateCaptureCliTests =
 
             let fileInfo = FileInfo(filePath)
 
-            let priorFile =
+            let recordedFile =
                 LocalFileVersion.CreateWithHashes
                     relativePath
                     (sha256Hash payload)
-                    (Blake3Hash String.Empty)
+                    (ContentAddress.computeBlake3Hex payload)
                     false
                     fileInfo.Length
                     (Grace.Shared.Utilities.getCurrentInstant ())
                     true
                     (fileInfo.LastWriteTimeUtc.AddSeconds(-10.0))
 
+            let priorFile = { recordedFile with Blake3Hash = String.Empty }
             let previousRoot = rootDirectoryVersion rootDirectoryId rootSha
 
             previousRoot.Files <- List<LocalFileVersion>([| priorFile |])

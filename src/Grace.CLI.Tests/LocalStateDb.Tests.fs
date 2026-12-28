@@ -92,7 +92,7 @@ module LocalStateDbTests =
 
     /// Builds a deterministic file version for test scenarios fixture for the CLI local State Db assertions.
     let private createFileVersion relativePath sha256Hash isBinary size createdAt lastWriteTime =
-        LocalFileVersion.CreateWithHashes relativePath sha256Hash (Blake3Hash "fixture-blake3") isBinary size createdAt true lastWriteTime
+        LocalFileVersion.CreateWithHashes relativePath sha256Hash (Blake3Hash(String.replicate 64 "0")) isBinary size createdAt true lastWriteTime
 
     /// Builds a deterministic file version with hashes for test scenarios fixture for the CLI local State Db assertions.
     let private createFileVersionWithHashes relativePath sha256Hash blake3Hash isBinary size createdAt lastWriteTime =
@@ -2016,7 +2016,7 @@ module LocalStateDbTests =
                 let srcId = Guid.NewGuid()
 
                 let rootFile = createFileVersion "root.txt" "root-hash" false 12L now lastWrite
-                let srcFile = createFileVersionWithHashes "src/file.txt" "src-hash" "src-blake3" false 34L now lastWrite
+                let srcFile = createFileVersionWithHashes "src/file.txt" "src-hash" (String.replicate 64 "3") false 34L now lastWrite
 
                 let srcDirectory = createDirectoryVersion configuration srcId "src" "src-dir-hash" [||] [| srcFile |] srcFile.Size lastWrite
 
@@ -2072,7 +2072,10 @@ module LocalStateDbTests =
                     |> Seq.find (fun file -> file.RelativePath = "src/file.txt")
 
                 srcRead.Sha256Hash |> should equal "src-hash"
-                srcRead.Blake3Hash |> should equal "src-blake3"
+
+                srcRead.Blake3Hash
+                |> should equal (String.replicate 64 "3")
+
                 srcRead.Size |> should equal 34L
             })
 
@@ -2123,7 +2126,7 @@ module LocalStateDbTests =
 
                 let newRootId = Guid.NewGuid()
                 let newSrcId = Guid.NewGuid()
-                let changedFile = createFileVersionWithHashes "src/file.txt" "src-hash-2" "src-blake3-2" false 25L now lastWrite
+                let changedFile = createFileVersionWithHashes "src/file.txt" "src-hash-2" (String.replicate 64 "4") false 25L now lastWrite
                 let newFile = createFileVersion "src/new.txt" "new-hash" false 5L now lastWrite
 
                 let newSrcDirectory =
@@ -2189,7 +2192,7 @@ module LocalStateDbTests =
                     |> Seq.find (fun file -> file.RelativePath = "src/file.txt")
 
                 changedRead.Blake3Hash
-                |> should equal "src-blake3-2"
+                |> should equal (String.replicate 64 "4")
 
                 readBack.Index.Values
                 |> Seq.collect (fun dv -> dv.Files)
@@ -2205,7 +2208,7 @@ module LocalStateDbTests =
                 let now = getCurrentInstant ()
                 let lastWrite = DateTime.UtcNow
                 let directoryId = Guid.NewGuid()
-                let fileVersion = createFileVersionWithHashes "src/cache.txt" "cache-hash" "cache-blake3" false 12L now lastWrite
+                let fileVersion = createFileVersionWithHashes "src/cache.txt" "cache-hash" (String.replicate 64 "5") false 12L now lastWrite
 
                 let directory = createDirectoryVersion configuration directoryId "src" "cache-dir-hash" [||] [| fileVersion |] fileVersion.Size lastWrite
 
@@ -2222,7 +2225,7 @@ module LocalStateDbTests =
                 use connection = openRawConnection configuration.GraceStatusFile
 
                 executeScalarString connection "SELECT blake3_hash FROM object_cache_directory_files WHERE relative_path = 'src/cache.txt';"
-                |> should equal "cache-blake3"
+                |> should equal (String.replicate 64 "5")
             })
 
     /// Verifies that concurrent writers do not corrupt database.
@@ -5314,7 +5317,7 @@ module LocalStateDbTests =
                 let now = Instant.FromUnixTimeTicks(1001L)
                 let lastWrite = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
                 let rootId = Guid.NewGuid()
-                let file = createFileVersionWithHashes "root.txt" "sha256-hash" "file-blake3" false 10L now lastWrite
+                let file = createFileVersionWithHashes "root.txt" "sha256-hash" (String.replicate 64 "6") false 10L now lastWrite
                 let rootDir = createDirectoryVersion configuration rootId Constants.RootDirectoryPath "root-hash" [||] [| file |] file.Size lastWrite
 
                 let index = GraceIndex()
@@ -5364,7 +5367,7 @@ module LocalStateDbTests =
                 let lastWrite = DateTime(2025, 2, 3, 4, 5, 6, DateTimeKind.Utc)
                 let rootId = Guid.NewGuid()
                 let childId = Guid.NewGuid()
-                let file = createFileVersionWithHashes "src/nested.txt" "file-sha" "file-blake3" false 12L now lastWrite
+                let file = createFileVersionWithHashes "src/nested.txt" "file-sha" (String.replicate 64 "6") false 12L now lastWrite
 
                 let childEntries =
                     [|
@@ -5532,7 +5535,7 @@ module LocalStateDbTests =
 
                 let rootDir = createDirectoryVersion configuration rootId Constants.RootDirectoryPath "root-hash" [| srcId |] [||] 0L lastWrite1
 
-                let file1 = LocalFileVersion.CreateWithHashes "src/file.txt" "hash-1" "blake3-1" true 10L now false lastWrite1
+                let file1 = LocalFileVersion.CreateWithHashes "src/file.txt" "hash-1" (String.replicate 64 "1") true 10L now false lastWrite1
 
                 let srcDir1 = createDirectoryVersion configuration srcId "src" "src-hash" [||] [| file1 |] file1.Size lastWrite1
 
@@ -5574,7 +5577,7 @@ module LocalStateDbTests =
                 fileRead1.LastWriteTimeUtc.Ticks
                 |> should equal lastWrite1.Ticks
 
-                let file2 = LocalFileVersion.CreateWithHashes "src/file.txt" "hash-2" "blake3-2" false 25L now true lastWrite2
+                let file2 = LocalFileVersion.CreateWithHashes "src/file.txt" "hash-2" (String.replicate 64 "2") false 25L now true lastWrite2
 
                 let srcDir2 = createDirectoryVersion configuration srcId "src" "src-hash-2" [||] [| file2 |] file2.Size lastWrite2
 

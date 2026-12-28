@@ -4846,7 +4846,13 @@ type FreshRepositoryDefaultConnectTests() =
 
     let oneFile (name: string) =
         [
-            FileVersion.CreateWithHashes (RelativePath name) (Sha256Hash $"{name}-sha256") (Blake3Hash $"{name}-blake3") String.Empty false 1L
+            FileVersion.CreateWithHashes
+                (RelativePath name)
+                (Sha256Hash $"{name}-sha256")
+                (Grace.Shared.ContentAddress.computeBlake3Hex (Encoding.UTF8.GetBytes name))
+                String.Empty
+                false
+                1L
         ]
 
     let emptyRoot = root emptyRootId "empty-root-sha256" "empty-root-blake3" []
