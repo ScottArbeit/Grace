@@ -20,7 +20,7 @@ open System.Threading.Tasks
 
 /// Makes one of the first saves of Repository creation fail, then sends the same create again (#1777).
 /// The Repository, Branch, DirectoryVersion and Reference grains are real, over in-memory documents that enforce ETags.
-/// The Library catalog and the Service Bus sender are test doubles.
+/// The RepositoryName grain, Library catalog and Service Bus sender are test doubles.
 [<NonParallelizable>]
 type RepositoryCreateRetryTests() =
 
@@ -95,6 +95,7 @@ type RepositoryCreateRetryTests() =
 
             // Every Branch and DirectoryVersion command that Repository creation sent, and each one's answer.
             let commands = ConcurrentQueue<string * GraceResult<string>>()
+            let clearedNames = ConcurrentQueue<string>()
             let loggedErrors = ConcurrentQueue<string>()
             let grainId name (key: Guid) = GrainId.Create(GrainType.Create name, GrainIdKeyExtensions.CreateGuidKey key)
 
@@ -174,12 +175,15 @@ type RepositoryCreateRetryTests() =
 
                     factory.Value <-
                         ActorTestHarness.grainFactory (fun kind key ->
-                            grains
-                                .GetOrAdd(
-                                    (kind, unbox<Guid> key),
-                                    (fun (requested, id) -> lazy (resolve requested id))
-                                )
-                                .Value)
+                            if kind = typeof<IRepositoryNameActor> then
+                                ActorTestHarness.clearingNameGrain<IRepositoryNameActor> key "ClearRepositoryId" clearedNames.Enqueue
+                            else
+                                grains
+                                    .GetOrAdd(
+                                        (kind, unbox<Guid> key),
+                                        (fun (requested, id) -> lazy (resolve requested id))
+                                    )
+                                    .Value)
 
                     let answer = ref (Error GraceError.Default: GraceResult<string>)
 
@@ -220,6 +224,7 @@ type RepositoryCreateRetryTests() =
                 }
 
             let! first = create "create"
+            Assert.That(clearedNames, Is.EqualTo [ $"{ownerId}|{organizationId}|create-retry" ])
             let sent = commands.ToArray()
 
             let failedStep, expectedCommands =
@@ -266,6 +271,7 @@ type RepositoryCreateRetryTests() =
             | Error error -> Assert.Fail $"The same create did not complete the Repository: {error.Error}"
 
             Assert.Multiple (fun () ->
+                Assert.That(clearedNames.Count, Is.EqualTo 1, "Replaying a saved creation leaves the name mapping alone.")
                 Assert.That((eventsOf repository).Length, Is.EqualTo 1, "Repository events")
                 Assert.That((eventsOf branch).Length, Is.EqualTo 1, "Branch events")
                 Assert.That((eventsOf directoryVersion).Length, Is.EqualTo 1, "DirectoryVersion events")

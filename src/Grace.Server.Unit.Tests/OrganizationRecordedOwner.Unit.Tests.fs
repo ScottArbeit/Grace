@@ -66,8 +66,8 @@ module OrganizationRecordedOwnerChild =
         }
 
     /// A rename naming the owner Grace recorded for the organization, then a rename naming no owner, as Grace's own
-    /// internal callers send. Returns each answer, the name after each, and how many events storage holds.
-    let private actorCommandsAsync () =
+    /// internal callers send. Returns the answers, resulting names, stored event count and cleared name keys.
+    let private actorCommandsAsync (cleared: ResizeArray<string>) =
         task {
             let created: Organization.OrganizationEvent =
                 { Event = Organization.OrganizationEventType.Created(organizationId, "recorded", recordedOwner); Metadata = EventMetadata.New "created" "test" }
@@ -100,6 +100,7 @@ module OrganizationRecordedOwnerChild =
                     NoOwner = noOwnerAnswer
                     NameAtEnd = atEnd.OrganizationName
                     StoredAtEnd = state.DurableEvents.Count
+                    ClearedNames = cleared.ToArray()
                 |}
                 |> box
         }
@@ -113,7 +114,25 @@ module OrganizationRecordedOwnerChild =
 
             let outcome =
                 match scenario with
-                | ActorCommands -> actorCommandsAsync().GetAwaiter().GetResult()
+                | ActorCommands ->
+                    let cleared = ResizeArray<string>()
+
+                    let factory =
+                        Grace.Server.Tests.ActorTestHarness.grainFactory (fun kind key ->
+                            if kind <> typeof<IOrganizationNameActor> then
+                                failwith $"Unexpected grain {kind.Name}."
+
+                            Grace.Server.Tests.ActorTestHarness.clearingNameGrain<IOrganizationNameActor> key "ClearOrganizationId" cleared.Add)
+
+                    let previous = Grace.Actors.Context.orleansClient
+                    Grace.Actors.Context.setOrleansClient factory
+
+                    try
+                        actorCommandsAsync(cleared)
+                            .GetAwaiter()
+                            .GetResult()
+                    finally
+                        Grace.Actors.Context.setOrleansClient previous
                 | other -> failwith $"Unknown scenario {other}."
 
             Console.WriteLine(
@@ -210,6 +229,17 @@ type OrganizationRecordedOwnerTests() =
         Assert.That(root.GetProperty("NoOwner").GetString(), Is.EqualTo "Ok", "a rename naming no owner runs.")
         Assert.That(root.GetProperty("NameAtEnd").GetString(), Is.EqualTo "renamed-unbound")
         Assert.That(root.GetProperty("StoredAtEnd").GetInt32(), Is.EqualTo 3)
+
+        let owner = OrganizationRecordedOwnerChild.recordedOwner
+
+        Assert.That(
+            root.GetProperty("ClearedNames").EnumerateArray()
+            |> Seq.map (fun key -> key.GetString()),
+            Is.EqualTo [ $"{owner}|recorded"
+                         $"{owner}|renamed-by-owner"
+                         $"{owner}|renamed-by-owner"
+                         $"{owner}|renamed-unbound" ]
+        )
 
 /// The Organization grain interface plus IGrainBase, so Orleans helpers can read a test grain's identity.
 type IGatedOrganizationActor =

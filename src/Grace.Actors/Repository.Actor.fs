@@ -71,12 +71,12 @@ module Repository =
             | _ -> None)
         |> Option.exists (fun createdEvent -> createCommandMatchesCreationEvent createdEvent command)
 
-    /// Reports whether a repository's first event created it with `repositoryName`, ignoring case. This is the test the
-    /// cold by-name lookup applies to `c.State[0].Event.created.repositoryName` in Services.resolveRepositoryId, so a
-    /// renamed repository still matches its created name and not its current one, as it does today (#1155).
-    let internal createdWithName (repositoryEventTypes: RepositoryEventType seq) (repositoryName: string) =
+    /// Check the selected record against both names the resolver can return. A missing Created event never matches.
+    let internal matchesName (repositoryEventTypes: RepositoryEventType seq) (currentName: string) (repositoryName: string) =
         match Seq.tryHead repositoryEventTypes with
-        | Some (Created (createdRepositoryName, _, _, _, _)) -> String.Equals(createdRepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase)
+        | Some (Created (createdRepositoryName, _, _, _, _)) ->
+            String.Equals(currentName, repositoryName, StringComparison.OrdinalIgnoreCase)
+            || String.Equals(createdRepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase)
         | _ -> false
 
     /// Reports whether a persisted deterministic bootstrap directory matches the Repository workflow's immutable empty-root contract.
@@ -329,7 +329,7 @@ module Repository =
             Task.CompletedTask
 
         /// Applies one persisted Repository event to this activation's in-memory state.
-        member private this.ApplyEvent repositoryEvent =
+        member private this.ApplyEvent(repositoryEvent: RepositoryEvent) =
             task {
                 try
                     let matchingCreatedRetry =
@@ -344,22 +344,43 @@ module Repository =
                     if not matchingCreatedRetry
                        && repositoryEvent.Event
                           <> RepositoryEventType.PhysicalDeleted then
-                        // Add the new event to the list of events, and write the state to storage.
-                        state.State.Add repositoryEvent
-                        lastEventIsUncommitted <- true
-                        do! state.WriteStateAsync()
+                        /// Only append after name clears succeed. Interleaved reads still see the last committed event.
+                        let write () =
+                            state.State.Add repositoryEvent
+                            lastEventIsUncommitted <- true
+                            state.WriteStateAsync()
+
+                        match repositoryEvent.Event with
+                        | Created _
+                        | NameSet _ ->
+                            let entries =
+                                staleRepositoryNameEntries repositoryDto.OwnerId repositoryDto.OrganizationId repositoryDto.RepositoryName repositoryEvent.Event
+
+                            let correlationId = repositoryEvent.Metadata.CorrelationId
+
+                            do!
+                                clearNamesThenWrite
+                                    nameLookupGate
+                                    entries
+                                    (fun (owner, organization, name) -> repositoryNameKey owner organization name)
+                                    (fun (owner, organization, name) ->
+                                        memoryCache.RemoveRepositoryNameEntry owner organization name
+                                        let actor = RepositoryName.CreateActorProxy owner organization name correlationId
+                                        actor.ClearRepositoryId correlationId)
+                                    write
+                        | _ -> do! write ()
+
                         lastEventIsUncommitted <- false
 
                         if Option.isSome (PhysicalDeletionGuard.repositoryDeletionEvent repositoryEvent) then
                             this.ForgetCachedDeletedState()
 
-                        // Drop this process's cached name entries the event makes stale, while the Dto still holds the current name.
-                        forgetStaleRepositoryNames
-                            memoryCache
-                            repositoryDto.OwnerId
-                            repositoryDto.OrganizationId
-                            repositoryDto.RepositoryName
-                            repositoryEvent.Event
+                            forgetStaleRepositoryNames
+                                memoryCache
+                                repositoryDto.OwnerId
+                                repositoryDto.OrganizationId
+                                repositoryDto.RepositoryName
+                                repositoryEvent.Event
 
                         // Update the repositoryDto with the new event.
                         repositoryDto <-
@@ -847,15 +868,15 @@ module Repository =
                     expiryHeldUntil committedEvents repositoryDto.LogicalDeleteDays (Duration.FromDays(float retentionDays)) due
                     |> returnTask
 
-            /// Returns the current state when the repository was created with this name; reads only loaded events.
-            member this.GetIfCreatedAs repositoryName correlationId =
+            /// Verify the requested name using the loaded record and its committed current name.
+            member this.GetIfNamed repositoryName correlationId =
                 this.correlationId <- correlationId
 
                 let repositoryEventTypes =
                     state.State
                     |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
 
-                if createdWithName repositoryEventTypes repositoryName then
+                if matchesName repositoryEventTypes repositoryDto.RepositoryName repositoryName then
                     repositoryDto |> returnTask
                 else
                     RepositoryDto.Default |> returnTask

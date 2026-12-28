@@ -1154,16 +1154,18 @@ module PhysicalDeletionActorChild =
                    |> List.forall (fun repositoryEvent -> repositoryEvent.Metadata.Principal = String.Empty)
 
             let namesFree =
+                let history = Array.ofList stored
+                let _, currentName, _ = Services.repositoryNames history
+
+                let events =
+                    history
+                    |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
+
                 factory.ClearedRepositoryNames.Count = 2
                 && [ "deletion-test"; "deletion-renamed" ]
                    |> List.forall (fun name ->
-                       not (Services.repositoryNameIsHeld None name [ Array.ofList stored ])
-                       && not (
-                           Grace.Actors.Repository.createdWithName
-                               (stored
-                                |> Seq.map (fun repositoryEvent -> repositoryEvent.Event))
-                               name
-                       ))
+                       not (Services.repositoryNameIsHeld None name [ history ])
+                       && not (Grace.Actors.Repository.matchesName events currentName name))
 
             let! refusedNow = refusesEverythingAsync state actor created factory
             let! reloadedState, reloaded = reloadRepositoryAsync state repositoryId
