@@ -2896,37 +2896,57 @@ module HelpDoesNotReadConfigTests =
 
                 error |> should contain "'Json'")
 
-    /// Verifies that catch all exception in json mode emits one error document on stdout.
-    [<Test>]
-    let ``catch all exception in json mode emits one error document on stdout`` () =
+    /// Checks that each output mode names the malformed file once and leaves its contents intact.
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Json")>]
+    let ``malformed repository configuration stops the command with one error`` (output: string) =
         withTempDir (fun root ->
             writeInvalidConfig root
+            let path = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceConfigFileName)
+            let original = File.ReadAllBytes(path)
+            let profile = Path.Combine(root, "home", Constants.GraceConfigDirectory)
+            Directory.CreateDirectory(profile) |> ignore
 
-            /// Verifies that the CLI program scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runWithCapturedStdoutAndStderr [| "--output"
-                                                  "Json"
-                                                  "authorize"
-                                                  "list-roles" |]
+            TestUserDirectory.using profile (fun () ->
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      output
+                                                      "authorize"
+                                                      "list-roles" |]
 
-            exitCode |> should equal -1
-            standardError |> should equal String.Empty
+                exitCode |> should equal -1
+                File.ReadAllBytes(path) |> should equal original
 
-            use document = parseJsonOutput standardOut
-            let rootElement = document.RootElement
+                if output = "Json" then
+                    standardError |> should equal String.Empty
+                    use document = parseJsonOutput standardOut
+                    let error = document.RootElement
 
-            rootElement.GetProperty("Error").GetString()
-            |> should not' (equal String.Empty)
+                    error.GetProperty("Error").GetString()
+                    |> should contain Constants.GraceConfigFileName
 
-            rootElement.GetProperty("Exception").ValueKind
-            |> should equal JsonValueKind.Object
+                    error.GetProperty("Exception").ValueKind
+                    |> should equal JsonValueKind.Object
 
-            rootElement
-                .GetProperty("CorrelationId")
-                .GetString()
-            |> should not' (equal String.Empty)
+                    error.GetProperty("CorrelationId").GetString()
+                    |> should not' (equal String.Empty)
 
-            standardOut |> should not' (contain "Exception:"))
+                    standardOut |> should not' (contain "Exception:")
+                else
+                    standardOut
+                    |> should not' (contain Constants.GraceConfigFileName)
+
+                    standardOut |> should not' (contain "Exception")
+
+                    standardError.TrimEnd().Split('\n').Length
+                    |> should equal 1
+
+                    standardError
+                    |> should contain Constants.GraceConfigFileName
+
+                    standardError |> should contain "JSON"
+                    standardError |> should not' (contain "Exception")))
 
     /// Verifies that a failed configuration write throws without emitting helper diagnostics to stdout.
     [<Test>]
