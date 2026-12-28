@@ -529,12 +529,3 @@ module Validations =
                 if allExist then return Ok() else return Error error
             }
             |> ValidationResult
-
-        /// Computes sha256 hash exists data used by Grace Server.
-        let sha256HashExists<'T> repositoryId sha256Hash correlationId (error: 'T) =
-            task {
-                match! getDirectoryVersionBySha256Hash repositoryId sha256Hash correlationId with
-                | Some directoryVersion -> return Ok()
-                | None -> return Error error
-            }
-            |> ValidationResult

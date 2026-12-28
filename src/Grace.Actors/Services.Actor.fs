@@ -104,29 +104,12 @@ module MissingDirectoryVersionChecks =
 module Services =
     /// Wraps server grace index records exchanged by actor queries or projections.
     type ServerGraceIndex = Dictionary<RelativePath, DirectoryVersion>
-    /// Wraps owner id record records exchanged by actor queries or projections.
-    type OwnerIdRecord = { OwnerId: string }
     /// Wraps organization id record records exchanged by actor queries or projections.
     type OrganizationIdRecord = { organizationId: string }
     /// Wraps repository id record records exchanged by actor queries or projections.
     type RepositoryIdRecord = { repositoryId: string }
     /// Wraps branch id record records exchanged by actor queries or projections.
     type BranchIdRecord = { branchId: string }
-
-    /// Wraps organization dto value records exchanged by actor queries or projections.
-    type OrganizationDtoValue() =
-        /// Stores the service query value returned from Orleans storage.
-        member val public value = OrganizationDto.Default with get, set
-
-    /// Wraps repository dto value records exchanged by actor queries or projections.
-    type RepositoryDtoValue() =
-        /// Stores the service query value returned from Orleans storage.
-        member val public value = RepositoryDto.Default with get, set
-
-    /// Wraps branch dto value records exchanged by actor queries or projections.
-    type BranchDtoValue() =
-        /// Stores the service query value returned from Orleans storage.
-        member val public value = BranchDto.Default with get, set
 
     /// Wraps branch id value records exchanged by actor queries or projections.
     type BranchIdValue() =
@@ -167,11 +150,6 @@ module Services =
     type DirectoryVersionEventValue() =
         /// Stores the actor state payload returned from Orleans storage.
         member val public State: DirectoryVersionEvent array = Array.Empty<DirectoryVersionEvent>() with get, set
-
-    /// Wraps directory version value records exchanged by actor queries or projections.
-    type DirectoryVersionValue() =
-        /// Stores the service query value returned from Orleans storage.
-        member val public value = DirectoryVersion.Default with get, set
 
     /// Wraps reminder value records exchanged by actor queries or projections.
     type ReminderValue() =
@@ -4708,231 +4686,6 @@ module Services =
                     .ToArray()
         }
 
-    let private getDirectoryVersionResolutionByHashPrefix
-        (hashFieldName: string)
-        (repositoryId: RepositoryId)
-        (hashPrefix: string)
-        (getHash: DirectoryVersion -> string)
-        correlationId
-        =
-        task {
-            let directoryVersions = List<DirectoryVersion>()
-
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                let indexMetrics = stringBuilderPool.Get()
-                let requestCharge = stringBuilderPool.Get()
-
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            $"""
-                            SELECT TOP @maxCount c.State
-                            FROM c
-                            WHERE STARTSWITH(c.State[0].Event.created.{hashFieldName}, @hashPrefix, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
-                            """
-                        )
-                            .WithParameter("@maxCount", maxVersionHashPrefixResolutionMatches)
-                            .WithParameter("@hashPrefix", hashPrefix)
-                            .WithParameter("@grainType", StateName.DirectoryVersion)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    try
-                        let iterator = cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                        while iterator.HasMoreResults do
-                            let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
-
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
-
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
-
-                            let eventsForAllDirectories = results.Resource
-
-                            eventsForAllDirectories
-                            |> Seq.iter (fun eventsForOneDirectory ->
-                                let directoryVersionDto =
-                                    eventsForOneDirectory.State
-                                    |> Array.fold
-                                        (fun directoryVersionDto directoryEvent ->
-                                            directoryVersionDto
-                                            |> DirectoryVersionDto.UpdateDto directoryEvent)
-                                        DirectoryVersionDto.Default
-
-                                directoryVersions.Add(directoryVersionDto.DirectoryVersion))
-
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
-                                .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                                .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                            |> ignore
-                    with
-                    | ex ->
-                        log.LogError(
-                            ex,
-                            "{CurrentInstant}: Exception in Services.getDirectoryVersionResolutionByHashPrefix(). HashFieldName: {hashFieldName}; QueryDefinition: {queryDefinition}",
-                            getCurrentInstantExtended (),
-                            hashFieldName,
-                            (serialize queryDefinition)
-                        )
-                finally
-                    stringBuilderPool.Return(indexMetrics)
-                    stringBuilderPool.Return(requestCharge)
-            | MongoDB -> ()
-
-            return resolveScopedVersionHashPrefix hashPrefix getHash directoryVersions
-        }
-
-    /// Resolves a DirectoryVersion by searching using a Sha256Hash value.
-    let getDirectoryVersionResolutionBySha256Hash (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) correlationId =
-        getDirectoryVersionResolutionByHashPrefix
-            (nameof DirectoryVersion.Default.Sha256Hash)
-            repositoryId
-            sha256Hash
-            (fun directoryVersion -> directoryVersion.Sha256Hash)
-            correlationId
-
-    /// Gets a DirectoryVersion by searching using a Sha256Hash value.
-    let getDirectoryVersionBySha256Hash (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) correlationId =
-        task {
-            let! resolution = getDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
-
-    /// Resolves a DirectoryVersion by searching using a Blake3Hash value.
-    let getDirectoryVersionResolutionByBlake3Hash (repositoryId: RepositoryId) (blake3Hash: Blake3Hash) correlationId =
-        getDirectoryVersionResolutionByHashPrefix
-            (nameof DirectoryVersion.Default.Blake3Hash)
-            repositoryId
-            blake3Hash
-            (fun directoryVersion -> directoryVersion.Blake3Hash)
-            correlationId
-
-    /// Gets a DirectoryVersion by searching using a Blake3Hash value.
-    let getDirectoryVersionByBlake3Hash (repositoryId: RepositoryId) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let! resolution = getDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
-
-    /// Returns directory version resolution by hash prefixes data from Services storage or actor state.
-    let private getDirectoryVersionResolutionByHashPrefixes (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let directoryVersions = List<DirectoryVersion>()
-
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                let indexMetrics = stringBuilderPool.Get()
-                let requestCharge = stringBuilderPool.Get()
-
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            $"""
-                            SELECT TOP @maxCount c.State
-                            FROM c
-                            WHERE STARTSWITH(c.State[0].Event.created.{nameof DirectoryVersion.Default.Blake3Hash}, @blake3Hash, true)
-                                AND STARTSWITH(c.State[0].Event.created.{nameof DirectoryVersion.Default.Sha256Hash}, @sha256Hash, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Event.created.CreatedAt DESC
-                            """
-                        )
-                            .WithParameter("@maxCount", maxVersionHashPrefixResolutionMatches)
-                            .WithParameter("@sha256Hash", sha256Hash)
-                            .WithParameter("@blake3Hash", blake3Hash)
-                            .WithParameter("@grainType", StateName.DirectoryVersion)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    try
-                        let iterator = cosmosContainer.GetItemQueryIterator<DirectoryVersionEventValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                        while iterator.HasMoreResults do
-                            let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
-
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
-
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
-
-                            let eventsForAllDirectories = results.Resource
-
-                            eventsForAllDirectories
-                            |> Seq.iter (fun eventsForOneDirectory ->
-                                let directoryVersionDto =
-                                    eventsForOneDirectory.State
-                                    |> Array.fold
-                                        (fun directoryVersionDto directoryEvent ->
-                                            directoryVersionDto
-                                            |> DirectoryVersionDto.UpdateDto directoryEvent)
-                                        DirectoryVersionDto.Default
-
-                                directoryVersions.Add(directoryVersionDto.DirectoryVersion))
-
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
-                                .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                                .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                            |> ignore
-                    with
-                    | ex ->
-                        log.LogError(
-                            ex,
-                            "{CurrentInstant}: Exception in Services.getDirectoryVersionResolutionByHashPrefixes(). QueryDefinition: {queryDefinition}",
-                            getCurrentInstantExtended (),
-                            (serialize queryDefinition)
-                        )
-                finally
-                    stringBuilderPool.Return(indexMetrics)
-                    stringBuilderPool.Return(requestCharge)
-            | MongoDB -> ()
-
-            return
-                resolveScopedVersionHashPrefixes
-                    sha256Hash
-                    (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Sha256Hash)
-                    blake3Hash
-                    (fun (directoryVersion: DirectoryVersion) -> directoryVersion.Blake3Hash)
-                    directoryVersions
-        }
-
-    /// Returns directory version resolution by hash query data from Services storage or actor state.
-    let getDirectoryVersionResolutionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            if
-                not (String.IsNullOrEmpty(string blake3Hash))
-                && not (String.IsNullOrEmpty(string sha256Hash))
-            then
-                return! getDirectoryVersionResolutionByHashPrefixes repositoryId sha256Hash blake3Hash correlationId
-            elif not (String.IsNullOrEmpty(string blake3Hash)) then
-                return! getDirectoryVersionResolutionByBlake3Hash repositoryId blake3Hash correlationId
-            elif not (String.IsNullOrEmpty(string sha256Hash)) then
-                return! getDirectoryVersionResolutionBySha256Hash repositoryId sha256Hash correlationId
-            else
-                return NoMatches
-        }
-
-    /// Returns directory version by hash query data from Services storage or actor state.
-    let getDirectoryVersionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let! resolution = getDirectoryVersionResolutionByHashQuery repositoryId sha256Hash blake3Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
-        }
-
     /// Gets the most recent DirectoryVersion with HashesValidated = true by RelativePath.
     let getMostRecentDirectoryVersionByRelativePath (repositoryId: RepositoryId) (relativePath: RelativePath) correlationId =
         task {
@@ -5331,13 +5084,6 @@ module Services =
                     Task.FromResult NoMatches
 
             return! preferUniqueLiveReferenceTarget (openLiveReferenceTargetQuery repositoryId correlationId) sha256Hash blake3Hash resolution
-        }
-
-    /// Returns root directory version by hash query data from Services storage or actor state.
-    let getRootDirectoryVersionByHashQuery (repositoryId: RepositoryId) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) correlationId =
-        task {
-            let! resolution = getRootDirectoryVersionResolutionByHashQuery repositoryId sha256Hash blake3Hash correlationId
-            return tryGetUniqueVersionHashPrefixMatch resolution
         }
 
     /// Gets a Root DirectoryVersion by searching using a Sha256Hash value.
