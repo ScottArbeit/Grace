@@ -8,9 +8,9 @@ open Grace.Shared.Utilities
 open Grace.Types
 open Grace.Types.Common
 open Grace.Types.Events
+open Grace.Types.ManifestContributionAccounting
 open Grace.Types.PromotionSet
 open Grace.Types.Reference
-open Grace.Types.Validation
 open Grace.Types.Webhooks
 open NodaTime
 open NUnit.Framework
@@ -224,8 +224,9 @@ module private EventingIntegrationHelpers =
         }
 
     /// Writes an ordinary Reference of `referenceType` to a new run-owned child of the fixture's main Branch through its
-    /// Branch route, under `correlationId`, so its Created event is a real, visible quick-scan source. Returns the
-    /// Reference id after checking that the stored Reference is live and publicly projectable.
+    /// Branch route, under `correlationId`, so its Created event comes from a real, visible Reference. Checks that the
+    /// stored Reference is live and publicly projectable, then returns its id and the ReferenceRoot relationship that the
+    /// subscriber saves while handling the event.
     let createVisibleReferenceAsync (referenceType: ReferenceType) (correlationId: string) =
         task {
             let repositoryId = repositoryIds[0]
@@ -233,7 +234,7 @@ module private EventingIntegrationHelpers =
             let! main = BranchServerTestHelpers.getBranchAsync repositoryId mainId
 
             let! branch =
-                BranchServerTestHelpers.createBranchAsync repositoryId main $"QuickScan{getDiscriminatedUnionCaseName referenceType}{Guid.NewGuid():N}"
+                BranchServerTestHelpers.createBranchAsync repositoryId main $"ReferenceEvent{getDiscriminatedUnionCaseName referenceType}{Guid.NewGuid():N}"
 
             let route, featureRoute, enabled =
                 match referenceType with
@@ -253,7 +254,7 @@ module private EventingIntegrationHelpers =
                 let! _ = postOkBodyAsync featureRoute feature
                 ()
 
-            let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId "quick-scan.txt" $"quick-scan {Guid.NewGuid():N}\n"
+            let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId "reference-event.txt" $"reference event {Guid.NewGuid():N}\n"
             let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ file ]
             let referenceId = Guid.NewGuid()
 
@@ -262,7 +263,7 @@ module private EventingIntegrationHelpers =
                     ReferenceId = referenceId,
                     DirectoryVersionId = root.DirectoryVersionId,
                     Sha256Hash = root.Sha256Hash,
-                    Message = "Quick-scan source"
+                    Message = "Reference event source"
                 )
 
             parameters.OwnerId <- ownerId
@@ -286,10 +287,14 @@ module private EventingIntegrationHelpers =
                 reference.Visibility = Grace.Types.Visibility.ResourceVisibility.Public
                 || reference.Ownership = Grace.Types.Visibility.ResourceOwnership.RepositoryOwned,
                 Is.True,
-                "The quick-scan source must be an ordinary visible Reference."
+                "The event source must be an ordinary visible Reference."
             )
 
-            return referenceId
+            let referenceRoot =
+                ExactRelationship.ReferenceRoot
+                    { RepositoryId = Guid.Parse repositoryId; RootDirectoryVersionId = root.DirectoryVersionId; ReferenceId = referenceId }
+
+            return referenceId, referenceRoot
         }
 
     /// Defines promotion set applied event behavior for the surrounding tests used by the server integration eventing Integration scenario.
@@ -355,27 +360,21 @@ module private EventingIntegrationHelpers =
             )
         }
 
-    /// Defines validation result matches behavior for the surrounding tests used by the server integration eventing Integration scenario.
-    let validationResultMatches correlationId validationName ownerId organizationId repositoryId referenceType referenceId (graceEvent: GraceEvent) =
+    /// Matches any ValidationResult event recorded under one correlation id, whatever its name or status.
+    let validationResultEventMatches correlationId (graceEvent: GraceEvent) =
         match graceEvent with
-        | GraceEvent.ValidationResultEvent validationResultEvent ->
-            validationResultEvent.Metadata.CorrelationId = correlationId
-            && match validationResultEvent.Event with
-               | ValidationResultEventType.Recorded result ->
-                   result.ValidationName.Equals(validationName, StringComparison.OrdinalIgnoreCase)
-                   && result.OwnerId = ownerId
-                   && result.OrganizationId = organizationId
-                   && result.RepositoryId = repositoryId
-                   && result.Output.Status = ValidationStatus.Pass
-                   && result.Output.Summary.Contains(getDiscriminatedUnionCaseName referenceType, StringComparison.Ordinal)
-                   && result.Output.Summary.Contains($"referenceId={referenceId}", StringComparison.Ordinal)
-                   && result.Output.ArtifactIds = []
+        | GraceEvent.ValidationResultEvent validationResultEvent -> validationResultEvent.Metadata.CorrelationId = correlationId
         | _ -> false
 
-    /// Defines reference event matches behavior for the surrounding tests used by the server integration eventing Integration scenario.
-    let referenceEventMatches correlationId (graceEvent: GraceEvent) =
+    /// Matches the Created event of one Reference by correlation id, ReferenceType and ReferenceId.
+    let referenceCreatedEventMatches correlationId expectedType expectedId (graceEvent: GraceEvent) =
         match graceEvent with
-        | GraceEvent.ReferenceEvent referenceEvent -> referenceEvent.Metadata.CorrelationId = correlationId
+        | GraceEvent.ReferenceEvent referenceEvent when referenceEvent.Metadata.CorrelationId = correlationId ->
+            match referenceEvent.Event with
+            | ReferenceEventType.Created (referenceId, _, _, _, _, _, _, _, referenceType, _, _, _) ->
+                referenceId = expectedId
+                && referenceType = expectedType
+            | _ -> false
         | _ -> false
 
     /// Defines promotion set applied event matches behavior for the surrounding tests used by the server integration eventing Integration scenario.
@@ -478,99 +477,66 @@ type ServiceBusEventingIntegrationTests() =
             do! EventingIntegrationHelpers.assertDeliveryCountRemainsAsync accountingRule 1 (TimeSpan.FromSeconds(1.0))
         }
 
-    /// Verifies the malformed service bus message does not block later quick scan work with retry order signal unavailable scenario.
+    /// Verifies that a malformed Service Bus message does not stop Grace from handling a later Commit's Created event.
     [<Test>]
-    member _.MalformedServiceBusMessageDoesNotBlockLaterQuickScanWorkWithRetryOrderSignalUnavailable() =
+    member _.MalformedServiceBusMessageDoesNotBlockLaterReferenceWorkWithRetryOrderSignalUnavailable() =
         task {
-            let state = EventingIntegrationHelpers.hostState ()
+            let! state = AspireTestHost.startAsync testUserId
             let blockedCorrelationId = generateCorrelationId ()
             let malformedBody = """{ "not": "a GraceEvent" }"""
             let malformedMessageId = $"malformed-{Guid.NewGuid():N}"
             do! AspireTestHost.sendRawServiceBusMessageAsync state malformedBody malformedMessageId blockedCorrelationId
 
-            let repositoryId = Guid.Parse repositoryIds[0]
-            let correlationId = generateCorrelationId ()
-            // The later valid work is a real Commit whose Created event carries this correlation id.
-            let! referenceId = EventingIntegrationHelpers.createVisibleReferenceAsync ReferenceType.Commit correlationId
-
-            let! _ =
-                AspireTestHost.waitForGraceEventAsync
-                    state
-                    (TimeSpan.FromSeconds(45.0))
-                    "quick-scan ValidationResultEvent"
-                    (EventingIntegrationHelpers.validationResultMatches
-                        correlationId
-                        "quick-scan"
-                        (Guid.Parse ownerId)
-                        (Guid.Parse organizationId)
-                        repositoryId
-                        ReferenceType.Commit
-                        referenceId)
+            // The later valid work is a real Commit. Only the subscriber saves its ReferenceRoot relationship.
+            let! _, referenceRoot = EventingIntegrationHelpers.createVisibleReferenceAsync ReferenceType.Commit (generateCorrelationId ())
+            do! AspireTestHost.waitForExactRelationshipWithinAsync state (TimeSpan.FromSeconds(45.0)) referenceRoot
 
             Assert.Pass(
-                "Hosted fixture exposes no server-subscription abandon/retry ordering signal; this proves a malformed payload does not block a later valid quick-scan event."
+                "Hosted fixture exposes no server-subscription abandon/retry ordering signal; this proves a malformed payload does not block a later valid Reference event."
             )
         }
 
-    /// Verifies the derived quick scan records only supported reference events scenario.
-    [<Test>]
-    member _.DerivedQuickScanRecordsOnlySupportedReferenceEvents() =
+    /// Verifies that Grace handles a Reference's Created event, shown by the ReferenceRoot relationship it saves, without
+    /// recording a ValidationResult that nothing checked.
+    [<TestCase("Checkpoint", 45.0)>]
+    [<TestCase("Save", 15.0)>]
+    member _.ReferenceCreatedEventIsHandledWithoutRecordingAValidationResult(referenceTypeName: string, sourceTimeoutSeconds: float) =
         task {
-            let state = EventingIntegrationHelpers.hostState ()
-            let repositoryId = Guid.Parse repositoryIds[0]
+            let! state = AspireTestHost.startAsync testUserId
 
-            let supportedCorrelationId = generateCorrelationId ()
+            let referenceType =
+                match referenceTypeName with
+                | "Checkpoint" -> ReferenceType.Checkpoint
+                | "Save" -> ReferenceType.Save
+                | other -> failwith $"Unexpected ReferenceType {other}."
 
-            // Each Reference is real and visible; its Created event from the Branch route carries the test's correlation id.
-            let! supportedReferenceId = EventingIntegrationHelpers.createVisibleReferenceAsync ReferenceType.Checkpoint supportedCorrelationId
+            let correlationId = generateCorrelationId ()
 
-            /// Identify this Checkpoint's Created event on the test subscription.
-            let isSource =
-                function
-                | GraceEvent.ReferenceEvent reference when reference.Metadata.CorrelationId = supportedCorrelationId ->
-                    match reference.Event with
-                    | ReferenceEventType.Created (id, _, _, _, _, _, _, _, ReferenceType.Checkpoint, _, _, _) -> id = supportedReferenceId
-                    | _ -> false
-                | _ -> false
+            // The Reference is real and visible; its Created event from the Branch route carries the test's correlation id.
+            let! referenceId, referenceRoot = EventingIntegrationHelpers.createVisibleReferenceAsync referenceType correlationId
 
-            let! _ =
-                AspireTestHost.waitForDerivedEventAsync
-                    state
-                    (TimeSpan.FromSeconds(45.0))
-                    "quick-scan ValidationResultEvent for the supported Reference"
-                    isSource
-                    (EventingIntegrationHelpers.validationResultMatches
-                        supportedCorrelationId
-                        "quick-scan"
-                        (Guid.Parse ownerId)
-                        (Guid.Parse organizationId)
-                        repositoryId
-                        ReferenceType.Checkpoint
-                        supportedReferenceId)
+            // Receiving deletes each message, so both waits below record any ValidationResult they read. Otherwise one that
+            // arrives before the Created event would be lost.
+            let validationResults = ResizeArray<GraceEvent>()
 
-            let unsupportedCorrelationId = generateCorrelationId ()
-
-            let! unsupportedReferenceId = EventingIntegrationHelpers.createVisibleReferenceAsync ReferenceType.Save unsupportedCorrelationId
+            /// Records a ValidationResult event for this correlation id and reports whether the event was one.
+            let recordValidationResult graceEvent =
+                let isValidationResult = EventingIntegrationHelpers.validationResultEventMatches correlationId graceEvent
+                if isValidationResult then validationResults.Add graceEvent
+                isValidationResult
 
             let! _ =
                 AspireTestHost.waitForGraceEventAsync
                     state
-                    (TimeSpan.FromSeconds(15.0))
-                    "unsupported save ReferenceEvent echo"
-                    (EventingIntegrationHelpers.referenceEventMatches unsupportedCorrelationId)
+                    (TimeSpan.FromSeconds(sourceTimeoutSeconds))
+                    $"{referenceTypeName} Created event"
+                    (fun graceEvent ->
+                        recordValidationResult graceEvent |> ignore
+                        EventingIntegrationHelpers.referenceCreatedEventMatches correlationId referenceType referenceId graceEvent)
 
-            let! unsupportedQuickScan =
-                AspireTestHost.tryWaitForGraceEventAsync
-                    state
-                    (TimeSpan.FromSeconds(5.0))
-                    (EventingIntegrationHelpers.validationResultMatches
-                        unsupportedCorrelationId
-                        "quick-scan"
-                        (Guid.Parse ownerId)
-                        (Guid.Parse organizationId)
-                        repositoryId
-                        ReferenceType.Save
-                        unsupportedReferenceId)
+            do! AspireTestHost.waitForExactRelationshipWithinAsync state (TimeSpan.FromSeconds(45.0)) referenceRoot
 
-            Assert.That(unsupportedQuickScan, Is.EqualTo(Microsoft.FSharp.Core.Option.None))
+            let! _ = AspireTestHost.tryWaitForGraceEventAsync state (TimeSpan.FromSeconds(5.0)) recordValidationResult
+
+            Assert.That(validationResults, Is.Empty, "Handling a Reference's Created event must not record a ValidationResult.")
         }
