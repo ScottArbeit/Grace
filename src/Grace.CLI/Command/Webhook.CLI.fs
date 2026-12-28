@@ -382,7 +382,6 @@ module WebhookCommand =
         let allowUnsafe = parseResult.GetValue(Options.allowUnsafeLocal)
 
         let parameters = Grace.Shared.Parameters.Webhook.CreateWebhookRuleParameters()
-        parameters.WebhookRuleId <- Guid.NewGuid().ToString()
 
         parameters.Name <-
             parseResult.GetValue(Options.name)
