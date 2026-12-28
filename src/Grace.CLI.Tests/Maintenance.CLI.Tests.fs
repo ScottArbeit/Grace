@@ -659,6 +659,41 @@ module MaintenanceCliTests =
 
         result
 
+    /// Block the cache directory for one scanned file so its copy fails before update-index can upload anything.
+    [<TestCase("--output", "Json")>]
+    [<TestCase("--select", "FileCount")>]
+    let ``maintenance update-index includes cache copy errors in one JSON error`` (option: string) (value: string) =
+        withLoopbackServer
+            ignore
+            (fun _ -> None)
+            (fun _ run ->
+                Directory.CreateDirectory(Current().ObjectDirectory)
+                |> ignore
+
+                let blocker = Path.Combine(Current().ObjectDirectory, "second.txt")
+                File.WriteAllText(blocker, "blocks the cache directory")
+
+                let exitCode, output, error =
+                    run [ "maintenance"
+                          "update-index"
+                          option
+                          value ]
+
+                Assert.That(exitCode, Is.Not.Zero, output + error)
+                Assert.That(error, Is.Empty)
+                use document = assertCleanJsonStdout output
+
+                let message =
+                    document
+                        .RootElement
+                        .GetProperty("Error")
+                        .GetString()
+
+                Assert.That(message, Does.Contain("changed or could not be read after Grace scanned them: second.txt"))
+                Assert.That(message, Does.Contain("Error copying "))
+                Assert.That(message, Does.Contain("second.txt:"))
+                Assert.That(File.ReadAllText(blocker), Is.EqualTo("blocks the cache directory")))
+
     /// Any file that object storage refuses makes the command fail and report how many files failed.
     [<TestCase("Normal", "", 3)>]
     [<TestCase("Normal", "second.txt", 1)>]

@@ -360,7 +360,23 @@ module Maintenance =
             ReadStatus = readGraceStatusFile
             ComputeStatus = fun previousGraceStatus -> createNewGraceStatusFile previousGraceStatus parseResult
             WriteStatus = writeGraceStatusFile
-            EnsureCached = ensureScannedFilesInObjectCache
+            EnsureCached =
+                if parseResult |> json then
+                    fun onFileDone files ->
+                        task {
+                            // Collect only copy failures. The scan reports its own errors before this step.
+                            let errors = ConcurrentQueue<string>()
+                            use _ = collectFileErrors errors
+
+                            try
+                                do! ensureScannedFilesInObjectCache onFileDone files
+                            with
+                            | ex when not errors.IsEmpty ->
+                                let details = String.Join(Environment.NewLine, errors)
+                                raise (InvalidOperationException($"{ex.Message}{Environment.NewLine}{details}", ex))
+                        }
+                else
+                    ensureScannedFilesInObjectCache
             WriteObjectCacheIndex = upsertObjectCache
             GetUploadMetadata =
                 fun fileVersions ->
