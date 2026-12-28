@@ -747,6 +747,20 @@ module Auth =
             return finalResult
         }
 
+    /// A selector reserves stdout for JSON even when the output mode is Normal or Verbose.
+    let private shouldShowHumanOutput parseResult =
+        not (parseResult |> json)
+        && (parseResult |> hasOutput)
+
+    /// Keeps the manual sign-in URL and launch error separate from the command result.
+    let internal writeBrowserPrompt (parseResult: ParseResult) (url: string) (message: string) =
+        if shouldShowHumanOutput parseResult then
+            AnsiConsole.MarkupLine($"[{Colors.Important}]Open this URL in your browser to continue:[/] {Markup.Escape(url)}")
+            AnsiConsole.MarkupLine($"[{Colors.Deemphasized}]Automatic launch failed: {Markup.Escape(message)}[/]")
+        else
+            Console.Error.WriteLine($"Open this URL in your browser to continue: {url}")
+            Console.Error.WriteLine($"Automatic launch failed: {message}")
+
     /// Tries to map acquire token with pkce async and returns a GraceError instead of throwing on unsupported input.
     let private tryAcquireTokenWithPkceAsync (config: OidcCliConfig) (parseResult: ParseResult) =
         task {
@@ -792,9 +806,7 @@ module Auth =
                     | Ok _ ->
                         match tryLaunchBrowser url with
                         | Ok () -> ()
-                        | Error message ->
-                            AnsiConsole.MarkupLine($"[{Colors.Important}]Open this URL in your browser to continue:[/] {Markup.Escape(url)}")
-                            AnsiConsole.MarkupLine($"[{Colors.Deemphasized}]Automatic launch failed: {Markup.Escape(message)}[/]")
+                        | Error message -> writeBrowserPrompt parseResult url message
 
                         let! context = listener.GetContextAsync()
                         let request = context.Request
@@ -842,6 +854,19 @@ module Auth =
                     listener.Stop()
         }
 
+    /// Even Silent needs the URL and user code so the user can finish signing in before the code expires.
+    let internal writeDevicePrompt (parseResult: ParseResult) (deviceCode: DeviceCodeResponse) =
+        if shouldShowHumanOutput parseResult then
+            match deviceCode.VerificationUriComplete with
+            | Some completeUrl -> AnsiConsole.MarkupLine($"[{Colors.Important}]Complete sign-in:[/] {Markup.Escape(completeUrl)}")
+            | None ->
+                AnsiConsole.MarkupLine($"[{Colors.Important}]Open:[/] {Markup.Escape(deviceCode.VerificationUri)}")
+                AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Code:[/] {Markup.Escape(deviceCode.UserCode)}")
+        else
+            let url = defaultArg deviceCode.VerificationUriComplete deviceCode.VerificationUri
+            Console.Error.WriteLine($"Open: {url}")
+            Console.Error.WriteLine($"Code: {deviceCode.UserCode}")
+
     /// Tries to map acquire token with device flow async and returns a GraceError instead of throwing on unsupported input.
     let private tryAcquireTokenWithDeviceFlowAsync (config: OidcCliConfig) (parseResult: ParseResult) =
         task {
@@ -850,13 +875,7 @@ module Auth =
             match deviceResponse with
             | Error message -> return Error message
             | Ok deviceCode ->
-                if parseResult |> hasOutput then
-                    match deviceCode.VerificationUriComplete with
-                    | Some completeUrl -> AnsiConsole.MarkupLine($"[{Colors.Important}]Complete sign-in:[/] {Markup.Escape(completeUrl)}")
-                    | None ->
-                        AnsiConsole.MarkupLine($"[{Colors.Important}]Open:[/] {Markup.Escape(deviceCode.VerificationUri)}")
-                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]Code:[/] {Markup.Escape(deviceCode.UserCode)}")
-
+                writeDevicePrompt parseResult deviceCode
                 return! pollDeviceCodeAsync config deviceCode
         }
 
@@ -1270,6 +1289,15 @@ module Auth =
                 raise (OperationCanceledException())
         }
 
+    /// Prints the signed-in subject only when stdout can include human-readable text.
+    let internal renderLoginSuccess parseResult correlationId subject =
+        if shouldShowHumanOutput parseResult then
+            let name = subject |> Option.defaultValue "unknown"
+            AnsiConsole.MarkupLine($"[{Colors.Important}]Signed in.[/] {Markup.Escape(name)}")
+
+        Ok(GraceReturnValue.Create "Authenticated." correlationId)
+        |> renderOutput parseResult
+
     /// Executes the login command by binding ParseResult values to the SDK request and CLI output contract.
     type Login() =
         inherit AsynchronousCommandLineAction()
@@ -1345,13 +1373,7 @@ module Auth =
 
                                 do! withTokenLock store (fun () -> task { saveTokenBundle store bundle })
 
-                                if parseResult |> hasOutput then
-                                    let subject = bundle.Subject |> Option.defaultValue "unknown"
-                                    AnsiConsole.MarkupLine($"[{Colors.Important}]Signed in.[/] {Markup.Escape(subject)}")
-
-                                return
-                                    Ok(GraceReturnValue.Create "Authenticated." correlationId)
-                                    |> renderOutput parseResult
+                                return renderLoginSuccess parseResult correlationId bundle.Subject
                 | Error error -> return Error error |> renderOutput parseResult
             }
 
@@ -1735,7 +1757,30 @@ module Auth =
                     |> renderOutput parseResult
             }
 
-    /// Executes the token status command by binding ParseResult values to the SDK request and CLI output contract.
+    /// Reports the local token check without including the token in the result.
+    let internal renderTokenStatus (parseResult: ParseResult) correlationId (tokenResult: Result<string option, string>) =
+        let present, valid, error =
+            match tokenResult with
+            | Ok (Some _) -> true, true, None
+            | Ok None -> false, false, None
+            | Error message -> true, false, Some message
+
+        if shouldShowHumanOutput parseResult then
+            AnsiConsole.MarkupLine($"[{Colors.Highlighted}]GRACE_TOKEN:[/] {present}")
+            AnsiConsole.MarkupLine($"[{Colors.Highlighted}]GRACE_TOKEN valid:[/] {valid}")
+
+            match error with
+            | Some message -> AnsiConsole.MarkupLine($"[{Colors.Important}]GRACE_TOKEN error:[/] {Markup.Escape(message)}")
+            | None -> ()
+
+            AnsiConsole.MarkupLine($"[{Colors.Deemphasized}]Local token storage is disabled.[/]")
+
+        let status: AuthStatusGraceTokenSource = { Present = Some present; Valid = Some valid; Error = error }
+
+        Ok(GraceReturnValue.Create status correlationId)
+        |> renderOutput parseResult
+
+    /// Reports the status of GRACE_TOKEN without contacting the server.
     type TokenStatus() =
         inherit AsynchronousCommandLineAction()
 
@@ -1744,37 +1789,7 @@ module Auth =
             task {
                 let correlationId = parseResult |> getCorrelationId
 
-                let graceTokenResult = tryGetGraceTokenFromEnv ()
-
-                let graceTokenPresent =
-                    match graceTokenResult with
-                    | Ok (Some _) -> true
-                    | Ok None -> false
-                    | Error _ -> true
-
-                let graceTokenValid =
-                    match graceTokenResult with
-                    | Ok (Some _) -> true
-                    | _ -> false
-
-                let graceTokenError =
-                    match graceTokenResult with
-                    | Error message -> Some message
-                    | _ -> None
-
-                if parseResult |> hasOutput then
-                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]GRACE_TOKEN:[/] {graceTokenPresent}")
-                    AnsiConsole.MarkupLine($"[{Colors.Highlighted}]GRACE_TOKEN valid:[/] {graceTokenValid}")
-
-                    match graceTokenError with
-                    | Some message -> AnsiConsole.MarkupLine($"[{Colors.Important}]GRACE_TOKEN error:[/] {Markup.Escape(message)}")
-                    | None -> ()
-
-                    AnsiConsole.MarkupLine($"[{Colors.Deemphasized}]Local token storage is disabled.[/]")
-
-                return
-                    Ok(GraceReturnValue.Create "Token status." correlationId)
-                    |> renderOutput parseResult
+                return renderTokenStatus parseResult correlationId (tryGetGraceTokenFromEnv ())
             }
 
     let Build =

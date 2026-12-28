@@ -537,7 +537,7 @@ module CommandOutputContract =
             "authenticate.logout", typeof<string>
             "authenticate.token.clear", typeof<string>
             "authenticate.token.set", typeof<string>
-            "authenticate.token.status", typeof<string>
+            "authenticate.token.status", typeof<Grace.CLI.Command.Auth.AuthStatusGraceTokenSource>
             "authenticate.status", typeof<Grace.CLI.Command.Auth.AuthStatusOutput>
             "authenticate.token.create", typeof<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>
             "authenticate.token.list", typeof<Grace.Types.PersonalAccessToken.PersonalAccessTokenSummary list>
