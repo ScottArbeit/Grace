@@ -398,6 +398,97 @@ module AgentCommandTests =
             Directory.GetFileSystemEntries(root)
             |> should be Empty)
 
+    /// Runs the built CLI without identity options and checks the disconnected guide and the files left on disk.
+    [<Test; Category("BootstrapGuide")>]
+    let ``built CLI prints one disconnected bootstrap guide without saving an identity`` () =
+        withTempDir (fun root ->
+            Assert.That(configurationFileExists (), Is.False, "The temporary directory is inside a Grace Repository.")
+
+            let project =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, "project")
+                    )
+                    .FullName
+
+            let profile =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, "profile")
+                    )
+                    .FullName
+
+            File.WriteAllText(Path.Combine(project, "example.txt"), "Keep this text.")
+            let before = filesOutsideGrace project
+
+            TestUserDirectory.using profile (fun () ->
+                let startInfo =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        WorkingDirectory = project,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    )
+
+                startInfo.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "grace.dll"))
+
+                for argument in
+                    [
+                        "agent"
+                        "bootstrap"
+                        "--output"
+                        "Json"
+                    ] do
+                    startInfo.ArgumentList.Add(argument)
+
+                TestUserDirectory.addTo startInfo
+
+                for key in
+                    [
+                        Grace.Shared.Constants.EnvironmentVariables.GraceToken
+                        Grace.Shared.Constants.EnvironmentVariables.GraceTokenFile
+                        Grace.Shared.Constants.EnvironmentVariables.GraceAuthOidcM2mClientSecret
+                    ] do
+                    startInfo.Environment.Remove(key) |> ignore
+
+                use cli = Diagnostics.Process.Start(startInfo)
+                let output = cli.StandardOutput.ReadToEndAsync()
+                let error = cli.StandardError.ReadToEndAsync()
+
+                if not (cli.WaitForExit(60000)) then
+                    cli.Kill(true)
+                    cli.WaitForExit()
+                    Assert.Fail("grace agent bootstrap did not exit within 60 seconds.")
+
+                Assert.That(cli.ExitCode, Is.Zero, error.Result)
+                use document = JsonDocument.Parse(output.Result)
+
+                let guide =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Guide")
+                        .GetString()
+
+                guide
+                |> should contain "isn't connected to a Grace Repository"
+
+                guide |> should contain "grace connect "
+
+                Directory.GetFileSystemEntries(project)
+                |> should
+                    equal
+                    [|
+                        Path.Combine(project, "example.txt")
+                    |]
+
+                filesOutsideGrace project |> should equal before
+
+                Directory.GetFiles(root, "agent-session-state.json", SearchOption.AllDirectories)
+                |> should be Empty))
+
     /// Verifies that bootstrap still rejects part of an identity instead of ignoring it.
     [<Category("BootstrapGuide")>]
     [<TestCase("--agent-id", "11111111-1111-1111-1111-111111111111")>]
