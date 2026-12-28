@@ -185,8 +185,8 @@ module RepositoryContentCounter =
             [<Id(11u)>]
             PendingRemovals: RepositoryContentCounterCompletedChange list
             /// How many of `Count`'s holders are Library content, which has no DirectoryVersion edge. It moves only in the
-            /// snapshot write of a newly applied Library tracked add. `None` means unknown: a counter stored before this
-            /// field existed. It is never defaulted to zero and never backfilled, and no count decision reads it yet.
+            /// snapshot write of a newly applied Library tracked add. A stored null means unknown (`None`).
+            /// Grace never defaults it to zero or backfills it, and no count decision reads it yet.
             [<Id(12u)>]
             LibraryHolderCount: int64 option
         }
@@ -313,10 +313,7 @@ module RepositoryContentCounter =
                         |> List.filter (fun pending -> pending.OperationId <> operationId)
                 }
 
-    /// Reads and writes the counter's stored document. Grace's F# JSON options require every record field, so a
-    /// document stored before `PendingRemovals` existed gets that one field as an empty list, and one without
-    /// `LibraryHolderCount` reads it as unknown; every other field stays required, and the document written is exactly
-    /// the `RepositoryContentCounterDto`.
+    /// Reads and writes the complete counter document. A null Library subtotal is valid, but an absent field is not.
     type RepositoryContentCounterStateJsonConverter() =
         inherit System.Text.Json.Serialization.JsonConverter<RepositoryContentCounterState>()
 
@@ -334,12 +331,10 @@ module RepositoryContentCounter =
                     |> Seq.exists (fun property -> String.Equals(property.Key, name, comparison))
 
                 if not (hasProperty "PendingRemovals") then
-                    document["PendingRemovals"] <- System.Text.Json.Nodes.JsonArray()
+                    raise (System.Text.Json.JsonException("The repository content counter is missing PendingRemovals."))
 
-                // A document stored before the field existed lacks it, and reads as unknown, never as zero. An unknown
-                // subtotal is written as null and reads back the same way.
                 if not (hasProperty "LibraryHolderCount") then
-                    document["LibraryHolderCount"] <- null
+                    raise (System.Text.Json.JsonException("The repository content counter is missing LibraryHolderCount."))
 
                 RepositoryContentCounterState(System.Text.Json.JsonSerializer.Deserialize<RepositoryContentCounterDto>(document, options))
             | _ -> raise (System.Text.Json.JsonException("A repository content counter document must be a JSON object."))

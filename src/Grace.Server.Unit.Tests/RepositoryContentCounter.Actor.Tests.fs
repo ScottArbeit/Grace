@@ -1697,31 +1697,14 @@ type RepositoryContentCounterActorTests() =
             Assert.That(RepositoryContentCounterActorTests.StoredLibraryHolderCount { decision.Counter with LibraryHolderCount = None }, Is.EqualTo("null"))
         }
 
-    /// #1159: a counter document stored before `LibraryHolderCount` existed reads it as unknown, never as zero. A later
-    /// Library add still counts in `Count` but leaves the subtotal unknown, and the document it writes keeps it unknown.
+    /// A stored null keeps the Library subtotal unknown across a tracked add and a second read.
     [<Test>]
-    member this.CounterStoredBeforeLibraryHolderCountReadsUnknownAndStaysUnknown() =
+    member this.NullLibraryHolderCountStaysUnknownAfterTrackedAdd() =
         task {
-            let stored = this.StoredCounter()
-
-            let document =
-                JsonNode
-                    .Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored))
-                    .AsObject()
-
-            Assert.That(
-                document["State"]
-                    .AsObject()
-                    .Remove "LibraryHolderCount",
-                Is.True
-            )
-
-            let loaded =
-                (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (document.ToJsonString()))
-                    .Counter
-
-            Assert.That(loaded.LibraryHolderCount, Is.EqualTo(None))
-            Assert.That(loaded, Is.EqualTo({ stored with LibraryHolderCount = None }), "Only the missing field reads as unknown.")
+            let stored = { this.StoredCounter() with LibraryHolderCount = None }
+            let document = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)
+            let loaded = (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> document).Counter
+            Assert.That(loaded, Is.EqualTo(stored))
 
             let! decision = this.TrackedAdd (fun _ -> Task.CompletedTask) loaded "op-library-a"
             Assert.That(decision.Counter.Count, Is.EqualTo(stored.Count + 1L))
@@ -1750,37 +1733,14 @@ type RepositoryContentCounterActorTests() =
     /// meter change, and a logical size.
     member private _.StoredCounter() = decideOn (decideOn RepositoryContentCounterDto.Default (add "op-old-add-a")) (add "op-old-add-b")
 
-    /// The Cosmos grain document the build before `PendingRemovals` stored for `counter`: Orleans' envelope around the
-    /// bare counter, without that one field.
-    member private _.DocumentStoredBeforePendingRemovals(counter: RepositoryContentCounterDto) =
-        let document =
-            JsonNode
-                .Parse(ActorTestHarness.toCosmosGrainDocument counter)
-                .AsObject()
-
-        document["State"]
-            .AsObject()
-            .Remove "PendingRemovals"
-        |> ignore
-
-        document
-
-    /// The counter record's fields other than `PendingRemovals` and `LibraryHolderCount`, each of which a stored
-    /// document must still carry. A missing `LibraryHolderCount` reads as unknown; its own tests cover that.
-    static member OtherRequiredCounterFields =
+    /// Each counter field must be present, including fields whose value can be null.
+    static member RequiredCounterFields =
         Microsoft.FSharp.Reflection.FSharpType.GetRecordFields(typeof<RepositoryContentCounterDto>)
         |> Array.map (fun field -> field.Name)
-        |> Array.filter (fun name ->
-            name <> "PendingRemovals"
-            && name <> "LibraryHolderCount")
 
-    /// Review P1: through Orleans' Cosmos grain document, `GrainStateEntity<T>`, and the Cosmos serializer with Grace's
-    /// production JSON options, the counter's stored document is byte for byte what a grain holding the bare counter
-    /// writes: same envelope, same `State` key, same field names and casing. A document stored before `PendingRemovals`
-    /// existed loads as the same counter, and writing it back changes nothing but that field, now an empty list. An
-    /// explicit empty list loads the same way.
+    /// The stored state matches the bare counter byte for byte and round-trips with an empty removal list.
     [<Test>]
-    member this.CounterGrainDocumentChangesNothingButTheDefaultedPendingRemovals() =
+    member this.CounterGrainDocumentMatchesBareCounterAndRoundTrips() =
         let stored = this.StoredCounter()
 
         Assert.That(
@@ -1807,32 +1767,10 @@ type RepositoryContentCounterActorTests() =
 
         Assert.That(stateFields, Is.EqualTo(recordFields), "The state carries every record field, named and cased as declared.")
 
-        let oldDocument = this.DocumentStoredBeforePendingRemovals stored
-        let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (oldDocument.ToJsonString())
-        Assert.That(loaded.Counter, Is.EqualTo(stored), "Only the missing field may be defaulted.")
-
-        let rewritten =
-            JsonNode
-                .Parse(ActorTestHarness.toCosmosGrainDocument loaded)
-                .AsObject()
-
-        let expected = oldDocument.DeepClone().AsObject()
-        expected[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
-
-        Assert.That(
-            JsonNode.DeepEquals(rewritten, expected),
-            Is.True,
-            $"Writing the old document back may only add an empty PendingRemovals.{Environment.NewLine}Old: {oldDocument.ToJsonString()}{Environment.NewLine}Rewritten: {rewritten.ToJsonString()}"
-        )
-
-        let explicitEmpty = this.DocumentStoredBeforePendingRemovals stored
-        explicitEmpty[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
-
-        Assert.That(
-            (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> (explicitEmpty.ToJsonString()))
-                .Counter,
-            Is.EqualTo(stored)
-        )
+        Assert.That(stored.PendingRemovals, Is.Empty)
+        let loaded = ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> written
+        Assert.That(loaded.Counter, Is.EqualTo(stored))
+        Assert.That(ActorTestHarness.toCosmosGrainDocument loaded, Is.EqualTo(written))
 
     /// Review P1: pending removals survive a write and a read of the Cosmos grain document unchanged.
     [<Test>]
@@ -1850,12 +1788,11 @@ type RepositoryContentCounterActorTests() =
         Assert.That(loaded.Counter, Is.EqualTo(stored))
         Assert.That(ActorTestHarness.toCosmosGrainDocument loaded, Is.EqualTo(written))
 
-    /// Review P1: only `PendingRemovals` may be missing. A stored document missing any other counter field is still
-    /// rejected, exactly as before.
-    [<TestCaseSource("OtherRequiredCounterFields")>]
-    member this.CounterGrainDocumentMissingAnyOtherFieldIsStillRejected(field: string) =
-        let document = this.DocumentStoredBeforePendingRemovals(this.StoredCounter())
-        document[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
+    /// Removing any single field from a current counter document must fail the read.
+    [<TestCaseSource("RequiredCounterFields")>]
+    member this.CounterGrainDocumentMissingAnyFieldIsRejected(field: string) =
+        let written = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState(this.StoredCounter()))
+        let document = JsonNode.Parse written
         Assert.That(document[ "State" ].AsObject().Remove field, Is.True)
 
         Assert.Throws<System.Text.Json.JsonException> (fun () ->
@@ -1863,29 +1800,19 @@ type RepositoryContentCounterActorTests() =
             |> ignore)
         |> ignore
 
-    /// #1159: through the real grain and its Cosmos grain document, each new Library add makes exactly one storage
-    /// write, the same one that carries its count, and a retry makes none. A new counter counts its Library holders; a
-    /// counter stored before `LibraryHolderCount` existed keeps it unknown across the add and a fresh activation.
+    /// Each Library add writes one snapshot and a retry writes none. A stored null keeps the subtotal
+    /// unknown across the add and a fresh activation.
     [<TestCase("new")>]
-    [<TestCase("stored-before-field")>]
+    [<TestCase("stored-null")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member this.LibraryAddThroughTheGrainWritesOneSnapshotCarryingItsHolder(counterShape: string) =
         task {
             let storedDocument = ActorTestHarness.counterDocument ()
             let stored = this.StoredCounter()
 
-            if counterShape = "stored-before-field" then
-                let document =
-                    JsonNode
-                        .Parse(ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored))
-                        .AsObject()
-
-                document["State"]
-                    .AsObject()
-                    .Remove "LibraryHolderCount"
-                |> ignore
-
-                storedDocument.Document <- Some(box (document.ToJsonString()))
+            if counterShape = "stored-null" then
+                let state = RepositoryContentCounterState { stored with LibraryHolderCount = None }
+                storedDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument state))
 
             let expectedHolders count = if counterShape = "new" then Some count else None
             let countBefore = if counterShape = "new" then 0L else stored.Count
@@ -2211,23 +2138,15 @@ type RepositoryContentCounterActorTests() =
         Assert.That(roundTrip counter.PendingMeterChanges, Is.EqualTo(counter.PendingMeterChanges))
         Assert.That(roundTrip counter, Is.EqualTo(counter))
 
-    /// Review P1: a counter document stored before `PendingRemovals` existed, read through the Cosmos grain document,
-    /// replays its last change in the real grain, then keeps a new pending removal across fresh activations until the
-    /// removal is confirmed; the retried removal replays from the reloaded entry. An explicit empty list behaves the
-    /// same.
-    [<TestCase("missing")>]
-    [<TestCase("empty")>]
+    /// A counter with no pending removals replays its last change and retains a new removal across
+    /// activations until confirmation.
+    [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member this.CounterDocumentStoredBeforePendingRemovalsLoadsReplaysAndKeepsNewEntries(pendingRemovalsShape: string) =
+    member this.CounterWithEmptyPendingRemovalsReplaysAndKeepsNewEntries() =
         task {
             let stored = this.StoredCounter()
-            let document = this.DocumentStoredBeforePendingRemovals stored
-
-            if pendingRemovalsShape = "empty" then
-                document[ "State" ].AsObject()["PendingRemovals"] <- JsonArray()
-
             let storedDocument = ActorTestHarness.counterDocument ()
-            storedDocument.Document <- Some(box (document.ToJsonString()))
+            storedDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState stored)))
             let factory = this.CounterGrainFactory()
             let key = RepositoryContentCounterActor.primaryKey repositoryId storagePoolId manifestAddress
             let activate () = ActorTestHarness.activateCounter storedDocument unavailableRedis key factory
@@ -2243,7 +2162,7 @@ type RepositoryContentCounterActorTests() =
 
                         match replay with
                         | Ok returnValue -> Assert.That(returnValue.ReturnValue.WasIdempotentReplay, Is.True)
-                        | Error error -> Assert.Fail($"The old document's last add did not replay: {error.Error}")
+                        | Error error -> Assert.Fail($"The stored counter's last add did not replay: {error.Error}")
 
                         Assert.That(storedDocument.Writes, Is.Zero, "A replay must not write.")
 
