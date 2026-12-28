@@ -4104,6 +4104,8 @@ module Services =
                 | [||] -> return Error error
                 | missingIds ->
                     let! (graceStatus, revision) = readGraceStatusWithRevision ()
+                    // Recovery already loaded the full Watch index. Check it before rebuilding any DirectoryVersions.
+                    let collision = tryFindSavePathCollision graceStatus (List<FileSystemDifference>())
 
                     if graceStatus.RootDirectoryId
                        <> watchRoot.DirectoryVersionId
@@ -4111,6 +4113,8 @@ module Services =
                            .DirectoryVersionId
                           <> watchRoot.DirectoryVersionId then
                         return Error error
+                    elif collision.IsSome then
+                        return Error(GraceError.Create collision.Value error.CorrelationId)
                     else
                         match! recoverMissingReferenceTree operations createReference graceStatus (List<LocalDirectoryVersion>()) Array.empty missingIds with
                         | Error recoveryError -> return Error recoveryError

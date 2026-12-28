@@ -8657,8 +8657,8 @@ module Watch =
 
             String.Join(Environment.NewLine, Array.append (Array.take listed lines) [| moreFiles (lines.Length - listed) |])
 
-    /// Applies already-derived filesystem differences to Grace Status, object cache, and save history through `clients`.
-    let private updateGraceStatusFromDifferencesWith (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
+    /// Applies differences after checking the proposed tree against the full Watch index.
+    let private applyWatchDifferences (clients: WatchSaveClients) graceStatus (differences: List<FileSystemDifference>) correlationId =
         task {
             printDifferences differences
 
@@ -8828,6 +8828,14 @@ module Watch =
                         failLocalReferenceIntent ()
                         return None
         }
+
+    /// Check the resolved changes before the index builder adds a second entry for the same Repository path.
+    let private updateGraceStatusFromDifferencesWith clients graceStatus differences correlationId =
+        match tryFindSavePathCollision graceStatus differences with
+        | Some collision ->
+            logToAnsiConsole Colors.Error (Markup.Escape(collision))
+            Task.FromResult(None)
+        | None -> applyWatchDifferences clients graceStatus differences correlationId
 
     /// Applies already-derived filesystem differences to Grace Status, object cache, and save history.
     let updateGraceStatusFromDifferences graceStatus (differences: List<FileSystemDifference>) correlationId =

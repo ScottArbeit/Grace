@@ -456,11 +456,10 @@ module MissingDirectoryVersionRecoveryTests =
     /// The standard working copy.
     let private fixture () = fixtureWithChildFiles []
 
-    /// The same working copy, but the next save changes a file in "c": the root and "c" get new DirectoryVersions while
+    /// The next save changes a file in "c": the root and "c" get new DirectoryVersions while
     /// "a" and "a/b" are unchanged, so the new root points at the existing "a". Returns the new "c" id too.
-    let private siblingChangeFixture () =
+    let private siblingSave (siblingFileAfter: TestFile) (differences: FileSystemDifference list) =
         let baseFixture = fixture ()
-        let siblingFileAfter = file "c/sibling.txt" "sibling bytes after the edit"
         let newSiblingId = Guid.NewGuid()
         let newRootId = Guid.NewGuid()
         let previousStatus = baseFixture.PreviousStatus
@@ -502,17 +501,22 @@ module MissingDirectoryVersionRecoveryTests =
                         newSibling
                     ]
             NewDirectoryVersions = List<LocalDirectoryVersion>([ newSibling; newRoot ])
-            Differences =
-                List<FileSystemDifference>(
-                    [
-                        FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File (RelativePath "c/sibling.txt")
-                    ]
-                )
+            Differences = List<FileSystemDifference>(differences)
             ChangedFiles = [ siblingFileAfter.Version ]
             NewChildId = Guid.Empty
             NewRootId = newRootId
         },
         newSiblingId
+
+    /// Changes only the bytes of the existing sibling.
+    let private siblingChangeFixture () =
+        let edited = file "c/sibling.txt" "sibling bytes after the edit"
+
+        siblingSave
+            edited
+            [
+                FileSystemDifference.Create DifferenceType.Change FileSystemEntryType.File edited.Path
+            ]
 
     /// Builds the capture operations over the fake server and the fixture's local bytes.
     let private operationsFor (fixture: Fixture) (differences: List<FileSystemDifference>) =
@@ -1361,7 +1365,71 @@ module MissingDirectoryVersionRecoveryTests =
 
                 { Result = result; ObjectCacheWrites = objectCacheWrites; SaveMessages = saveMessages }
             finally
-                Grace.CLI.Command.Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ())
+                // A refused Save leaves uploaded versions pending for the next Watch attempt.
+                Grace.CLI.Command.Watch.clearPendingWatchWorkForTests ())
+
+    /// Adding a second spelling would leave both entries in the index unless the rename also deletes the original.
+    [<TestCase("collision")>]
+    [<TestCase("addFirst")>]
+    [<TestCase("deleteFirst")>]
+    let ``Watch distinguishes a second spelling from a rename after file upload`` (scenario: string) =
+        let renamed = file "c/Sibling.txt" "sibling bytes"
+        let add = FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File renamed.Path
+        let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File (RelativePath "c/sibling.txt")
+
+        let differences =
+            match scenario with
+            | "addFirst" -> [ add; remove ]
+            | "deleteFirst" -> [ remove; add ]
+            | _ -> [ add ]
+
+        let fixture, _ = siblingSave renamed differences
+        let saved = watchBackgroundSave fixture (fun () -> true)
+
+        if scenario = "collision" then
+            saved.Result.IsNone |> should equal true
+            fixture.Server.SaveRequests |> should be Empty
+
+            fixture.Server.ReferenceRequests
+            |> should be Empty
+
+            saved.ObjectCacheWrites |> should be Empty
+
+            fixture.Counters.AppliedStatuses
+            |> should be Empty
+        else
+            saved.Result.IsSome |> should equal true
+            let root = fixture.Server.ReferenceRequests |> Seq.exactlyOne
+            let reached, unreachable = fixture.Server.Traverse root
+            unreachable |> should be Empty
+            let stored = (atPath reached "c").Files |> Seq.exactlyOne
+            stored.RelativePath |> should equal renamed.Path
+
+            fixture.Server.Content[stored.Blake3Hash]
+            |> should equal renamed.Bytes
+
+            (atPath reached "a").DirectoryVersionId
+            |> should equal fixture.ChildId
+
+    /// A missing Watch root allows one local read. A collision in that snapshot must stop the rebuild and retry.
+    [<Test>]
+    let ``Watch refuses to rebuild a missing root with colliding entries`` () =
+        let fixture = fixtureWithChildFiles [ file "a/Child.txt" "other bytes" ]
+
+        fixture.Server.Store.Remove fixture.PreviousRootId
+        |> ignore
+
+        match saveWithWatch fixture fixture.PreviousRootId with
+        | Ok _ -> Assert.Fail("Created a Reference for a colliding Watch root.")
+        | Error error -> Assert.That(error.Error, Does.Contain("colliding"))
+
+        fixture.Server.ReferenceRequests.Count
+        |> should equal 1
+
+        fixture.Server.SaveRequests |> should be Empty
+
+        fixture.Counters.AppliedStatuses
+        |> should be Empty
 
     /// Runs one Watch save that changes `c/sibling.txt` and deletes `deletedPaths`, and returns the Save message.
     let private watchSaveMessage (deletedPaths: string seq) =
