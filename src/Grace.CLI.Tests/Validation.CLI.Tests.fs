@@ -4,6 +4,7 @@ open FsUnit
 open Grace.CLI
 open Grace.CLI.Command
 open Grace.Shared
+open Grace.Shared.Client.Configuration
 open Grace.Types.Automation
 open Grace.Types.Branch
 open Grace.Types.Common
@@ -12,6 +13,7 @@ open NUnit.Framework
 open Spectre.Console
 open System
 open System.IO
+open System.Text.Json
 open System.Threading.Tasks
 
 /// Covers validation-set and validation-result with fake services. Nothing here contacts a server.
@@ -272,24 +274,95 @@ module ValidationCommandTests =
         else
             output |> should contain "No validation sets."
 
-    /// Both introspection modes describe the properties scripts can select.
-    [<TestCase("list", "ValidationSets")>]
-    let ``validation-set publishes selectable results`` (command: string, field: string) =
+    /// Omitting --branch uses the configured Branch in the selected Repository without a name lookup.
+    [<Test>]
+    let ``validation-set list defaults to the current Branch`` () =
+        let directory = Directory.CreateTempSubdirectory("grace-validation-list-")
+        let originalDirectory = Environment.CurrentDirectory
+        let branchId = Guid.NewGuid()
+        let requests = ResizeArray<Parameters.Validation.ListValidationSetsParameters>()
+
+        /// Records the request that would have gone to Grace Server.
+        let list parameters =
+            requests.Add parameters
+            Task.FromResult(Ok(GraceReturnValue.Create [] "corr"))
+
+        try
+            let config = directory.CreateSubdirectory(Constants.GraceConfigDirectory)
+
+            GraceConfiguration(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId, BranchId = branchId, BranchName = "current")
+            |> saveConfigFile (Path.Combine(config.FullName, Constants.GraceConfigFileName))
+
+            Environment.CurrentDirectory <- directory.FullName
+            resetConfiguration ()
+            let parsed = parse [ "validation-set"; "list" ]
+
+            let result =
+                (ValidationCommand.listValidationSetsWith (fun _ -> failwith "Unexpected lookup.") list parsed)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Result.isOk result |> should equal true
+            requests.Count |> should equal 1
+
+            requests[0].RepositoryId
+            |> should equal (string repositoryId)
+
+            requests[0].TargetBranchId
+            |> should equal (string branchId)
+        finally
+            Environment.CurrentDirectory <- originalDirectory
+            resetConfiguration ()
+            directory.Delete(true)
+
+    /// Scripts can select the same array in the success schema and example.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``validation-set list publishes a selectable ValidationSets array`` (schema: bool) =
         let entry =
-            CommandOutputContract.commandIdentity [ "validation-set" ] command
+            CommandOutputContract.commandIdentity [ "validation-set" ] "list"
             |> CommandOutputContract.tryFind
             |> Option.get
 
         entry.SupportsSelect |> should equal true
 
-        for kind in
-            [
+        let kind =
+            if schema then
                 CommandOutputContract.IntrospectionKind.Schema
+            else
                 CommandOutputContract.IntrospectionKind.Examples
-            ] do
+
+        let json =
             CommandOutputContract.introspectionDocument kind entry
             |> Utilities.serialize
-            |> should contain field
+
+        use document = JsonDocument.Parse(json)
+        let root = document.RootElement
+
+        if schema then
+            root
+                .GetProperty("Schema")
+                .GetProperty("SuccessSchema")
+                .GetProperty("properties")
+                .GetProperty("ReturnValue")
+                .GetProperty("properties")
+                .GetProperty("ValidationSets")
+                .GetProperty("type")
+                .GetString()
+            |> should equal "array"
+        else
+            let success =
+                root.GetProperty("Examples").EnumerateArray()
+                |> Seq.find (fun example -> example.GetProperty("Name").GetString() = "success-envelope-shape")
+
+            success.GetProperty("Document").GetProperty(
+                "ReturnValue"
+            )
+                .GetProperty(
+                "ValidationSets"
+            )
+                .ValueKind
+            |> should equal JsonValueKind.Array
 
     /// Runs validation-result record and returns the result and the requests sent.
     let private runRecord args =

@@ -15,7 +15,6 @@ open System
 open System.CommandLine
 open System.CommandLine.Invocation
 open System.CommandLine.Parsing
-open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Tasks
 
@@ -25,13 +24,7 @@ module ValidationCommand =
     type CreateValidationSetResult = { ValidationSetId: ValidationSetId }
 
     /// Keep false in JSON so scripts can distinguish an optional validation from a missing field.
-    type ListedValidation =
-        {
-            Name: string
-            Version: string
-            [<JsonIgnore(Condition = JsonIgnoreCondition.Never)>]
-            RequiredForApply: bool
-        }
+    type ListedValidation = { Name: string; Version: string; RequiredForApply: bool }
 
     /// Groups the validation definitions by ValidationSetId.
     type ListedValidationSet = { ValidationSetId: ValidationSetId; Validations: ListedValidation list }
