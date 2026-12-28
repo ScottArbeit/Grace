@@ -4644,6 +4644,214 @@ module Services =
                 return invalidOp $"Can't check repository {repositoryId} for live branches with actor state storage provider {storageProvider}."
         }
 
+    /// Reference rows give upper bounds only. Get applies the Branch's projection rules, including PromotionSet
+    /// outcomes and deleted References. Put a visible Branch back at its actual time before taking the next winner.
+    let internal selectRecentBranches
+        maxCount
+        (events: (BranchId * Instant) seq)
+        (readPage: unit -> Task<(BranchId * Instant) array * bool>)
+        (resolve: BranchId -> Task<BranchDto option>)
+        =
+        task {
+            let pending = SortedSet<Instant * BranchId>(Comparer<_>.Create (fun (a, x) (b, y) -> if a = b then compare x y else compare b a))
+            let eventTimes = Dictionary<BranchId, Instant>()
+            let bounds = Dictionary<BranchId, Instant>()
+            let resolved = Dictionary<BranchId, BranchDto>()
+            let result = List<BranchDto>()
+
+            /// Keep UpdatedAt as the persisted event time so the CLI combines it with the same Reference.
+            let resolveActivity id eventTime =
+                task {
+                    let! visible = resolve id
+
+                    match visible with
+                    | None -> ()
+                    | Some branch ->
+                        let activity = BranchDto.LastActivity(eventTime, branch)
+                        resolved.Add(id, { branch with UpdatedAt = Some eventTime })
+                        pending.Add(activity, id) |> ignore
+                }
+
+            for id, time in events do
+                eventTimes.Add(id, time)
+
+            // Without a history scan, even the oldest Branch event can have the newest Reference.
+            // Resolve every Branch before returning the first one when the entire set fits.
+            if eventTimes.Count <= maxCount then
+                for KeyValue (id, time) in eventTimes do
+                    do! resolveActivity id time
+            else
+                for KeyValue (id, time) in eventTimes do
+                    bounds.Add(id, time)
+                    pending.Add(time, id) |> ignore
+
+            let mutable unreadSecond = Int64.MaxValue
+
+            while pending.Count > 0 && result.Count < maxCount do
+                let time, id = pending.Min
+
+                // Extended ISO text orders whole seconds, but .1Z sorts after .11Z. Finish the entire second.
+                if bounds.Count > 0
+                   && time.ToUnixTimeSeconds() <= unreadSecond then
+                    let! rows, more = readPage ()
+
+                    for key, created in rows do
+                        unreadSecond <- created.ToUnixTimeSeconds()
+
+                        match bounds.TryGetValue key with
+                        | true, previous when created > previous ->
+                            pending.Remove(previous, key) |> ignore
+                            bounds[key] <- created
+                            pending.Add(created, key) |> ignore
+                        | _ -> ()
+
+                    if not more then unreadSecond <- Int64.MinValue
+                else
+                    pending.Remove(time, id) |> ignore
+
+                    match resolved.TryGetValue id with
+                    | true, branch -> result.Add branch
+                    | _ ->
+                        bounds.Remove id |> ignore
+                        do! resolveActivity id eventTimes[id]
+
+            return result.ToArray()
+        }
+
+    /// Cosmos projects only identity and time. Require both fields so a partial row cannot silently change the order.
+    type internal BranchActivityRow() =
+        // F# emits nonpublic setters on this internal type. System.Text.Json otherwise leaves both defaults in place.
+        [<System.Text.Json.Serialization.JsonInclude>]
+        member val public branchId = BranchId.Empty with get, set
+
+        [<System.Text.Json.Serialization.JsonInclude>]
+        member val public timestamps: string array = Array.empty with get, set
+
+        /// Parse persisted instants before comparing fractional seconds.
+        member this.Activity =
+            if this.branchId = BranchId.Empty
+               || this.timestamps.Length <> 1 then
+                invalidOp "Incomplete Branch activity row."
+
+            this.branchId,
+            NodaTime
+                .Text
+                .InstantPattern
+                .ExtendedIso
+                .Parse(
+                    this.timestamps[0]
+                )
+                .Value
+
+    /// Read every eligible Branch's last event once, then page Reference creation times until the visible prefix is known.
+    let internal getRecentBranches
+        (ownerId: OwnerId)
+        (organizationId: OrganizationId)
+        (repositoryId: RepositoryId)
+        maxCount
+        includeDeleted
+        correlationId
+        (canObserve: BranchDto -> Task<bool>)
+        =
+        task {
+            if actorStateStorageProvider <> AzureCosmosDb then
+                invalidOp "Branch activity requires Cosmos storage."
+
+            let branchQuery =
+                QueryDefinition(
+                    $"""
+                    SELECT c.State[0].Event.created.branchId,
+                           ARRAY_SLICE(ARRAY(SELECT VALUE e.Metadata.Timestamp FROM e IN c.State), -1) AS timestamps
+                    FROM c
+                    WHERE STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                        AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
+                        AND LENGTH(c.State[0].Event.created.branchName) > 0
+                        {includeDeletedEntitiesClause includeDeleted}
+                        AND c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey
+                    """
+                )
+                    .WithParameter("@ownerId", ownerId)
+                    .WithParameter("@organizationId", organizationId)
+                    .WithParameter("@grainType", StateName.Branch)
+                    .WithParameter("@partitionKey", repositoryId)
+
+            let options = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
+
+            options.PartitionKey <-
+                PartitionKeyBuilder()
+                    .Add(string repositoryId)
+                    .Add(StateName.Branch)
+                    .Build()
+
+            use branches = cosmosContainer.GetItemQueryIterator<BranchActivityRow>(branchQuery, requestOptions = options)
+            let events = List<BranchId * Instant>()
+
+            while branches.HasMoreResults do
+                let! page = branches.ReadNextAsync()
+
+                for row in page do
+                    events.Add row.Activity
+
+            // The existing bulk reader bounds concurrent actor calls. Visibility checks still run sequentially.
+            let allFit = events.Count <= maxCount
+
+            let! loaded =
+                if allFit then
+                    getPublicBranchDtos repositoryId (events |> Seq.map fst) correlationId
+                else
+                    Task.FromResult Array.empty<BranchDto>
+
+            let byId = loaded.ToDictionary(fun branch -> branch.BranchId)
+
+            // ClearStateAsync can leave a document without a first event. A present but malformed event must still fail.
+            let referenceQuery =
+                QueryDefinition(
+                    """
+                    SELECT c.State[0].Event.created.BranchId AS branchId, [c.State[0].Metadata.Timestamp] AS timestamps
+                    FROM c
+                    WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey
+                        AND IS_DEFINED(c.State[0])
+                    ORDER BY c.State[0].Metadata.Timestamp DESC
+                    """
+                )
+                    .WithParameter("@grainType", StateName.Reference)
+                    .WithParameter("@partitionKey", repositoryId)
+
+            let referenceOptions = routeToRepositoryPartition queryRequestOptions repositoryId
+            referenceOptions.MaxItemCount <- Nullable(min 1000 (max 100 maxCount))
+            use references = cosmosContainer.GetItemQueryIterator<BranchActivityRow>(referenceQuery, requestOptions = referenceOptions)
+
+            let readPage () =
+                task {
+                    let! page = references.ReadNextAsync()
+
+                    return
+                        page
+                        |> Seq.map (fun row -> row.Activity)
+                        |> Seq.toArray,
+                        references.HasMoreResults
+                }
+
+            let resolve id =
+                task {
+                    let! branch =
+                        if allFit then
+                            Task.FromResult byId[id]
+                        else
+                            let actor = Branch.CreateActorProxy id repositoryId correlationId
+                            actor.Get correlationId
+
+                    if branch.BranchId <> id
+                       || branch.RepositoryId <> repositoryId then
+                        invalidOp "Branch activity lookup failed."
+
+                    let! visible = canObserve branch
+                    return if visible then Some branch else None
+                }
+
+            return! selectRecentBranches maxCount events readPage resolve
+        }
+
     /// Gets the ids of a repository's branches.
     let private getBranchIds (ownerId: OwnerId) (organizationId: OrganizationId) (repositoryId: RepositoryId) (maxCount: int) includeDeleted correlationId =
         task {

@@ -257,6 +257,7 @@ type ServicesReferenceOrderingTests() =
                     // #638 moved getLatestPromotion's query here; getLatestPromotion supplies its authority predicate.
                     "getLatestPromotionByPredicate"
                     "findLatestPromotion"
+                    "getRecentBranches"
                 |]
             )
         )
@@ -291,6 +292,70 @@ type ServicesReferenceOrderingTests() =
                         | None -> Assert.Fail($"{query.FunctionName} orders by {orderPath}, which the stored Reference document does not have."))
         )
 
+    /// Both activity queries return the same JSON shape. Exercise the Cosmos client's serializer before ranking.
+    [<Test>]
+    member _.ActivityProjectionReadsIdentityAndExactTimestamp() =
+        let json = """{"branchId":"22222222-1237-4444-8888-222222222222","timestamps":["2026-12-04T10:15:05.1234567Z"]}"""
+        let row = JsonSerializer.Deserialize<BranchActivityRow>(json, Constants.JsonSerializerOptions)
+        Assert.That(row.Activity, Is.EqualTo((branchId, createdAt)))
+
+    /// Missing identity or time must fail the listing rather than silently omitting a candidate.
+    [<TestCase("""{"timestamps":["2026-12-04T10:15:05Z"]}""")>]
+    [<TestCase("""{"branchId":"22222222-1237-4444-8888-222222222222","timestamps":[]}""")>]
+    member _.ActivityProjectionRejectsIncompleteRows(json: string) =
+        let row = JsonSerializer.Deserialize<BranchActivityRow>(json, Constants.JsonSerializerOptions)
+
+        Assert.Throws<InvalidOperationException>(fun () -> row.Activity |> ignore)
+        |> ignore
+
+    /// Evaluate the listing's required paths against serialized Reference state and cleared storage shapes.
+    [<Test>]
+    member _.BranchActivitySkipsClearedState() =
+        let query =
+            referenceQueries ()
+            |> Array.find (fun q -> q.FunctionName = "getRecentBranches")
+
+        let required =
+            Regex.Matches(query.QueryText, @"IS_DEFINED\((c\.State[^)]+)\)")
+            |> Seq.map (fun m -> m.Groups[1].Value)
+            |> Seq.toArray
+
+        let selected document =
+            required
+            |> Array.forall (fun path -> (tryResolve document path).IsSome)
+
+        let live = storedReferenceDocument ()
+        let empty = JsonSerializer.SerializeToElement(ReferenceEventValue(), Constants.JsonSerializerOptions)
+
+        let cleared =
+            [|
+                empty
+                JsonDocument.Parse("{}").RootElement
+                JsonDocument
+                    .Parse(
+                        """{"State":null}"""
+                    )
+                    .RootElement
+            |]
+
+        Assert.That(
+            Array.append cleared [| live |]
+            |> Array.filter selected,
+            Is.EqualTo([| live |])
+        )
+
+        let id =
+            (tryResolve live "c.State[0].Event.created.BranchId")
+                .Value.GetGuid()
+
+        Assert.That(id, Is.EqualTo(branchId))
+
+        Assert.That(
+            (tryResolve live "c.State[0].Metadata.Timestamp")
+                .Value.GetString(),
+            Is.EqualTo(storedTimestamp createdAt)
+        )
+
     /// Verifies the partition, grain, and filter paths each Reference query uses still exist in the stored Reference document.
     [<Test>]
     member _.ReferenceQueriesKeepPartitionScopeAndFilterOnStoredProperties() =
@@ -299,7 +364,10 @@ type ServicesReferenceOrderingTests() =
 
         // The DirectoryVersion visibility walk reads References by root across Branches; it confirms every row through its
         // own Branch and Reference before the row counts.
-        let crossBranchReaders = set [ "scanReferencesOnDirectoryVersions" ]
+        // Branch activity pages creation times across the Repository and resolves candidates through Branch.Get.
+        let crossBranchReaders =
+            set [ "scanReferencesOnDirectoryVersions"
+                  "getRecentBranches" ]
 
         Assert.Multiple(
             Action (fun () ->
@@ -315,7 +383,7 @@ type ServicesReferenceOrderingTests() =
                         )
 
                     for path in
-                        Regex.Matches(query.QueryText, @"c\.State\[0\][\w\.\[\]]*")
+                        Regex.Matches(query.QueryText, @"c\.State\[0\](?:\.\w+|\[\d+\])*")
                         |> Seq.map (fun m -> m.Value)
                         |> Seq.distinct do
                         Assert.That((tryResolve document path).IsSome, Is.True, $"{query.FunctionName} reads {path}, which must exist in the stored document."))

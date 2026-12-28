@@ -280,6 +280,17 @@ module Branch =
                 DeleteReason = String.Empty
             }
 
+        /// A new Branch can initially point at its parent's Reference. Only its own live Reference counts as activity.
+        static member LastActivity(eventTime: Instant, branch: BranchDto) =
+            let latest = branch.LatestReference
+
+            if latest.BranchId = branch.BranchId
+               && latest.ReferenceId <> ReferenceId.Empty
+               && latest.DeletedAt.IsNone then
+                max eventTime latest.CreatedAt
+            else
+                eventTime
+
         /// Reports whether a Reference is the canonical typed-slot absence sentinel independent of sequence object identity.
         static member IsCanonicalReferenceDefault(referenceDto: ReferenceDto) =
             referenceDto.Class = nameof ReferenceDto
