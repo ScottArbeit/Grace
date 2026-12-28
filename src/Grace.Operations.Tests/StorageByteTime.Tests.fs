@@ -40,7 +40,25 @@ type StorageByteTimeTests() =
         let usage = reconcileDay day true key 40L zero
         Assert.That(usage opening [] [], Is.EqualTo(byteSeconds 0L))
         Assert.That(usage None [] [], Is.EqualTo(Unknown))
-        Assert.That(reconcileDay day false key 40L { zero with AtRevision = 2L } opening [] [], Is.EqualTo(Unknown))
+        Assert.That(reconcileDay day false key 40L zero opening [] [], Is.EqualTo(Unknown))
+
+    /// A zero logical size cannot establish usage once the counter has advanced, even at a matching opening.
+    [<Test>]
+    member _.ZeroSizeIsKnownOnlyBeforeTheFirstRevision() =
+        let usage = reconcileDay day true key 0L
+        let advanced = { zero with AtRevision = 2L }
+        Assert.That(usage zero opening [] [], Is.EqualTo(byteSeconds 0L))
+        Assert.That(usage advanced opening [] [], Is.EqualTo(Unknown))
+        Assert.That(usage advanced (Some(key, advanced)) [] [], Is.EqualTo(Unknown))
+
+    /// The recorded release moves the pending add forward to noon. Each cycle retains 40 bytes for ten seconds.
+    [<Test>]
+    member _.ClockReversalAcrossTheOpeningPreservesBothCycles() =
+        let recorded = [ key, change 1L 40L day 11 59 50; key, change 2L -40L day 12 0 0 ]
+        let pending = [ change 3L 40L day 11 0 0; change 4L -40L day 12 0 10 ]
+        let start = Some(key, { zero with AtRevision = 2L })
+        let usage = reconcileDay day true key 40L { zero with AtRevision = 4L } start
+        Assert.That(usage recorded pending, Is.EqualTo(byteSeconds 800L))
 
     /// A retry can appear in both sources. The release must keep its original time across a gap in reference revisions.
     [<Test>]
@@ -57,10 +75,13 @@ type StorageByteTimeTests() =
     [<Test>]
     member _.ConflictingEvidenceMakesTheDayUnknown() =
         let other = Guid.NewGuid(), "pool", "manifest"
+        let repositoryId, pool, manifest = key
         let added = change 1L 40L day 12 0 0
         let usage = reconcileDay day true key 40L { AtRevision = 1L; RetainedBytes = 40L }
         Assert.That(usage (Some(other, zero)) [ key, added ] [], Is.EqualTo(Unknown))
         Assert.That(usage opening [ other, added ] [], Is.EqualTo(Unknown))
+        Assert.That(usage opening [ (repositoryId, "other", manifest), added ] [], Is.EqualTo(Unknown))
+        Assert.That(usage opening [ (repositoryId, pool, "other"), added ] [], Is.EqualTo(Unknown))
         Assert.That(usage opening [ key, added ] [ { added with RecordedAtNanoseconds = 1 } ], Is.EqualTo(Unknown))
         Assert.That(usage opening [ key, added ] [ { added with LogicalBytesDelta = 41L } ], Is.EqualTo(Unknown))
 
@@ -72,6 +93,15 @@ type StorageByteTimeTests() =
         Assert.That(usage [] [], Is.EqualTo(byteSeconds 3_456_000L))
         Assert.That(usage [ key, change 7L -40L day 12 0 0 ] [], Is.EqualTo(Unknown))
         Assert.That(usage [] [ change 8L -40L day 12 0 0 ], Is.EqualTo(Unknown))
+
+    /// References can advance the revision while bytes stay retained. SQL rows beyond the snapshot invalidate the day.
+    [<Test>]
+    member _.RetainedCounterCanAdvanceWithoutACrossingButSqlCannotLeadTheSnapshot() =
+        let retained = { AtRevision = 7L; RetainedBytes = 40L }
+        let usage = reconcileDay day true key 40L { retained with AtRevision = 9L } (Some(key, retained))
+        let future = [ key, change 10L -40L day 12 0 0; key, change 11L 40L day 12 0 10 ]
+        Assert.That(usage [] [], Is.EqualTo(byteSeconds 3_456_000L))
+        Assert.That(usage future [], Is.EqualTo(Unknown))
 
     /// Verifies the examples in Issue #1362, including an idle balance that carries forward and a verified zero.
     [<Test>]

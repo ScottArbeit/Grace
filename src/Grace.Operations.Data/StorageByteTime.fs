@@ -132,8 +132,14 @@ module internal StorageByteTime =
     /// Identifies one counter by RepositoryId, StoragePoolId and ManifestAddress.
     type CounterIdentity = Guid * string * string
 
-    /// Reconciles one manifest counter for provisional reporting. The caller supplies its RepositoryId, StoragePoolId,
-    /// ManifestAddress and pending changes together from the same snapshot. An opening must be verified for this day.
+    /// Reconciles one manifest counter for provisional reporting. Before reading SQL, take one counter snapshot that
+    /// includes its identity, logical size, revision, retained bytes and pending changes. Reading SQL first can miss
+    /// a change that leaves the pending list between reads.
+    ///
+    /// Set coverageVerified only when the snapshot covers the end of the UTC day, the opening is verified for that
+    /// day and the combined history includes every relevant change. Include rows at and before the opening, even
+    /// when their stored times fall outside the day. A clock reversal can move a later change into or beyond the day.
+    /// Local-only mode cannot verify coverage. Leave days before reliable recording began unknown.
     /// Matching balances alone cannot establish coverage because a missing add and release can cancel each other.
     let reconcileDay
         day
@@ -157,7 +163,7 @@ module internal StorageByteTime =
                 match remaining with
                 | [] ->
                     retained = balance.RetainedBytes
-                    && (logicalSize = 0L || retained > 0L || revision = balance.AtRevision)
+                    && (retained > 0L || revision = balance.AtRevision)
                 | change :: _ when change.Revision <= revision -> false
                 | change :: rest ->
                     if retained = 0L then
@@ -184,7 +190,7 @@ module internal StorageByteTime =
                     let retained = if first.LogicalBytesDelta > 0L then logicalSize else 0L
                     matches start first.Revision retained rest
 
-            if logicalSize >= 0L
+            if (logicalSize > 0L || (logicalSize = 0L && current.AtRevision = 0L))
                && start.AtRevision >= 0L
                && start.AtRevision <= current.AtRevision
                && (start.RetainedBytes = 0L || (start.AtRevision > 0L && start.RetainedBytes = logicalSize))
