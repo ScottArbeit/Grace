@@ -10,6 +10,8 @@ open Microsoft.Data.Sqlite
 open SQLitePCL
 
 [<assembly: InternalsVisibleTo("Grace.Cache.Storage.Tests")>]
+[<assembly: InternalsVisibleTo("Grace.CLI.Tests")>]
+[<assembly: InternalsVisibleTo("Grace.Cache")>]
 do ()
 
 /// Reports the SQLite settings verified whenever a storage store gains process ownership.
@@ -215,6 +217,9 @@ module CacheStore =
                     invalidOp "Cache store registry removed a different owner."
 
                 sharedStore.OwnershipLock.Dispose()
+
+    /// Count registered operations, including those waiting for publication, so tests can coordinate overlapping requests.
+    let internal activeOperationsForTest (store: CacheStore) = lock store.Shared.LifecycleGate (fun () -> store.Shared.ActiveOperationCount)
 
     /// Runs one serialized artifact operation while retaining database process ownership through cleanup.
     let internal withStoreOperation (store: CacheStore) operation =

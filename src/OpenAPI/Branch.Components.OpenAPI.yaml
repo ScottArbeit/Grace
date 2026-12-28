@@ -243,6 +243,9 @@
               format: int32
               minimum: 1
               example: 50
+            TagName:
+              type: string
+              description: Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.
     AnnotateParameters:
       description: Parameters for the /branch/annotate endpoint.
       allOf:

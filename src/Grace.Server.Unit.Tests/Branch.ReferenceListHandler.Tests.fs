@@ -424,7 +424,7 @@ module BranchReferenceListHandlerChild =
 
     /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
     /// options the Cosmos client uses.
-    let storedRootRow directoryId (rootHash: string) (properties: Dictionary<string, string>) (referenceId: Guid) (timestamp: Instant) =
+    let storedReferenceRow referenceType text directoryId (rootHash: string) (properties: Dictionary<string, string>) (referenceId: Guid) (timestamp: Instant) =
         let created: Reference.ReferenceEvent =
             {
                 Event =
@@ -437,8 +437,8 @@ module BranchReferenceListHandlerChild =
                         directoryId,
                         rootHash,
                         rootHash,
-                        ReferenceType.Save,
-                        "Issue 1237 handler witness",
+                        referenceType,
+                        text,
                         Seq.empty,
                         System.Text.Json.Serialization.Skippable.Skip
                     )
@@ -455,11 +455,16 @@ module BranchReferenceListHandlerChild =
         let json = JsonSerializer.Serialize({| State = [| created |] |}, Constants.JsonSerializerOptions)
         JsonSerializer.Deserialize<ReferenceEventValue>(json, Constants.JsonSerializerOptions)
 
-    /// Reference-list cases share one directory.
-    let storedRowWith = storedRootRow (Guid.Parse("00000000-0000-4000-8000-0000000000ff")) "0000000000000000000000000000000000000000000000000000000000001237"
+    /// Hash lookups use Saves with distinct roots.
+    let storedRootRow = storedReferenceRow ReferenceType.Save "Issue 1237 handler witness"
 
-    /// A Reference every caller can see: no inherited visibility, so it is public.
-    let storedRow referenceId timestamp = storedRowWith (Dictionary<string, string>()) referenceId timestamp
+    /// Reference-list cases share one root.
+    let storedRowWith referenceType text =
+        storedReferenceRow
+            referenceType
+            text
+            (Guid.Parse("00000000-0000-4000-8000-0000000000ff"))
+            "0000000000000000000000000000000000000000000000000000000000001237"
 
     /// The stored facts of a Reference the caller can't see: private and contributor-owned, created by another user.
     let hiddenProperties () =
@@ -468,9 +473,6 @@ module BranchReferenceListHandlerChild =
         properties["InheritedOwnership"] <- "ContributorOwned"
         properties["InheritedCreatorUserId"] <- "another-contributor"
         properties
-
-    /// A Reference the caller can't see.
-    let hiddenStoredRow referenceId timestamp = storedRowWith (hiddenProperties ()) referenceId timestamp
 
     /// A hash prefix that two visible roots share.
     [<Literal>]
@@ -509,15 +511,16 @@ module BranchReferenceListHandlerChild =
     /// MaxCount 1 there is no N, so the newest second is the boundary second itself and the TOP page is W, then hidden
     /// rows. The hidden rows fill the TOP page to the visible window's limit, so it is full and G is still beyond it.
     /// Nothing here evaluates TOP, ORDER BY, or STARTSWITH.
-    let answer (maxCount: int) (queryDefinition: QueryDefinition) : obj array list =
-        let row referenceId (timestamp: Instant) = box (storedRow referenceId timestamp)
+    let answer referenceType (maxCount: int) (queryDefinition: QueryDefinition) : obj array list =
+        let storedRow = storedRowWith referenceType "Issue 1237 handler witness"
+        let row referenceId (timestamp: Instant) = box (storedRow (Dictionary()) referenceId timestamp)
 
         let hidden =
             hiddenRows (
                 visibleWindowScanLimit maxCount
                 - visibleTopRows maxCount
             )
-            |> Array.map (fun (referenceId, timestamp) -> box (hiddenStoredRow referenceId timestamp))
+            |> Array.map (fun (referenceId, timestamp) -> box (storedRow (hiddenProperties ()) referenceId timestamp))
 
         // Stored text sorts the hidden rows newest first, as their times are.
         let hiddenByStoredTextDescending = Array.rev hidden
@@ -584,12 +587,11 @@ module BranchReferenceListHandlerChild =
 
     /// Calls one real handler with a synthetic, ordinary caller through a request pipeline that runs the step Startup
     /// registers ahead of the endpoints, and returns what it wrote.
-    let invokeAsync (route: string) (maxCount: int) (evaluation: string) (hashPrefix: string) =
+    let invokeAsync (route: string) (maxCount: int) (evaluation: string) (selector: string) =
         task {
             use activity = new Diagnostics.Activity("branch-reference-list-handler")
             activity.Start() |> ignore
             let correlationId = "branch-reference-list-handler"
-            let checks = ref 0
 
             // #638's visible-Reference filter asks whether the caller has RepositoryAdmin or a Branch-scope role; this
             // caller has neither. References with no inherited visibility stay public and the filter keeps every one.
@@ -602,8 +604,6 @@ module BranchReferenceListHandlerChild =
                     member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
 
                     member _.CheckAsync(_, _, _, _) =
-                        Interlocked.Increment(&checks.contents) |> ignore
-
                         match evaluation with
                         | DecidedChecks
                         | EveryReferenceExpires
@@ -637,6 +637,10 @@ module BranchReferenceListHandlerChild =
             parameters.MaxCount <- maxCount
             parameters.CorrelationId <- correlationId
 
+            if route = "/branch/getTags"
+               && selector <> String.Empty then
+                parameters.TagName <- selector
+
             let context = DefaultHttpContext()
             context.RequestServices <- services
             context.Request.Method <- "POST"
@@ -655,7 +659,7 @@ module BranchReferenceListHandlerChild =
                             RepositoryId = parameters.RepositoryId
                             BranchId = parameters.BranchId
                             CorrelationId = correlationId
-                            Sha256Hash = hashPrefix
+                            Sha256Hash = selector
                         |}
                 | _ -> box parameters
 
@@ -694,6 +698,7 @@ module BranchReferenceListHandlerChild =
                 match route with
                 | "/branch/getReferences" -> Grace.Server.Branch.GetReferences
                 | "/branch/getSaves" -> Grace.Server.Branch.GetSaves
+                | "/branch/getTags" -> Grace.Server.Branch.GetTags
                 | "/branch/getVersion" -> Grace.Server.Branch.GetVersion
                 | "/branch/listContents" -> Grace.Server.Branch.ListContents
                 | "/branch/getRecursiveSize" -> Grace.Server.Branch.GetRecursiveSize
@@ -712,7 +717,7 @@ module BranchReferenceListHandlerChild =
 
     /// Runs one route at one MaxCount with one evaluation mode and prints its outcome as one base64 JSON line. Returns
     /// the process exit code.
-    let run (route: string) (maxCount: int) (evaluation: string) (hashPrefix: string) =
+    let run (route: string) (maxCount: int) (evaluation: string) (selector: string) =
         try
             // Services reads the logger factory when it first loads, so this comes before anything touches it.
             Grace.Actors.Context.setLoggerFactory NullLoggerFactory.Instance
@@ -830,7 +835,21 @@ module BranchReferenceListHandlerChild =
 
                         queriesAnswered.Value <- queriesAnswered.Value + 1
                         [ answered ]
-                | _ -> answer maxCount
+                | "/branch/getTags" when selector <> String.Empty ->
+                    // The newest duplicate is private. The visible match is on the continuation page.
+                    let tag = storedRowWith ReferenceType.Tag "Release-Blue"
+
+                    fun _ ->
+                        [
+                            [|
+                                box (tag (hiddenProperties ()) newer (boundarySecond.Plus(Duration.FromSeconds 1L)))
+                            |]
+                            [|
+                                box (tag (Dictionary()) whole boundarySecond)
+                            |]
+                        ]
+                | "/branch/getTags" -> answer ReferenceType.Tag maxCount
+                | _ -> answer ReferenceType.Save maxCount
 
             let container = RecordingReferenceContainer(fun queryDefinition _ -> answerQuery queryDefinition)
 
@@ -856,7 +875,7 @@ module BranchReferenceListHandlerChild =
             Grace.Actors.Context.setOrleansClient factory
 
             let status, body =
-                (invokeAsync route maxCount evaluation hashPrefix)
+                (invokeAsync route maxCount evaluation selector)
                     .GetAwaiter()
                     .GetResult()
 
@@ -901,9 +920,8 @@ module BranchReferenceListHandlerChild =
 [<NonParallelizable>]
 type BranchReferenceListHandlerTests() =
 
-    /// Runs one route at one MaxCount with one evaluation mode and one hash prefix, which only the hash lookup routes
-    /// send, in a child process and returns the parsed outcome.
-    let runHashChild (route: string) (maxCount: int) (evaluation: string) (hashPrefix: string) =
+    /// Run a handler with a Tag name or hash prefix in a child process and return its parsed outcome.
+    let runWithSelector (route: string) (maxCount: int) (evaluation: string) (selector: string) =
         let startInfo = Diagnostics.ProcessStartInfo("dotnet")
         startInfo.UseShellExecute <- false
         startInfo.CreateNoWindow <- true
@@ -920,7 +938,7 @@ type BranchReferenceListHandlerTests() =
         startInfo.ArgumentList.Add(route)
         startInfo.ArgumentList.Add($"{maxCount}")
         startInfo.ArgumentList.Add(evaluation)
-        startInfo.ArgumentList.Add(hashPrefix)
+        startInfo.ArgumentList.Add(selector)
 
         // Explicit local settings, as in PhysicalDeletionFailedWriteTests: Grace.Actors' context builds a Blob client from
         // them and never connects. UseDevelopmentStorage=true is Azurite's public value. Inherited credential settings are
@@ -962,12 +980,19 @@ type BranchReferenceListHandlerTests() =
         let json = Encoding.UTF8.GetString(Convert.FromBase64String(line.Substring("OUTCOME ".Length)))
         JsonDocument.Parse(json)
 
-    /// Runs one route at one MaxCount with one evaluation mode; a hash lookup route sends the ambiguous prefix.
-    let runChild route maxCount evaluation = runHashChild route maxCount evaluation BranchReferenceListHandlerChild.AmbiguousPrefix
+    /// Omit TagName for ordinary listings. Hash lookups use the ambiguous prefix.
+    let runChild route maxCount evaluation =
+        let selector =
+            if route = "/branch/getTags" then
+                String.Empty
+            else
+                BranchReferenceListHandlerChild.AmbiguousPrefix
+
+        runWithSelector route maxCount evaluation selector
 
     /// Runs one hash lookup and returns its status and body, with the prefix the caller sent and the time of the answer masked.
     let hashLookup route evaluation (hashPrefix: string) =
-        use outcome = runHashChild route 2 evaluation hashPrefix
+        use outcome = runWithSelector route 2 evaluation hashPrefix
 
         let body =
             outcome
@@ -1181,6 +1206,55 @@ type BranchReferenceListHandlerTests() =
                 BranchReferenceListHandlerChild.newer
             |]
 
+    /// Omitting TagName preserves both bounded listing queries and the oldest-first visible window.
+    [<Test>]
+    member _.GetTagsWithoutANameListsTheRequestedVisibleWindow() =
+        assertRoute
+            "/branch/getTags"
+            (Some "Tag")
+            2
+            [|
+                BranchReferenceListHandlerChild.half
+                BranchReferenceListHandlerChild.newer
+            |]
+
+    /// The handler binds the exact name on both reads and skips another contributor's newer private Tag.
+    [<Test>]
+    member _.GetTagsBindsTheExactNameAndContinuesPastAHiddenDuplicate() =
+        let name = "rELEASE-bLUE"
+        use outcome = runWithSelector "/branch/getTags" 1 BranchReferenceListHandlerChild.DecidedChecks name
+        let root = outcome.RootElement
+        let response = root.GetProperty("Body").GetString()
+        Assert.That(root.GetProperty("Status").GetInt32(), Is.EqualTo 200, response)
+
+        let queries =
+            root.GetProperty("Queries").EnumerateArray()
+            |> Seq.toArray
+
+        Assert.That(queries.Length, Is.EqualTo 2, "Expected the initial and continued reads.")
+
+        for query in queries do
+            let sql = query.GetProperty("Text").GetString()
+            let parameters = parametersOf query
+            Assert.That(sql, Does.Contain("AND STRINGEQUALS(c.State[0].Event.created.ReferenceText, @tagName, true)"))
+            Assert.That(sql, Does.Not.Contain(name))
+            Assert.That(parameters["@tagName"], Is.EqualTo name)
+            Assert.That(parameters["@referenceType"], Is.EqualTo "Tag")
+            Assert.That(parameters["@branchId"], Is.EqualTo(string BranchReferenceListHandlerChild.branchId))
+            Assert.That(parameters["@partitionKey"], Is.EqualTo(string BranchReferenceListHandlerChild.repositoryId))
+
+        use body = JsonDocument.Parse(response)
+        let returned = body.RootElement.GetProperty("ReturnValue")
+        Assert.That(returned.GetArrayLength(), Is.EqualTo 1)
+        Assert.That(returned[ 0 ].GetProperty("ReferenceId").GetGuid(), Is.EqualTo BranchReferenceListHandlerChild.whole)
+
+        Assert.That(
+            returned[0]
+                .GetProperty("ReferenceText")
+                .GetString(),
+            Is.EqualTo "Release-Blue"
+        )
+
     /// At MaxCount 1 with the cutoff inside the newest second, the real getReferences handler still reads that whole second
     /// and returns its newest Reference, not the one whose stored text sorts first.
     [<Test>]
@@ -1292,7 +1366,7 @@ type BranchReferenceListHandlerTests() =
     [<TestCase("/branch/getVersion")>]
     [<TestCase("/branch/listContents")>]
     member _.HashLookupFailsWhenThePermissionEvaluatorHasABug(route: string) =
-        use outcome = runHashChild route 2 BranchReferenceListHandlerChild.BrokenChecksOnPublicBranch BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
+        use outcome = runWithSelector route 2 BranchReferenceListHandlerChild.BrokenChecksOnPublicBranch BranchReferenceListHandlerChild.VisibleAndHiddenPrefix
 
         let response = outcome.RootElement
         Assert.That(response.GetProperty("Status").GetInt32(), Is.EqualTo 500, response.GetProperty("Body").GetString())

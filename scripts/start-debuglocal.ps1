@@ -508,7 +508,6 @@ function Get-DebugLocalDotnetProcesses([string] $ProjectPath, [string] $LaunchPr
 
     $matches.Add([pscustomobject]@{
       ProcessId   = [int]$candidate.ProcessId
-      Name        = [string]$candidate.Name
       CommandLine = $commandLine
     })
   }
@@ -1129,14 +1128,11 @@ if ($Isolated) {
 }
 
 $runId = Get-Date -Format "yyyyMMdd-HHmmss"
-$resolvedProjectPath = ""
-$resolvedLaunchSettingsPath = ""
 $healthUrl = "$GraceServerUri/healthz"
 $appHostProcess = $null
 $stdoutLog = ""
 $stderrLog = ""
 $resolvedBootstrapUserId = ""
-$resolvedBootstrapSource = ""
 $cleanupNotes = [System.Collections.Generic.List[string]]::new()
 $startedAppHostThisRun = $false
 $capturedError = $null
@@ -1145,7 +1141,6 @@ $failed = $false
 try {
   $resolvedProjectPath = Resolve-PathFromRepoRoot -RepoRoot $repoRoot -PathValue $ProjectPath
   $resolvedLaunchSettingsPath = Resolve-PathFromRepoRoot -RepoRoot $repoRoot -PathValue $LaunchSettingsPath
-  $healthUrl = "$GraceServerUri/healthz"
 
   Write-Step "Preparing DebugLocal startup context."
   Write-Detail "Canonical script: pwsh ./scripts/start-debuglocal.ps1"

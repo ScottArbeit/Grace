@@ -217,6 +217,10 @@ module AspireTestHost =
 
     let private defaultWaitTimeout = getTimeout (TimeSpan.FromMinutes(5.0)) (TimeSpan.FromMinutes(3.0))
 
+    // Allow one more minute after the first progress report, the same time we allow for collecting its logs.
+    let private startReportTimeout = TimeSpan.FromMinutes 1.0
+    let private dependencyWaitTimeout = defaultWaitTimeout + startReportTimeout
+
     /// Defines log progress behavior for the surrounding tests used by the server integration aspire Test Host scenario.
     let private logProgress (message: string) =
         let progressMessage = $"Grace.Server.Tests progress: {message}"
@@ -1797,27 +1801,66 @@ module AspireTestHost =
                     context.EnvironmentVariables[ "ASPNETCORE_URLS" ] <- Program.GetGraceServerTestListenUrl file)
             |> ignore
 
-    /// Fails a resource's start when something it waits for exits first. Aspire's own WaitFor stops only for a dependency
-    /// that exits before it is seen running. After that it waits for the dependency to become healthy, whatever happens, so
-    /// SQL Server crashing seconds after its container started kept Aspire's start waiting forever (Issue #1620).
+    /// Fails a resource's start if a dependency exits after reaching Running or never becomes healthy. All health
+    /// dependencies of that resource share one deadline, including SQL Server and its database.
     ///
     /// Call this before the application is built. Aspire runs these handlers in order and adds its own WaitFor handler when
-    /// it starts. The failure marks only the waiting resource FailedToStart. Nothing is canceled: Aspire's StartAsync, when
-    /// canceled, can return while it is still creating containers, and cleanup could then miss one.
-    let internal failStartWhenDependencyExits (builder: IDistributedApplicationBuilder) =
+    /// it starts. Cancel only the health wait. Canceling StartAsync can let cleanup run while Aspire still creates
+    /// containers. Keep the first timeout for this attempt because Aspire can report only FailedToStart to the caller.
+    let internal guardDependencyWaits (timeout: TimeSpan) (builder: IDistributedApplicationBuilder) =
+        let expired = TaskCompletionSource<TimeoutException>()
+
         builder.Eventing.Subscribe<BeforeResourceStartedEvent> (fun (starting: BeforeResourceStartedEvent) (ct: CancellationToken) ->
             task {
-                let notifications = starting.Services.GetRequiredService<ResourceNotificationService>()
+                let dependencies =
+                    starting.Resource.Annotations
+                    |> Seq.choose (function
+                        | :? WaitAnnotation as wait when wait.WaitType = WaitType.WaitUntilHealthy -> Some wait.Resource.Name
+                        | _ -> None)
+                    |> Seq.toArray
 
-                for annotation in Seq.toArray starting.Resource.Annotations do
-                    match annotation with
-                    | :? WaitAnnotation as dependency when dependency.WaitType = WaitType.WaitUntilHealthy ->
-                        let! _ = notifications.WaitForResourceHealthyAsync(dependency.Resource.Name, WaitBehavior.StopOnResourceUnavailable, ct)
-                        ()
-                    | _ -> ()
+                if dependencies.Length > 0 then
+                    let notifications = starting.Services.GetRequiredService<ResourceNotificationService>()
+                    use deadline = CancellationTokenSource.CreateLinkedTokenSource(ct)
+                    deadline.CancelAfter(timeout)
+
+                    for name in dependencies do
+                        try
+                            let! _ = notifications.WaitForResourceHealthyAsync(name, WaitBehavior.StopOnResourceUnavailable, deadline.Token)
+                            deadline.Token.ThrowIfCancellationRequested()
+                        with
+                        | ex when
+                            deadline.IsCancellationRequested
+                            && not ct.IsCancellationRequested
+                            && ((ex :? OperationCanceledException)
+                                || (ex :? DistributedApplicationException))
+                            ->
+                            let resource = starting.Resource.Name
+
+                            let failure =
+                                TimeoutException(
+                                    $"AppHost startup timed out after {timeout.TotalSeconds:n0}s. '{resource}' waited for '{name}' to become healthy.",
+                                    ex
+                                )
+
+                            // Don't wait for StartAsync to return before naming the stalled wait.
+                            if expired.TrySetResult(failure) then logProgress failure.Message
+
+                            raise failure
             }
             :> Task)
         |> ignore
+
+        fun () -> if expired.Task.IsCompletedSuccessfully then raise expired.Task.Result
+
+    /// SQL Server can exit while the test host collects logs after a timeout. Only an exit without a timeout can retry.
+    let internal raiseServerStartFailure (checkTimeout: unit -> unit) notifications message ex =
+        checkTimeout ()
+
+        if hasExited notifications sqlServerResourceName then
+            raise (SqlServerExitedException(message, ex))
+        else
+            raise (Exception(message, ex))
 
     /// Describes a readiness failure with Grace.Server's Aspire state and logs and this run's container diagnostics.
     let private describeStartupFailure app notificationService resourceName env =
@@ -1853,12 +1896,10 @@ module AspireTestHost =
 
     /// Describes a resource's state while Aspire is still starting it. A health check's description and exception can hold
     /// anything, including a secret this process can't recognize, so only its name and status are included.
-    let private describeStartingResource (notificationService: ResourceNotificationService) (resourceName: string) =
-        let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
-
-        if notificationService.TryGetCurrentState(resourceName, &resourceEvent) then
-            let snapshot = resourceEvent.Snapshot
-
+    let internal describeStartingResource (states: Map<string, CustomResourceSnapshot>) (resource: IResource) =
+        match states.TryFind resource.Name with
+        | None -> "State unavailable."
+        | Some snapshot ->
             let healthChecks =
                 snapshot.HealthReports
                 |> Seq.map (fun report ->
@@ -1866,9 +1907,34 @@ module AspireTestHost =
                     $"{report.Name}={status}")
                 |> String.concat "; "
 
-            $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthChecks=[{healthChecks}]"
-        else
-            "State unavailable."
+            // An exited dependency already has its own startup failure and cleanup path.
+            let runningUnhealthy name =
+                match states.TryFind name with
+                | Some dependency ->
+                    not (isNull dependency.State)
+                    && dependency.State.Text = KnownResourceStates.Running
+                    && dependency.HealthStatus = Nullable Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+                | None -> false
+
+            let dependencies =
+                if
+                    not (isNull snapshot.State)
+                    && (snapshot.State.Text = KnownResourceStates.Starting
+                        || snapshot.State.Text = KnownResourceStates.Waiting)
+                then
+                    resource.Annotations
+                    |> Seq.choose (function
+                        | :? WaitAnnotation as wait when
+                            wait.WaitType = WaitType.WaitUntilHealthy
+                            && runningUnhealthy wait.Resource.Name
+                            ->
+                            Some $"; Health dependency [{wait.Resource.Name}] is Running/Unhealthy"
+                        | _ -> None)
+                    |> String.concat ""
+                else
+                    ""
+
+            $"State={snapshot.State}; Health={snapshot.HealthStatus}; ExitCode={snapshot.ExitCode}; HealthChecks=[{healthChecks}]{dependencies}"
 
     /// Describes the logs of every resource and the status of this run's containers while Aspire is still starting them.
     /// Grace.Server's settings can't be read yet, so the secrets to hide come from the topic's connection string and
@@ -1929,9 +1995,7 @@ module AspireTestHost =
                 |> FixtureDiagnostics.redactSecrets secrets
         }
 
-    /// Starts the Aspire application. A start waits without a limit, for example for SQL Server to become healthy before
-    /// Grace.Server launches, so one that is still running after `reportAfter` is described once. It isn't stopped: a slow
-    /// start can still succeed, and the hang limit in validate.ps1 ends a run that never does.
+    /// Reports a slow start once and still awaits Aspire. The dependency waits have their own deadline.
     let internal startApplicationAsync
         operations
         (readLogsAsync: DistributedApplication -> string -> Task<string list>)
@@ -1954,9 +2018,21 @@ module AspireTestHost =
                     let model = app.Services.GetRequiredService<DistributedApplicationModel>()
                     let notifications = app.Services.GetRequiredService<ResourceNotificationService>()
 
+                    // Read each snapshot once so the report uses the same status wherever a resource appears.
+                    let snapshots =
+                        model.Resources
+                        |> Seq.choose (fun resource ->
+                            let mutable resourceEvent = Unchecked.defaultof<ResourceEvent>
+
+                            if notifications.TryGetCurrentState(resource.Name, &resourceEvent) then
+                                Some(resource.Name, resourceEvent.Snapshot)
+                            else
+                                None)
+                        |> Map.ofSeq
+
                     let states =
                         model.Resources
-                        |> Seq.map (fun resource -> $"[{resource.Name}] {describeStartingResource notifications resource.Name}")
+                        |> Seq.map (fun resource -> $"[{resource.Name}] {describeStartingResource snapshots resource}")
                         |> String.concat Environment.NewLine
 
                     // The states name what the start is waiting for, so they are written before anything that can fail.
@@ -1968,7 +2044,7 @@ module AspireTestHost =
                     let! details =
                         Task
                             .Run<string>(fun () -> describeUnfinishedStartAsync operations readLogsAsync run serviceBusConnection app)
-                            .WaitAsync(TimeSpan.FromMinutes 1.0)
+                            .WaitAsync(startReportTimeout)
 
                     report details
                 with
@@ -2073,11 +2149,16 @@ module AspireTestHost =
             |> ignore
 
             configurePeer builder graceServerResource runId withPeer
-            failStartWhenDependencyExits builder
+            let checkTimeout = guardDependencyWaits dependencyWaitTimeout builder
             let! app = builder.BuildAsync()
             appToCleanup <- Some app
             logProgress "starting Aspire AppHost resources."
-            do! startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
+
+            try
+                do! startApplicationAsync operations getResourceLogsAsync run serviceBusConnectionString defaultWaitTimeout logProgress app
+            finally
+                checkTimeout ()
+
             logProgress "Aspire AppHost started; waiting for resources."
 
             let notificationService = app.Services.GetRequiredService<ResourceNotificationService>()
@@ -2166,10 +2247,7 @@ module AspireTestHost =
 
                 let message = FixtureDiagnostics.formatStartupFailure details env logLines
 
-                if hasExited notificationService sqlServerResourceName then
-                    raise (SqlServerExitedException(message, ex))
-                else
-                    raise (Exception(message, ex))
+                raiseServerStartFailure checkTimeout notificationService message ex
 
             let describeHttpReadinessFailureAsync = describeStartupFailure app notificationService graceServerResourceName env
 
@@ -3197,21 +3275,6 @@ module AspireTestHost =
             |> Option.defaultWith (fun () -> getEndpointName state.App redisResourceName)
 
         state.App.GetEndpoint(redisResourceName, endpointName)
-
-    /// Returns the latest Grace.Server file-log tail for focused Aspire failure diagnostics.
-    let getGraceServerFileLogAsync (state: TestHostState) =
-        task {
-            let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
-
-            let configuredDirectory =
-                env
-                |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
-
-            return
-                configuredDirectory
-                |> Option.bind FixtureDiagnostics.tryGetLatestLogTail
-                |> Option.defaultValue "No Grace.Server log file captured."
-        }
 
     /// Locate the newest server log without retaining a sorted list of files.
     let tryGetGraceServerLogPathAsync (state: TestHostState) =

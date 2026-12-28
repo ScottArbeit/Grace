@@ -7,7 +7,6 @@ open Grace.Types.RepositoryContentCounter
 open Azure.Core
 open Microsoft.Azure.StackExchangeRedis
 open Microsoft.Extensions.Logging
-open Microsoft.Extensions.Logging.Abstractions
 open Microsoft.Extensions.Hosting
 open StackExchange.Redis
 open System
@@ -202,9 +201,6 @@ module RepositoryCounterRecentResult =
 
         let logBoundaryFailure operation fallback (error: Exception) =
             log.LogWarning(error, "Redis repository counter recent-result {Operation} failed; using nonauthoritative fallback {Fallback}.", operation, fallback)
-
-        /// Creates the Redis accelerator with a no-op logger for focused callers that intentionally omit structured diagnostics.
-        new(host: string, port: int) = new RedisRepositoryCounterRecentResult(configurationForEndpoint host port, None, NullLogger.Instance)
 
         /// Creates the Redis accelerator for the existing unauthenticated local development endpoint.
         new(host: string, port: int, log: ILogger) = new RedisRepositoryCounterRecentResult(configurationForEndpoint host port, None, log)

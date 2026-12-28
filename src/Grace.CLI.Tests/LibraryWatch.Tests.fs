@@ -108,8 +108,15 @@ module LibraryLockRetryTests =
     let ``a persistent lock spaces syncs until the file becomes readable`` observed =
         task {
             let! calls, _ = simulate observed false false false
-            Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35; 40 ]))
+            Assert.That(calls, Is.EqualTo([ 0; 5; 15; 35 ]))
         }
+
+    /// A deferred name needs another capture even if a different file is still locked.
+    [<Test>]
+    let ``a deferred name prevents lock backoff`` () =
+        let capture: LibrarySynchronization.CaptureOutcome = { Captured = false; DeferredName = true; LockedPaths = [ "Library/held.txt" ] }
+
+        Assert.That(LibrarySynchronization.watchRetryPaths true 0 capture, Is.Empty)
 
     /// A second edit and a pull with more pages both need an immediate pass even with a locked path.
     [<Test>]
@@ -230,9 +237,9 @@ module LibraryWatchTests =
             Log = calls.Logs.Add
         }
 
-    /// Miss both Add and Remove notifications. Content pulls continue between catalog reads.
+    /// Miss both Add and Remove notifications and a remote edit. Neither idle fallback depends on a hint.
     [<Test>]
-    let ``Watch polls empty and populated catalogs every minute and pulls content every five seconds`` () =
+    let ``Watch checks idle content and both empty and populated catalogs every minute`` () =
         task {
             let! configuration, populated = workingCopy "enabled"
             let empty = catalog configuration.RepositoryId [||]
@@ -248,7 +255,7 @@ module LibraryWatchTests =
                 let! next = LibraryWatch.tick timer CancellationToken.None false false state
                 state <- next
                 Assert.That(calls.CatalogReads, Is.EqualTo(second / 60), $"second {second}")
-                Assert.That(calls.Runs, Is.EqualTo(1 + second / 5), $"second {second}")
+                Assert.That(calls.Runs, Is.EqualTo(1 + second / 60), $"second {second}")
                 Assert.That(state.Catalog, Is.EqualTo(if second >= 60 && second < 120 then populated else empty))
         }
 
@@ -258,7 +265,8 @@ module LibraryWatchTests =
         task {
             let! configuration, populated = workingCopy participation
             let empty = catalog configuration.RepositoryId [||]
-            let refresh = LibraryWatch.CatalogRefresh(configuration.RepositoryId)
+            let mutable woke = false
+            let refresh = LibraryWatch.CatalogRefresh(configuration.RepositoryId, (fun () -> woke <- true))
             let calls = Calls()
             let mutable registrations = 0
             let mutable now = DateTime.UnixEpoch
@@ -280,7 +288,9 @@ module LibraryWatchTests =
 
             let tick state =
                 now <- now.AddSeconds(1.0)
-                LibraryWatch.tick timer CancellationToken.None false false (refresh.BeforeTick state)
+                let wake = woke
+                woke <- false
+                LibraryWatch.tick timer CancellationToken.None false wake (refresh.BeforeTick state)
 
             refresh.Changed(Guid.NewGuid())
             let! unchanged = tick (LibraryWatch.initialState now empty)
@@ -289,6 +299,7 @@ module LibraryWatchTests =
             refresh.Changed(configuration.RepositoryId)
             let! added = tick unchanged
             Assert.That(added.Catalog, Is.EqualTo(populated))
+            Assert.That(calls.Runs, Is.EqualTo(if participation = "enabled" then 2 else 0))
             let! quiet = tick added
             Assert.That(calls.CatalogReads, Is.EqualTo(1))
             refresh.Reconnected()
@@ -303,6 +314,88 @@ module LibraryWatchTests =
             if participation <> "enabled" then
                 Assert.That(registrations, Is.Zero)
                 Assert.That(calls.Runs, Is.Zero)
+        }
+
+    /// An edit arrives while status is being read, after Watch sampled the queue. It must still reach capture.
+    [<Test>]
+    let ``an idle tick cannot consume an edit without running sync`` () =
+        task {
+            let! configuration, startup = workingCopy "enabled"
+            let calls = Calls()
+            let mutable now = DateTime.UnixEpoch
+            let pending = Collections.Concurrent.ConcurrentDictionary<string, unit>()
+            let timer = ports configuration (fun () -> now) calls (fun () -> Task.FromResult startup) (fun () -> Task.CompletedTask)
+            let! idle = LibraryWatch.tick timer CancellationToken.None false false (LibraryWatch.initialState now startup)
+
+            let racing =
+                { timer with
+                    ReadStatus =
+                        fun () ->
+                            pending["Library/edit.txt"] <- ()
+                            timer.ReadStatus()
+                    Classify =
+                        fun () ->
+                            pending.Clear()
+                            Task.CompletedTask
+                }
+
+            now <- now.AddSeconds(1.0)
+            let! sampled = LibraryWatch.tick racing CancellationToken.None (LibraryWatch.hasNewObservation pending idle) false idle
+            now <- now.AddSeconds(1.0)
+            let next = { racing with ReadStatus = timer.ReadStatus }
+            let! _ = LibraryWatch.tick next CancellationToken.None (LibraryWatch.hasNewObservation pending sampled) false sampled
+            Assert.That(calls.Runs, Is.EqualTo(2))
+            Assert.That(pending, Is.Empty)
+        }
+
+    /// A pending operation can appear after the last successful sync even when the saved state still says current.
+    [<Test>]
+    let ``pending operations unfinished pages and hints interrupt the idle wait`` () =
+        task {
+            let! configuration, startup = workingCopy "enabled"
+            let calls = Calls()
+            let mutable now = DateTime.UnixEpoch
+            let timer = ports configuration (fun () -> now) calls (fun () -> Task.FromResult startup) (fun () -> Task.CompletedTask)
+            let! current = timer.ReadStatus()
+            let mutable state = LibraryWatch.initialState now startup
+            let runs = List<int>()
+
+            for second in 0..72 do
+                now <- DateTime.UnixEpoch.AddSeconds(float second)
+
+                let status =
+                    match second with
+                    | 2 -> { current with PendingOperationCount = 1 }
+                    | 3
+                    | 4 -> { current with State = "catchingUp" }
+                    | _ -> current
+
+                let active = { timer with ReadStatus = fun () -> Task.FromResult status }
+                let before = calls.Runs
+                let! next = LibraryWatch.tick active CancellationToken.None false (second = 10) state
+                if calls.Runs > before then runs.Add second
+                state <- next
+
+            Assert.That(runs, Is.EqualTo([ 0; 2; 3; 4; 10; 70 ]))
+        }
+
+    /// A due sync must wait for classification to succeed, including when a hint arrives during backoff.
+    [<Test>]
+    let ``classification failure delays capture for five seconds`` () =
+        task {
+            let! configuration, startup = workingCopy "enabled"
+            let calls = Calls()
+            let mutable now = DateTime.UnixEpoch
+            let timer = ports configuration (fun () -> now) calls (fun () -> Task.FromResult startup) (fun () -> Task.CompletedTask)
+            let broken = { timer with Classify = fun () -> Task.FromException(IOException("classification failed")) }
+            let! failed = LibraryWatch.tick broken CancellationToken.None true false (LibraryWatch.initialState now startup)
+            Assert.That(calls.Runs, Is.Zero)
+            now <- now.AddSeconds(4.0)
+            let! waiting = LibraryWatch.tick timer CancellationToken.None true true failed
+            Assert.That(calls.Runs, Is.Zero)
+            now <- now.AddSeconds(1.0)
+            let! _ = LibraryWatch.tick timer CancellationToken.None false false waiting
+            Assert.That(calls.Runs, Is.EqualTo(1))
         }
 
     /// Watch must reach capture on the same tick even when one observed file can't be read.
@@ -478,12 +571,12 @@ module LibraryWatchTests =
             Assert.That(failed.LastError, Is.EqualTo(Some "Simulated Library sync failure."))
             Assert.That(failed.NextStep, Is.EqualTo(Some LibrarySynchronization.retryNextStep))
 
-            // When sync succeeds again, the error stops showing and the ordinary five-second pull resumes.
+            // A successful retry clears the error and starts a fresh minute of idle time.
             succeed.Value <- true
             now.Value <- state.NextSync
             let! recovered = LibraryWatch.tick tickPorts CancellationToken.None false false state
             Assert.That(recovered.SyncFailures, Is.Zero)
-            Assert.That(recovered.NextSync, Is.EqualTo(now.Value + LibraryWatch.pullInterval))
+            Assert.That(recovered.NextSync, Is.EqualTo(now.Value.AddSeconds(60.0)))
             let! clean = LibrarySynchronization.status configuration
             Assert.That(clean.LastError, Is.EqualTo(None))
             Assert.That(clean.LastSuccessfulSyncAt.IsSome, Is.True)

@@ -83,10 +83,6 @@ module PromotionQueue =
                     return Error graceError
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this PromotionQueue actor state.
-            member this.GetRepositoryId correlationId = RepositoryId.Empty |> returnTask
-
         interface IPromotionQueueActor with
             /// Reports whether this PromotionQueue actor has persisted state.
             member this.Exists correlationId =
