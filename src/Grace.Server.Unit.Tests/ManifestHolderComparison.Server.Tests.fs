@@ -82,6 +82,10 @@ open System.Threading.Tasks
 // Decision 1367F1 added this.
 //
 // 31. A run that found no counters looks like a full match, so a mistyped Repository ID passes unnoticed.
+//
+// Decision 1367R1A added this.
+//
+// 32. A manifest whose stored count is zero is left out, so holders that it still has go unreported.
 
 /// Holds one Repository's records in memory. `OnRead` runs before every read, so a test can change a record or fail
 /// the read at an exact point.
@@ -202,7 +206,7 @@ type ManifestHolderComparisonServerTests() =
     /// One completed counter change for a pending marker.
     let change operation = { OperationId = "change"; Operation = operation; PreviousCount = 1L; CurrentCount = 2L; Revision = 7L }
 
-    /// One active counter at Revision 7 with the given stored total and known Library subtotal.
+    /// One counter at Revision 7 with the given stored total and known Library subtotal.
     let counter address count libraryHolders =
         { RepositoryContentCounterDto.Default with
             RepositoryId = repositoryId
@@ -1091,6 +1095,33 @@ type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: Manif
     let recentResultWrites = ref 0
     let key repositoryId address = RepositoryContentCounter.primaryKey repositoryId pool address
 
+    /// Returns the counter that a decision leaves, or fails the test.
+    let decided (decision: Result<RepositoryContentCounterDecision, GraceError>) =
+        match decision with
+        | Ok decision -> decision.Counter
+        | Error error -> failwith error.Error
+
+    /// Stores one counter as Cosmos would hold it.
+    let storeDocument owner address (counter: RepositoryContentCounterDto) =
+        let document = ActorTestHarness.counterDocument ()
+
+        document.Document <-
+            RepositoryContentCounterState counter
+            |> ActorTestHarness.toCosmosGrainDocument
+            |> box
+            |> Some
+
+        counters[key owner address] <- document
+
+    /// Applies the counter page query's condition on the stored count, so a query that skips counters skips them here too.
+    let matchesCountCondition (queryText: string) (counter: RepositoryContentCounterDto) =
+        if queryText.EndsWith("AND c.PartitionKey = @partitionKey", StringComparison.Ordinal) then
+            true
+        elif queryText.EndsWith("AND c.State[\"Count\"] > 0", StringComparison.Ordinal) then
+            counter.Count > 0L
+        else
+            failwith $"These records can't answer the counter query '{queryText}'."
+
     /// Names one manifest's relationship partition.
     let partition address =
         match ExactRelationshipKey.createPartitionKey (ExactRelationshipPartition.Manifest(repositoryId, pool, address)) with
@@ -1147,20 +1178,31 @@ type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: Manif
         let save (counter: RepositoryContentCounterDto) number =
             let command = RepositoryContentCounterCommand.AddReference(RepositoryContentCounterOperationId $"save-{number}", owner, pool, address, 100L)
 
-            match RepositoryContentCounter.decideCommand [] counter command (EventMetadata.New "setup" "unit-test") with
-            | Ok decision -> decision.Counter
-            | Error error -> failwith error.Error
+            RepositoryContentCounter.decideCommand [] counter command (EventMetadata.New "setup" "unit-test")
+            |> decided
 
-        let document = ActorTestHarness.counterDocument ()
+        List.fold save RepositoryContentCounterDto.Default [ 1..saves ]
+        |> storeDocument owner address
 
-        document.Document <-
-            List.fold save RepositoryContentCounterDto.Default [ 1..saves ]
-            |> RepositoryContentCounterState
-            |> ActorTestHarness.toCosmosGrainDocument
-            |> box
-            |> Some
+    /// Lowers a stored counter by one, as the physical deletion of a DirectoryVersion does. The removal stays pending
+    /// unless it is confirmed.
+    member this.StoreRemoval(address: ManifestAddress, confirmed: bool) =
+        let removal = RepositoryContentCounterOperationId "removal"
+        let metadata = EventMetadata.New "setup" "unit-test"
+        let command = RepositoryContentCounterCommand.RemoveReference(removal, repositoryId, pool, address)
 
-        counters[key owner address] <- document
+        let removed =
+            RepositoryContentCounter.decideCommand [] (this.StoredCounter address) command metadata
+            |> decided
+
+        let stored =
+            if confirmed then
+                RepositoryContentCounter.decideCompleteRelationshipChangeForKey None removed removal metadata
+                |> decided
+            else
+                removed
+
+        storeDocument repositoryId address stored
 
     /// Replaces the DirectoryVersions that hold one manifest.
     member _.StoreHolders(address, count) = holders[partition address] <- List.init count (fun _ -> Guid.NewGuid())
@@ -1250,11 +1292,9 @@ type ProductionComparisonRecords(repositoryId: RepositoryId, counterPages: Manif
 
                         let rows =
                             counterPages[start]
-                            |> List.map (
-                                this.StoredCounter
-                                >> RepositoryContentCounterState
-                                >> box
-                            )
+                            |> List.map this.StoredCounter
+                            |> List.filter (matchesCountCondition query.QueryText)
+                            |> List.map (fun counter -> box (RepositoryContentCounterState counter))
                             |> List.toArray
 
                         rows, (if start + 1 < counterPages.Length then string (start + 1) else null)
@@ -1665,6 +1705,54 @@ type ManifestHolderComparisonProductionTests() =
             return outcomes report
         }
 
+    /// The last holder of A is removed, which leaves its stored count at zero. The route must still compare A with the
+    /// DirectoryVersions that hold it. A removal that hasn't been confirmed is unfinished work, not a mismatch.
+    [<TestCase(true, 0, ExpectedResult = "A 0 0 0 Matches,B 2 0 2 Matches")>]
+    [<TestCase(true, 1, ExpectedResult = "A 0 0 1 RepeatableMismatch,B 2 0 2 Matches")>]
+    [<TestCase(false, 1, ExpectedResult = "A 0 0 1 Pending,B 2 0 2 Matches")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AManifestWhoseStoredCountIsZeroIsCompared(confirmed: bool, relationships: int) =
+        task {
+            let records = store [ [ "A", 1, relationships; "B", 2, 2 ] ]
+            records.StoreRemoval("A", confirmed)
+            let stored = records.StoredCounter "A"
+            Assert.That(stored.Count, Is.Zero)
+
+            let! status, body = send records (Some("SystemAdmin", Scope.System)) CancellationToken.None requestBody
+            Assert.That(status, Is.EqualTo 200, body)
+            let report = JsonSerializer.Deserialize<ManifestHolderComparisonReport>(body, Constants.JsonSerializerOptions)
+            let settled = confirmed && relationships = 0
+
+            let expectedReads =
+                [
+                    "counters 1"
+                    "relationships A"
+                    "relationships B"
+                ]
+                @ (if settled then [] else [ "Get A"; "relationships A" ])
+
+            Assert.That(records.Reads, Is.EqualTo<string list> expectedReads)
+
+            Assert.That(
+                report.Outcome,
+                Is.EqualTo(
+                    if settled then
+                        ComparisonRunOutcome.AllMatch
+                    else
+                        ComparisonRunOutcome.NeedsFollowUp
+                )
+            )
+
+            Assert.That(records.Writes, Is.Zero)
+            Assert.That(records.StoredCounter "A", Is.EqualTo stored)
+
+            return
+                report.Manifests
+                |> Array.map (fun manifest ->
+                    $"{manifest.ManifestAddress} {manifest.StoredCount} {manifest.LibraryHolders.Value} {manifest.Relationships.Value} {manifest.Outcome}")
+                |> String.concat ","
+        }
+
     /// The second page's first recheck is interrupted. The first page and the second page's agreement stay, both open
     /// suspects are incomplete, the interrupted read counts once, and nothing is read after it. A counter grain that
     /// never answers can't hold a canceled request. A fresh request then settles everything.
@@ -1909,7 +1997,7 @@ type ManifestHolderComparisonProductionTests() =
             Assert.That(records.Reads, Is.Empty)
         }
 
-    /// A Repository that never existed looks the same as one without active counters. Both answers have no manifests.
+    /// A Repository that never existed looks the same as one without counters. Both answers have no manifests.
     [<Test>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ARepositoryWithoutCountersMatchesWithNoManifests() =

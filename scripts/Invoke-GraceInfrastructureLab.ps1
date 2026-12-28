@@ -66,7 +66,10 @@ function Write-LabStatus {
 function Invoke-AzureCli {
     <#
     .SYNOPSIS
-    Runs Azure CLI and fails immediately when Azure reports an error.
+    Runs Azure CLI and returns its standard output, or fails with everything it printed.
+    .DESCRIPTION
+    Callers parse the result, and Azure CLI writes warnings to stderr even when it succeeds, so stderr is used only in the
+    failure message. That message leaves out the arguments and environment, which can hold deployment credentials.
     #>
     param(
         [Parameter(Mandatory)]
@@ -78,7 +81,7 @@ function Invoke-AzureCli {
         throw ($output -join [Environment]::NewLine)
     }
 
-    return $output
+    return $output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }
 }
 
 function New-LabRedisMaterial {

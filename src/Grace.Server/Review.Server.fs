@@ -25,7 +25,6 @@ open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server review behavior and supporting helpers.
@@ -34,8 +33,6 @@ module Review =
     type Validations<'T when 'T :> ReviewParameters> = 'T -> ValueTask<Result<unit, ReviewError>> array
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Review.Server")
-
-    let activitySource = new ActivitySource("Review")
 
     /// Resolves resolve candidate promotion set with data from request or repository state.
     let private resolveCandidatePromotionSetWith
@@ -758,6 +755,7 @@ module Review =
                 ]
                 reviewDiagnostics
 
+        // These describe a lookup Grace doesn't have, so nobody can act on them and they never become blockers.
         let workItemDiagnostics =
             [
                 "Work item reverse lookup is not available for candidate projections."
@@ -789,8 +787,7 @@ module Review =
 
         let diagnosticBlockers =
             (queueDiagnostics
-             @ validationDiagnostics
-               @ reviewDiagnostics @ workItemDiagnostics)
+             @ validationDiagnostics @ reviewDiagnostics)
             |> List.distinct
             |> List.sort
             |> List.map (fun diagnostic ->
@@ -957,7 +954,6 @@ module Review =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -1062,7 +1058,6 @@ module Review =
         (query: QueryResult<IReviewActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -1152,7 +1147,7 @@ module Review =
         result
 
     /// Implements execute candidate retry for the server request pipeline.
-    let private executeCandidateRetry (context: HttpContext) (identity: CandidateIdentityProjection) (promotionSet: PromotionSetDto) =
+    let internal executeCandidateRetry (context: HttpContext) (identity: CandidateIdentityProjection) (promotionSet: PromotionSetDto) =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
@@ -1162,6 +1157,11 @@ module Review =
 
             match! promotionSetActorProxy.Handle (PromotionSetCommand.RecomputeStepsIfStale(Option.Some "candidate retry")) metadata with
             | Error error -> return Error error
+            | Ok result when
+                result.Properties.ContainsKey("Status")
+                && string result.Properties["Status"] = "Succeeded"
+                ->
+                return Ok(createCandidateActionResult identity "retry" [] [ result.ReturnValue ])
             | Ok _ ->
                 let queueActorProxy = PromotionQueue.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
                 let mutable appliedOperations = [ "PromotionSet.RecomputeStepsIfStale" ]
@@ -1182,7 +1182,13 @@ module Review =
                                     GraceError.Create "Candidate retry requires queue initialization, but policy snapshot context is unavailable." correlationId
                                 )
                         else
-                            match! queueActorProxy.Handle (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId)) metadata
+                            // The queue handles each CorrelationId once, so Initialize can't share the one Enqueue uses.
+                            let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
+
+                            match!
+                                queueActorProxy.Handle
+                                    (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId))
+                                    initializeMetadata
                                 with
                             | Error error -> return Error error
                             | Ok _ ->
@@ -1704,13 +1710,4 @@ module Review =
 
                 context.Items[ "Command" ] <- nameof ResolveFinding
                 return! processCommand context validations command
-            }
-
-    /// Requests deeper analysis (placeholder).
-    let Deepen: HttpHandler =
-        fun (_next: HttpFunc) (context: HttpContext) ->
-            task {
-                let correlationId = getCorrelationId context
-                let graceError = GraceError.Create "Deepen is not implemented yet." correlationId
-                return! context |> result400BadRequest graceError
             }

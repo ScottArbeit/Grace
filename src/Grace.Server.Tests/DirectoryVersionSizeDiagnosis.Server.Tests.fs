@@ -234,9 +234,6 @@ type DirectoryVersionSizeDiagnosisHttpTests() =
 
             Assert.That(zeroLength.DeclaredLogicalBytes, Is.Zero)
             Assert.That(zeroLength.DistinctContentCount, Is.EqualTo 1L)
-            let responsePath = IO.Path.Combine(TestContext.CurrentContext.WorkDirectory, "directory-version-size-zero-response.json")
-            IO.File.WriteAllText(responsePath, zeroJson)
-            TestContext.AddTestAttachment(responsePath, "Actual admin zero response for the PowerShell operator contract check.")
             let! _ = container.DeleteItemAsync<obj>(zeroId, localPoint zeroId)
             return ()
         }

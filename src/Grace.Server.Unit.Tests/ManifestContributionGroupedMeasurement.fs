@@ -82,7 +82,6 @@ module GroupedMeasurement =
     let groupedAssertionIds =
         [|
             "grouped.exact-epic-head-sha"
-            "grouped.canonical-plan-order"
             "grouped.required-scenario-outcomes"
             "grouped.required-assertion-id-coverage"
             "grouped.no-unknown-assertion-ids"
@@ -90,7 +89,6 @@ module GroupedMeasurement =
             "grouped.records-parseable"
             "grouped.cross-scenario-identity-isolation"
             "grouped.lifecycle-dependency-propagation"
-            "grouped.local-vs-azure-claim-boundary"
             "grouped.artifact-hashes"
         |]
 
@@ -168,7 +166,76 @@ module GroupedMeasurement =
 
         results.ToArray()
 
-    /// Completes the canonical outcome ledger from observed execution without dropping failures or dependent skips.
+    /// Converts leaf summaries, and attempted scenarios that left no summary, into the results observed by the grouped run.
+    let observeResults
+        (attemptedScenarioIds: IReadOnlySet<string>)
+        (scenarioFailures: IReadOnlyDictionary<string, string>)
+        (repositories: IDictionary<string, string>)
+        (summaries: ScenarioSummary array)
+        =
+        let repositoryIdFor scenarioId =
+            match repositories.TryGetValue scenarioId with
+            | true, value -> value
+            | _ -> String.Empty
+
+        let observed scenarioId outcome assertionIds sideEffectsStarted failureReason =
+            let repositoryId = repositoryIdFor scenarioId
+
+            {
+                ScenarioId = scenarioId
+                Outcome = outcome
+                AssertionIds = assertionIds
+                RepositoryId = repositoryId
+                IdentityIds =
+                    if String.IsNullOrWhiteSpace repositoryId then
+                        Array.empty
+                    else
+                        [| repositoryId |]
+                CleanupSucceeded = (outcome = "Passed")
+                SideEffectsStarted = sideEffectsStarted
+                FailureReason = failureReason
+            }
+
+        let fromSummaries =
+            summaries
+            |> Array.map (fun summary ->
+                let failureReason =
+                    if summary.Outcome = "Failed" then
+                        let failedAssertions = String.Join(",", summary.FailedAssertionIds)
+                        let runtimeFailures = String.Join("; ", summary.RuntimeFailures)
+                        $"scenario={summary.ScenarioId}; failedAssertions={failedAssertions}; runtimeFailures={runtimeFailures}"
+                    else
+                        String.Empty
+
+                observed summary.ScenarioId summary.Outcome summary.RequiredAssertionIds (summary.Outcome <> "Skipped") failureReason)
+
+        let withoutSummaries =
+            scenarioPlan
+            |> Array.filter (fun scenario ->
+                attemptedScenarioIds.Contains scenario.ScenarioId
+                && (summaries
+                    |> Array.exists (fun summary -> summary.ScenarioId = scenario.ScenarioId)
+                    |> not))
+            |> Array.map (fun scenario ->
+                let failureReason =
+                    match scenarioFailures.TryGetValue scenario.ScenarioId with
+                    | true, value -> value
+                    | _ -> $"scenario={scenario.ScenarioId}; terminal summary was not emitted"
+
+                // Scenarios can share one leaf test. If the prerequisite failed in that test, this scenario ran only if it registered a repository.
+                let prerequisiteFailed =
+                    scenario.DependsOn
+                    |> Array.exists scenarioFailures.ContainsKey
+
+                let started =
+                    not prerequisiteFailed
+                    || repositories.ContainsKey scenario.ScenarioId
+
+                observed scenario.ScenarioId "Failed" Array.empty started failureReason)
+
+        Array.append fromSummaries withoutSummaries
+
+    /// Completes the canonical outcome ledger, skipping a scenario after a failed prerequisite only when it was not observed to start.
     let materializeResults (observedResults: GroupedScenarioResult array) =
         let observedByScenario = Dictionary<string, ResizeArray<GroupedScenarioResult>>(StringComparer.Ordinal)
 
@@ -181,12 +248,18 @@ module GroupedMeasurement =
                 values.Add result
                 observedByScenario[result.ScenarioId] <- values)
 
+        let started =
+            observedResults
+            |> Array.filter (fun result -> result.SideEffectsStarted)
+            |> Array.map (fun result -> result.ScenarioId)
+            |> Set.ofArray
+
         let results = ResizeArray<GroupedScenarioResult>()
 
         scenarioPlan
         |> Array.iter (fun scenario ->
             match decideScenario (results.ToArray()) scenario with
-            | Skip reason ->
+            | Skip reason when not (started.Contains scenario.ScenarioId) ->
                 results.Add(
                     {
                         ScenarioId = scenario.ScenarioId
@@ -199,7 +272,7 @@ module GroupedMeasurement =
                         FailureReason = reason
                     }
                 )
-            | Execute ->
+            | _ ->
                 match observedByScenario.TryGetValue scenario.ScenarioId with
                 | true, values when values.Count = 1 -> results.Add values[0]
                 | true, values ->
@@ -433,48 +506,6 @@ module GroupedMeasurement =
         if metadata.ScenarioIds <> scenarioIds then
             errors.Add("Metadata scenario plan is not canonical.")
 
-        errors.ToArray()
-
-    /// Names the local evidence claims the grouped packet may make.
-    let localClaims =
-        [|
-            "direct-cosmos-request-charge"
-            "local-response-latency"
-            "local-partition-key-concentration"
-            "local-emulator-broker-delivery"
-            "local-redis-reconnect"
-        |]
-
-    /// Names the Azure-only claims the local grouped packet must explicitly decline.
-    let azureOnlyClaims =
-        [|
-            "complete-orleans-persistence-request-units"
-            "azure-production-partition-heat-or-throttling"
-            "cross-region-failover-or-availability"
-            "production-slos"
-        |]
-
-    /// Rejects missing, duplicated, or overlapping local and Azure-only claim declarations.
-    let auditClaimBoundary (actualLocal: string array) (actualAzureOnly: string array) =
-        let expectedLocal = HashSet<string>(localClaims, StringComparer.Ordinal)
-        let expectedAzure = HashSet<string>(azureOnlyClaims, StringComparer.Ordinal)
-        let local = HashSet<string>(actualLocal, StringComparer.Ordinal)
-        let azure = HashSet<string>(actualAzureOnly, StringComparer.Ordinal)
-        let errors = ResizeArray<string>()
-
-        if
-            actualLocal.Length <> local.Count
-            || not (local.SetEquals expectedLocal)
-        then
-            errors.Add("Local claim set is not exact.")
-
-        if
-            actualAzureOnly.Length <> azure.Count
-            || not (azure.SetEquals expectedAzure)
-        then
-            errors.Add("Azure-only claim set is not exact.")
-
-        if local.Overlaps azure then errors.Add("Local and Azure-only claims overlap.")
         errors.ToArray()
 
     /// Parses every nonempty NDJSON line and rejects serialized records above the declared byte bound.

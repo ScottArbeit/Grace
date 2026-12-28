@@ -7,7 +7,6 @@ open Grace.Shared.Validation.Errors
 open Grace.Shared.Validation.Utilities
 open Grace.Types.Common
 open Grace.Types.Events
-open Grace.Types.Reference
 open Grace.Types.Validation
 open NUnit.Framework
 open NodaTime
@@ -30,30 +29,23 @@ type PolicyValidationDerivedTests() =
     let ownerId = Guid.Parse("11111111-7291-4000-8000-111111111111")
     let organizationId = Guid.Parse("22222222-7291-4000-8000-222222222222")
     let repositoryId = Guid.Parse("33333333-7291-4000-8000-333333333333")
-    let branchId = Guid.Parse("44444444-7291-4000-8000-444444444444")
-    let referenceId = Guid.Parse("55555555-7291-4000-8000-555555555555")
-    let directoryVersionId = Guid.Parse("66666666-7291-4000-8000-666666666666")
     let createdAt = Instant.FromUtc(2026, 7, 24, 12, 34)
 
-    /// Builds the persisted Commit Created event consumed by quick-scan derivation.
-    let commitCreatedEvent () : ReferenceEvent =
-        {
-            Event =
-                ReferenceEventType.Created(
-                    referenceId,
-                    ownerId,
-                    organizationId,
-                    repositoryId,
-                    branchId,
-                    directoryVersionId,
-                    Sha256Hash "commit-sha256",
-                    Blake3Hash "commit-blake3",
-                    ReferenceType.Commit,
-                    ReferenceText "quick-scan replay",
-                    [],
-                    System.Text.Json.Serialization.Skippable.Skip
-                )
-            Metadata = metadata "quick-scan-correlation" createdAt
+    /// One recorded result, as a caller of the record route would supply it.
+    let recordedResult =
+        { ValidationResultDto.Default with
+            ValidationResultId = Guid.Parse("37322fc3-668f-5584-aa71-8b13c305d81c")
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            ValidationName = "unit-tests"
+            ValidationVersion = "1.0"
+            Output = { Status = ValidationStatus.Pass; Summary = "All unit tests passed."; ArtifactIds = [] }
+            OnBehalfOf =
+                [
+                    UserId Grace.Shared.Constants.GraceSystemUser
+                ]
+            CreatedAt = createdAt
         }
 
     /// Verifies that validation Result Rejects Duplicate Correlation Ids.
@@ -74,7 +66,7 @@ type PolicyValidationDerivedTests() =
     /// Verifies correlation replay rejection takes precedence over matching or conflicting deterministic identity data.
     [<Test>]
     member _.ValidationResultRecordAttemptClassifiesCorrelationReplayBeforeIdentityData() =
-        let incoming = DerivedComputation.buildQuickScanValidationResult (commitCreatedEvent ())
+        let incoming = recordedResult
 
         let recordedEvent = { Event = ValidationResultEventType.Recorded incoming; Metadata = metadata "persisted-correlation" createdAt }
 
@@ -95,54 +87,10 @@ type PolicyValidationDerivedTests() =
         Assert.That(freshMatching, Is.EqualTo(ValidationResultRecordDisposition.MatchingResult))
         Assert.That(freshConflicting, Is.EqualTo(ValidationResultRecordDisposition.ConflictingResult))
 
-    /// Verifies that derived Computation Quick Scan Predicate Matches Reference Types.
+    /// Verifies sequential duplicate records add one saved result and then converge as a matching replay.
     [<Test>]
-    member _.DerivedComputationQuickScanPredicateMatchesReferenceTypes() =
-        Assert.That(DerivedComputation.shouldRecordQuickScan ReferenceType.Commit, Is.True)
-        Assert.That(DerivedComputation.shouldRecordQuickScan ReferenceType.Checkpoint, Is.True)
-        Assert.That(DerivedComputation.shouldRecordQuickScan ReferenceType.Promotion, Is.True)
-        Assert.That(DerivedComputation.shouldRecordQuickScan ReferenceType.Save, Is.False)
-
-    /// Verifies quick-scan identity is versioned, repeatable, and scoped by both Repository and Reference.
-    [<Test>]
-    member _.QuickScanValidationResultIdentityIsDeterministicAndScoped() =
-        let expected = Guid.Parse("37322fc3-668f-5584-aa71-8b13c305d81c")
-        let same = DerivedComputation.buildQuickScanValidationResultId repositoryId referenceId
-        let otherRepository = DerivedComputation.buildQuickScanValidationResultId (Guid.Parse("77777777-7291-4000-8000-777777777777")) referenceId
-        let otherReference = DerivedComputation.buildQuickScanValidationResultId repositoryId (Guid.Parse("88888888-7291-4000-8000-888888888888"))
-
-        Assert.That(same, Is.EqualTo(expected))
-        Assert.That(DerivedComputation.buildQuickScanValidationResultId repositoryId referenceId, Is.EqualTo(same))
-        Assert.That(otherRepository, Is.Not.EqualTo(same))
-        Assert.That(otherReference, Is.Not.EqualTo(same))
-        Assert.That(same.ToString("D").Substring(14, 1), Is.EqualTo("5"))
-
-    /// Verifies quick-scan result creation uses the persisted Created-event timestamp and deterministic identity.
-    [<Test>]
-    member _.QuickScanValidationResultUsesPersistedEventTimestamp() =
-        let result = DerivedComputation.buildQuickScanValidationResult (commitCreatedEvent ())
-
-        Assert.That(result.ValidationResultId, Is.EqualTo(DerivedComputation.buildQuickScanValidationResultId repositoryId referenceId))
-        Assert.That(result.CreatedAt, Is.EqualTo(createdAt))
-        Assert.That(result.RepositoryId, Is.EqualTo(repositoryId))
-        Assert.That(result.ValidationName, Is.EqualTo("quick-scan"))
-        Assert.That(result.ValidationVersion, Is.EqualTo("1.0"))
-
-    /// Verifies replay derives the same durable quick-scan value without current Policy snapshot input.
-    [<Test>]
-    member _.QuickScanValidationResultIsIndependentOfCurrentPolicySnapshot() =
-        let first = DerivedComputation.buildQuickScanValidationResult (commitCreatedEvent ())
-        let replay = DerivedComputation.buildQuickScanValidationResult (commitCreatedEvent ())
-
-        Assert.That(replay, Is.EqualTo(first))
-        Assert.That(replay.Output.Status, Is.EqualTo(ValidationStatus.Pass))
-        Assert.That(replay.Output.ArtifactIds, Is.Empty)
-        Assert.That(replay.Output.Summary, Does.Not.Contain("policySnapshotId"))
-
-    /// Verifies sequential duplicate quick-scan records add one durable result and then converge as a matching replay.
-    [<Test>]
-    member _.SequentialDuplicateQuickScanRecordConvergesWithoutSecondEvent() =
-        let incoming = DerivedComputation.buildQuickScanValidationResult (commitCreatedEvent ())
+    member _.SequentialDuplicateRecordConvergesWithoutSecondEvent() =
+        let incoming = recordedResult
         let firstDisposition = classifyRecord ValidationResultDto.Default incoming
 
         let stored =
@@ -163,7 +111,7 @@ type PolicyValidationDerivedTests() =
     /// Verifies replay comparison uses the original Record rather than projection-added principal metadata.
     [<Test>]
     member _.ValidationResultReplayUsesOriginalPersistedRecord() =
-        let incoming = { DerivedComputation.buildQuickScanValidationResult (commitCreatedEvent ()) with OnBehalfOf = [] }
+        let incoming = { recordedResult with OnBehalfOf = [] }
 
         let recordedEvent =
             {
@@ -178,10 +126,10 @@ type PolicyValidationDerivedTests() =
         Assert.That(stored, Is.EqualTo(incoming))
         Assert.That(classifyRecord stored incoming, Is.EqualTo(ValidationResultRecordDisposition.MatchingResult))
 
-    /// Verifies deterministic identity reuse with conflicting durable quick-scan data remains rejected.
+    /// Verifies that reusing a ValidationResultId with conflicting data remains rejected.
     [<Test>]
-    member _.ConflictingStoredQuickScanResultIsRejected() =
-        let incoming = DerivedComputation.buildQuickScanValidationResult (commitCreatedEvent ())
+    member _.ConflictingStoredResultIsRejected() =
+        let incoming = recordedResult
         let stored = { incoming with ValidationVersion = "conflicting-version"; UpdatedAt = Some createdAt }
         let disposition = classifyRecord stored incoming
 

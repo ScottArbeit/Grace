@@ -35,13 +35,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             member _.OpenReadAsync(path, _) = Task.FromResult(new MemoryStream(bytesByPath[string path], writable = false) :> Stream)
             member _.Dispose() = ()
 
-    /// Supplies prepared content for a target graph containing directories but no files.
-    type private EmptyReader() =
-        interface WorkingDirectoryUpdateContracts.IPreparedContentReader with
-            member _.FilePaths = Seq.empty
-            member _.OpenReadAsync(_, _) = Task.FromException<Stream>(InvalidOperationException("Directory-only content has no file stream."))
-            member _.Dispose() = ()
-
     /// Computes both supported content hashes for deterministic fixture bytes.
     let private hashes (bytes: byte array) =
         let sha256 =
@@ -886,7 +879,6 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             |> fun task -> task.GetAwaiter().GetResult() |> ignore
 
             let updateRequest, manifest, metadata = request configuration targetStatus targetRoot "selected.txt" selectedBytes
-            let target = WorkingDirectoryUpdateContracts.Request.target updateRequest
 
             let contradictoryTarget =
                 WorkingDirectoryUpdateContracts.Target.create
@@ -1937,6 +1929,188 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
 
             File.Exists(Path.Combine(root, "selected.txt"))
             |> should equal false)
+
+    /// Switches from a tree with `kept.txt` to one that adds `written.txt`, and returns the paths of both files. The incoming status holds the
+    /// given write time for both files, or else the current time.
+    let private switchKeepingOneFile
+        (configuration: GraceConfiguration)
+        root
+        (incomingWriteTime: DateTime option)
+        (failureInjection: WorkingDirectoryUpdate.BranchDirectoryVersion.FailureInjection)
+        =
+        let kept = "kept.txt", Encoding.UTF8.GetBytes("kept by the switch")
+        let written = "written.txt", Encoding.UTF8.GetBytes("written by the switch")
+        let contents = [| kept; written |]
+        let acceptedStatus, _ = statusWithFiles configuration (Guid.NewGuid()) [| kept |]
+        let targetStatus, targetRoot = statusWithFiles configuration (Guid.NewGuid()) contents
+
+        match incomingWriteTime with
+        | Some lastWriteTimeUtc ->
+            targetRoot.Files <-
+                targetRoot.Files
+                |> Seq.map (fun file -> { file with LastWriteTimeUtc = lastWriteTimeUtc })
+                |> List<LocalFileVersion>
+        | None -> ()
+
+        File.WriteAllBytes(Path.Combine(root, fst kept), snd kept)
+
+        LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile acceptedStatus
+        |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+        let updateRequest, manifest, metadata = requestWithFiles configuration targetStatus targetRoot contents
+
+        WorkingDirectoryUpdate.BranchDirectoryVersion.run
+            updateRequest
+            acceptedStatus
+            targetStatus
+            metadata
+            manifest
+            root
+            configuration.GraceStatusFile
+            CancellationToken.None
+            failureInjection
+        |> fun task -> task.GetAwaiter().GetResult()
+        |> function
+            | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+            | outcome -> Assert.Fail($"Expected Updated, got {outcome}.")
+
+        contents
+        |> Array.map (fun (path, _) -> Path.Combine(root, path))
+
+    /// Lists the RelativePaths of the changes that the next command's scan finds.
+    let private scannedChanges () =
+        let status =
+            (Services.readGraceStatusFile ())
+                .GetAwaiter()
+                .GetResult()
+
+        let differences =
+            (Services.scanForDifferences status)
+                .GetAwaiter()
+                .GetResult()
+
+        Services.wasLastScanForDifferencesSuccessful ()
+        |> should equal true
+
+        differences
+        |> Seq.map (fun difference -> string difference.RelativePath)
+        |> Seq.sort
+        |> Seq.toArray
+
+    /// Replaces a file's content with other content of the same size, and gives the file a later write time without waiting for the clock.
+    let private editKeepingSize (path: string) =
+        let lastWriteTimeUtc = File.GetLastWriteTimeUtc path
+        File.WriteAllBytes(path, File.ReadAllBytes path |> Array.rev)
+        File.SetLastWriteTimeUtc(path, lastWriteTimeUtc.AddSeconds 3.)
+
+    /// The switch hashes every file before it saves local status. An edit between those two steps must be found by the next scan.
+    [<Test>]
+    let ``edit made after a switch checked the files is found by the next scan`` () =
+        withRepo (fun root configuration ->
+            let edit point =
+                if point = WorkingDirectoryUpdate.BranchDirectoryVersion.BeforeCommit then
+                    editKeepingSize (Path.Combine(root, "kept.txt"))
+                    editKeepingSize (Path.Combine(root, "written.txt"))
+
+            switchKeepingOneFile configuration root None { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = edit }
+            |> ignore
+
+            scannedChanges ()
+            |> should equal [| "kept.txt"; "written.txt" |])
+
+    /// Some file systems keep write times to 1 or 2 seconds (HFS+, FAT) or 10 ms (exFAT). An edit just after the switch can then get the write
+    /// time the file already had. The test gives the files such times itself. The incoming status can already hold that same time, because Watch
+    /// fills in the time on disk for files that a remote update leaves alone.
+    [<TestCase(10_000_000L, false)>]
+    [<TestCase(100_000L, false)>]
+    [<TestCase(10_000_000L, true)>]
+    [<TestCase(100_000L, true)>]
+    let ``edit that a coarse file system clock cannot tell apart is found after a switch`` (clockTicks: int64, incomingStatusHasTime: bool) =
+        withRepo (fun root configuration ->
+            let coarseTime =
+                DateTime(
+                    DateTime.UtcNow.Ticks / 10_000_000L * 10_000_000L
+                    + clockTicks,
+                    DateTimeKind.Utc
+                )
+
+            let useCoarseClock point =
+                if point = WorkingDirectoryUpdate.LocalApplication.BeforeTargetVerification then
+                    for path in Directory.GetFiles(root, "*.txt") do
+                        File.SetLastWriteTimeUtc(path, coarseTime)
+
+            let incomingWriteTime = if incomingStatusHasTime then Some coarseTime else None
+
+            let paths =
+                switchKeepingOneFile configuration root incomingWriteTime { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = useCoarseClock }
+
+            for path in paths do
+                editKeepingSize path
+                File.SetLastWriteTimeUtc(path, coarseTime)
+
+            scannedChanges ()
+            |> should equal [| "kept.txt"; "written.txt" |])
+
+    /// Proves a damaged object already in the cache is replaced with the right bytes during a switch, next to an object that was already right.
+    [<TestCase("wrong bytes")>]
+    [<TestCase("truncated")>]
+    let ``damaged cached object is replaced during a switch`` damage =
+        withRepo (fun root configuration ->
+            let intact = "intact.txt", Encoding.UTF8.GetBytes("bytes already cached correctly")
+            let damaged = "damaged.txt", Encoding.UTF8.GetBytes("bytes the cache should hold")
+            let contents = [| intact; damaged |]
+            let acceptedStatus, _ = status configuration (Guid.NewGuid()) None
+            let targetStatus, targetRoot = statusWithFiles configuration (Guid.NewGuid()) contents
+
+            LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile acceptedStatus
+            |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+            let updateRequest, manifest, metadata = requestWithFiles configuration targetStatus targetRoot contents
+
+            /// Finds the cached object that holds one file's bytes.
+            let objectPath (path: string, bytes) =
+                let sha256, blake3 = hashes bytes
+                Path.Combine(configuration.ObjectDirectory, path, Services.getLocalObjectCacheFileName (RelativePath path) sha256 blake3)
+
+            /// Puts bytes in the cache under the name of one file's object.
+            let cache file (bytes: byte array) =
+                Directory.CreateDirectory(Path.GetDirectoryName(objectPath file))
+                |> ignore
+
+                File.WriteAllBytes(objectPath file, bytes)
+
+            cache intact (snd intact)
+
+            cache
+                damaged
+                (match damage with
+                 | "wrong bytes" ->
+                     snd damaged
+                     |> Array.map (fun value -> value ^^^ 1uy)
+                 | "truncated" -> Array.truncate 5 (snd damaged)
+                 | value -> invalidArg (nameof damage) $"Unsupported damage '{value}'.")
+
+            WorkingDirectoryUpdate.BranchDirectoryVersion.run
+                updateRequest
+                acceptedStatus
+                targetStatus
+                metadata
+                manifest
+                root
+                configuration.GraceStatusFile
+                CancellationToken.None
+                WorkingDirectoryUpdate.BranchDirectoryVersion.none
+            |> fun task -> task.GetAwaiter().GetResult()
+            |> function
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | outcome -> Assert.Fail($"Expected Updated with a damaged cached object, got {outcome}.")
+
+            for path, bytes in contents do
+                File.ReadAllBytes(objectPath (path, bytes))
+                |> should equal bytes
+
+                File.ReadAllBytes(Path.Combine(root, path))
+                |> should equal bytes)
 
     /// Proves a committed zero-action update retains the truthful Unchanged outcome when its response is lost.
     [<Test>]

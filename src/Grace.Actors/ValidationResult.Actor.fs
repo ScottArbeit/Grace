@@ -83,14 +83,9 @@ module ValidationResult =
         ) =
         inherit Grain()
 
-        static let actorName = ActorName.ValidationResult
         let log = loggerFactory.CreateLogger("ValidationResult.Actor")
 
-        let mutable currentCommand = String.Empty
         let mutable validationResult = ValidationResultDto.Default
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -144,23 +139,15 @@ module ValidationResult =
                         )
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this ValidationResult actor state.
-            member this.GetRepositoryId correlationId = validationResult.RepositoryId |> returnTask
-
         interface IValidationResultActor with
             /// Reports whether this ValidationResult actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
                 not
                 <| validationResult.ValidationResultId.Equals(ValidationResultId.Empty)
                 |> returnTask
 
             /// Returns the current ValidationResult actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
                 if validationResult.ValidationResultId = ValidationResultId.Empty then
                     Option.None
                 else
@@ -169,8 +156,6 @@ module ValidationResult =
 
             /// Returns the persisted ValidationResult event stream for replay or audit.
             member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
                 state.State :> IReadOnlyList<ValidationResultEvent>
                 |> returnTask
 
@@ -194,9 +179,6 @@ module ValidationResult =
                         .enhance (nameof ValidationResultId, validationResult.ValidationResultId)
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
-                    this.correlationId <- metadata.CorrelationId
-
                     match command with
                     | ValidationResultCommand.Record incoming ->
                         let stored = durableRecordForComparison state.State validationResult

@@ -4,7 +4,6 @@ open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open NodaTime
-open Orleans
 open System
 open System.Runtime.Serialization
 
@@ -92,7 +91,7 @@ module Owner =
                 | TypeSet (ownerType) -> { currentOwnerDto with OwnerType = ownerType }
                 | SearchVisibilitySet (searchVisibility) -> { currentOwnerDto with SearchVisibility = searchVisibility }
                 | DescriptionSet (description) -> { currentOwnerDto with Description = description }
-                | LogicalDeleted (_, deleteReason) -> { currentOwnerDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }
+                | LogicalDeleted (_, deleteReason) -> { currentOwnerDto with DeletedAt = Some ownerEvent.Metadata.Timestamp; DeleteReason = deleteReason }
                 | PhysicalDeleted -> currentOwnerDto // Do nothing because it's about to be deleted anyway.
                 | Undeleted -> { currentOwnerDto with DeletedAt = None; DeleteReason = String.Empty }
 

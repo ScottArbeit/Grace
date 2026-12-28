@@ -20,16 +20,16 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
-/// Compares each active manifest counter in one Repository with the DirectoryVersion relationships and Library holders
-/// that should add up to it. It reads one page of counters at a time and rechecks that page's suspects once, after the
-/// rest of the page, because an immediate second read could catch the same unfinished Save. It only reads. It starts
-/// from counters, so it can't find a manifest that has relationships but no active counter.
+/// Compares each manifest counter in one Repository, including one whose count is zero, with the DirectoryVersion
+/// relationships and Library holders that should add up to it. It reads one page of counters at a time and rechecks that
+/// page's suspects once, after the rest of the page, because an immediate second read could catch the same unfinished
+/// Save. It only reads. It starts from counters, so it can't find a manifest that has relationships but no counter.
 module ManifestHolderComparison =
 
     /// Limits the reads of one run. Page sizes limit the rows of each read, so together they limit every row read.
     type ComparisonLimits = { CountersPerPage: int; RelationshipsPerPage: ExactRelationshipReadBound; MaximumReads: int }
 
-    /// One page of active counters and the token for the next page.
+    /// One page of counters and the token for the next page.
     type CounterPage = { Counters: RepositoryContentCounterDto array; ContinuationToken: string option }
 
     /// The reads one Repository's comparison needs. It has no way to write.
@@ -118,7 +118,7 @@ module ManifestHolderComparison =
     /// Removes the storage meter's markers, which say only that the SQL meter is behind and never affect holders.
     let private withoutMeterChanges counter = RepositoryContentCounterDto.WithPendingMeterChanges [] counter
 
-    /// Compares one Repository's active counters page by page with their relationships and Library holders. A failed
+    /// Compares one Repository's counters page by page with their relationships and Library holders. A failed
     /// read ends the run and keeps every result found before it. The reads aren't one snapshot, so a repeated mismatch
     /// calls for a closer look and isn't permission to repair anything.
     let internal compareWith (dependencies: ComparisonDependencies) (limits: ComparisonLimits) (cancellationToken: CancellationToken) =
@@ -281,12 +281,13 @@ module ManifestHolderComparison =
             return { Pages = List.ofSeq pages; Stopped = reader.Stopped; Reads = reader.Counts }
         }
 
-    /// Reads one page of the Repository's active counters straight from their partition. It doesn't go through the usage
-    /// meter, whose read applies pending changes.
+    /// Reads one page of the Repository's counters straight from their partition. It keeps counters whose count is zero,
+    /// because a manifest whose count is wrongly zero can still have holders. It doesn't go through the usage meter, whose
+    /// read applies pending changes.
     let private readCounterPage (container: Container) (repositoryId: RepositoryId) countersPerPage continuationToken (cancellationToken: CancellationToken) =
         task {
             let query =
-                QueryDefinition("SELECT VALUE c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey AND c.State[\"Count\"] > 0")
+                QueryDefinition("SELECT VALUE c.State FROM c WHERE c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey")
                     .WithParameter("@grainType", Constants.StateName.RepositoryContentCounter)
                     .WithParameter("@partitionKey", RepositoryStorageMeter.primaryKey repositoryId)
 
@@ -374,12 +375,12 @@ module ManifestHolderComparison =
 
     /// What a whole run tells the operator. The PowerShell command turns it into an exit code.
     type ComparisonRunOutcome =
-        /// Every active counter was compared and matches. It says nothing about relationships without an active counter.
+        /// Every counter was compared and matches. It says nothing about relationships without a counter.
         /// A run that found no counters also gives this, and the command calls that run inconclusive.
         | AllMatch
         /// The run finished, and at least one manifest doesn't match or couldn't be settled.
         | NeedsFollowUp
-        /// The run ended before it compared every active counter. `Stopped` says why.
+        /// The run ended before it compared every counter. `Stopped` says why.
         | StoppedEarly
 
     /// The kind of one manifest's `ComparisonOutcome`. The report carries its reason separately.
@@ -468,7 +469,7 @@ module ManifestHolderComparison =
 
     /// Validates one request, refuses a deleted Repository, runs `compare`, and answers with its results. A run that ended
     /// early keeps the results it finished. A Repository that doesn't exist isn't reported as deleted and has no counters,
-    /// so it answers the same as one without active counters. Tests pass in-memory reads and fixed times.
+    /// so it answers the same as one without counters. Tests pass in-memory reads and fixed times.
     let internal handleWith
         (now: unit -> NodaTime.Instant)
         (repositoryIsDeleted: HttpContext -> RepositoryId -> Task<bool>)

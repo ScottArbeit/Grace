@@ -1,21 +1,23 @@
 #Requires -Version 7.6
 <#
 .SYNOPSIS
-Finds the active manifests in one Repository whose stored holder count doesn't match their holders.
+Finds the manifests in one Repository whose stored holder count doesn't match their holders.
 .DESCRIPTION
-Requires GRACE_SERVER_URI and a SystemAdmin GRACE_TOKEN. The comparison only reads. It compares each active manifest
-counter with its DirectoryVersion relationships plus its Library holders, and rechecks a difference once at the end of
-its page. A repeated difference calls for a diagnosis. It isn't permission to repair anything. Diagnose one manifest
-with diagnose-manifest-contribution.ps1. The comparison can't find a manifest that has relationships but no active
-counter.
+Requires GRACE_SERVER_URI and a SystemAdmin GRACE_TOKEN. The comparison only reads. It compares each manifest counter
+with its DirectoryVersion relationships plus its Library holders, and rechecks a difference once at the end of its page.
+A repeated difference calls for a diagnosis. It isn't permission to repair anything. Diagnose one manifest with
+diagnose-manifest-contribution.ps1. The comparison can't find a manifest that has relationships but no counter.
+
+Counters whose stored count is zero are compared too. A manifest keeps its counter after its last holder is removed, so
+a Repository with many removed manifests needs more reads. Each one usually takes one relationship read.
 
 Grace Server refuses a deleted Repository with HTTP 400. It can't tell a RepositoryId that doesn't exist from a
-Repository without active counters. Both give a report with no manifests, whose Outcome is still allMatch. The command
+Repository without manifest counters. Both give a report with no manifests, whose Outcome is still allMatch. The command
 calls that inconclusive, asks you to check the Repository ID, and exits with code 2.
 
 Exit codes:
-0  Every active manifest counter matches.
-2  The run finished, and some manifests need a diagnosis, or it found no active manifest counters to compare.
+0  Every manifest counter matches.
+2  The run finished, and some manifests need a diagnosis, or it found no manifest counters to compare.
 3  The run ended early. The saved report has the results that finished and the reason.
 4  The command failed, and OutputPath is unchanged. This includes a response that is incomplete or contradicts itself.
 .PARAMETER RepositoryId
@@ -256,7 +258,7 @@ function Invoke-ManifestContributionComparison {
     }
 
     $followUp = @($report.Manifests | Where-Object Outcome -ne 'matches').Count
-    Write-Host "Saved the comparison of $($report.Manifests.Count) active manifest counters to '$destination'."
+    Write-Host "Saved the comparison of $($report.Manifests.Count) manifest counters to '$destination'."
 
     if ($followUp -gt 0) {
         Write-Host "$followUp of them don't match or couldn't be settled. Diagnose each one with diagnose-manifest-contribution.ps1 and its RepositoryId, StoragePoolId and ManifestAddress."
@@ -265,7 +267,7 @@ function Invoke-ManifestContributionComparison {
     switch ($report.Outcome) {
         'allMatch' {
             if ($report.Manifests.Count -gt 0) { return 0 }
-            Write-Host 'No active manifest counters were found, so the comparison is inconclusive. Check the Repository ID. The Repository has none, or may not exist.'
+            Write-Host 'No manifest counters were found, so the comparison is inconclusive. Check the Repository ID. The Repository has none, or may not exist.'
             return 2
         }
         'needsFollowUp' { return 2 }

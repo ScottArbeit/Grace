@@ -18,8 +18,8 @@
  * @export
  */
 export const RepositoryVisibility = {
-    Private: 'Private',
-    Public: 'Public'
+    Private: 'private',
+    Public: 'public'
 } as const;
 export type RepositoryVisibility = typeof RepositoryVisibility[keyof typeof RepositoryVisibility];
 

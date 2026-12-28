@@ -79,6 +79,15 @@ module UpdateIndexCliTests =
         let uploadedFiles = ConcurrentDictionary<string, bool>([ KeyValuePair("old.txt", true) ])
         let savedDirectoryVersions = ConcurrentDictionary<DirectoryVersionId, bool>()
 
+        /// The scan can return two siblings whose names differ only by case.
+        member _.RootFiles = root.Files
+
+        /// Simulate a working file that changed after the scan.
+        member val FailVerification = false with get, set
+
+        /// Count attempts even if a file was already cached.
+        member val CacheChecks = 0 with get, set
+
         /// The request that the server refuses from now on.
         member val Refuse = Nothing with get, set
 
@@ -136,7 +145,15 @@ module UpdateIndexCliTests =
                     fun newStatus ->
                         localStatus <- newStatus
                         Task.FromResult()
-                CacheFile = fun fileVersion -> cachedFiles[string fileVersion.RelativePath] <- true
+                EnsureCached =
+                    fun onFileDone files ->
+                        task {
+                            for fileVersion in files do
+                                this.CacheChecks <- this.CacheChecks + 1
+                                if this.FailVerification then invalidOp "changed after scan"
+                                cachedFiles[string fileVersion.RelativePath] <- true
+                                onFileDone ()
+                        }
                 WriteObjectCacheIndex =
                     fun directories ->
                         for directory in directories do
@@ -241,6 +258,40 @@ module UpdateIndexCliTests =
         | "--output Minimal"
         | "--output Silent" -> Assert.That(output, Is.Empty)
         | _ -> Assert.That(output, Does.Contain("Number of files scanned: 2; total file size: 20."))
+
+    /// A collision prevents even the first cache write. A failed cache check prevents status and uploads.
+    [<Test>]
+    let ``update-index rejects an invalid scan before saving or uploading``
+        ([<Values("--output Normal", "--output Verbose", "--output Minimal", "--output Silent", "--output Json", "--select FileCount")>] outputOptions: string)
+        ([<Values(true, false)>] collision: bool)
+        =
+        let repository = Repository(AzureBlobStorage)
+
+        if collision then
+            repository.RootFiles.Add(file "OLD.txt")
+        else
+            repository.FailVerification <- true
+
+        let before = repository.State
+        let error = Assert.Throws<InvalidOperationException>(Action(fun () -> run repository outputOptions |> ignore))
+        let expected = if collision then "colliding" else "changed after scan"
+        Assert.That(error.Message, Does.Contain(expected))
+        let expectedChecks = if collision then 0 else 1
+        Assert.That(repository.CacheChecks, Is.EqualTo(expectedChecks))
+        Assert.That(repository.State, Is.EqualTo(before))
+        Assert.That(repository.RequestedBeforeSave, Is.False)
+
+    /// Distinct sibling names must both reach the cache and storage.
+    [<Test>]
+    let ``update-index accepts distinct siblings`` () =
+        let repository = Repository(AzureBlobStorage)
+        repository.RootFiles.Add(file "other.txt")
+        let exitCode, output = run repository "--output Json"
+        Assert.That(exitCode, Is.Zero, output)
+        let _, cached, _, uploaded, _ = repository.State
+        Assert.That(cached, Does.Contain("other.txt"))
+        Assert.That(uploaded, Does.Contain("other.txt"))
+        Assert.That(repository.LocalStatusSaved, Is.True)
 
     /// A refused upload makes every mode fail, and the next run uploads what was missing.
     [<Test>]

@@ -159,10 +159,13 @@ function Invoke-ManifestContributionRepair {
             $null
         }
 
+    # Without -Execute the key is missing, and strict mode throws on a missing key. Missing means preview.
+    $execute = $BoundParameters.ContainsKey('Execute') -and [bool] $BoundParameters.Execute
+
     $body = @{
         ReportJson = $reportJson
         ExpectedReportSha256 = $BoundParameters.ExpectedReportSha256
-        Execute = [bool] $BoundParameters.Execute
+        Execute = $execute
     } | ConvertTo-Json -Compress
 
     $routeUri = [uri]::new($serverUri, '/admin/manifest-contribution/repair')
@@ -181,7 +184,7 @@ function Invoke-ManifestContributionRepair {
             [string] $repair.DiagnosisReportSha256,
             $BoundParameters.ExpectedReportSha256,
             [StringComparison]::OrdinalIgnoreCase) -or
-        [bool] $repair.Execute -ne [bool] $BoundParameters.Execute) {
+        [bool] $repair.Execute -ne $execute) {
         throw 'The server returned a repair report that does not match the validated invocation.'
     }
 

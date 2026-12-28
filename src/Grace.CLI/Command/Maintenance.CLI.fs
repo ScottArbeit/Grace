@@ -103,15 +103,6 @@ module Maintenance =
                 DefaultValueFactory = (fun _ -> true)
             )
 
-        let path =
-            new Option<string>(
-                "path",
-                Required = false,
-                Description = "The relative path to list. Wildcards ? and * are permitted. [default: *.*]",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> "*.*")
-            )
-
         let journalState =
             new Option<string>(
                 "--state",
@@ -351,8 +342,8 @@ module Maintenance =
             /// Scans the working directory, and reuses entries from the previous status that haven't changed.
             ComputeStatus: GraceStatus -> Task<GraceStatus>
             WriteStatus: GraceStatus -> Task<unit>
-            /// Copies one file into the object cache unless it's already there.
-            CacheFile: LocalFileVersion -> unit
+            /// Verify every scanned file, replacing missing or damaged copies before saving status.
+            EnsureCached: (unit -> unit) -> seq<LocalFileVersion> -> Task<unit>
             WriteObjectCacheIndex: IEnumerable<LocalDirectoryVersion> -> Task<unit>
             /// Returns upload addresses for the files that object storage doesn't have yet.
             GetUploadMetadata: FileVersion array -> Task<GraceResult<List<Grace.Shared.Parameters.Storage.UploadMetadata>>>
@@ -369,15 +360,7 @@ module Maintenance =
             ReadStatus = readGraceStatusFile
             ComputeStatus = fun previousGraceStatus -> createNewGraceStatusFile previousGraceStatus parseResult
             WriteStatus = writeGraceStatusFile
-            CacheFile =
-                fun fileVersion ->
-                    let fullObjectPath = fileVersion.FullObjectPath
-
-                    if not <| File.Exists(fullObjectPath) then
-                        Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                        |> ignore // If the directory already exists, this will do nothing.
-
-                        File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath)
+            EnsureCached = ensureScannedFilesInObjectCache
             WriteObjectCacheIndex = upsertObjectCache
             GetUploadMetadata =
                 fun fileVersions ->
@@ -433,9 +416,9 @@ module Maintenance =
 
                             let t1 = progressContext.AddTask($"[{Color.DodgerBlue1}]Computing new Grace index file.[/]", autoStart = false)
 
-                            let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Writing new Grace index file.[/]", autoStart = false)
+                            let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Verify files in the object cache.[/]", autoStart = false)
 
-                            let t3 = progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure files are in the object cache.[/]", autoStart = false)
+                            let t3 = progressContext.AddTask($"[{Color.DodgerBlue1}]Writing new Grace index file.[/]", autoStart = false)
 
                             let t4 = progressContext.AddTask($"[{Color.DodgerBlue1}]Ensure object cache index is up-to-date.[/]", autoStart = false)
 
@@ -454,14 +437,11 @@ module Maintenance =
                             let! graceStatus = operations.ComputeStatus previousGraceStatus
                             t1.Value <- 100.0
 
-                            // Write the new Grace status file to disk before uploading anything. If an upload fails or the run is
-                            //   interrupted, the next run checks every file and directory version again and uploads what is missing.
-                            t2.StartTask()
-                            do! operations.WriteStatus graceStatus
-                            t2.Value <- 100.0
+                            // Reject colliding paths before writing any files to the cache.
+                            tryFindSavePathCollision graceStatus (List<FileSystemDifference>())
+                            |> Option.iter invalidOp
 
-                            // Ensure all files are in the object cache.
-                            t3.StartTask()
+                            t2.StartTask()
                             let fileVersions = ConcurrentDictionary<RelativePath, LocalFileVersion>()
 
                             // Loop through the local directory versions, and populate fileVersions with all of the files in the repo.
@@ -477,16 +457,12 @@ module Maintenance =
 
                             let incrementAmount = 100.0 / double fileVersions.Count
 
-                            // Loop through the files, and copy them to the object cache if they don't already exist.
-                            Parallel.ForEach(
-                                fileVersions.Values,
-                                Constants.ParallelOptions,
-                                (fun (fileVersion: LocalFileVersion) ->
-                                    operations.CacheFile fileVersion
-                                    t3.Increment(incrementAmount))
-                            )
-                            |> ignore
+                            do! operations.EnsureCached (fun () -> t2.Increment(incrementAmount)) fileVersions.Values
+                            t2.Value <- 100.0
 
+                            // Save the verified scan before uploading. A retry checks every file and DirectoryVersion again.
+                            t3.StartTask()
+                            do! operations.WriteStatus graceStatus
                             t3.Value <- 100.0
 
                             // Ensure the object cache index is up-to-date.
@@ -742,15 +718,12 @@ module Maintenance =
 
                                     let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Computing root directory SHA-256 value.[/]", autoStart = false)
 
-                                    t0.Increment(0.0)
                                     let! previousGraceStatus = readGraceStatusFile ()
                                     t0.Increment(100.0)
                                     t1.StartTask()
-                                    t1.Increment(0.0)
                                     let! differences = scanForDifferences previousGraceStatus
                                     t1.Increment(100.0)
                                     t2.StartTask()
-                                    t2.Increment(0.0)
 
                                     let! (newGraceIndex, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
 
@@ -762,13 +735,13 @@ module Maintenance =
 
                     for difference in differences do
                         let x = sprintf "%A" difference
-                        AnsiConsole.MarkupLine $"[{Colors.Important}]{x}[/]"
+                        AnsiConsole.MarkupLine $"[{Colors.Important}]{Markup.Escape(x)}[/]"
 
                     AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Number of new DirectoryVersions: {newDirectoryVersions.Count}[/]"
 
                     for ldv in newDirectoryVersions do
                         AnsiConsole.MarkupLine
-                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {ldv.RelativePath}[/]"
+                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {Markup.Escape(string ldv.RelativePath)}[/]"
 
                     return 0
                 //AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Root SHA-256 hash: {rootDirectoryVersion.Sha256Hash.Substring(8)}[/]"
@@ -782,13 +755,13 @@ module Maintenance =
 
                     for difference in differences do
                         let x = sprintf "%A" difference
-                        AnsiConsole.MarkupLine $"[{Colors.Important}]{x}[/]"
+                        AnsiConsole.MarkupLine $"[{Colors.Important}]{Markup.Escape(x)}[/]"
 
                     AnsiConsole.MarkupLine $"[{Colors.Highlighted}]newDirectoryVersions.Count: {newDirectoryVersions.Count}[/]"
 
                     for ldv in newDirectoryVersions do
                         AnsiConsole.MarkupLine
-                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {ldv.RelativePath}[/]"
+                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {Markup.Escape(string ldv.RelativePath)}[/]"
 
                     return 0
             }
@@ -891,7 +864,7 @@ module Maintenance =
                                         getShortSha256Hash directoryVersion.Sha256Hash
 
                                 AnsiConsole.MarkupLine(
-                                    $"[{Colors.Highlighted}]{formatDateTimeAligned directoryVersion.LastWriteTimeUtc}   {directorySha256Display}  {directoryVersion.Size, 13:N0}  /{directoryVersion.RelativePath}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
+                                    $"[{Colors.Highlighted}]{formatDateTimeAligned directoryVersion.LastWriteTimeUtc}   {directorySha256Display}  {directoryVersion.Size, 13:N0}  /{Markup.Escape(directoryVersion.RelativePath)}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
                                 )
 
                                 if listFiles then
@@ -899,7 +872,7 @@ module Maintenance =
 
                                     for file in sortedFiles do
                                         AnsiConsole.MarkupLine(
-                                            $"[{Colors.Verbose}]{formatDateTimeAligned file.LastWriteTimeUtc}   {getShortSha256Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {file.FileInfo.Name}[/]"
+                                            $"[{Colors.Verbose}]{formatDateTimeAligned file.LastWriteTimeUtc}   {getShortSha256Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {Markup.Escape(file.FileInfo.Name)}[/]"
                                         ))
 
                     return 0
@@ -950,6 +923,21 @@ module Maintenance =
                 | ex -> return renderMaintenanceError parseResult $"Exception in ShowJournal: {ExceptionResponse.Create ex}"
             }
 
+    /// Gets the reason that the Watch journal can't be cleared now, or None when clearing may go ahead.
+    let internal journalClearRefusal () =
+        task {
+            let! inspection = inspectGraceWatchStatus ()
+
+            if watchBlocksLocalStateChange (Current().RootDirectory) inspection.IsLiveProcess then
+                return Some "Grace Watch is running; stop grace watch before clearing the durable Watch journal."
+            elif inspection.Exists && inspection.ReadError.IsSome then
+                return
+                    Some
+                        "Grace Watch status exists but could not be read; stop grace watch or remove stale Watch IPC before clearing the durable Watch journal."
+            else
+                return None
+        }
+
     /// Executes the clear journal command while refusing to race a live Watch process.
     type ClearJournal() =
         inherit AsynchronousCommandLineAction()
@@ -960,16 +948,9 @@ module Maintenance =
                 try
                     if parseResult |> verbose then printParseResult parseResult
 
-                    let! inspection = inspectGraceWatchStatus ()
-
-                    if inspection.IsLiveProcess then
-                        return renderMaintenanceError parseResult "Grace Watch is running; stop grace watch before clearing the durable Watch journal."
-                    elif inspection.Exists && inspection.ReadError.IsSome then
-                        return
-                            renderMaintenanceError
-                                parseResult
-                                "Grace Watch status exists but could not be read; stop grace watch or remove stale Watch IPC before clearing the durable Watch journal."
-                    else
+                    match! journalClearRefusal () with
+                    | Some reason -> return renderMaintenanceError parseResult reason
+                    | None ->
                         let! result = Grace.CLI.LocalStateDb.clearWatchJournal (Current().GraceStatusFile)
                         let dto = toClearJournalDto result
 
@@ -1011,13 +992,13 @@ module Maintenance =
                     AnsiConsole.MarkupLine($"[{Colors.Important}]Directory ignore entries:[/]")
 
                     for dir in dto.DirectoryEntries do
-                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {dir}[/]")
+                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {Markup.Escape(dir)}[/]")
 
                     AnsiConsole.WriteLine()
                     AnsiConsole.MarkupLine($"[{Colors.Important}]File ignore entries:[/]")
 
                     for file in dto.FileEntries do
-                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {file}[/]")
+                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {Markup.Escape(file)}[/]")
 
                     return 0
             }

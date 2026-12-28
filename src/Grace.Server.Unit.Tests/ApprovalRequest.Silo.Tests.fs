@@ -259,7 +259,7 @@ type ApprovalRequestSiloTests() =
                     ConflictStatus = StepConflictStatus.NoConflicts
                 }
 
-            let terminalId = buildPromotionReferenceId promotionSetId step true
+            let terminalId = buildPromotionReferenceId promotionSetId earlier.ReferenceId step true
             let promotionSet = grains.GetGrain<IPromotionSetActor> promotionSetId
 
             let setEvent event : StoredPromotionSetEvent =

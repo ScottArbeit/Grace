@@ -5,6 +5,7 @@ open Grace.Shared.Utilities
 open System
 open System.IO
 open System.Text.Json
+open System.Text.Json.Serialization
 
 /// Contains user configuration helpers.
 module UserConfiguration =
@@ -121,10 +122,16 @@ module UserConfiguration =
             else
                 Environment.CurrentDirectory
 
+    /// Replaces the per-user .grace directory while tests run. Nothing outside Grace.CLI.Tests sets it.
+    let mutable internal userGraceDirectoryOverride: string option = None
+
     /// Gets user grace directory.
     let getUserGraceDirectory () =
-        let userProfile = getUserProfileDirectory ()
-        Path.Combine(userProfile, ".grace")
+        match userGraceDirectoryOverride with
+        | Some directory -> directory
+        | None ->
+            let userProfile = getUserProfileDirectory ()
+            Path.Combine(userProfile, ".grace")
 
     /// Gets user configuration path.
     let getUserConfigurationPath () =
@@ -143,13 +150,21 @@ module UserConfiguration =
         Directory.CreateDirectory(userGraceDir) |> ignore
         userGraceDir
 
+    /// Grace's JSON options, except that every value is written. The shared options leave out zeros, and a limit missing from
+    /// the file is read back as its default, so a history limit of 0 (no limit) would be lost.
+    let private userConfigurationWriteOptions = JsonSerializerOptions(Constants.JsonSerializerOptions, DefaultIgnoreCondition = JsonIgnoreCondition.Never)
+
+    /// Normalizes a user configuration and writes it as JSON to the given path. The parent directory must exist.
+    let writeUserConfigurationFile (path: string) (configuration: UserConfiguration) =
+        let json = JsonSerializer.Serialize(normalizeConfiguration configuration, userConfigurationWriteOptions)
+        File.WriteAllText(path, json)
+
     /// Normalizes and writes the per-user Grace configuration JSON file.
     let saveUserConfiguration (configuration: UserConfiguration) =
         try
             let path = getUserConfigurationPath ()
             ensureUserGraceDirectory () |> ignore
-            let json = serialize (normalizeConfiguration configuration)
-            File.WriteAllText(path, json)
+            writeUserConfigurationFile path configuration
             Ok()
         with
         | ex -> Error $"Failed to write user configuration: {ex.Message}"

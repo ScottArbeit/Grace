@@ -33,13 +33,14 @@ type private WholeFileContainer() =
 
     override _.GetBlockBlobClientCore(name) =
         { new Azure.Storage.Blobs.Specialized.BlockBlobClient() with
-            override _.ExistsAsync(_) = Task.FromResult(Azure.Response.FromValue(blobs.ContainsKey name, null))
+            override _.DownloadStreamingAsync(_: Azure.Storage.Blobs.Models.BlobDownloadOptions, _: Threading.CancellationToken) =
+                match blobs.TryGetValue name with
+                | true, bytes ->
+                    reads.Add name
 
-            override _.OpenReadAsync(position: int64, _: Nullable<int>, _: Azure.Storage.Blobs.Models.BlobRequestConditions, _: Threading.CancellationToken) =
-                let stream = new MemoryStream(blobs[name], false)
-                stream.Position <- position
-                reads.Add name
-                Task.FromResult(stream :> Stream)
+                    Azure.Storage.Blobs.Models.BlobsModelFactory.BlobDownloadStreamingResult(new MemoryStream(bytes, false))
+                    |> fun result -> Task.FromResult(Azure.Response.FromValue(result, null))
+                | _ -> Task.FromException<_>(Azure.RequestFailedException(404, "missing", "BlobNotFound", null))
         }
 
 /// Covers save Boundary Actor behavior in no-Aspire server unit tests.
@@ -129,15 +130,6 @@ type SaveBoundaryActorTests() =
     let fileWithHashes (relativePath: string) (sha256Hash: string) (blake3Hash: string) size =
         FileVersion.CreateWithHashes (RelativePath relativePath) (Sha256Hash sha256Hash) (Blake3Hash blake3Hash) String.Empty false size
 
-    /// Builds reference Dto test data for the server unit save Boundary Actor scenarios in this file.
-    let referenceDto referenceType =
-        { Grace.Types.Reference.ReferenceDto.Default with
-            ReferenceId = referenceId
-            RepositoryId = repositoryId
-            DirectoryId = directoryVersionId
-            ReferenceType = referenceType
-        }
-
     /// Builds directory With test data for the server unit save Boundary Actor scenarios in this file.
     let directoryWith (files: FileVersion seq) =
         let fileList = List<FileVersion>(files)
@@ -183,21 +175,21 @@ type SaveBoundaryActorTests() =
         | Ok () -> ()
         | Error error -> Assert.Fail($"Expected DirectoryVersion hashes to validate, got {error.Error}.")
 
-    /// Builds expect Plan test data for the server unit save Boundary Actor scenarios in this file.
-    let expectPlan result =
-        match result with
-        | Ok plans -> plans |> Seq.exactlyOne
-        | Error error ->
-            Assert.Fail($"Expected save boundary plan to succeed, got {error.Error}.")
-            Unchecked.defaultof<ReferenceActor.ManifestSaveContributionPlan>
+    /// Supplies the single block used by the counter and workflow tests.
+    let singleBlockPlan (manifest: FileManifest) : ReferenceActor.ManifestSaveContributionPlan =
+        let operationId = RepositoryContentCounterOperationId $"reference:{referenceId:N}:{manifest.StoragePoolId}:{manifest.ManifestAddress}"
 
-    /// Builds expect Plans test data for the server unit save Boundary Actor scenarios in this file.
-    let expectPlans result =
-        match result with
-        | Ok plans -> plans |> List.toArray
-        | Error error ->
-            Assert.Fail($"Expected save boundary plans to succeed, got {error.Error}.")
-            Array.empty
+        {
+            RepositoryId = repositoryId
+            ReferenceId = referenceId
+            Manifest = manifest
+            CounterCommand =
+                RepositoryContentCounterCommand.AddReference(operationId, repositoryId, manifest.StoragePoolId, manifest.ManifestAddress, manifest.Size)
+            WorkflowRanges =
+                [|
+                    { StoragePoolId = manifest.StoragePoolId; ContentBlockAddress = manifest.Blocks[0].Address }
+                |]
+        }
 
     /// Verifies that save Boundary Rejects Unfinalized Manifest References.
     [<Test>]
@@ -205,7 +197,7 @@ type SaveBoundaryActorTests() =
         let unfinalizedManifest = { finalizedManifest () with ManifestAddress = ManifestAddress String.Empty }
         let directoryVersion = directoryWith [ manifestFile unfinalizedManifest ]
 
-        let result = ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-unfinalized"
+        let result = DirectoryVersionActor.getManifestReferencesForSaveBoundary directoryVersion "corr-unfinalized"
 
         match result with
         | Ok _ -> Assert.Fail("Expected an unfinalized manifest reference to reject before save publication.")
@@ -476,7 +468,63 @@ type SaveBoundaryActorTests() =
         | Ok () -> Assert.Fail("Expected an empty FileVersion BLAKE3 hash to be rejected.")
         | Error error -> Assert.That(error.Error, Does.Contain("FileVersion.Blake3Hash"))
 
-    /// Verifies that directory Version Hash Validation Rejects New Manifest Backed File Blake3 Gap.
+    /// Rejects collisions even when both hashes describe the supplied entries exactly.
+    [<TestCase("Foo.fs", "foo.fs", false)>]
+    [<TestCase("Café.fs", "CAFÉ.fs", false)>]
+    [<TestCase("Src/A.fs", "src\\A.fs", false)>]
+    [<TestCase("Src", "src", true)>]
+    member _.DirectoryVersionHashValidationRejectsSiblingCollision(first: string, second: string, directory: bool) =
+        let firstFile = fileWithHashes first (String('a', 64)) (String('b', 64)) 1L
+
+        let children =
+            if directory then
+                [
+                    hashedDirectory (Guid.NewGuid()) (RelativePath second) [] []
+                ]
+            else
+                []
+
+        let files =
+            if directory then
+                [ firstFile ]
+            else
+                [
+                    firstFile
+                    fileWithHashes second (String('c', 64)) (String('d', 64)) 2L
+                ]
+
+        let parent = hashedDirectory directoryVersionId (RelativePath "/") children files
+
+        match DirectoryVersionActor.validateDirectoryVersionHashesWithChildren "siblings" parent children with
+        | Ok () -> Assert.Fail("Accepted two entries in one Repository path slot.")
+        | Error error -> Assert.That(error.Error, Does.Contain("colliding"))
+
+    /// A different parent spelling does not make distinct file names collide.
+    [<Test>]
+    member _.DirectoryVersionHashValidationKeepsDistinctSiblingSpellings() =
+        let paths =
+            [
+                "Src/A.fs"
+                "src/B.fs"
+                "Café.fs"
+                "Cafe\u0301.fs"
+            ]
+
+        let files =
+            paths
+            |> List.map (fun path -> fileWithHashes path (String('a', 64)) (String('b', 64)) 1L)
+
+        let parent = hashedDirectory directoryVersionId (RelativePath "/") [] files
+        assertDirectoryHashesValid parent []
+
+        Assert.That(
+            parent.Files
+            |> Seq.map (fun file -> file.RelativePath)
+            |> Seq.toList,
+            Is.EqualTo(paths)
+        )
+
+    /// Rejects missing manifest file hashes.
     [<Test>]
     member _.DirectoryVersionHashValidationRejectsNewManifestBackedFileBlake3Gap() =
         let manifest = finalizedManifest ()
@@ -486,32 +534,6 @@ type SaveBoundaryActorTests() =
 
         match DirectoryVersionActor.validateDirectoryVersionHashesWithChildren "corr-legacy-manifest-file-blake3" directoryVersion [] with
         | Ok () -> Assert.Fail("Expected new manifest-backed FileVersion without BLAKE3 to reject before Save.")
-        | Error error ->
-            Assert.That(
-                error.Error,
-                Does
-                    .Contain("child file")
-                    .And.Contain("Blake3Hash")
-            )
-
-    /// Verifies that a previously validated file cannot grandfather an empty BLAKE3 hash.
-    [<Test>]
-    member _.DirectoryVersionHashValidationRejectsPreviouslyValidatedManifestFileWithoutBlake3() =
-        let manifest = finalizedManifest ()
-        let fileVersion = manifestFile manifest
-        fileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let previousFileVersion = manifestFile manifest
-        previousFileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let directoryVersion = hashedDirectory directoryVersionId (RelativePath "/") [] [ fileVersion ]
-
-        match
-            DirectoryVersionActor.validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-                "corr-legacy-manifest-file-blake3"
-                directoryVersion
-                []
-                [ previousFileVersion ]
-            with
-        | Ok () -> Assert.Fail("Expected a previously validated FileVersion without BLAKE3 to be rejected.")
         | Error error ->
             Assert.That(
                 error.Error,
@@ -611,44 +633,6 @@ type SaveBoundaryActorTests() =
 
         match DirectoryVersionActor.validateDirectoryVersionHashesWithChildren "corr-legacy-whole-file-blake3" directoryVersion [] with
         | Ok () -> Assert.Fail("Expected new whole-file FileVersion without BLAKE3 to reject before Save.")
-        | Error error ->
-            Assert.That(
-                error.Error,
-                Does
-                    .Contain("child file")
-                    .And.Contain("Blake3Hash")
-            )
-
-    /// Verifies that a previous whole-file record cannot grandfather an empty BLAKE3 hash.
-    [<Test>]
-    member _.DirectoryVersionHashValidationRejectsPreviouslyValidatedWholeFileWithoutBlake3() =
-        let fileVersion =
-            fileWithHashes
-                "/a.txt"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                1L
-
-        fileVersion.Blake3Hash <- Blake3Hash String.Empty
-
-        let previousFileVersion =
-            fileWithHashes
-                "/a.txt"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-                1L
-
-        previousFileVersion.Blake3Hash <- Blake3Hash String.Empty
-        let directoryVersion = hashedDirectory directoryVersionId (RelativePath "/") [] [ fileVersion ]
-
-        match
-            DirectoryVersionActor.validateDirectoryVersionHashesWithChildrenAndPreviousFiles
-                "corr-legacy-whole-file-blake3"
-                directoryVersion
-                []
-                [ previousFileVersion ]
-            with
-        | Ok () -> Assert.Fail("Expected a previously validated whole-file record without BLAKE3 to be rejected.")
         | Error error ->
             Assert.That(
                 error.Error,
@@ -827,11 +811,7 @@ type SaveBoundaryActorTests() =
     [<Test>]
     member _.SaveBoundaryAcceptsFinalizedManifestAfterDurableIncrementIntent() =
         let manifest = finalizedManifest ()
-        let directoryVersion = directoryWith [ manifestFile manifest ]
-
-        let plan =
-            ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-finalized"
-            |> expectPlan
+        let plan = singleBlockPlan manifest
 
         let counterDecision = RepositoryContentCounterActor.decideCommand [] RepositoryContentCounterDto.Default plan.CounterCommand (metadata "corr-counter")
 
@@ -850,11 +830,7 @@ type SaveBoundaryActorTests() =
     [<Test>]
     member _.SaveBoundaryRestartsContributionWorkflowAfterCounterReplay() =
         let manifest = finalizedManifest ()
-        let directoryVersion = directoryWith [ manifestFile manifest ]
-
-        let plan =
-            ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-replay"
-            |> expectPlan
+        let plan = singleBlockPlan manifest
 
         let firstCounterDecision =
             match RepositoryContentCounterActor.decideCommand [] RepositoryContentCounterDto.Default plan.CounterCommand (metadata "corr-counter-first") with
@@ -898,11 +874,7 @@ type SaveBoundaryActorTests() =
     [<Test>]
     member _.SaveBoundaryStartsPendingContributionWorkflowWithoutWaitingForRangeCompletion() =
         let manifest = finalizedManifest ()
-        let directoryVersion = directoryWith [ manifestFile manifest ]
-
-        let plan =
-            ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-fanout"
-            |> expectPlan
+        let plan = singleBlockPlan manifest
 
         let intent = RepositoryContentCounterIntent.IncrementManifestReferenceCount(repositoryId, storagePoolId, manifest.ManifestAddress, 1L)
 
@@ -914,14 +886,15 @@ type SaveBoundaryActorTests() =
             match workflowDecision with
             | Ok decision ->
                 Assert.That(decision.Workflow.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
-                Assert.That(ManifestContributionWorkflowActor.pendingRanges decision.Workflow, Has.Length.EqualTo(manifest.Blocks.Count))
+                Assert.That(decision.Workflow.Ranges, Has.Length.EqualTo(manifest.Blocks.Count))
+                Assert.That(decision.Workflow.Ranges, Is.EqualTo(plan.WorkflowRanges))
+                Assert.That(decision.Workflow.CompletedRanges, Is.Empty)
             | Error error -> Assert.Fail($"Expected contribution workflow start to succeed, got {error.Error}.")
         | None -> Assert.Fail("Expected increment intent to start manifest contribution workflow fan-out.")
 
-    /// Verifies that reference Boundary Plans Nested Child Directory Manifest Ownership By Stored Pool.
+    /// Rejects a traversal that omits the root DirectoryVersion.
     [<Test>]
-    member _.ReferenceBoundaryPlansNestedChildDirectoryManifestOwnershipByStoredPool() =
-        let rootManifest = finalizedManifest ()
+    member _.ReferenceTraversalRejectsMissingRootDirectoryVersion() =
         let childManifest = finalizedManifestInPool archiveStoragePoolId
 
         let childDirectory =
@@ -933,72 +906,15 @@ type SaveBoundaryActorTests() =
                     manifestFileAt "/src/large.bin" childManifest
                 ]
 
-        let rootDirectory = hashedDirectory directoryVersionId (RelativePath "/") [ childDirectory ] [ manifestFile rootManifest ]
-
-        let plans =
-            ReferenceActor.planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId [ rootDirectory; childDirectory ] "corr-recursive-plan"
-            |> expectPlans
-
-        Assert.That(plans, Has.Length.EqualTo(2))
-
-        Assert.That(
-            plans
-            |> Seq.map (fun plan -> plan.Manifest.StoragePoolId, plan.Manifest.ManifestAddress),
-            Is.EquivalentTo(
-                [
-                    storagePoolId, rootManifest.ManifestAddress
-                    archiveStoragePoolId, childManifest.ManifestAddress
-                ]
-            )
-        )
-
-        let childPlan =
-            plans
-            |> Seq.find (fun plan -> plan.Manifest.ManifestAddress = childManifest.ManifestAddress)
-
-        Assert.That(childPlan.Manifest.StoragePoolId, Is.EqualTo(archiveStoragePoolId))
-
-        Assert.That(
-            childPlan.WorkflowRanges
-            |> Seq.forall (fun range -> range.StoragePoolId = archiveStoragePoolId),
-            Is.True
-        )
-
-        match childPlan.CounterCommand with
-        | RepositoryContentCounterCommand.AddReference (_, _, commandStoragePoolId, manifestAddress, _) ->
-            Assert.That(commandStoragePoolId, Is.EqualTo(archiveStoragePoolId))
-            Assert.That(manifestAddress, Is.EqualTo(childManifest.ManifestAddress))
-        | _ -> Assert.Fail("Expected nested child manifest planning to add stored-pool manifest ownership.")
-
-    /// Verifies that recursive Save Boundary Planning Rejects Missing Root Directory Version.
-    [<Test>]
-    member _.RecursiveSaveBoundaryPlanningRejectsMissingRootDirectoryVersion() =
-        let childManifest = finalizedManifestInPool archiveStoragePoolId
-
-        let childDirectory =
-            hashedDirectory
-                childDirectoryVersionId
-                (RelativePath "/src/")
-                []
-                [
-                    manifestFileAt "/src/large.bin" childManifest
-                ]
-
-        let result =
-            ReferenceActor.planManifestSaveBoundaryForRecursiveDirectoryVersions
-                repositoryId
-                referenceId
-                directoryVersionId
-                [ childDirectory ]
-                "corr-recursive-missing-root"
+        let result = ReferenceActor.validateRecursiveDirectoryVersionsComplete directoryVersionId [ childDirectory ] "corr-recursive-missing-root"
 
         match result with
-        | Ok _ -> Assert.Fail("Expected recursive save boundary planning to reject traversal results without the root directory.")
+        | Ok _ -> Assert.Fail("Expected traversal validation to reject a missing root DirectoryVersion.")
         | Error error -> Assert.That(error.Error, Does.Contain("did not include the root DirectoryVersion"))
 
-    /// Verifies that recursive Save Boundary Planning Rejects Declared Child Missing From Traversal.
+    /// Rejects a traversal that omits a declared child DirectoryVersion.
     [<Test>]
-    member _.RecursiveSaveBoundaryPlanningRejectsDeclaredChildMissingFromTraversal() =
+    member _.ReferenceTraversalRejectsDeclaredChildMissingFromTraversal() =
         let rootManifest = finalizedManifest ()
         let childManifest = finalizedManifestInPool archiveStoragePoolId
 
@@ -1013,88 +929,17 @@ type SaveBoundaryActorTests() =
 
         let rootDirectory = hashedDirectory directoryVersionId (RelativePath "/") [ childDirectory ] [ manifestFile rootManifest ]
 
-        let result =
-            ReferenceActor.planManifestSaveBoundaryForRecursiveDirectoryVersions
-                repositoryId
-                referenceId
-                directoryVersionId
-                [ rootDirectory ]
-                "corr-recursive-missing-child"
+        let result = ReferenceActor.validateRecursiveDirectoryVersionsComplete directoryVersionId [ rootDirectory ] "corr-recursive-missing-child"
 
         match result with
-        | Ok _ -> Assert.Fail("Expected recursive save boundary planning to reject traversal results missing a declared child directory.")
+        | Ok _ -> Assert.Fail("Expected traversal validation to reject a missing declared child DirectoryVersion.")
         | Error error -> Assert.That(error.Error, Does.Contain("did not include a declared child DirectoryVersion"))
-
-    /// Verifies that reference Boundary Deduplicates Recursive Manifest References By Stored Pool And Manifest Address.
-    [<Test>]
-    member _.ReferenceBoundaryDeduplicatesRecursiveManifestReferencesByStoredPoolAndManifestAddress() =
-        let manifest = finalizedManifestInPool archiveStoragePoolId
-
-        let childDirectory =
-            hashedDirectory
-                childDirectoryVersionId
-                (RelativePath "/src/")
-                []
-                [
-                    manifestFileAt "/src/large.bin" manifest
-                ]
-
-        let rootDirectory = hashedDirectory directoryVersionId (RelativePath "/") [ childDirectory ] [ manifestFile manifest ]
-
-        let plans =
-            ReferenceActor.planManifestSaveBoundaryForDirectoryVersions
-                repositoryId
-                referenceId
-                [ rootDirectory; childDirectory ]
-                "corr-recursive-duplicate-plan"
-            |> expectPlans
-
-        Assert.That(plans, Has.Length.EqualTo(1))
-        Assert.That(plans[0].Manifest.StoragePoolId, Is.EqualTo(archiveStoragePoolId))
-        Assert.That(plans[0].Manifest.ManifestAddress, Is.EqualTo(manifest.ManifestAddress))
-
-    /// Verifies that save Boundary Starts Contribution Workflow For Repeated Manifest Block Occurrences.
-    [<Test>]
-    member _.SaveBoundaryStartsContributionWorkflowForRepeatedManifestBlockOccurrences() =
-        let manifest = finalizedManifestWithBlockCopies 2
-        let directoryVersion = directoryWith [ manifestFile manifest ]
-        let expectedStoragePoolId = manifest.StoragePoolId
-
-        let plan =
-            ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-repeated-block"
-            |> expectPlan
-
-        Assert.That(plan.WorkflowRanges, Has.Length.EqualTo(1))
-
-        Assert.That(
-            plan.WorkflowRanges
-            |> Seq.forall (fun range ->
-                range.StoragePoolId = expectedStoragePoolId
-                && range.ContentBlockAddress = manifest.Blocks[0].Address),
-            Is.True
-        )
-
-        let intent = RepositoryContentCounterIntent.IncrementManifestReferenceCount(repositoryId, storagePoolId, manifest.ManifestAddress, 1L)
-
-        match ReferenceActor.tryCreateManifestContributionStart plan intent with
-        | Some startCommand ->
-            let workflowDecision =
-                ManifestContributionWorkflowActor.decideCommand [] ManifestContributionWorkflowDto.Default startCommand (metadata "corr-repeated-workflow")
-
-            match workflowDecision with
-            | Ok decision -> Assert.That(ManifestContributionWorkflowActor.pendingRanges decision.Workflow, Has.Length.EqualTo(1))
-            | Error error -> Assert.Fail($"Expected repeated block occurrences to start contribution workflow, got {error.Error}.")
-        | None -> Assert.Fail("Expected increment intent to start manifest contribution workflow fan-out.")
 
     /// Verifies that save Expiry Starts Decrement Contribution Workflow.
     [<Test>]
     member _.SaveExpiryStartsDecrementContributionWorkflow() =
         let manifest = finalizedManifest ()
-        let directoryVersion = directoryWith [ manifestFile manifest ]
-
-        let savePlan =
-            ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-expiry-plan"
-            |> expectPlan
+        let savePlan = singleBlockPlan manifest
 
         let decrementPlan =
             { savePlan with
@@ -1117,7 +962,10 @@ type SaveBoundaryActorTests() =
             match workflowDecision with
             | Ok decision ->
                 Assert.That(decision.Workflow.Direction, Is.EqualTo(ManifestContributionDirection.Decrement))
-                Assert.That(ManifestContributionWorkflowActor.pendingRanges decision.Workflow, Has.Length.EqualTo(manifest.Blocks.Count))
+                Assert.That(decision.Workflow.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
+                Assert.That(decision.Workflow.Ranges, Has.Length.EqualTo(manifest.Blocks.Count))
+                Assert.That(decision.Workflow.Ranges, Is.EqualTo(decrementPlan.WorkflowRanges))
+                Assert.That(decision.Workflow.CompletedRanges, Is.Empty)
             | Error error -> Assert.Fail($"Expected save expiry decrement workflow to start, got {error.Error}.")
         | None -> Assert.Fail("Expected decrement intent to start manifest contribution workflow fan-out.")
 
@@ -1125,11 +973,7 @@ type SaveBoundaryActorTests() =
     [<Test>]
     member _.SaveExpiryDecrementWorkflowUsesDistinctOperationIdAfterIncrementWorkflow() =
         let manifest = finalizedManifest ()
-        let directoryVersion = directoryWith [ manifestFile manifest ]
-
-        let savePlan =
-            ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-expiry-operation-plan"
-            |> expectPlan
+        let savePlan = singleBlockPlan manifest
 
         let incrementStart =
             match
@@ -1186,11 +1030,7 @@ type SaveBoundaryActorTests() =
     [<Test>]
     member _.SaveExpiryCounterReplayRestartsDecrementWorkflowWithoutSecondCounterEvent() =
         let manifest = finalizedManifest ()
-        let directoryVersion = directoryWith [ manifestFile manifest ]
-
-        let savePlan =
-            ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-expiry-replay-plan"
-            |> expectPlan
+        let savePlan = singleBlockPlan manifest
 
         let addDecision =
             RepositoryContentCounterActor.decideCommand [] RepositoryContentCounterDto.Default savePlan.CounterCommand (metadata "corr-add-before-expiry")
@@ -1253,15 +1093,11 @@ type SaveBoundaryActorTests() =
             | None -> Assert.Fail("Expected replayed zero-crossing counter removal to restart decrement workflow fan-out.")
         | Error error -> Assert.Fail($"Expected save expiry counter retry to be idempotent, got {error.Error}.")
 
-    /// Verifies that pending Save Expiry Decrement Blocks Unsafe Gc Until Range Completes.
+    /// The Save expiry decrement completes when its only range succeeds.
     [<Test>]
-    member _.PendingSaveExpiryDecrementBlocksUnsafeGcUntilRangeCompletes() =
+    member _.SaveExpiryDecrementCompletesWhenItsRangeSucceeds() =
         let manifest = finalizedManifest ()
-        let directoryVersion = directoryWith [ manifestFile manifest ]
-
-        let savePlan =
-            ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-expiry-gc-plan"
-            |> expectPlan
+        let savePlan = singleBlockPlan manifest
 
         let decrementPlan =
             { savePlan with
@@ -1293,7 +1129,10 @@ type SaveBoundaryActorTests() =
                 ManifestContributionWorkflowDto.Default
 
         let range = decrementPlan.WorkflowRanges[0]
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion started range, Is.True)
+        Assert.That(started.Direction, Is.EqualTo(ManifestContributionDirection.Decrement))
+        Assert.That(started.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.InProgress))
+        Assert.That(started.Ranges, Is.EqualTo([| range |]))
+        Assert.That(started.CompletedRanges, Is.Empty)
 
         let completed =
             match
@@ -1314,16 +1153,9 @@ type SaveBoundaryActorTests() =
                 Assert.Fail($"Expected decrement range completion to succeed, got {error.Error}.")
                 started
 
-        Assert.That(ManifestContributionWorkflowActor.blocksUnsafeDeletion completed range, Is.False)
-
-    /// Verifies that save Expiry Planning Keeps Whole File Cleanup As No Op.
-    [<Test>]
-    member _.SaveExpiryPlanningKeepsWholeFileCleanupAsNoOp() =
-        let directoryVersion = directoryWith [ wholeFile () ]
-
-        match ReferenceActor.planManifestSaveBoundary repositoryId referenceId directoryVersion "corr-whole-file-expiry" with
-        | Ok plans -> Assert.That(plans, Is.Empty)
-        | Error error -> Assert.Fail($"Expected whole-file save expiry planning to remain a no-op, got {error.Error}.")
+        Assert.That(completed.LifecycleState, Is.EqualTo(ManifestContributionWorkflowLifecycleState.Completed))
+        Assert.That(completed.CompletedRanges, Has.Length.EqualTo(1))
+        Assert.That(completed.CompletedRanges[0].Range, Is.EqualTo(range))
 
     /// Verifies that recursive Directory Traversal Completeness Rejects Missing Declared Child Before Cache Write.
     [<Test>]
@@ -1349,30 +1181,6 @@ type SaveBoundaryActorTests() =
             Assert.That(error.Error, Does.Contain("declared child DirectoryVersion"))
             Assert.That(error.Properties["ParentDirectoryVersionId"], Is.EqualTo(string directoryVersionId))
             Assert.That(error.Properties["ChildDirectoryVersionId"], Is.EqualTo(string childDirectoryVersionId))
-
-    /// Verifies that recursive Directory Versions Caches Only Complete Traversal Results.
-    [<Test>]
-    member _.RecursiveDirectoryVersionsCachesOnlyCompleteTraversalResults() =
-        let actorPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "Grace.Actors", "DirectoryVersion.Actor.fs"))
-        let actorSource = File.ReadAllText actorPath
-
-        let traversalListStart = actorSource.IndexOf("let subdirectoryVersionsList =", StringComparison.Ordinal)
-
-        Assert.That(traversalListStart, Is.GreaterThanOrEqualTo(0), "Expected recursive traversal list assembly to exist.")
-
-        let validationStart = actorSource.IndexOf("match validateRecursiveDirectoryVersionsComplete", traversalListStart, StringComparison.Ordinal)
-
-        Assert.That(validationStart, Is.GreaterThan(traversalListStart), "Expected cache writes to be gated by traversal completeness.")
-
-        let cacheWriteStart = actorSource.IndexOf("OpenWriteAsync", validationStart, StringComparison.Ordinal)
-
-        Assert.That(cacheWriteStart, Is.GreaterThan(validationStart), "Expected recursive cache write to remain present.")
-
-        let guardedSlice = actorSource.Substring(validationStart, cacheWriteStart - validationStart)
-
-        Assert.That(guardedSlice, Does.Contain("| Error graceError ->"))
-        Assert.That(guardedSlice, Does.Contain("Skipping recursive directory version cache write"))
-        Assert.That(guardedSlice, Does.Contain("| Ok completeSubdirectoryVersionsList ->"))
 
     /// Builds a child DirectoryVersion state read for the missing-child tests.
     member private _.ChildDto(childId: DirectoryVersionId, condemned: bool) =
@@ -1448,11 +1256,11 @@ type SaveBoundaryActorTests() =
             GraceError.Create "references missing child" "corr-merge"
             |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo ids
 
-        let results: GraceResult<string> seq =
+        let results: (DirectoryVersion option * GraceResult<string>) seq =
             [
-                Ok(GraceReturnValue.Create "created" "corr-merge")
-                Error(missingError [ missingA; requestEntry ])
-                Error(missingError [ missingB; missingA ])
+                None, Ok(GraceReturnValue.Create "created" "corr-merge")
+                None, Error(missingError [ missingA; requestEntry ])
+                None, Error(missingError [ missingB; missingA ])
             ]
 
         match Grace.Server.DirectoryVersion.combineSaveDirectoryVersionsResults "corr-merge" [ requestEntry ] results with

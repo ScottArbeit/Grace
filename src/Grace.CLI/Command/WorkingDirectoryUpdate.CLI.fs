@@ -749,10 +749,12 @@ module internal WorkingDirectoryUpdate =
                         if File.Exists(temporary) then File.Delete(temporary)
             }
 
-        /// Verifies every target path and file BLAKE3 against the complete prepared manifest.
+        /// Verifies every target path and file BLAKE3 against the complete prepared manifest. Returns the write time each file had just before it
+        /// was read, so an edit during or after the read leaves a different time on the file.
         let verifyTarget root manifest =
             task {
                 let mutable error = None
+                let writeTimes = Dictionary<RelativePath, DateTime>()
 
                 for entry in WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest do
                     if Option.isNone error then
@@ -766,6 +768,7 @@ module internal WorkingDirectoryUpdate =
                             if not (File.Exists(fullPath)) then
                                 error <- Some $"Target file '{path}' is missing after application."
                             else
+                                writeTimes[path] <- File.GetLastWriteTimeUtc(fullPath)
                                 let bytes = File.ReadAllBytes(fullPath)
 
                                 let actualBlake3 = Blake3Hash(ContentAddress.computeBlake3Hex bytes)
@@ -773,7 +776,10 @@ module internal WorkingDirectoryUpdate =
                                 if actualBlake3 <> blake3Hash then
                                     error <- Some $"Target file '{path}' failed final BLAKE3 verification."
 
-                return error
+                return
+                    match error with
+                    | Some error -> Error error
+                    | None -> Ok writeTimes
             }
 
         /// Checks the working tree against one ordered plan. The lookups are built once because one check runs before every action.
@@ -1061,7 +1067,7 @@ module internal WorkingDirectoryUpdate =
             /// Gets whether application changed bytes or adopted a retained exact operation.
             let bytesChanged (VerifiedLocalRoot (_, _, bytesChanged)) = bytesChanged
 
-        /// Verifies one atomically published object-cache file against its prepared BLAKE3 bytes.
+        /// Verifies one object-cache file against its prepared BLAKE3 bytes.
         let private verifyPublishedObject path blake3Hash =
             if not (File.Exists(path)) || Directory.Exists(path) then
                 Error $"Published object '{path}' is missing or is not a file."
@@ -1075,7 +1081,22 @@ module internal WorkingDirectoryUpdate =
                 else
                     Error $"Published object '{path}' failed BLAKE3 verification."
 
-        /// Publishes every required prepared object before any mutable local admission fact can authorize application.
+        /// Keeps a cached object that already holds the right bytes and flushes it, because Save copies objects into the cache without a flush.
+        /// Returns false when the object must be published instead, including when it cannot be read or flushed.
+        let private tryKeepCachedObject path blake3Hash =
+            try
+                match verifyPublishedObject path blake3Hash with
+                | Error _ -> false
+                | Ok () ->
+                    // Flush(true) does nothing on a handle opened only for reading.
+                    use cachedObject = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
+                    cachedObject.Flush(true)
+                    true
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException -> false
+
+        /// Makes sure every required object is in the cache with the right bytes before any mutable local admission fact can authorize application.
         let private publishObjects
             (preparedContent: WorkingDirectoryUpdateContracts.PreparedContent)
             (objectMetadata: LocalDirectoryVersion array)
@@ -1102,13 +1123,14 @@ module internal WorkingDirectoryUpdate =
                             )
 
                         try
-                            // Object names are already long, so the temporary name must stay short.
-                            do! publishPreparedFile preparedContent file.RelativePath $"{objectPath}.wdu-{Guid.NewGuid():N}.tmp" objectPath
-                            failureInjection.ThrowAt AfterObjectPublication
+                            if not (tryKeepCachedObject objectPath file.Blake3Hash) then
+                                // Object names are already long, so the temporary name must stay short.
+                                do! publishPreparedFile preparedContent file.RelativePath $"{objectPath}.wdu-{Guid.NewGuid():N}.tmp" objectPath
+                                failureInjection.ThrowAt AfterObjectPublication
 
-                            match verifyPublishedObject objectPath file.Blake3Hash with
-                            | Ok () -> ()
-                            | Error publishError -> error <- Some publishError
+                                match verifyPublishedObject objectPath file.Blake3Hash with
+                                | Ok () -> ()
+                                | Error publishError -> error <- Some publishError
                         with
                         | ex -> error <- Some ex.Message
 
@@ -1301,10 +1323,11 @@ module internal WorkingDirectoryUpdate =
                                 failureInjection.ThrowAt BeforeTargetVerification
 
                                 match! verifyTarget root manifest with
-                                | Some verifyError when not mutationStarted -> return! rejectAndClean scope attemptToken verifyError
-                                | Some verifyError -> return UpdateIncomplete(failure verifyError)
-                                | None ->
+                                | Error verifyError when not mutationStarted -> return! rejectAndClean scope attemptToken verifyError
+                                | Error verifyError -> return UpdateIncomplete(failure verifyError)
+                                | Ok writeTimes ->
                                     if not mutationStarted then persistFilteredConnect operation
+                                    Services.recordVerifiedWriteTimes writeTimes targetStatus
 
                                     let changed =
                                         exactAdoption
@@ -1424,8 +1447,8 @@ module internal WorkingDirectoryUpdate =
                                                 )
                                         else
                                             match! verifyTarget root manifest with
-                                            | Some error -> return WorkingDirectoryUpdateContracts.Outcome.Rejected(failure error)
-                                            | None ->
+                                            | Error error -> return WorkingDirectoryUpdateContracts.Outcome.Rejected(failure error)
+                                            | Ok _ ->
                                                 let receipt =
                                                     WorkingDirectoryUpdateContracts.Receipt.create target operation false
                                                     |> Result.defaultWith invalidOp

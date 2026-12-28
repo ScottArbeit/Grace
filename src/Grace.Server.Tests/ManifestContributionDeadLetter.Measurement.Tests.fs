@@ -411,10 +411,9 @@ type ManifestContributionDeadLetterMeasurementTests() =
                         "--untracked-files=all"
                     |]
 
-            let worktreeState = if String.IsNullOrWhiteSpace status then "clean" else status
             use writer = new EvidenceWriter(evidenceDirectory, BaselineRuntime.MaximumRecordBytes)
             let plan = [| "dead-letter" |]
-            writer.Append(MeasurementRun.Create(runId, commitSha, worktree, worktreeState, command, evidenceDirectory, plan))
+            writer.Append(MeasurementRun.Create(runId, commitSha, worktree, status, command, evidenceDirectory, plan))
             let assertions = ResizeArray<MeasurementAssertion>()
             let failures = ResizeArray<string>()
             let mutable host: TestHostState option = None
