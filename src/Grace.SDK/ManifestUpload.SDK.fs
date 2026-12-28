@@ -382,6 +382,8 @@ module ManifestUpload =
         task {
             if isNull (box request.FileVersion) then
                 return error request.CorrelationId "FileVersion is required for manifest upload."
+            elif not (Storage.hasValidFileBlake3 request.FileVersion) then
+                return error request.CorrelationId "A valid FileVersion BLAKE3 hash is required."
             elif String.IsNullOrWhiteSpace request.LocalFilePath then
                 return error request.CorrelationId "LocalFilePath is required for manifest upload."
             elif not (File.Exists request.LocalFilePath) then
