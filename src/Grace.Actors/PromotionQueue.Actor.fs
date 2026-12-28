@@ -2,8 +2,6 @@ namespace Grace.Actors
 
 open Grace.Actors.Constants
 open Grace.Actors.Context
-open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -16,7 +14,6 @@ open Grace.Types.Policy
 open Grace.Types.Queue
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
-open NodaTime
 open Orleans
 open Orleans.Runtime
 open System
@@ -45,9 +42,6 @@ module PromotionQueue =
 
             Task.CompletedTask
 
-        /// Retire the activation so the next turn reloads both the event history and its ETag.
-        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
-
         /// Applies one persisted PromotionQueue event to this activation's in-memory state.
         member private this.ApplyEvent(queueEvent: PromotionQueueEvent) =
             task {
@@ -55,7 +49,7 @@ module PromotionQueue =
 
                 try
                     state.State.Add(queueEvent)
-                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                    do! state.WriteStateAsync()
 
                     promotionQueue <-
                         promotionQueue
@@ -88,10 +82,6 @@ module PromotionQueue =
 
                     return Error graceError
             }
-
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this PromotionQueue actor state.
-            member this.GetRepositoryId correlationId = RepositoryId.Empty |> returnTask
 
         interface IPromotionQueueActor with
             /// Reports whether this PromotionQueue actor has persisted state.

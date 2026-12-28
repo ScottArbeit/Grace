@@ -6,6 +6,7 @@ open Grace.CLI.Services
 open Grace.Shared.Client.Configuration
 open Grace.Shared
 open Grace.Shared.Constants
+open Grace.Shared.Parameters.Branch
 open Grace.Types.Branch
 open Grace.Types.DirectoryVersion
 open Grace.Types.Common
@@ -336,6 +337,210 @@ module CurrentStateCaptureCliTests =
             applyUploadedFileVersionsToDirectoryVersionsWithSavedDirectoryVersions Array.empty<FileVersion> savedDirectoryVersions newDirectoryVersions
 
         updatedStatus, uploadedDirectoryVersions
+
+    /// Saves an edit to `src/edited.txt` with the steps of a branch save, and returns local status as the next command reads it.
+    /// `duringUpload` runs after the save hashed its files and before it finished.
+    let private saveEditAndReadStatus root (duringUpload: unit -> unit) =
+        let write name (contents: string) (lastWriteTimeUtc: DateTime) =
+            let path = Path.Combine(root, "src", name)
+            File.WriteAllText(path, contents)
+            File.SetLastWriteTimeUtc(path, lastWriteTimeUtc)
+
+        Directory.CreateDirectory(Path.Combine(root, "src"))
+        |> ignore
+
+        let firstWrite = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+        write "edited.txt" "first" firstWrite
+        write "unchanged.txt" "unchanged" (firstWrite.AddMinutes(1.0))
+
+        let previousStatus =
+            (createNewGraceStatusFile GraceStatus.Default parseResult)
+                .GetAwaiter()
+                .GetResult()
+
+        write "edited.txt" "second" (firstWrite.AddMinutes(2.0))
+
+        let differences =
+            (scanForDifferences previousStatus)
+                .GetAwaiter()
+                .GetResult()
+
+        let updatedStatus, newDirectoryVersions =
+            (getNewGraceStatusAndDirectoryVersions previousStatus differences)
+                .GetAwaiter()
+                .GetResult()
+
+        duringUpload ()
+
+        applyUploadedFileVersionsToDirectoryVersions Array.empty<FileVersion> newDirectoryVersions
+        |> ignore
+
+        (writeGraceStatusFile (syncGraceStatusRootDirectoryHash updatedStatus))
+            .GetAwaiter()
+            .GetResult()
+        |> ignore
+
+        (readGraceStatusFile ()).GetAwaiter().GetResult()
+
+    /// Scans the working tree of a temporary repository. The scan answers with an error when it has to read a file it can't open.
+    let private scanReadOnly (configuration: GraceConfiguration) status =
+        let scanInput: WorkingTreeScanInput =
+            {
+                RootDirectory = configuration.RootDirectory
+                GraceDirectory = configuration.GraceDirectory
+                GraceStatusFile = configuration.GraceStatusFile
+                DirectoryIgnoreEntries = Array.empty
+                FileIgnoreEntries = Array.empty
+                Libraries = Array.empty
+            }
+
+        match (scanWorkingTreeForDifferencesReadOnly scanInput status)
+            .GetAwaiter()
+            .GetResult()
+            with
+        | Ok differences ->
+            differences
+            |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
+            |> Seq.toArray
+        | Error error -> failwith $"The scan read a file: {error}"
+
+    /// After a save, a scan opens no unchanged file, and still finds an edit made later.
+    [<Test>]
+    let ``scan after a save reads no unchanged file and finds a later edit`` () =
+        withTempRepo (fun root configuration ->
+            let status = saveEditAndReadStatus root ignore
+            let edited = Path.Combine(root, "src", "edited.txt")
+            let unchanged = Path.Combine(root, "src", "unchanged.txt")
+
+            let whileLocked =
+                use _edited = new FileStream(edited, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                use _unchanged = new FileStream(unchanged, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                scanReadOnly configuration status
+
+            Assert.That(whileLocked, Is.Empty)
+
+            File.WriteAllText(unchanged, "edited later")
+
+            Assert.That(
+                scanReadOnly configuration status,
+                Is.EqualTo<_ array>(
+                    [|
+                        DifferenceType.Change, RelativePath "src/unchanged.txt"
+                    |]
+                )
+            ))
+
+    /// Edits made while a save uploads aren't in that save, so the next scan must find them.
+    [<Test>]
+    let ``scan after a save finds edits made during the upload`` () =
+        withTempRepo (fun root configuration ->
+            let status =
+                saveEditAndReadStatus root (fun () ->
+                    File.WriteAllText(Path.Combine(root, "src", "edited.txt"), "third")
+                    File.WriteAllText(Path.Combine(root, "src", "unchanged.txt"), "edited during the upload"))
+
+            Assert.That(
+                scanReadOnly configuration status,
+                Is.EquivalentTo(
+                    [|
+                        DifferenceType.Change, RelativePath "src/edited.txt"
+                        DifferenceType.Change, RelativePath "src/unchanged.txt"
+                    |]
+                )
+            ))
+
+    /// Scans with the scan that `useSaveScan` chooses: the one a save uses, or the read-only one Watch and Doctor use.
+    let private scanWith useSaveScan configuration status =
+        if useSaveScan then
+            (scanForDifferences status)
+                .GetAwaiter()
+                .GetResult()
+            |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
+            |> Seq.toArray
+        else
+            scanReadOnly configuration status
+
+    /// An edit that puts the file's old write time back is still found when it changes the file's size.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``scan after a save finds an edit with the same write time and another size`` (useSaveScan: bool) =
+        withTempRepo (fun root configuration ->
+            let status = saveEditAndReadStatus root ignore
+            let path = Path.Combine(root, "src", "edited.txt")
+            let lastWriteTimeUtc = File.GetLastWriteTimeUtc path
+            File.WriteAllText(path, "second, and longer")
+            File.SetLastWriteTimeUtc(path, lastWriteTimeUtc)
+
+            Assert.That(
+                scanWith useSaveScan configuration status,
+                Is.EqualTo<_ array>(
+                    [|
+                        DifferenceType.Change, RelativePath "src/edited.txt"
+                    |]
+                )
+            ))
+
+    /// Editing the file a link points to changes neither the link's own write time nor its size, so a scan must read it. A link whose file is
+    /// gone can't be read, and must not make the scan fail.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``scan finds an edit made through a file link`` (useSaveScan: bool) =
+        withTempRepo (fun root configuration ->
+            let content = Path.Combine(configuration.GraceDirectory, "content.txt")
+            File.WriteAllText(content, "first")
+
+            try
+                File.CreateSymbolicLink(Path.Combine(root, "link.txt"), content)
+                |> ignore
+            with
+            | :? IOException as ex when
+                OperatingSystem.IsWindows()
+                && ex.HResult = 0x80070522
+                ->
+                Assert.Ignore("Windows requires permission to create file symlinks.")
+
+            let status =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            Assert.That(scanWith useSaveScan configuration status, Is.Empty)
+
+            File.WriteAllText(content, "other")
+
+            Assert.That(
+                scanWith useSaveScan configuration status,
+                Is.EqualTo<_ array>(
+                    [|
+                        DifferenceType.Change, RelativePath "link.txt"
+                    |]
+                )
+            )
+
+            File.Delete content
+            Assert.That(scanWith useSaveScan configuration status, Is.Empty))
+
+    /// The recorded write time is the one read before the file is opened. A time read later can belong to a file that replaced the hashed one,
+    /// and the next scan would then skip the new file.
+    [<Test>]
+    let ``recorded write time is read before the file is opened`` () =
+        withTempRepo (fun root _ ->
+            let path = Path.Combine(root, "replaced.txt")
+            let before = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+            File.WriteAllText(path, "content")
+            File.SetLastWriteTimeUtc(path, before)
+
+            // Reading Exists makes FileInfo read the write time, as every scan does before it opens a file.
+            let fileInfo = FileInfo path
+            Assert.That(fileInfo.Exists, Is.True)
+            File.SetLastWriteTimeUtc(path, before.AddMinutes(1.0))
+
+            match (createLocalFileVersion fileInfo)
+                .GetAwaiter()
+                .GetResult()
+                with
+            | Some file -> Assert.That(file.LastWriteTimeUtc, Is.EqualTo(before))
+            | None -> Assert.Fail("The file could not be read."))
 
     /// Checks that Save records the size of the content it hashes, including when a file link has zero length on Windows.
     [<TestCase(false)>]
@@ -1096,6 +1301,204 @@ module CurrentStateCaptureCliTests =
             GetDirectoryVersion = fun _ -> Task.FromResult(Error(GraceError.Create "Not used by these tests." "current-state-tests"))
         }
 
+    /// Exercise the Annotate handler and current state capture together. All status and Reference operations run in memory.
+    let private runBranchAnnotate (configuration: GraceConfiguration) localReference lookup selectors =
+        configuration.BranchId <- currentBranchId
+        configuration.BranchName <- "work"
+
+        let parsed =
+            GraceCommand.fullRootCommand.Value.Parse(
+                Array.append
+                    [|
+                        "branch"
+                        "annotate"
+                        "--path"
+                        "src/App.fs"
+                        "--correlation-id"
+                        correlationId
+                    |]
+                    selectors
+            )
+
+        Assert.That(parsed.Errors, Is.Empty)
+        let saves = ResizeArray<BranchId * DirectoryVersionId * string>()
+        let requests = ResizeArray<AnnotateParameters>()
+        let configuredBranch = { branch true localReference with BranchName = configuration.BranchName }
+
+        let operations =
+            { defaultOperations configuredBranch with
+                CreateSaveReference =
+                    fun root message ->
+                        saves.Add(Current().BranchId, root.DirectoryVersionId, message)
+                        Task.FromResult(Ok savedReferenceId)
+            }
+
+        /// Use the same capture logic as Annotate, with synthetic status and Reference operations.
+        let resolve referenceId correlation = resolveCliCurrentStateTargetReference operations referenceId branchAnnotateImplicitSaveMessage correlation
+
+        /// Record the outgoing request without contacting Grace Server.
+        let annotate (request: AnnotateParameters) =
+            requests.Add request
+
+            let response =
+                Grace.Types.Annotation.BranchAnnotationDto.Create(
+                    { StartLine = 1; EndLine = 1 },
+                    request.TargetReferenceId,
+                    request.Path,
+                    [||],
+                    1,
+                    true,
+                    [||],
+                    [||],
+                    [||],
+                    [||],
+                    [||]
+                )
+
+            Task.FromResult(Ok(GraceReturnValue.Create response request.CorrelationId))
+
+        let result =
+            (Grace.CLI.Command.Branch.annotateHandlerWith annotate resolve lookup parsed)
+                .GetAwaiter()
+                .GetResult()
+
+        match result with
+        | Error error -> Assert.Fail(error.Error)
+        | Ok _ -> ()
+
+        Seq.exactlyOne requests, saves
+
+    /// The configured Branch and an explicit Reference need no additional Branch lookup.
+    let private unexpectedLookup (_: GetBranchParameters) = failwith "Unexpected Branch lookup."
+
+    /// The configured Branch still captures an unsaved root and annotates that Save.
+    [<Test>]
+    let ``branch annotate on the configured Branch keeps local capture`` () =
+        withTempRepo (fun _ configuration ->
+            let request, saves = runBranchAnnotate configuration ReferenceDto.Default unexpectedLookup [||]
+            Assert.That(Seq.exactlyOne saves, Is.EqualTo((currentBranchId, rootDirectoryId, branchAnnotateImplicitSaveMessage)))
+            Assert.That(request.BranchId, Is.EqualTo(string currentBranchId))
+            Assert.That(request.TargetReferenceId, Is.EqualTo(savedReferenceId)))
+
+    /// Explicitly naming the configured Branch still reuses a matching Reference.
+    [<Test>]
+    let ``branch annotate naming the configured Branch reuses its existing Reference`` () =
+        withTempRepo (fun _ configuration ->
+            let existing = referenceDto (Guid.NewGuid()) rootDirectoryId rootSha
+            let request, saves = runBranchAnnotate configuration existing unexpectedLookup [| "--branch-name"; "work" |]
+            Assert.That(saves, Is.Empty)
+            Assert.That(request.BranchName, Is.EqualTo("work"))
+            Assert.That(request.TargetReferenceId, Is.EqualTo(existing.ReferenceId)))
+
+    /// Naming a Reference on another Branch must bypass the configured Branch's unsaved root.
+    [<Test>]
+    let ``branch annotate on another Branch keeps an explicit Reference`` () =
+        withTempRepo (fun _ configuration ->
+            let referenceId = Guid.NewGuid()
+
+            let request, saves =
+                runBranchAnnotate
+                    configuration
+                    ReferenceDto.Default
+                    unexpectedLookup
+                    [|
+                        "--branch-name"
+                        "main"
+                        "--reference-id"
+                        string referenceId
+                    |]
+
+            Assert.That(saves, Is.Empty)
+            Assert.That(request.BranchName, Is.EqualTo("main"))
+            Assert.That(request.BranchId, Is.Empty)
+            Assert.That(request.TargetReferenceId, Is.EqualTo(referenceId)))
+
+    /// A request for another Branch must use that Branch's latest Reference, even if work already has a Save.
+    [<TestCase("name", false)>]
+    [<TestCase("name", true)>]
+    [<TestCase("id", false)>]
+    [<TestCase("other repository", false)>]
+    let ``branch annotate on another Branch without a Reference uses its latest version`` selection hasLocalReference =
+        withTempRepo (fun _ configuration ->
+            configuration.RepositoryName <- "local"
+            let existing = referenceDto (Guid.NewGuid()) rootDirectoryId rootSha
+            let localReference = if hasLocalReference then existing else ReferenceDto.Default
+            let selectedId = Guid.NewGuid()
+            let selectedName = if selection = "other repository" then "work" else "main"
+
+            let repositoryId =
+                if selection = "other repository" then
+                    Guid.NewGuid()
+                else
+                    configuration.RepositoryId
+
+            let selectors =
+                match selection with
+                | "id" -> [| "--branch-id"; string selectedId |]
+                | "other repository" ->
+                    [|
+                        "--repository-name"
+                        "other"
+                        "-b"
+                        selectedName
+                    |]
+                | _ -> [| "--branch-name"; selectedName |]
+
+            let latest =
+                { ReferenceDto.Default with
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = repositoryId
+                    BranchId = selectedId
+                    DirectoryId = Guid.NewGuid()
+                    ReferenceId = Guid.NewGuid()
+                    ReferenceType = ReferenceType.Commit
+                }
+
+            let selected =
+                { BranchDto.Default with
+                    OwnerId = configuration.OwnerId
+                    OrganizationId = configuration.OrganizationId
+                    RepositoryId = repositoryId
+                    BranchId = selectedId
+                    BranchName = selectedName
+                    LatestReference = latest
+                }
+
+            let lookups = ResizeArray<GetBranchParameters>()
+
+            /// Return one fixed version so we can check both requests against it.
+            let lookup (parameters: GetBranchParameters) =
+                lookups.Add parameters
+                Task.FromResult(Ok(GraceReturnValue.Create selected correlationId))
+
+            let request, saves = runBranchAnnotate configuration localReference lookup selectors
+
+            Assert.Multiple (fun () ->
+                Assert.That(saves, Is.Empty)
+                Assert.That(request.TargetReferenceId, Is.EqualTo(latest.ReferenceId))
+                Assert.That(request.BranchId, Is.EqualTo(string selectedId))
+                Assert.That(request.RepositoryId, Is.EqualTo(string repositoryId))
+                Assert.That(request.CorrelationId, Is.EqualTo(correlationId))
+                Assert.That(configuration.BranchId, Is.EqualTo(currentBranchId)))
+
+            let lookupRequest = Seq.exactlyOne lookups
+            Assert.That(lookupRequest.CorrelationId, Is.EqualTo(correlationId))
+            Assert.That(lookupRequest.OwnerId, Is.EqualTo(string configuration.OwnerId))
+            Assert.That(lookupRequest.OrganizationId, Is.EqualTo(string configuration.OrganizationId))
+
+            if selection = "other repository" then
+                Assert.That(lookupRequest.RepositoryId, Is.Empty)
+                Assert.That(lookupRequest.RepositoryName, Is.EqualTo("other"))
+            else
+                Assert.That(lookupRequest.RepositoryId, Is.EqualTo(string repositoryId))
+
+            if selection = "id" then
+                Assert.That(lookupRequest.BranchId, Is.EqualTo(string selectedId))
+            else
+                Assert.That(lookupRequest.BranchId, Is.Empty)
+                Assert.That(lookupRequest.BranchName, Is.EqualTo(selectedName)))
+
     /// Verifies that explicit reference bypasses local state capture.
     [<Test>]
     let ``explicit reference bypasses local state capture`` () =
@@ -1138,6 +1541,7 @@ module CurrentStateCaptureCliTests =
                 RepositoryName = RepositoryName String.Empty
                 BranchId = BranchId.Empty
                 BranchName = BranchName String.Empty
+                ConfigurationVersionId = Guid.Empty
                 RootDirectory = Environment.CurrentDirectory
                 HasPendingWatchWork = false
                 IsWorkingTreeClean = true
@@ -1382,6 +1786,95 @@ module CurrentStateCaptureCliTests =
             uploadedDirectories |> should equal true
             appliedStatus |> should equal true
         | Error error -> Assert.Fail($"Expected auto-save success, got: {error.Error}")
+
+    /// Annotate's implicit Save must preserve the times of both uploaded files and unchanged siblings for the next scan.
+    [<Test>]
+    let ``scan after annotate skips unchanged files and finds edits to either size or write time`` () =
+        withTempRepo (fun root configuration ->
+            let sibling = Path.Combine(root, "sibling.txt")
+            let added = Path.Combine(root, "added.txt")
+            let firstWrite = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+            File.WriteAllText(sibling, "first")
+            File.SetLastWriteTimeUtc(sibling, firstWrite)
+
+            let previousStatus =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            let savedRoot =
+                (getRootDirectoryVersion previousStatus)
+                    .ToDirectoryVersion
+
+            File.WriteAllText(added, "second")
+            File.SetLastWriteTimeUtc(added, firstWrite.AddMinutes(1.0))
+            let siblingTime = File.GetLastWriteTimeUtc sibling
+            let addedTime = File.GetLastWriteTimeUtc added
+            let mutable appliedStatus = GraceStatus.Default
+            let mutable appliedRoot = LocalDirectoryVersion.Default
+
+            let operations =
+                { defaultOperations (branch true ReferenceDto.Default) with
+                    ReadGraceStatus = fun () -> Task.FromResult(previousStatus)
+                    ScanForDifferences = scanForDifferences
+                    BuildUpdatedGraceStatus = getNewGraceStatusAndDirectoryVersions
+                    UploadFileVersions =
+                        fun files ->
+                            Task.FromResult(
+                                Ok(
+                                    files
+                                    |> Seq.map (fun file -> file.ToFileVersion)
+                                    |> Seq.toArray
+                                )
+                            )
+                    GetSavedDirectoryVersions = fun _ -> Task.FromResult(Ok [| savedRoot |])
+                    ApplyGraceStatusIncremental =
+                        fun status versions _ ->
+                            appliedStatus <- status
+                            appliedRoot <- Seq.exactlyOne versions
+                            Task.FromResult(())
+                }
+
+            match (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
+                .GetAwaiter()
+                .GetResult()
+                with
+            | Error error -> Assert.Fail(error.Error)
+            | Ok captured -> Assert.That(captured.Source, Is.EqualTo(CreatedSave))
+
+            for directory in
+                [
+                    appliedRoot
+                    getRootDirectoryVersion appliedStatus
+                ] do
+                let times =
+                    directory.Files
+                    |> Seq.map (fun file -> file.RelativePath, file.LastWriteTimeUtc)
+                    |> dict
+
+                Assert.That(times[RelativePath "added.txt"], Is.EqualTo(addedTime))
+                Assert.That(times[RelativePath "sibling.txt"], Is.EqualTo(siblingTime))
+
+            let whileLocked =
+                use _added = new FileStream(added, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                use _sibling = new FileStream(sibling, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                scanReadOnly configuration appliedStatus
+
+            Assert.That(whileLocked, Is.Empty)
+            File.WriteAllText(added, "edited")
+            File.SetLastWriteTimeUtc(added, addedTime.AddMinutes(1.0))
+            File.WriteAllText(sibling, "longer")
+            File.SetLastWriteTimeUtc(sibling, siblingTime)
+
+            Assert.That(
+                scanReadOnly configuration appliedStatus,
+                Is.EquivalentTo(
+                    [|
+                        DifferenceType.Change, RelativePath "added.txt"
+                        DifferenceType.Change, RelativePath "sibling.txt"
+                    |]
+                )
+            ))
 
     /// Verifies that delete only file changes create save after directory upload and then apply local status.
     [<Test>]

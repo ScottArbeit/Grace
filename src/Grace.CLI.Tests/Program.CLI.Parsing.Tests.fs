@@ -475,6 +475,10 @@ module StartBannerTests =
                 .SetName("examples draws no bar")
             TestCaseData([| "doctor" |], NoStartBanner)
                 .SetName("doctor draws no bar")
+            TestCaseData([| "update" |], NoStartBanner)
+                .SetName("update draws no bar")
+            TestCaseData([| "update"; "--check" |], NoStartBanner)
+                .SetName("update --check draws no bar")
             TestCaseData([| "brnch"; "status" |], NoStartBanner)
                 .SetName("unknown command draws no early bar")
             TestCaseData(Array.empty<string>, NoStartBanner)
@@ -903,3 +907,88 @@ module JsonOutputRequestTests =
     let ``other argument shapes`` (args: string array) (expected: bool) =
         ArgumentText.requestsJson args
         |> should equal expected
+
+/// Covers the Branch and Repository commands that change one boolean setting. These tests only parse, so no handler runs.
+[<Parallelizable(ParallelScope.All)>]
+module BooleanSettingParsingTests =
+    open System
+    open System.CommandLine
+    open System.CommandLine.Invocation
+
+    let private branchSettings =
+        [
+            "enable-assign"
+            "enable-promotion"
+            "enable-commit"
+            "enable-checkpoints"
+            "enable-save"
+            "enable-tag"
+            "enable-external"
+            "enable-auto-rebase"
+        ]
+        |> List.map (fun command -> "branch", command, "--enabled")
+
+    let private repositorySettings =
+        [
+            "repository", "set-anonymous-access", "--anonymous-access"
+            "repository", "set-allows-large-files", "--allows-large-files"
+            "repository", "set-record-saves", "--record-saves"
+        ]
+
+    /// Shares the same commands and option names with the introspection tests.
+    let internal settings = branchSettings @ repositorySettings
+
+    /// Parses one setting command with the supplied option tokens.
+    let private parse (group, command, _) optionTokens = GraceCommand.fullRootCommand.Value.Parse(Array.append [| group; command |] optionTokens)
+
+    /// Reads the parse error messages, so a failed assertion names them.
+    let private errorMessages (parseResult: ParseResult) =
+        parseResult.Errors
+        |> Seq.map (fun error -> error.Message)
+        |> Seq.toList
+
+    /// Verifies that leaving out the value is a parse error that names the option. The parser then selects its own error
+    /// action, so the command's handler never sends a request.
+    [<Test>]
+    let ``setting commands without a value name the missing option`` () =
+        for (_, command, optionName) as setting in settings do
+            let parseResult = parse setting [||]
+
+            Assert.That(parseResult.Errors, Has.Count.EqualTo(1), command)
+            Assert.That(parseResult.Errors[0].Message, Does.Contain(optionName), command)
+            Assert.That(parseResult.Action, Is.InstanceOf<ParseErrorAction>(), command)
+
+    /// Verifies that both explicit values still reach the command unchanged.
+    [<TestCase("true", true)>]
+    [<TestCase("false", false)>]
+    let ``setting commands keep an explicit value`` (value: string, expected: bool) =
+        for (_, command, optionName) as setting in settings do
+            for tokens in
+                [
+                    [| optionName; value |]
+                    [| $"{optionName}={value}" |]
+                ] do
+                let parseResult = parse setting tokens
+
+                Assert.That(errorMessages parseResult, Is.Empty, command)
+                Assert.That(parseResult.GetValue<Nullable<bool>>(optionName), Is.EqualTo(expected), command)
+                Assert.That(parseResult.Action, Is.SameAs(parseResult.CommandResult.Command.Action), command)
+
+    /// Verifies that a bare `--enabled` still means true on the Branch commands.
+    [<Test>]
+    let ``bare enabled flag turns the Branch feature on`` () =
+        for (_, command, optionName) as setting in branchSettings do
+            let parseResult = parse setting [| optionName |]
+
+            Assert.That(errorMessages parseResult, Is.Empty, command)
+            Assert.That(parseResult.GetValue<Nullable<bool>>(optionName), Is.EqualTo(true), command)
+
+    /// Verifies that the Repository commands still reject their option when it has no value.
+    [<Test>]
+    let ``bare Repository setting option stays an error`` () =
+        for (_, command, optionName) as setting in repositorySettings do
+            let parseResult = parse setting [| optionName |]
+
+            Assert.That(parseResult.Errors, Has.Count.EqualTo(1), command)
+            Assert.That(parseResult.Errors[0].Message, Does.Contain(optionName), command)
+            Assert.That(parseResult.Action, Is.InstanceOf<ParseErrorAction>(), command)

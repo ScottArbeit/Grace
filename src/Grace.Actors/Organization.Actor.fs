@@ -85,7 +85,7 @@ module Organization =
                 try
                     state.State.Add(organizationEvent)
 
-                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                    do! state.WriteStateAsync()
 
                     if Option.isSome (PhysicalDeletionGuard.organizationDeletionEvent organizationEvent) then
                         this.ForgetCachedDeletedState()
@@ -265,17 +265,6 @@ module Organization =
             member this.Get correlationId =
                 this.correlationId <- correlationId
                 Task.FromResult(organizationDto)
-
-            /// Coordinates repository exists logic for the Organization actor.
-            member this.RepositoryExists repositoryName correlationId =
-                task {
-                    this.correlationId <- correlationId
-                    let actorProxy = RepositoryName.CreateActorProxy organizationDto.OwnerId organizationDto.OrganizationId repositoryName correlationId
-
-                    match! actorProxy.GetRepositoryId(correlationId) with
-                    | Some repositoryId -> return true
-                    | None -> return false
-                }
 
             /// Returns list repositories data from the Organization actor state or related storage.
             member this.ListRepositories correlationId =

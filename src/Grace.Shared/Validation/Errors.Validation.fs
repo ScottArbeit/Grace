@@ -31,26 +31,15 @@ module Errors =
         | DuplicateCorrelationId
         | EitherBranchIdOrBranchNameRequired
         | EitherDirectoryVersionIdOrSha256HashRequired
-        | EitherOrganizationIdOrOrganizationNameRequired
-        | EitherOwnerIdOrOwnerNameRequired
-        | EitherRepositoryIdOrRepositoryNameIsRequired
         | EitherToBranchIdOrToBranchNameIsRequired
         | ExternalIsDisabled
-        | FailedToAddReference
-        | FailedToRetrieveBranch
         | FailedWhileApplyingEvent
-        | IndexFileNotFound
         | InvalidBranchId
         | InvalidBranchName
-        | InvalidOrganizationId
-        | InvalidOrganizationName
-        | InvalidOwnerId
-        | InvalidOwnerName
         | InvalidPromotionMode
         | InvalidReferenceId
         | InvalidReferenceType
         | InvalidRepositoryId
-        | InvalidRepositoryName
         | InvalidBlake3Hash
         | InvalidSha256Hash
         | PromoteSourceAndBaseAreRequired
@@ -61,17 +50,11 @@ module Errors =
         | PromotionIsDisabled
         | PromotionNotAvailableBecauseThereAreNoPromotableReferences
         | MessageIsRequired
-        | ObjectCacheFileNotFound
-        | OrganizationDoesNotExist
-        | OwnerDoesNotExist
         | ParentBranchDoesNotExist
         | ParentBranchDoesNotAllowPromotions
         | ReferenceIdDoesNotExist
         | ReferenceTypeMustBeProvided
-        | RepositoryDoesNotExist
         | SaveIsDisabled
-        | Sha256HashDoesNotExist
-        | Sha256HashIsRequired
         | StringIsTooLong
         | TagIsDisabled
         | ValueMustBePositive
@@ -99,28 +82,17 @@ module Errors =
             | DuplicateCorrelationId -> getLocalizedString StringResourceName.DuplicateCorrelationId
             | EitherBranchIdOrBranchNameRequired -> getLocalizedString StringResourceName.EitherBranchIdOrBranchNameIsRequired
             | EitherDirectoryVersionIdOrSha256HashRequired -> getLocalizedString StringResourceName.EitherDirectoryVersionIdOrSha256HashRequired
-            | EitherOrganizationIdOrOrganizationNameRequired -> getLocalizedString StringResourceName.EitherOrganizationIdOrOrganizationNameIsRequired
-            | EitherOwnerIdOrOwnerNameRequired -> getLocalizedString StringResourceName.EitherOwnerIdOrOwnerNameIsRequired
-            | EitherRepositoryIdOrRepositoryNameIsRequired -> getLocalizedString StringResourceName.EitherRepositoryIdOrRepositoryNameIsRequired
             | EitherToBranchIdOrToBranchNameIsRequired -> getLocalizedString StringResourceName.EitherToBranchIdOrToBranchNameIsRequired
             | ExternalIsDisabled -> getLocalizedString StringResourceName.ExternalIsDisabled
-            | FailedToAddReference -> getLocalizedString StringResourceName.FailedToAddReference
-            | FailedToRetrieveBranch -> getLocalizedString StringResourceName.FailedToRetrieveBranch
             | FailedWhileApplyingEvent -> getLocalizedString StringResourceName.FailedWhileApplyingEvent
-            | IndexFileNotFound -> getLocalizedString StringResourceName.IndexFileNotFound
             | InvalidBranchId -> getLocalizedString StringResourceName.InvalidBranchId
             | InvalidBranchName -> getLocalizedString StringResourceName.InvalidBranchName
-            | InvalidOrganizationId -> getLocalizedString StringResourceName.InvalidOrganizationId
-            | InvalidOrganizationName -> getLocalizedString StringResourceName.InvalidOrganizationName
-            | InvalidOwnerId -> getLocalizedString StringResourceName.InvalidOwnerId
-            | InvalidOwnerName -> getLocalizedString StringResourceName.InvalidOwnerName
             | InvalidPromotionMode ->
                 let allowedModes = String.Join(", ", Grace.Types.Common.BranchPromotionMode.Names)
                 $"The promotion mode is not valid. Allowed values: {allowedModes}."
             | InvalidReferenceId -> getLocalizedString StringResourceName.InvalidReferenceId
             | InvalidReferenceType -> getLocalizedString StringResourceName.InvalidReferenceType
             | InvalidRepositoryId -> getLocalizedString StringResourceName.InvalidRepositoryId
-            | InvalidRepositoryName -> getLocalizedString StringResourceName.InvalidRepositoryName
             | InvalidBlake3Hash -> getLocalizedString StringResourceName.InvalidBlake3Hash
             | InvalidSha256Hash -> getLocalizedString StringResourceName.InvalidSha256Hash
             | PromoteSourceAndBaseAreRequired ->
@@ -134,17 +106,11 @@ module Errors =
             | PromotionNotAvailableBecauseThereAreNoPromotableReferences ->
                 getLocalizedString StringResourceName.PromotionNotAvailableBecauseThereAreNoPromotableReferences
             | MessageIsRequired -> getLocalizedString StringResourceName.MessageIsRequired
-            | ObjectCacheFileNotFound -> getLocalizedString StringResourceName.ObjectCacheFileNotFound
-            | OrganizationDoesNotExist -> getLocalizedString StringResourceName.OrganizationDoesNotExist
-            | OwnerDoesNotExist -> getLocalizedString StringResourceName.OwnerDoesNotExist
             | ParentBranchDoesNotExist -> getLocalizedString StringResourceName.ParentBranchDoesNotExist
             | ParentBranchDoesNotAllowPromotions -> getLocalizedString StringResourceName.ParentBranchDoesNotAllowPromotions
             | ReferenceIdDoesNotExist -> getLocalizedString StringResourceName.ReferenceIdDoesNotExist
             | ReferenceTypeMustBeProvided -> getLocalizedString StringResourceName.ReferenceTypeMustBeProvided
-            | RepositoryDoesNotExist -> getLocalizedString StringResourceName.RepositoryDoesNotExist
             | SaveIsDisabled -> getLocalizedString StringResourceName.SaveIsDisabled
-            | Sha256HashDoesNotExist -> getLocalizedString StringResourceName.Sha256HashDoesNotExist
-            | Sha256HashIsRequired -> getLocalizedString StringResourceName.Sha256HashIsRequired
             | StringIsTooLong -> getLocalizedString StringResourceName.StringIsTooLong
             | TagIsDisabled -> getLocalizedString StringResourceName.TagIsDisabled
             | ValueMustBePositive -> getLocalizedString StringResourceName.ValueMustBePositive
@@ -177,7 +143,6 @@ module Errors =
         | Blake3HashIsRequired
         | InvalidBlake3Hash
         | InvalidSha256VersionHash
-        | Sha256VersionHashIsRequired
 
         interface IErrorDiscriminatedUnion
 
@@ -187,7 +152,6 @@ module Errors =
             | Blake3HashIsRequired -> getLocalizedString StringResourceName.Blake3HashIsRequired
             | InvalidBlake3Hash -> getLocalizedString StringResourceName.InvalidBlake3Hash
             | InvalidSha256VersionHash -> getLocalizedString StringResourceName.InvalidSha256VersionHash
-            | Sha256VersionHashIsRequired -> getLocalizedString StringResourceName.Sha256VersionHashIsRequired
 
         /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.
         static member getErrorMessage(versionHashError: VersionHashError option) : string =
@@ -195,26 +159,10 @@ module Errors =
             | Some error -> VersionHashError.getErrorMessage error
             | None -> String.Empty
 
-    /// Represents connect error.
-    type ConnectError =
-        | RepositoryDoesNotExist
-        | InvalidRepositoryId
-        | InvalidRepositoryName
-        | InvalidOwnerId
-        | InvalidOwnerName
-        | InvalidOrganizationId
-        | InvalidOrganizationName
-
     /// Represents diff error.
     type DiffError =
         | DirectoryDoesNotExist
         | InvalidDirectoryVersionId
-        | InvalidOrganizationId
-        | InvalidOrganizationName
-        | InvalidOwnerId
-        | InvalidOwnerName
-        | InvalidRepositoryId
-        | InvalidRepositoryName
         | Blake3HashIsRequired
         | InvalidBlake3Hash
         | InvalidSha256Hash
@@ -227,12 +175,6 @@ module Errors =
             match diffError with
             | DirectoryDoesNotExist -> getLocalizedString StringResourceName.DirectoryDoesNotExist
             | InvalidDirectoryVersionId -> getLocalizedString StringResourceName.InvalidDirectoryVersionId
-            | InvalidOrganizationId -> getLocalizedString StringResourceName.InvalidOrganizationId
-            | InvalidOrganizationName -> getLocalizedString StringResourceName.InvalidOrganizationName
-            | InvalidOwnerId -> getLocalizedString StringResourceName.InvalidOwnerId
-            | InvalidOwnerName -> getLocalizedString StringResourceName.InvalidOwnerName
-            | InvalidRepositoryId -> getLocalizedString StringResourceName.InvalidRepositoryId
-            | InvalidRepositoryName -> getLocalizedString StringResourceName.InvalidRepositoryName
             | Blake3HashIsRequired -> getLocalizedString StringResourceName.Blake3HashIsRequired
             | InvalidBlake3Hash -> getLocalizedString StringResourceName.InvalidBlake3Hash
             | InvalidSha256Hash -> getLocalizedString StringResourceName.InvalidSha256Hash
@@ -248,27 +190,17 @@ module Errors =
     type DirectoryVersionError =
         | DirectoryAlreadyExists
         | DirectoryDoesNotExist
-        | DirectorySha256HashAlreadyExists
         | FailedWhileApplyingEvent
         | FileNotFoundInObjectStorage
         | FileSha256HashDoesNotMatch
-        | IndexFileNotFound
         | InvalidDirectoryVersionId
-        | InvalidOrganizationId
-        | InvalidOrganizationName
-        | InvalidOwnerId
-        | InvalidOwnerName
         | InvalidRepositoryId
-        | InvalidRepositoryName
         | InvalidBlake3Hash
         | InvalidSha256Hash
-        | InvalidSize
-        | ObjectCacheFileNotFound
         | RelativePathMustNotBeEmpty
         | RepositoryDoesNotExist
         | Blake3HashIsRequired
         | Sha256HashIsRequired
-        | Sha256HashDoesNotMatch
 
         interface IErrorDiscriminatedUnion
 
@@ -277,27 +209,17 @@ module Errors =
             match directoryError with
             | DirectoryAlreadyExists -> getLocalizedString StringResourceName.DirectoryAlreadyExists
             | DirectoryDoesNotExist -> getLocalizedString StringResourceName.DirectoryDoesNotExist
-            | DirectorySha256HashAlreadyExists -> getLocalizedString StringResourceName.DirectorySha256HashAlreadyExists
             | FailedWhileApplyingEvent -> getLocalizedString StringResourceName.FailedWhileApplyingEvent
             | FileNotFoundInObjectStorage -> getLocalizedString StringResourceName.FileNotFoundInObjectStorage
             | FileSha256HashDoesNotMatch -> getLocalizedString StringResourceName.FileSha256HashDoesNotMatch
-            | IndexFileNotFound -> getLocalizedString StringResourceName.IndexFileNotFound
             | InvalidDirectoryVersionId -> getLocalizedString StringResourceName.InvalidDirectoryVersionId
-            | InvalidOrganizationId -> getLocalizedString StringResourceName.InvalidOrganizationId
-            | InvalidOrganizationName -> getLocalizedString StringResourceName.InvalidOrganizationName
-            | InvalidOwnerId -> getLocalizedString StringResourceName.InvalidOwnerId
-            | InvalidOwnerName -> getLocalizedString StringResourceName.InvalidOwnerName
             | InvalidRepositoryId -> getLocalizedString StringResourceName.InvalidRepositoryId
-            | InvalidRepositoryName -> getLocalizedString StringResourceName.InvalidRepositoryName
             | InvalidBlake3Hash -> getLocalizedString StringResourceName.InvalidBlake3Hash
             | InvalidSha256Hash -> getLocalizedString StringResourceName.InvalidSha256Hash
-            | InvalidSize -> getLocalizedString StringResourceName.InvalidSize
-            | ObjectCacheFileNotFound -> getLocalizedString StringResourceName.ObjectCacheFileNotFound
             | RelativePathMustNotBeEmpty -> getLocalizedString StringResourceName.RelativePathMustNotBeEmpty
             | RepositoryDoesNotExist -> getLocalizedString StringResourceName.RepositoryDoesNotExist
             | Blake3HashIsRequired -> getLocalizedString StringResourceName.Blake3HashIsRequired
             | Sha256HashIsRequired -> getLocalizedString StringResourceName.Sha256HashIsRequired
-            | Sha256HashDoesNotMatch -> getLocalizedString StringResourceName.Sha256HashDoesNotMatch
 
         /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.
         static member getErrorMessage(directoryError: DirectoryVersionError option) : string =
@@ -313,7 +235,6 @@ module Errors =
         | DuplicateCorrelationId
         | EitherOwnerIdOrOwnerNameRequired
         | FailedWhileApplyingEvent
-        | FailedWhileSavingEvent
         | InvalidOwnerId
         | InvalidOwnerName
         | InvalidOwnerType
@@ -341,7 +262,6 @@ module Errors =
             | DuplicateCorrelationId -> getLocalizedString StringResourceName.DuplicateCorrelationId
             | EitherOwnerIdOrOwnerNameRequired -> getLocalizedString StringResourceName.EitherOwnerIdOrOwnerNameIsRequired
             | FailedWhileApplyingEvent -> getLocalizedString StringResourceName.FailedWhileApplyingEvent
-            | FailedWhileSavingEvent -> getLocalizedString StringResourceName.FailedWhileSavingEvent
             | InvalidOwnerId -> getLocalizedString StringResourceName.InvalidOwnerId
             | InvalidOwnerName -> getLocalizedString StringResourceName.InvalidOwnerName
             | InvalidOwnerType -> getLocalizedString StringResourceName.InvalidOwnerType
@@ -371,31 +291,19 @@ module Errors =
         | DescriptionIsTooLong
         | DuplicateCorrelationId
         | EitherOrganizationIdOrOrganizationNameRequired
-        | EitherOwnerIdOrOwnerNameRequired
-        | ExceptionCaught
         | FailedWhileApplyingEvent
-        | FailedWhileSavingEvent
         | InvalidOrganizationId
         | InvalidOrganizationName
         | InvalidOrganizationType
-        | InvalidOwnerId
-        | InvalidOwnerName
-        | InvalidRepositoryId
-        | InvalidRepositoryName
         | InvalidSearchVisibility
         | OrganizationIdAlreadyExists
         | OrganizationNameAlreadyExists
         | OrganizationContainsRepositories
-        | OrganizationDoesNotExist
         | OrganizationIdDoesNotExist
         | OrganizationIdIsRequired
         | OrganizationIsDeleted
         | OrganizationIsNotDeleted
         | OrganizationNameIsRequired
-        | OrganizationTypeIsRequired
-        | OwnerDoesNotExist
-        | OwnerIdIsRequired
-        | RepositoryNameIsRequired
         | SearchVisibilityIsRequired
 
         interface IErrorDiscriminatedUnion
@@ -408,31 +316,19 @@ module Errors =
             | DescriptionIsTooLong -> getLocalizedString StringResourceName.DescriptionIsTooLong
             | DuplicateCorrelationId -> getLocalizedString StringResourceName.DuplicateCorrelationId
             | EitherOrganizationIdOrOrganizationNameRequired -> getLocalizedString StringResourceName.EitherOrganizationIdOrOrganizationNameIsRequired
-            | EitherOwnerIdOrOwnerNameRequired -> getLocalizedString StringResourceName.EitherOwnerIdOrOwnerNameIsRequired
-            | ExceptionCaught -> getLocalizedString StringResourceName.ExceptionCaught
             | FailedWhileApplyingEvent -> getLocalizedString StringResourceName.FailedWhileApplyingEvent
-            | FailedWhileSavingEvent -> getLocalizedString StringResourceName.FailedWhileSavingEvent
             | InvalidOrganizationId -> getLocalizedString StringResourceName.InvalidOrganizationId
             | InvalidOrganizationName -> getLocalizedString StringResourceName.InvalidOrganizationName
             | InvalidOrganizationType -> getLocalizedString StringResourceName.InvalidOrganizationType
-            | InvalidOwnerId -> getLocalizedString StringResourceName.InvalidOwnerId
-            | InvalidOwnerName -> getLocalizedString StringResourceName.InvalidOwnerName
-            | InvalidRepositoryId -> getLocalizedString StringResourceName.InvalidRepositoryId
-            | InvalidRepositoryName -> getLocalizedString StringResourceName.InvalidRepositoryName
             | InvalidSearchVisibility -> getLocalizedString StringResourceName.InvalidSearchVisibility
             | OrganizationIdAlreadyExists -> getLocalizedString StringResourceName.OrganizationIdAlreadyExists
             | OrganizationNameAlreadyExists -> getLocalizedString StringResourceName.OrganizationNameAlreadyExists
             | OrganizationContainsRepositories -> getLocalizedString StringResourceName.OrganizationContainsRepositories
-            | OrganizationDoesNotExist -> getLocalizedString StringResourceName.OrganizationDoesNotExist
             | OrganizationIdIsRequired -> getLocalizedString StringResourceName.OrganizationIdIsRequired
             | OrganizationIdDoesNotExist -> getLocalizedString StringResourceName.OrganizationIdDoesNotExist
             | OrganizationIsDeleted -> getLocalizedString StringResourceName.OrganizationIsDeleted
             | OrganizationIsNotDeleted -> getLocalizedString StringResourceName.OrganizationIsNotDeleted
             | OrganizationNameIsRequired -> getLocalizedString StringResourceName.OrganizationNameIsRequired
-            | OrganizationTypeIsRequired -> getLocalizedString StringResourceName.OrganizationTypeIsRequired
-            | OwnerDoesNotExist -> getLocalizedString StringResourceName.OwnerDoesNotExist
-            | OwnerIdIsRequired -> getLocalizedString StringResourceName.OwnerIdIsRequired
-            | RepositoryNameIsRequired -> getLocalizedString StringResourceName.RepositoryNameIsRequired
             | SearchVisibilityIsRequired -> getLocalizedString StringResourceName.SearchVisibilityIsRequired
 
         /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.
@@ -443,101 +339,27 @@ module Errors =
 
     /// Represents reference error.
     type ReferenceError =
-        | AssignIsDisabled
-        | BranchDoesNotExist
-        | BranchIdDoesNotExist
-        | CheckpointIsDisabled
-        | CommitIsDisabled
         | DuplicateCorrelationId
-        | EitherBranchIdOrBranchNameRequired
         | EitherDirectoryVersionIdOrSha256HashRequired
-        | EitherOrganizationIdOrOrganizationNameRequired
-        | EitherOwnerIdOrOwnerNameRequired
-        | EitherRepositoryIdOrRepositoryNameIsRequired
-        | EitherToBranchIdOrToBranchNameIsRequired
-        | ExternalIsDisabled
-        | FailedToRetrieveBranch
         | FailedWhileApplyingEvent
-        | IndexFileNotFound
-        | InvalidBranchId
-        | InvalidBranchName
-        | InvalidOrganizationId
-        | InvalidOrganizationName
-        | InvalidOwnerId
-        | InvalidOwnerName
         | InvalidReferenceId
-        | InvalidReferenceType
-        | InvalidRepositoryId
-        | InvalidRepositoryName
-        | InvalidSha256Hash
-        | PromotionIsDisabled
         | PromotionNotAvailableBecauseThereAreNoPromotableReferences
-        | MessageIsRequired
-        | ObjectCacheFileNotFound
-        | OrganizationDoesNotExist
-        | OwnerDoesNotExist
-        | ParentBranchDoesNotExist
         | ReferenceAlreadyExists
         | ReferenceIdDoesNotExist
-        | ReferenceTypeMustBeProvided
-        | RepositoryDoesNotExist
-        | SaveIsDisabled
-        | Sha256HashDoesNotExist
-        | Sha256HashIsRequired
-        | StringIsTooLong
-        | TagIsDisabled
-        | ValueMustBePositive
 
         interface IErrorDiscriminatedUnion
 
         /// Maps each validation error case to the localized or literal message shown to callers.
         static member getErrorMessage(referenceError: ReferenceError) : string =
             match referenceError with
-            | AssignIsDisabled -> getLocalizedString StringResourceName.AssignIsDisabled
-            | BranchDoesNotExist -> getLocalizedString StringResourceName.BranchDoesNotExist
-            | BranchIdDoesNotExist -> getLocalizedString StringResourceName.BranchIdDoesNotExist
-            | CheckpointIsDisabled -> getLocalizedString StringResourceName.CheckpointIsDisabled
-            | CommitIsDisabled -> getLocalizedString StringResourceName.CommitIsDisabled
             | DuplicateCorrelationId -> getLocalizedString StringResourceName.DuplicateCorrelationId
-            | EitherBranchIdOrBranchNameRequired -> getLocalizedString StringResourceName.EitherBranchIdOrBranchNameIsRequired
             | EitherDirectoryVersionIdOrSha256HashRequired -> getLocalizedString StringResourceName.EitherDirectoryVersionIdOrSha256HashRequired
-            | EitherOrganizationIdOrOrganizationNameRequired -> getLocalizedString StringResourceName.EitherOrganizationIdOrOrganizationNameIsRequired
-            | EitherOwnerIdOrOwnerNameRequired -> getLocalizedString StringResourceName.EitherOwnerIdOrOwnerNameIsRequired
-            | EitherRepositoryIdOrRepositoryNameIsRequired -> getLocalizedString StringResourceName.EitherRepositoryIdOrRepositoryNameIsRequired
-            | EitherToBranchIdOrToBranchNameIsRequired -> getLocalizedString StringResourceName.EitherToBranchIdOrToBranchNameIsRequired
-            | ExternalIsDisabled -> getLocalizedString StringResourceName.ExternalIsDisabled
-            | FailedToRetrieveBranch -> getLocalizedString StringResourceName.FailedToRetrieveBranch
             | FailedWhileApplyingEvent -> getLocalizedString StringResourceName.FailedWhileApplyingEvent
-            | IndexFileNotFound -> getLocalizedString StringResourceName.IndexFileNotFound
-            | InvalidBranchId -> getLocalizedString StringResourceName.InvalidBranchId
-            | InvalidBranchName -> getLocalizedString StringResourceName.InvalidBranchName
-            | InvalidOrganizationId -> getLocalizedString StringResourceName.InvalidOrganizationId
-            | InvalidOrganizationName -> getLocalizedString StringResourceName.InvalidOrganizationName
-            | InvalidOwnerId -> getLocalizedString StringResourceName.InvalidOwnerId
-            | InvalidOwnerName -> getLocalizedString StringResourceName.InvalidOwnerName
             | InvalidReferenceId -> getLocalizedString StringResourceName.InvalidReferenceId
-            | InvalidReferenceType -> getLocalizedString StringResourceName.InvalidReferenceType
-            | InvalidRepositoryId -> getLocalizedString StringResourceName.InvalidRepositoryId
-            | InvalidRepositoryName -> getLocalizedString StringResourceName.InvalidRepositoryName
-            | InvalidSha256Hash -> getLocalizedString StringResourceName.InvalidSha256Hash
-            | PromotionIsDisabled -> getLocalizedString StringResourceName.PromotionIsDisabled
             | PromotionNotAvailableBecauseThereAreNoPromotableReferences ->
                 getLocalizedString StringResourceName.PromotionNotAvailableBecauseThereAreNoPromotableReferences
-            | MessageIsRequired -> getLocalizedString StringResourceName.MessageIsRequired
-            | ObjectCacheFileNotFound -> getLocalizedString StringResourceName.ObjectCacheFileNotFound
-            | OrganizationDoesNotExist -> getLocalizedString StringResourceName.OrganizationDoesNotExist
-            | OwnerDoesNotExist -> getLocalizedString StringResourceName.OwnerDoesNotExist
-            | ParentBranchDoesNotExist -> getLocalizedString StringResourceName.ParentBranchDoesNotExist
             | ReferenceAlreadyExists -> getLocalizedString StringResourceName.ReferenceAlreadyExists
             | ReferenceIdDoesNotExist -> getLocalizedString StringResourceName.ReferenceIdDoesNotExist
-            | ReferenceTypeMustBeProvided -> getLocalizedString StringResourceName.ReferenceTypeMustBeProvided
-            | RepositoryDoesNotExist -> getLocalizedString StringResourceName.RepositoryDoesNotExist
-            | SaveIsDisabled -> getLocalizedString StringResourceName.SaveIsDisabled
-            | Sha256HashDoesNotExist -> getLocalizedString StringResourceName.Sha256HashDoesNotExist
-            | Sha256HashIsRequired -> getLocalizedString StringResourceName.Sha256HashIsRequired
-            | StringIsTooLong -> getLocalizedString StringResourceName.StringIsTooLong
-            | TagIsDisabled -> getLocalizedString StringResourceName.TagIsDisabled
-            | ValueMustBePositive -> getLocalizedString StringResourceName.ValueMustBePositive
 
         /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.
         static member getErrorMessage(branchError: ReferenceError option) : string =
@@ -552,14 +374,10 @@ module Errors =
         | DescriptionIsRequired
         | DescriptionIsTooLong
         | DuplicateCorrelationId
-        | EitherOrganizationIdOrOrganizationNameRequired
-        | EitherOwnerIdOrOwnerNameRequired
         | EitherRepositoryIdOrRepositoryNameRequired
         | FailedCreatingEmptyDirectoryVersion
         | FailedCreatingInitialBranch
         | FailedCreatingInitialPromotion
-        | FailedRebasingInitialBranch
-        | FailedWhileSavingEvent
         | FailedWhileApplyingEvent
         | InvalidCheckpointDaysValue
         | InvalidConflictResolutionPolicy
@@ -569,23 +387,16 @@ module Errors =
         | InvalidLogicalDeleteDaysValue
         | InvalidMaxCountValue
         | InvalidNewName
-        | InvalidObjectStorageProvider
         | InvalidOrganizationId
-        | InvalidOrganizationName
         | InvalidOwnerId
-        | InvalidOwnerName
         | InvalidRepositoryId
         | InvalidRepositoryName
         | InvalidRepositoryStatus
         | InvalidSaveDaysValue
         | InvalidServerApiVersion
         | InvalidVisibilityValue
-        | OrganizationIdIsRequired
-        | OrganizationDoesNotExist
-        | OwnerDoesNotExist
         | ReferenceIdsAreRequired
         | RepositoryContainsBranches
-        | RepositoryDoesNotExist
         | RepositoryNameIsRequired
         | RepositoryIdDoesNotExist
         | RepositoryIdAlreadyExists
@@ -593,7 +404,6 @@ module Errors =
         | RepositoryIsAlreadyInitialized
         | RepositoryIsDeleted
         | RepositoryIsNotDeleted
-        | RepositoryIsNotEmpty
         | RepositoryNameAlreadyExists
 
         interface IErrorDiscriminatedUnion
@@ -606,14 +416,10 @@ module Errors =
             | DescriptionIsTooLong -> getLocalizedString StringResourceName.DescriptionIsTooLong
             | DeleteReasonIsRequired -> getLocalizedString StringResourceName.DeleteReasonIsRequired
             | DuplicateCorrelationId -> getLocalizedString StringResourceName.DuplicateCorrelationId
-            | EitherOrganizationIdOrOrganizationNameRequired -> getLocalizedString StringResourceName.EitherOrganizationIdOrOrganizationNameIsRequired
-            | EitherOwnerIdOrOwnerNameRequired -> getLocalizedString StringResourceName.EitherOwnerIdOrOwnerNameIsRequired
             | EitherRepositoryIdOrRepositoryNameRequired -> getLocalizedString StringResourceName.EitherRepositoryIdOrRepositoryNameIsRequired
             | FailedCreatingEmptyDirectoryVersion -> getLocalizedString StringResourceName.FailedCreatingEmptyDirectoryVersion
             | FailedCreatingInitialBranch -> getLocalizedString StringResourceName.FailedCreatingInitialBranch
             | FailedCreatingInitialPromotion -> getLocalizedString StringResourceName.FailedCreatingInitialPromotion
-            | FailedRebasingInitialBranch -> getLocalizedString StringResourceName.FailedRebasingInitialBranch
-            | FailedWhileSavingEvent -> getLocalizedString StringResourceName.FailedWhileSavingEvent
             | FailedWhileApplyingEvent -> getLocalizedString StringResourceName.FailedWhileApplyingEvent
             | InvalidCheckpointDaysValue -> getLocalizedString StringResourceName.InvalidCheckpointDaysValue
             | InvalidConflictResolutionPolicy -> getLocalizedString StringResourceName.InvalidConflictResolutionPolicy
@@ -623,30 +429,22 @@ module Errors =
             | InvalidLogicalDeleteDaysValue -> getLocalizedString StringResourceName.InvalidLogicalDeleteDaysValue
             | InvalidMaxCountValue -> getLocalizedString StringResourceName.InvalidMaxCountValue
             | InvalidNewName -> getLocalizedString StringResourceName.InvalidNewName
-            | InvalidObjectStorageProvider -> getLocalizedString StringResourceName.InvalidObjectStorageProvider
             | InvalidOwnerId -> getLocalizedString StringResourceName.InvalidOwnerId
             | InvalidOrganizationId -> getLocalizedString StringResourceName.InvalidOrganizationId
-            | InvalidOrganizationName -> getLocalizedString StringResourceName.InvalidOrganizationName
-            | InvalidOwnerName -> getLocalizedString StringResourceName.InvalidOwnerName
             | InvalidRepositoryId -> getLocalizedString StringResourceName.InvalidRepositoryId
             | InvalidRepositoryName -> getLocalizedString StringResourceName.InvalidRepositoryName
             | InvalidRepositoryStatus -> getLocalizedString StringResourceName.InvalidRepositoryStatus
             | InvalidSaveDaysValue -> getLocalizedString StringResourceName.InvalidSaveDaysValue
             | InvalidServerApiVersion -> getLocalizedString StringResourceName.InvalidServerApiVersion
             | InvalidVisibilityValue -> getLocalizedString StringResourceName.InvalidVisibilityValue
-            | OrganizationIdIsRequired -> getLocalizedString StringResourceName.OrganizationIdIsRequired
-            | OrganizationDoesNotExist -> getLocalizedString StringResourceName.OrganizationDoesNotExist
-            | OwnerDoesNotExist -> getLocalizedString StringResourceName.OwnerDoesNotExist
             | ReferenceIdsAreRequired -> getLocalizedString StringResourceName.ReferenceIdsAreRequired
             | RepositoryContainsBranches -> getLocalizedString StringResourceName.RepositoryContainsBranches
-            | RepositoryDoesNotExist -> getLocalizedString StringResourceName.RepositoryDoesNotExist
             | RepositoryIdAlreadyExists -> getLocalizedString StringResourceName.RepositoryIdAlreadyExists
             | RepositoryIdDoesNotExist -> getLocalizedString StringResourceName.RepositoryIdDoesNotExist
             | RepositoryIdIsRequired -> getLocalizedString StringResourceName.RepositoryIdIsRequired
             | RepositoryIsAlreadyInitialized -> getLocalizedString StringResourceName.RepositoryIsAlreadyInitialized
             | RepositoryIsDeleted -> getLocalizedString StringResourceName.RepositoryIsDeleted
             | RepositoryIsNotDeleted -> getLocalizedString StringResourceName.RepositoryIsNotDeleted
-            | RepositoryIsNotEmpty -> getLocalizedString StringResourceName.RepositoryIsNotEmpty
             | RepositoryNameIsRequired -> getLocalizedString StringResourceName.RepositoryNameIsRequired
             | RepositoryNameAlreadyExists -> getLocalizedString StringResourceName.RepositoryNameAlreadyExists
 
@@ -769,7 +567,6 @@ module Errors =
         | InvalidReferenceId
         | InvalidPolicySnapshotId
         | InvalidResolutionState
-        | InvalidChapterId
 
         interface IErrorDiscriminatedUnion
 
@@ -785,7 +582,6 @@ module Errors =
             | InvalidReferenceId -> "The reference ID is invalid."
             | InvalidPolicySnapshotId -> "The policy snapshot ID is invalid."
             | InvalidResolutionState -> "The resolution state is invalid."
-            | InvalidChapterId -> "The chapter ID is invalid."
 
         /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.
         static member getErrorMessage(reviewError: ReviewError option) : string =
@@ -826,9 +622,6 @@ module Errors =
 
     /// Represents validation set error.
     type ValidationSetError =
-        | DuplicateCorrelationId
-        | FailedWhileApplyingEvent
-        | ValidationSetAlreadyExists
         | ValidationSetDoesNotExist
         | InvalidValidationSetId
         | InvalidTargetBranchId
@@ -840,9 +633,6 @@ module Errors =
         /// Maps each validation error case to the localized or literal message shown to callers.
         static member getErrorMessage(validationSetError: ValidationSetError) : string =
             match validationSetError with
-            | DuplicateCorrelationId -> "A command with this correlation ID has already been processed."
-            | FailedWhileApplyingEvent -> "An error occurred while processing the validation set event."
-            | ValidationSetAlreadyExists -> "A validation set with this ID already exists."
             | ValidationSetDoesNotExist -> "The validation set does not exist."
             | InvalidValidationSetId -> "The validation set ID is invalid."
             | InvalidTargetBranchId -> "The target branch ID is invalid."
@@ -857,7 +647,6 @@ module Errors =
 
     /// Represents validation result error.
     type ValidationResultError =
-        | DuplicateCorrelationId
         | FailedWhileApplyingEvent
         | InvalidValidationResultId
         | InvalidValidationSetId
@@ -875,7 +664,6 @@ module Errors =
         /// Maps each validation error case to the localized or literal message shown to callers.
         static member getErrorMessage(validationResultError: ValidationResultError) : string =
             match validationResultError with
-            | DuplicateCorrelationId -> "A command with this correlation ID has already been processed."
             | FailedWhileApplyingEvent -> "An error occurred while processing the validation result event."
             | InvalidValidationResultId -> "The validation result ID is invalid."
             | InvalidValidationSetId -> "The validation set ID is invalid."
@@ -896,9 +684,6 @@ module Errors =
 
     /// Represents artifact error.
     type ArtifactError =
-        | DuplicateCorrelationId
-        | FailedWhileApplyingEvent
-        | ArtifactAlreadyExists
         | ArtifactDoesNotExist
         | InvalidArtifactId
         | InvalidArtifactType
@@ -914,9 +699,6 @@ module Errors =
         /// Maps each validation error case to the localized or literal message shown to callers.
         static member getErrorMessage(artifactError: ArtifactError) : string =
             match artifactError with
-            | DuplicateCorrelationId -> "A command with this correlation ID has already been processed."
-            | FailedWhileApplyingEvent -> "An error occurred while processing the artifact event."
-            | ArtifactAlreadyExists -> "The artifact already exists."
             | ArtifactDoesNotExist -> "The artifact does not exist."
             | InvalidArtifactId -> "The artifact ID is invalid."
             | InvalidArtifactType -> "The artifact type is invalid."
@@ -957,7 +739,6 @@ module Errors =
         | InvalidReminderType
         | ReminderActorIdIsRequired
         | ReminderActorNameIsRequired
-        | ReminderDoesNotExist
         | ReminderIdIsRequired
 
         interface IErrorDiscriminatedUnion
@@ -970,7 +751,6 @@ module Errors =
             | InvalidReminderType -> "Invalid reminder type. Valid types: Maintenance, PhysicalDeletion, DeleteCachedState, DeleteZipFile."
             | ReminderActorIdIsRequired -> "Actor ID is required for creating a reminder."
             | ReminderActorNameIsRequired -> "Actor name is required for creating a reminder."
-            | ReminderDoesNotExist -> "The specified reminder does not exist."
             | ReminderIdIsRequired -> "Reminder ID is required."
 
         /// Maps an optional validation error to a user-facing message, returning an empty string when no error is present.

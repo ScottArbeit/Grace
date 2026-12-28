@@ -22,7 +22,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
 from uuid import UUID
-from grace_sdk._generated.openapi.models.reference_type import ReferenceType
+from grace_sdk._generated.openapi.models.reference_type_name import ReferenceTypeName
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -33,7 +33,7 @@ class AnnotationSourceReference(BaseModel):
     """ # noqa: E501
     source_reference_id: StrictStr = Field(alias="SourceReferenceId")
     reference_id: UUID = Field(alias="ReferenceId")
-    reference_type: ReferenceType = Field(alias="ReferenceType")
+    reference_type: ReferenceTypeName = Field(alias="ReferenceType")
     reference_text: StrictStr = Field(alias="ReferenceText")
     directory_version_id: UUID = Field(alias="DirectoryVersionId")
     created_at: Optional[datetime] = Field(default=None, alias="CreatedAt")

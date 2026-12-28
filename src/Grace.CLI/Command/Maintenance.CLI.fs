@@ -103,15 +103,6 @@ module Maintenance =
                 DefaultValueFactory = (fun _ -> true)
             )
 
-        let path =
-            new Option<string>(
-                "path",
-                Required = false,
-                Description = "The relative path to list. Wildcards ? and * are permitted. [default: *.*]",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> "*.*")
-            )
-
         let journalState =
             new Option<string>(
                 "--state",
@@ -793,15 +784,12 @@ module Maintenance =
 
                                     let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Computing root directory SHA-256 value.[/]", autoStart = false)
 
-                                    t0.Increment(0.0)
                                     let! previousGraceStatus = readGraceStatusFile ()
                                     t0.Increment(100.0)
                                     t1.StartTask()
-                                    t1.Increment(0.0)
                                     let! differences = scanForDifferences previousGraceStatus
                                     t1.Increment(100.0)
                                     t2.StartTask()
-                                    t2.Increment(0.0)
 
                                     let! (newGraceIndex, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
 
@@ -813,13 +801,13 @@ module Maintenance =
 
                     for difference in differences do
                         let x = sprintf "%A" difference
-                        AnsiConsole.MarkupLine $"[{Colors.Important}]{x}[/]"
+                        AnsiConsole.MarkupLine $"[{Colors.Important}]{Markup.Escape(x)}[/]"
 
                     AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Number of new DirectoryVersions: {newDirectoryVersions.Count}[/]"
 
                     for ldv in newDirectoryVersions do
                         AnsiConsole.MarkupLine
-                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {ldv.RelativePath}[/]"
+                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {Markup.Escape(string ldv.RelativePath)}[/]"
 
                     return 0
                 //AnsiConsole.MarkupLine $"[{Colors.Highlighted}]Root SHA-256 hash: {rootDirectoryVersion.Sha256Hash.Substring(8)}[/]"
@@ -833,13 +821,13 @@ module Maintenance =
 
                     for difference in differences do
                         let x = sprintf "%A" difference
-                        AnsiConsole.MarkupLine $"[{Colors.Important}]{x}[/]"
+                        AnsiConsole.MarkupLine $"[{Colors.Important}]{Markup.Escape(x)}[/]"
 
                     AnsiConsole.MarkupLine $"[{Colors.Highlighted}]newDirectoryVersions.Count: {newDirectoryVersions.Count}[/]"
 
                     for ldv in newDirectoryVersions do
                         AnsiConsole.MarkupLine
-                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {ldv.RelativePath}[/]"
+                            $"[{Colors.Important}]SHA-256: {ldv.Sha256Hash.Substring(0, 8)}; DirectoryId: {ldv.DirectoryVersionId}; RelativePath: {Markup.Escape(string ldv.RelativePath)}[/]"
 
                     return 0
             }
@@ -942,7 +930,7 @@ module Maintenance =
                                         getShortSha256Hash directoryVersion.Sha256Hash
 
                                 AnsiConsole.MarkupLine(
-                                    $"[{Colors.Highlighted}]{formatDateTimeAligned directoryVersion.LastWriteTimeUtc}   {directorySha256Display}  {directoryVersion.Size, 13:N0}  /{directoryVersion.RelativePath}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
+                                    $"[{Colors.Highlighted}]{formatDateTimeAligned directoryVersion.LastWriteTimeUtc}   {directorySha256Display}  {directoryVersion.Size, 13:N0}  /{Markup.Escape(directoryVersion.RelativePath)}[/] [{Colors.Deemphasized}] {rightAlignedDirectoryVersionId}[/]"
                                 )
 
                                 if listFiles then
@@ -950,7 +938,7 @@ module Maintenance =
 
                                     for file in sortedFiles do
                                         AnsiConsole.MarkupLine(
-                                            $"[{Colors.Verbose}]{formatDateTimeAligned file.LastWriteTimeUtc}   {getShortSha256Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {file.FileInfo.Name}[/]"
+                                            $"[{Colors.Verbose}]{formatDateTimeAligned file.LastWriteTimeUtc}   {getShortSha256Hash file.Sha256Hash}  {file.Size, 13:N0}  |- {Markup.Escape(file.FileInfo.Name)}[/]"
                                         ))
 
                     return 0
@@ -1001,6 +989,21 @@ module Maintenance =
                 | ex -> return renderMaintenanceError parseResult $"Exception in ShowJournal: {ExceptionResponse.Create ex}"
             }
 
+    /// Gets the reason that the Watch journal can't be cleared now, or None when clearing may go ahead.
+    let internal journalClearRefusal () =
+        task {
+            let! inspection = inspectGraceWatchStatus ()
+
+            if watchBlocksLocalStateChange (Current().RootDirectory) inspection.IsLiveProcess then
+                return Some "Grace Watch is running; stop grace watch before clearing the durable Watch journal."
+            elif inspection.Exists && inspection.ReadError.IsSome then
+                return
+                    Some
+                        "Grace Watch status exists but could not be read; stop grace watch or remove stale Watch IPC before clearing the durable Watch journal."
+            else
+                return None
+        }
+
     /// Executes the clear journal command while refusing to race a live Watch process.
     type ClearJournal() =
         inherit AsynchronousCommandLineAction()
@@ -1011,16 +1014,9 @@ module Maintenance =
                 try
                     if parseResult |> verbose then printParseResult parseResult
 
-                    let! inspection = inspectGraceWatchStatus ()
-
-                    if inspection.IsLiveProcess then
-                        return renderMaintenanceError parseResult "Grace Watch is running; stop grace watch before clearing the durable Watch journal."
-                    elif inspection.Exists && inspection.ReadError.IsSome then
-                        return
-                            renderMaintenanceError
-                                parseResult
-                                "Grace Watch status exists but could not be read; stop grace watch or remove stale Watch IPC before clearing the durable Watch journal."
-                    else
+                    match! journalClearRefusal () with
+                    | Some reason -> return renderMaintenanceError parseResult reason
+                    | None ->
                         let! result = Grace.CLI.LocalStateDb.clearWatchJournal (Current().GraceStatusFile)
                         let dto = toClearJournalDto result
 
@@ -1062,13 +1058,13 @@ module Maintenance =
                     AnsiConsole.MarkupLine($"[{Colors.Important}]Directory ignore entries:[/]")
 
                     for dir in dto.DirectoryEntries do
-                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {dir}[/]")
+                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {Markup.Escape(dir)}[/]")
 
                     AnsiConsole.WriteLine()
                     AnsiConsole.MarkupLine($"[{Colors.Important}]File ignore entries:[/]")
 
                     for file in dto.FileEntries do
-                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {file}[/]")
+                        AnsiConsole.MarkupLine($"[{Colors.Highlighted}]  {Markup.Escape(file)}[/]")
 
                     return 0
             }

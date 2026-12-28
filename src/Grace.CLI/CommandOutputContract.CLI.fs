@@ -514,7 +514,7 @@ module CommandOutputContract =
             "admin.reminder.reschedule", typeof<string>
             "admin.reminder.update-time", typeof<string>
             "agent.add-summary", cliLocalResultType "Grace.CLI.Command.AgentCommand+AddSummaryResult"
-            "agent.bootstrap", typeof<Grace.Types.Automation.AgentSessionOperationResult>
+            "agent.bootstrap", typeof<Grace.CLI.Command.AgentGuide.BootstrapResult>
             "agent.work.start", typeof<Grace.Types.Automation.AgentSessionOperationResult>
             "agent.work.status", typeof<Grace.Types.Automation.AgentSessionOperationResult>
             "agent.work.stop", typeof<Grace.Types.Automation.AgentSessionOperationResult>
@@ -662,9 +662,7 @@ module CommandOutputContract =
             "library.sync.resume", typeof<Grace.CLI.Command.LibrarySynchronization.LibrarySynchronizationStatus>
             "library.sync.status", typeof<Grace.CLI.Command.LibrarySynchronization.LibrarySynchronizationStatus>
             "review.checkpoint", typeof<string>
-            "review.deepen", typeof<string>
             "review.resolve", typeof<string>
-            "review.inbox", typeof<obj>
             "review.open", typeof<Grace.Types.Review.ReviewNotes option>
             "review.report.export", typeof<Grace.CLI.Common.LocalOutputDto.ReviewReportExportDto>
             "review.report.show", typeof<Grace.SDK.ReviewReportResult>
@@ -714,6 +712,7 @@ module CommandOutputContract =
             "diff.sha"
             "diff.tag"
             "history.run"
+            "update"
         ]
 
     /// Names the condition under which `grace watch` emits its status envelope instead of a JSON error.
@@ -815,7 +814,7 @@ module CommandOutputContract =
             Notes =
                 [
                     "Schema is derived from CommandOutputContract registry metadata."
-                    "This path is inert and does not execute the command action."
+                    "Grace describes the command without running it."
                     yield! entry.ReturnValueContract.Notes
                 ]
         }
@@ -925,6 +924,36 @@ module CommandOutputContract =
     let private identityOfCommandId (commandId: string) =
         let segments = commandId.Split('.') |> List.ofArray
         commandIdentity (segments |> List.take (segments.Length - 1)) (List.last segments)
+
+    /// Checks whether a value described by a JSON Schema could hold the property path. Anything the schema doesn't describe
+    /// is allowed, so a gap in the metadata never refuses a field the command might return.
+    let rec private schemaAllowsPath (schema: JsonNode) (path: string list) =
+        match path, schema with
+        | [], _ -> true
+        | segment :: rest, (:? JsonObject as schemaObject) ->
+            match schemaObject["anyOf"], schemaObject["properties"], schemaObject["additionalProperties"] with
+            | (:? JsonArray as alternatives), _, _ ->
+                alternatives
+                |> Seq.exists (fun alternative -> schemaAllowsPath alternative path)
+            | _, (:? JsonObject as properties), _ when properties.ContainsKey segment -> schemaAllowsPath properties[segment] rest
+            | _, _, additionalProperties when not (isNull additionalProperties) -> schemaAllowsPath additionalProperties rest
+            | _, (:? JsonObject), _ -> false
+            | _ ->
+                match schemaObject["type"] with
+                | null -> true
+                | :? JsonArray as types ->
+                    types
+                    |> Seq.exists (fun typeName -> typeName.GetValue<string>() = "object")
+                | typeName -> typeName.GetValue<string>() = "object"
+        | _, (:? JsonValue as schemaValue) when schemaValue.GetValueKind() = JsonValueKind.False -> false
+        | _ -> true
+
+    /// Checks whether a command's declared `ReturnValue` could hold the property path, without running the command.
+    let returnValueAllowsPath (entry: CommandContractEntry) (path: string list) =
+        // Parse the text with default options. SerializeToNode would match property names in any case, but `--select` doesn't.
+        JsonSerializer.Serialize(entry.ReturnValueContract.Schema, Grace.Shared.Constants.JsonSerializerOptions)
+        |> JsonNode.Parse
+        |> fun schema -> schemaAllowsPath schema path
 
     /// Walks the live System.CommandLine tree and returns the identity of every leaf command a user can invoke.
     let discoverLeafCommands (rootCommand: Command) =

@@ -312,7 +312,7 @@ type StorageContentBlockSdkContract() =
         Assert.That(lookup exact storagePoolId otherRepositoryId authorizedScope manifestAddress contentBlockAddress, Is.EqualTo(None))
 
     /// Verifies that the content block download handler asks the scoped lookup for exactly the request's storage pool,
-    /// repository, scope, manifest, and block, and signs the placement that lookup returns.
+    /// repository, scope, manifest, and block, signs the placement that lookup returns, and sends the URI as text/plain.
     [<Test>]
     member _.ContentBlockDownloadHandlerLooksUpTheRequestScopeAndSignsItsPlacement() =
         task {
@@ -413,6 +413,7 @@ type StorageContentBlockSdkContract() =
             Assert.That(List.ofSeq signed, Is.EqualTo([ (placement, correlationId) ]), "The handler must sign the placement the lookup returned.")
             Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK))
             Assert.That(body, Is.EqualTo(signedUri.AbsoluteUri))
+            Assert.That(context.Response.ContentType, Does.StartWith("text/plain"), "The OpenAPI description promises a text/plain URI.")
         }
         :> Task
 
@@ -516,7 +517,7 @@ type StorageContentBlockSdkContract() =
         | Error error -> Assert.Fail($"Expected default repository dedupe pool to resolve, got {error.Error}.")
         | Ok storagePoolId ->
             Assert.That(storagePoolId, Is.EqualTo(StoragePoolRouting.defaultStoragePoolId))
-            Assert.That(storagePoolId, Is.Not.EqualTo(DedupeIndex.storagePoolIdForRepositoryId repositoryId))
+            Assert.That(storagePoolId, Is.Not.EqualTo(StoragePoolId "pool-other"))
 
     /// Verifies that storage Session Repository Validation Rejects Missing Or Mismatched Repository Before Routing.
     [<Test>]

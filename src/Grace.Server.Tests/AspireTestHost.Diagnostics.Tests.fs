@@ -712,6 +712,262 @@ type UnfinishedStartReportTests() =
             )
         }
 
+/// Covers a dependency, such as SQL Server, that exits while a resource waits to start. The events and states are Aspire's
+/// own, published by the test. Nothing is launched, and Aspire's orchestrator never runs. So these tests show only that the
+/// guard finishes or fails before a handler that the test registers after it. They don't show that a real start registers
+/// Aspire's own wait after the guard, or that a real SQL Server crash fails the start.
+///
+/// Ways this can fail:
+/// - a dependency exits after it was running but before it was healthy, and the start waits forever (Issue #1620);
+/// - SQL Server is healthy, but exits before its database is, and the start waits forever;
+/// - a dependency that exited before the start is waited for;
+/// - the start goes on although a dependency exited;
+/// - the start doesn't go on once every dependency is healthy;
+/// - an unhealthy dependency stalls the start or the timeout names the wrong wait;
+/// - SQL Server exits after the wait expired and the test host retries the timeout;
+/// - a genuine SQL Server exit no longer gets its one retry;
+/// - a resource that doesn't wait for SQL Server fails because SQL Server exited.
+[<TestFixture>]
+type DependencyExitDuringStartTests() =
+
+    /// Creates a container's state. Only Aspire can set a health report or the ready event through its API.
+    let snapshot (state: string) (health: Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus) =
+        let snapshot =
+            CustomResourceSnapshot(
+                ResourceType = "Container",
+                Properties =
+                    Collections.Immutable.ImmutableArray<ResourcePropertySnapshot>
+                        .Empty,
+                State = ResourceStateSnapshot(state, null)
+            )
+
+        let flags =
+            Reflection.BindingFlags.Instance
+            ||| Reflection.BindingFlags.Public
+            ||| Reflection.BindingFlags.NonPublic
+
+        let property (name: string) = typeof<CustomResourceSnapshot>.GetProperty (name, flags)
+        let report = HealthReportSnapshot("check", Nullable health, null, null)
+        let reports = property "HealthReports"
+        reports.SetValue(snapshot, Collections.Immutable.ImmutableArray.Create report)
+
+        if health = Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy then
+            let ready = property "ResourceReadyEvent"
+            ready.SetValue(snapshot, Activator.CreateInstance(ready.PropertyType, [| box Task.CompletedTask |]))
+
+        snapshot
+
+    let unhealthy = snapshot KnownResourceStates.Running Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+    let healthy = snapshot KnownResourceStates.Running Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy
+    let exited = snapshot KnownResourceStates.Exited Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+
+    /// Announces that a resource is about to start while SQL Server and its database are in the given states. When `waits` is
+    /// true, the resource calls WaitFor on the database only, as the AppHost does. Aspire then has to add the wait for SQL
+    /// Server, the database's parent, or an exit of SQL Server alone goes unnoticed. `act` gets the start, a way to publish
+    /// a new state by resource name, and whether the handler after the guard ran. That handler is the test's own and
+    /// stands in for Aspire's wait, which isn't registered here. The last two arguments let the test check the failure
+    /// the host would see if Aspire marked the resource FailedToStart and returned from StartAsync.
+    let duringStartWithTimeoutAsync
+        timeout
+        waits
+        sqlState
+        databaseState
+        (act: Task -> (string -> CustomResourceSnapshot -> Task) -> (unit -> bool) -> (unit -> unit) -> ResourceNotificationService -> Task<unit>)
+        =
+        task {
+            let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
+            let sql = builder.AddSqlServer("operations-sql")
+            let operations = sql.AddDatabase("operations", "GraceOperations")
+            let server = builder.AddContainer("grace-server", "synthetic")
+
+            if waits then
+                // F# can't pass a database's builder as the IResourceBuilder<IResource> that WaitFor takes.
+                server.WaitFor(builder.CreateResourceBuilder<IResource>(operations.Resource))
+                |> ignore
+
+            let checkTimeout = AspireTestHost.guardDependencyWaits timeout builder
+
+            let later = Collections.Concurrent.ConcurrentQueue<string>()
+
+            builder.Eventing.Subscribe<BeforeResourceStartedEvent> (fun (event: BeforeResourceStartedEvent) (_: Threading.CancellationToken) ->
+                later.Enqueue event.Resource.Name
+                Task.CompletedTask)
+            |> ignore
+
+            use app = builder.Build()
+
+            let notifications =
+                Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<ResourceNotificationService>(app.Services)
+
+            let publish name state =
+                let resource: IResource = if name = sql.Resource.Name then sql.Resource else operations.Resource
+                notifications.PublishUpdateAsync(resource, Func<_, _>(fun _ -> state))
+
+            do! publish "operations-sql" sqlState
+            do! publish "operations" databaseState
+
+            let start = builder.Eventing.PublishAsync(BeforeResourceStartedEvent(server.Resource, app.Services))
+            do! act start publish (fun () -> not later.IsEmpty) checkTimeout notifications
+        }
+
+    /// Gives the exit and success cases more time than their own assertion deadline.
+    let duringStartAsync waits sqlState databaseState (act: Task -> (string -> CustomResourceSnapshot -> Task) -> (unit -> bool) -> Task<unit>) =
+        duringStartWithTimeoutAsync (TimeSpan.FromMinutes 1.0) waits sqlState databaseState (fun start publish wentOn _ _ -> act start publish wentOn)
+
+    /// Checks that a start failed because the named dependency exited, and went no further. A start that still waits times out.
+    let assertFailedAsync (exiting: string) (start: Task) (wentOn: unit -> bool) =
+        task {
+            let! error = Assert.ThrowsAsync<DistributedApplicationException>(fun () -> start.WaitAsync(TimeSpan.FromSeconds 30.0))
+            // The quotes matter: "operations" alone is also the beginning of "operations-sql".
+            Assert.That(error.Message, Does.Contain($"'{exiting}'"), "The failure must name the dependency that exited.")
+            Assert.That(wentOn (), Is.False, "The start must not go on after a dependency exited.")
+        }
+
+    /// The report should name the unhealthy dependency beside Grace.Server, even when another container is unhealthy.
+    [<TestCase("Starting")>]
+    [<TestCase("Waiting")>]
+    member _.ReportNamesTheRunningUnhealthyDependency(state: string) =
+        let server = ContainerResource("grace-server")
+        let sql = ContainerResource("operations-sql")
+        server.Annotations.Add(WaitAnnotation(sql, WaitType.WaitUntilHealthy))
+
+        let starting = snapshot state Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+
+        let states =
+            Map.ofList [ server.Name, starting
+                         sql.Name, unhealthy
+                         "unrelated", unhealthy ]
+
+        let report = AspireTestHost.describeStartingResource states server
+
+        Assert.That(report, Does.Contain("Health dependency [operations-sql] is Running/Unhealthy"))
+        Assert.That(report, Does.Not.Contain("unrelated"))
+
+    /// A healthy, exited or missing dependency doesn't explain this wait. Neither does a wait for start alone.
+    [<Test>]
+    member _.ReportOnlyNamesAnOutstandingHealthDependency() =
+        let server = ContainerResource("grace-server")
+        let sql = ContainerResource("operations-sql")
+        server.Annotations.Add(WaitAnnotation(sql, WaitType.WaitUntilHealthy))
+        server.Annotations.Add(WaitAnnotation(ContainerResource("redis"), WaitType.WaitUntilStarted))
+
+        let starting = snapshot KnownResourceStates.Starting Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Unhealthy
+
+        let states =
+            Map.ofList [ server.Name, starting
+                         "redis", unhealthy ]
+
+        for current in
+            [
+                states
+                states.Add(sql.Name, healthy)
+                states.Add(sql.Name, exited)
+                states
+                    .Add(sql.Name, unhealthy)
+                    .Add(server.Name, healthy)
+            ] do
+            Assert.That(AspireTestHost.describeStartingResource current server, Does.Not.Contain("Health dependency"))
+
+    /// A dependency that exits while it is running but not yet healthy fails the start.
+    [<TestCase("operations-sql")>]
+    [<TestCase("operations")>]
+    member _.AnExitBeforeHealthyFailsTheStart(exiting: string) =
+        let sqlState = if exiting = "operations-sql" then unhealthy else healthy
+
+        duringStartAsync true sqlState unhealthy (fun start publish wentOn ->
+            task {
+                Assert.That(start.IsCompleted, Is.False, "The start must wait for a dependency that isn't healthy yet.")
+                do! publish exiting exited
+                do! assertFailedAsync exiting start wentOn
+            })
+
+    /// A dependency that had already exited fails the start too. Both have exited here, and SQL Server is checked first.
+    [<Test>]
+    member _.AnEarlierExitFailsTheStart() = duringStartAsync true exited exited (fun start _ wentOn -> assertFailedAsync "operations-sql" start wentOn)
+
+    /// A slow start can still succeed after repeated unhealthy reports. It must wait for both dependencies.
+    [<Test>]
+    member _.TheStartGoesOnOnceEveryDependencyIsHealthy() =
+        duringStartWithTimeoutAsync (TimeSpan.FromMinutes 1.0) true unhealthy unhealthy (fun start publish wentOn checkTimeout _ ->
+            task {
+                do! publish "operations-sql" unhealthy
+                do! Task.Delay(TimeSpan.FromMilliseconds 50.0)
+                Assert.That(start.IsCompleted, Is.False)
+                do! publish "operations-sql" healthy
+                Assert.That(wentOn (), Is.False, "The database isn't healthy yet.")
+                do! publish "operations" healthy
+                do! start.WaitAsync(TimeSpan.FromSeconds 30.0)
+                checkTimeout ()
+                Assert.That(wentOn (), Is.True)
+            })
+
+    /// A resource that doesn't wait for SQL Server starts even though SQL Server exited.
+    [<Test>]
+    member _.AResourceWithoutTheWaitStillStarts() =
+        duringStartAsync false exited exited (fun start _ wentOn ->
+            task {
+                do! start.WaitAsync(TimeSpan.FromSeconds 30.0)
+                Assert.That(wentOn (), Is.True)
+            })
+
+    /// The deadline must stop the actual wait, identify both resources and survive a later SQL exit.
+    [<TestCase("operations-sql", false)>]
+    [<TestCase("operations", true)>]
+    member _.AnExpiredWaitNeverRetries(dependency: string, lateExit: bool) =
+        let sql = if dependency = "operations" then healthy else unhealthy
+
+        duringStartWithTimeoutAsync (TimeSpan.FromSeconds 1.0) true sql unhealthy (fun start publish wentOn checkTimeout notifications ->
+            task {
+                let! error = Assert.ThrowsAsync<TimeoutException>(fun () -> start.WaitAsync(TimeSpan.FromSeconds 30.0))
+                Assert.That(error.Message, Does.Contain("'grace-server'"))
+                Assert.That(error.Message, Does.Contain($"'{dependency}'"))
+                Assert.That(error.Message, Does.Contain("healthy"))
+                Assert.That(wentOn (), Is.False)
+
+                // Aspire can return from StartAsync with just a failed resource, without throwing the handler's error.
+                let reported = Assert.Throws<TimeoutException>(fun () -> checkTimeout ())
+                Assert.That(reported, Is.SameAs error)
+
+                if lateExit then do! publish "operations-sql" exited
+
+                let mutable attempts = 0
+
+                let attempt () =
+                    task {
+                        attempts <- attempts + 1
+                        return AspireTestHost.raiseServerStartFailure checkTimeout notifications "server failed" (Exception())
+                    }
+
+                let! failure = Assert.ThrowsAsync<TimeoutException>(fun () -> AspireTestHost.retryOnceAfterSqlServerExitAsync attempt :> Task)
+                Assert.That(failure, Is.SameAs error)
+                Assert.That(attempts, Is.EqualTo 1)
+            })
+
+    /// An observed exit during the wait still reaches the existing retry. Each attempt gets a fresh guard.
+    [<Test>]
+    member _.AnExitBeforeTheDeadlineStillRetriesOnce() =
+        task {
+            let mutable attempts = 0
+
+            let attempt () =
+                task {
+                    attempts <- attempts + 1
+
+                    do!
+                        duringStartWithTimeoutAsync (TimeSpan.FromMinutes 1.0) true unhealthy unhealthy (fun start publish wentOn checkTimeout notifications ->
+                            task {
+                                do! publish "operations-sql" exited
+                                do! assertFailedAsync "operations-sql" start wentOn
+                                AspireTestHost.raiseServerStartFailure checkTimeout notifications "server failed" (Exception())
+                            })
+
+                    return failwith "The exit did not fail startup."
+                }
+
+            let! _ = Assert.ThrowsAsync<AspireTestHost.SqlServerExitedException>(fun () -> AspireTestHost.retryOnceAfterSqlServerExitAsync attempt :> Task)
+            Assert.That(attempts, Is.EqualTo 2)
+        }
+
 /// Covers the logs a failed hosted start puts in its report. Real processes that only print a file or wait stand in for the
 /// Docker CLI, and the server log is a file this test writes. Nothing calls Docker, Aspire or Grace.Server.
 ///
@@ -1662,6 +1918,71 @@ type DockerCleanupOptOutTests() =
             Assert.That(string reported, Does.Contain(message))
         }
 
+/// Covers how DebugLocal chooses between Operations SQL and local-only mode. The settings and the application are
+/// synthetic. Nothing runs the AppHost, starts a resource, or reads the developer's own settings.
+[<TestFixture>]
+type DebugLocalOperationsSqlTests() =
+
+    /// DebugLocal needs either a connection string or the explicit local-only setting, and refuses both together.
+    [<Test>]
+    member _.DebugLocalRunsWithoutOperationsSqlOnlyWhenAskedTo() =
+        let connection = "Server=dev.invalid;Database=dev"
+        let localOnlySetting = Constants.EnvironmentVariables.OperationsSqlLocalOnly
+        Assert.That(Program.DebugLocalOperationsConnection(connection, false), Is.EqualTo connection)
+        Assert.That(Program.DebugLocalOperationsConnection(null, true), Is.Null)
+
+        for connection, localOnly in
+            [
+                null, false
+                " ", false
+                connection, true
+            ] do
+            let error =
+                Assert.Throws<InvalidOperationException> (fun () ->
+                    Program.DebugLocalOperationsConnection(connection, localOnly)
+                    |> ignore)
+
+            Assert.That(error.Message, Does.Contain localOnlySetting)
+            Assert.That(error.Message, Does.Contain Constants.EnvironmentVariables.OperationsSqlConnectionString)
+            Assert.That(error.Message, Does.Not.Contain "dev.invalid")
+
+    /// The explicit setting reaches Grace.Server without a connection string or a SQL Server resource. Without it, the
+    /// configured database does.
+    [<TestCase("true", null, "true")>]
+    [<TestCase(null, "Server=dev.invalid;Database=dev", "false")>]
+    [<TestCase("false", "Server=dev.invalid;Database=dev", "false")>]
+    member _.GraceServerGetsExactlyTheChosenOperationsSqlSettings(localOnly: string, connection: string, expectedLocalOnly: string) =
+        task {
+            let localOnlySetting = Constants.EnvironmentVariables.OperationsSqlLocalOnly
+            let connectionSetting = Constants.EnvironmentVariables.OperationsSqlConnectionString
+
+            let settings =
+                dict [ localOnlySetting, localOnly
+                       connectionSetting, connection ]
+
+            let builder = DistributedApplication.CreateBuilder(DistributedApplicationOptions(DisableDashboard = true))
+            let server = builder.AddContainer("grace-server", "synthetic")
+            Program.ConfigureLocalOperationsSql(builder, server, false, null, (fun name -> settings[name]))
+
+            let variables = Dictionary<string, obj>()
+            let context = EnvironmentCallbackContext(builder.ExecutionContext, server.Resource, variables, System.Threading.CancellationToken.None)
+
+            for annotation in server.Resource.Annotations.OfType<EnvironmentCallbackAnnotation>() do
+                do! annotation.Callback.Invoke(context)
+
+            Assert.That(string variables[localOnlySetting], Is.EqualTo expectedLocalOnly)
+            Assert.That(variables.ContainsKey connectionSetting, Is.EqualTo(not (isNull connection)))
+
+            if not (isNull connection) then
+                Assert.That(string variables[connectionSetting], Is.EqualTo connection)
+
+            Assert.That(
+                builder.Resources
+                |> Seq.map (fun resource -> resource.Name),
+                Is.EqualTo [ "grace-server" ]
+            )
+        }
+
 /// What `start-debuglocal.ps1 -Isolated` would launch from one worktree, as its launcher reports it.
 type IsolatedLaunchPlan =
     {
@@ -1751,10 +2072,11 @@ type TestRunIsolationTests() =
     /// with `read`.
     let readAppHostModelWithArgsAsync (args: string array) (environment: (string * string) list) (read: IDistributedApplicationTestingBuilder -> 'T) =
         task {
-            // Model-only tests never need a developer's database or credentials.
+            // Model-only tests never need a developer's database or credentials, or inherit their local-only setting.
             let environment =
                 [
                     Constants.EnvironmentVariables.OperationsSqlConnectionString, "Server=dev.invalid;Database=dev"
+                    Constants.EnvironmentVariables.OperationsSqlLocalOnly, "false"
                     "GRACE_TEST_OPERATIONS_SQL_CONNECTION_STRING", "Server=test.invalid;Database=tests"
                     "GRACE_TEST_OPERATIONS_SQL_CONTAINER", null
                 ]
@@ -2344,6 +2666,26 @@ type TestRunIsolationTests() =
                 |> List.exists (fun name -> name.StartsWith("operations-sql")),
                 Is.False
             )
+        }
+
+    /// A developer's own local-only setting must not turn off storage history in a hosted run.
+    [<Test>]
+    member _.HostedRunsIgnoreTheLocalOnlySetting() =
+        task {
+            let connection = Constants.EnvironmentVariables.OperationsSqlConnectionString
+            let localOnly = Constants.EnvironmentVariables.OperationsSqlLocalOnly
+
+            let environment =
+                [
+                    "GRACE_TESTING", "1"
+                    "GRACE_TEST_RUN_ID", liveRunId
+                    "ASPIRE_RESOURCE_MODE", "Local"
+                    localOnly, "true"
+                ]
+
+            let! settings = graceServerLaunchEnvironmentAsync environment [ connection; localOnly ]
+            Assert.That((settings[connection] = Some "Server=test.invalid;Database=tests"), Is.True, "Wrong Operations SQL database")
+            Assert.That((settings[localOnly] = Some "false"), Is.True, "The hosted server got the developer's local-only setting")
         }
 
     /// Missing test configuration must never send hosted writes to the developer's database.
@@ -3586,8 +3928,9 @@ type TestRunIsolationTests() =
                     Constants.EnvironmentVariables.ApplicationInsightsConnectionString, syntheticConnectionString
                 ]
 
-            /// Grace.Server's configuration: its environment, then user secrets, which win. Both carry the synthetic
-            /// connection string, and the user secrets also say Azure Monitor is not disabled.
+            /// Grace.Server's configuration from its environment and its user secrets. Both carry the synthetic
+            /// connection string, and the user secrets also say Azure Monitor is not disabled. They come last here so
+            /// that nothing overrides them, although Grace.Server itself lets the environment win.
             let configuration =
                 ConfigurationBuilder()
                     .AddInMemoryCollection(

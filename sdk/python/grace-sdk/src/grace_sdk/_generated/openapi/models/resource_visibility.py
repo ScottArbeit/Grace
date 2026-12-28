@@ -27,8 +27,8 @@ class ResourceVisibility(str, Enum):
     """
     allowed enum values
     """
-    PRIVATE = 'Private'
-    PUBLIC = 'Public'
+    PRIVATE = 'private'
+    PUBLIC = 'public'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

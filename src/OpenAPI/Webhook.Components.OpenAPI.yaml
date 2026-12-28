@@ -2,6 +2,7 @@ WebhookRuleParameters:
   allOf:
     - $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CommonParameters'
     - type: object
+      required: [RepositoryId]
       properties:
         OwnerId:
           type: string
@@ -123,8 +124,8 @@ ShowWebhookDeliveryParameters:
 OutboundUrlSafety:
   type: string
   enum:
-    - PublicHttps
-    - LocalUnsafeDevOnly
+    - publicHttps
+    - localUnsafeDevOnly
 ScopedOutboundUrl:
   type: object
   properties:
@@ -161,17 +162,17 @@ WebhookRetryPolicy:
 WebhookRuleStatus:
   type: string
   enum:
-    - Enabled
-    - Disabled
-    - Deleted
+    - enabled
+    - disabled
+    - deleted
 WebhookDeliveryStatus:
   type: string
   enum:
-    - Pending
-    - Succeeded
-    - RetryScheduled
-    - Failed
-    - DeadLettered
+    - pending
+    - succeeded
+    - retryScheduled
+    - failed
+    - deadLettered
 WebhookRule:
   type: object
   properties:
