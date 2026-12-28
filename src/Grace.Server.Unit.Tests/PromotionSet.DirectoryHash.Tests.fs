@@ -35,6 +35,22 @@ type PromotionSetDirectoryHashTests() =
             true
             lastWriteTimeUtc
 
+    /// A file at an assembled directory path must stop every create, including earlier unrelated entries.
+    [<TestCase("SRC", false)>]
+    [<TestCase("src/B.fs", true)>]
+    member _.PromotionAssembledSiblings(second: string, allowed: bool) =
+        let files = [| "Src/A.fs"; second |]
+        let mutable created = false
+        let result =
+            PromotionSet.createForCheckedTree "siblings" [| Constants.RootDirectoryPath; "Src" |] files (fun () ->
+                created <- true
+                System.Threading.Tasks.Task.FromResult(None))
+            |> fun work -> work.GetAwaiter().GetResult()
+        Assert.That(created, Is.EqualTo(allowed))
+        match result with
+        | Some error -> Assert.That(error.Error, Does.Contain("colliding"))
+        | None -> Assert.That(allowed, Is.True)
+
     /// Verifies that promotion Hash Child Directory Preserves Computed Size And Both Hashes In Parent Preimage.
     [<Test>]
     member _.PromotionHashChildDirectoryPreservesComputedSizeAndBothHashesInParentPreimage() =

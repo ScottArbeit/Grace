@@ -3469,6 +3469,11 @@ module Branch =
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
 
+    /// Prepare the current Branch's Save from the completed switch scan.
+    let internal prepareSwitchSave build (status: GraceStatus) (differences: List<FileSystemDifference>) =
+        tryFindSavePathCollision status differences |> Option.iter invalidOp
+        build status differences
+
     /// Executes the switch parameters command by binding ParseResult values to the SDK request and CLI output contract.
     type SwitchParameters() =
         /// Stores a parsed command value for handler execution.
@@ -4511,7 +4516,8 @@ module Branch =
                             let mutable newDirectoryVersions = List<LocalDirectoryVersion>()
 
                             if currentBranch.SaveEnabled then
-                                let! (updatedGraceStatus, newVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                let! (updatedGraceStatus, newVersions) =
+                                    prepareSwitchSave getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
                                 newGraceStatus <- updatedGraceStatus
                                 newDirectoryVersions <- newVersions
                                 savedDirectoryVersions <- newVersions

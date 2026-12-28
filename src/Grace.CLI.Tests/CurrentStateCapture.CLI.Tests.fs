@@ -1713,6 +1713,51 @@ module CurrentStateCaptureCliTests =
             createdSave |> should equal true
         | Error error -> Assert.Fail($"Expected implicit Save success, got: {error.Error}")
 
+    /// A switch may prepare a rename in either order, but may not start building a colliding tree.
+    [<TestCase("collision")>]
+    [<TestCase("addFirst")>]
+    [<TestCase("deleteFirst")>]
+    let SwitchSaveSiblings (scenario: string) =
+        let status = graceStatus rootDirectoryId rootSha
+        status.Index[rootDirectoryId].Files.Add(fileVersion "Foo.fs" "old")
+        let add = FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File "foo.fs"
+        let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "Foo.fs"
+        let changes =
+            match scenario with
+            | "addFirst" -> [ add; remove ]
+            | "deleteFirst" -> [ remove; add ]
+            | _ -> [ add ]
+        let mutable built = false
+        let build _ _ = built <- true
+        let prepare () = Grace.CLI.Command.Branch.prepareSwitchSave build status (List<FileSystemDifference>(changes))
+        if scenario = "collision" then
+            try
+                prepare ()
+            with :? InvalidOperationException as ex ->
+                Assert.That(ex.Message, Does.Contain("colliding"))
+
+            Assert.That(built, Is.False)
+        else
+            prepare ()
+            Assert.That(built, Is.True)
+
+    /// All update-index output modes must validate the newly scanned status before replacing local state.
+    [<TestCase("foo.fs", false)>]
+    [<TestCase("Other.fs", true)>]
+    let UpdateIndexSiblings (second: string, allowed: bool) =
+        let status = graceStatus rootDirectoryId rootSha
+        let files = status.Index[rootDirectoryId].Files
+        files.Add(fileVersion "Foo.fs" "first")
+        files.Add(fileVersion second "second")
+        let mutable written = false
+        let write () = Grace.CLI.Command.Maintenance.writeUpdatedIndexStatus (fun _ -> written <- true) status
+        try
+            write ()
+        with :? InvalidOperationException as ex when not allowed ->
+            Assert.That(ex.Message, Does.Contain("colliding"))
+
+        Assert.That(written, Is.EqualTo(allowed))
+
     /// Exercise the last point before cache writes, including a repair and both rename orders.
     [<TestCase("collision", false)>]
     [<TestCase("directory", false)>]
