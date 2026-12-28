@@ -32,7 +32,6 @@ open Orleans.Configuration
 open Orleans.Persistence
 open Orleans.Persistence.Cosmos
 open Orleans.Runtime
-open Orleans.Hosting
 open Orleans.Serialization
 open Orleans.Storage
 open System
@@ -48,7 +47,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Grace.Actors
-open System.Runtime.CompilerServices
 open Microsoft.AspNetCore.Builder
 open System.Diagnostics
 open System.Globalization
@@ -85,10 +83,6 @@ module internal ActorStorage =
 
 /// Contains Grace Server program behavior and supporting helpers.
 module Program =
-
-    [<InternalsVisibleTo("Host")>]
-    [<InternalsVisibleTo("Grace.Server.Unit.Tests")>]
-    do ()
 
     /// Library Control requires exactly one /PartitionKey path.
     let internal validateScalarCosmosPartitionKey containerName (paths: IReadOnlyList<string>) =
@@ -172,20 +166,6 @@ module Program =
                     match provider with
                     | null -> new LoggerExternalScopeProvider() :> IExternalScopeProvider
                     | _ -> provider
-
-    /// Represents system text json grain storage serializer used by Grace Server APIs and background services.
-    type SystemTextJsonGrainStorageSerializer(options: JsonSerializerOptions) =
-        interface IGrainStorageSerializer with
-            /// Serializes Orleans grain state through the configured JSON serializer.
-            member _.Serialize(obj) =
-                let t = obj.GetType()
-                let bytes = JsonSerializer.SerializeToUtf8Bytes(obj, t, options)
-                BinaryData(bytes)
-
-            /// Deserializes Orleans grain state through the configured JSON serializer.
-            member _.Deserialize<'T>(data: BinaryData) =
-                use stream = data.ToStream()
-                JsonSerializer.Deserialize<'T>(stream, options)
 
     let private defaultAzureCredential = lazy (DefaultAzureCredential())
 
