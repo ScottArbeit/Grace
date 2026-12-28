@@ -9,9 +9,6 @@ open System.Text.RegularExpressions
 /// Contains content address helpers.
 module ContentAddress =
     [<Literal>]
-    let AddressHexLength = 64
-
-    [<Literal>]
     let private ContentBlockPreimageHeader = "grace.cas.v1.content-block"
 
     [<Literal>]
@@ -19,14 +16,14 @@ module ContentAddress =
 
     let private lowercaseAddressRegex =
         Regex(
-            "^[0-9a-f]{64}$",
+            "^[0-9a-f]{64}\z",
             RegexOptions.Compiled
             ||| RegexOptions.CultureInvariant
         )
 
     let private anyCaseAddressRegex =
         Regex(
-            "^[0-9a-fA-F]{64}$",
+            "^[0-9a-fA-F]{64}\z",
             RegexOptions.Compiled
             ||| RegexOptions.CultureInvariant
         )

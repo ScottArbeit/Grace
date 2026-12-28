@@ -539,11 +539,15 @@ type DedupeIndexActorTests() =
             | Error error -> return failwith error.Error
         }
 
-    /// Persist the upload events independently of any activation.
+    /// Persist the upload events independently of any activation. Every write stores the whole event list, so a
+    /// 1,024-block upload would spend most of its time building JSON that nothing reads. Each write keeps its own copy of
+    /// the list, and the JSON is built when an activation loads it.
     let sessionDocument () =
         StoredGrainDocument<List<UploadSessionEvent>>(
-            (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
-            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> document)),
+            (fun events ->
+                let written = List<UploadSessionEvent>(events)
+                box (lazy (ActorTestHarness.toCosmosGrainDocument written))),
+            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<Lazy<string>> document).Value),
             (fun () -> List<UploadSessionEvent>())
         )
 

@@ -68,6 +68,10 @@ module LocalStateDb =
         + "VALUES ($created_at, $repository_id, $branch_id, $workspace_root, $watch_root, $root_directory_version_id, "
         + "$root_directory_sha256_hash, $root_directory_blake3_hash, $watch_mode, $event_type, $message, 0);"
 
+    /// Limits how long one process waits for another to finish checking or recreating the local database.
+    [<Literal>]
+    let private InitLockTimeoutMs = 30000
+
     let private retryDelaysMs = [| 50; 100; 200; 400; 800; 1600 |]
 
     let mutable private verboseEnabled = false
@@ -162,6 +166,14 @@ module LocalStateDb =
         use cmd = connection.CreateCommand()
         cmd.CommandText <- sql
         cmd.ExecuteNonQuery() |> ignore
+
+    /// Rolls back after a failed write without replacing the error that the caller is about to raise.
+    /// SQLite can cancel the transaction itself, for example when the disk is full, and ROLLBACK then fails because no transaction is active.
+    let private rollbackAfterFailure (connection: SqliteConnection) =
+        try
+            executeNonQuery connection "ROLLBACK;"
+        with
+        | _ -> ()
 
     /// Executes a reusable command workflow.
     let private executePragma (connection: SqliteConnection) (sql: string) =
@@ -258,7 +270,7 @@ module LocalStateDb =
             "CREATE TABLE IF NOT EXISTS status_directories (relative_path TEXT PRIMARY KEY, parent_path TEXT NOT NULL, directory_version_id TEXT NOT NULL, sha256_hash TEXT NOT NULL, blake3_hash TEXT NOT NULL, size_bytes INTEGER NOT NULL, created_at_unix_ticks INTEGER NOT NULL, last_write_time_utc_ticks INTEGER NOT NULL);"
             "CREATE INDEX IF NOT EXISTS ix_status_directories_parent ON status_directories(parent_path);"
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_status_directories_directory_version_id ON status_directories(directory_version_id);"
-            "CREATE TABLE IF NOT EXISTS status_files (relative_path TEXT PRIMARY KEY, directory_path TEXT NOT NULL, directory_version_id TEXT NOT NULL, sha256_hash TEXT NOT NULL, blake3_hash TEXT NOT NULL, is_binary INTEGER NOT NULL, size_bytes INTEGER NOT NULL, created_at_unix_ticks INTEGER NOT NULL, uploaded_to_object_storage INTEGER NOT NULL, last_write_time_utc_ticks INTEGER NOT NULL, FOREIGN KEY (directory_version_id) REFERENCES status_directories(directory_version_id) ON DELETE CASCADE);"
+            "CREATE TABLE IF NOT EXISTS status_files (relative_path TEXT PRIMARY KEY, directory_path TEXT NOT NULL, directory_version_id TEXT NOT NULL, sha256_hash TEXT NOT NULL, blake3_hash TEXT NOT NULL, is_binary INTEGER NOT NULL, size_bytes INTEGER NOT NULL, created_at_unix_ticks INTEGER NOT NULL, uploaded_to_object_storage INTEGER NOT NULL, last_write_time_utc_ticks INTEGER NOT NULL, saved_content_reference TEXT, FOREIGN KEY (directory_version_id) REFERENCES status_directories(directory_version_id) ON DELETE CASCADE);"
             "CREATE TABLE IF NOT EXISTS remote_reference_boundaries (repository_id TEXT NOT NULL, branch_id TEXT NOT NULL, root_directory_version_id TEXT NOT NULL, root_directory_sha256_hash TEXT NOT NULL, root_directory_blake3_hash TEXT NOT NULL, event_cursor TEXT NOT NULL, PRIMARY KEY (repository_id, branch_id));"
             "CREATE TABLE IF NOT EXISTS working_directory_update_completions (operation_value TEXT PRIMARY KEY, caller_kind TEXT NOT NULL CHECK (caller_kind IN ('Watch', 'Branch', 'Connect')), target_canonical TEXT NOT NULL, target_repository_id TEXT NOT NULL, target_branch_id TEXT NOT NULL, target_root_directory_version_id TEXT NOT NULL, target_root_directory_sha256_hash TEXT NOT NULL, target_root_directory_blake3_hash TEXT NOT NULL, branch_previous_branch_id TEXT NULL, branch_selection_kind TEXT NULL CHECK (branch_selection_kind IN ('Reference', 'DirectoryVersion')), branch_selected_reference_id TEXT NULL, watch_event_cursor TEXT NULL, finalization_state TEXT NOT NULL CHECK (finalization_state IN ('Pending', 'Terminal')), completed_at_unix_ticks INTEGER NOT NULL, CHECK ((caller_kind = 'Branch' AND branch_previous_branch_id IS NOT NULL AND ((branch_selection_kind = 'Reference' AND branch_selected_reference_id IS NOT NULL) OR (branch_selection_kind = 'DirectoryVersion' AND branch_selected_reference_id IS NULL)) AND watch_event_cursor IS NULL) OR (caller_kind = 'Watch' AND branch_previous_branch_id IS NULL AND branch_selection_kind IS NULL AND branch_selected_reference_id IS NULL AND watch_event_cursor IS NOT NULL) OR (caller_kind = 'Connect' AND branch_previous_branch_id IS NULL AND branch_selection_kind IS NULL AND branch_selected_reference_id IS NULL AND watch_event_cursor IS NULL)));"
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_working_directory_update_completions_pending ON working_directory_update_completions(finalization_state) WHERE finalization_state = 'Pending';"
@@ -270,7 +282,7 @@ module LocalStateDb =
             "CREATE INDEX IF NOT EXISTS ix_object_cache_directories_relative_path ON object_cache_directories(relative_path);"
             "CREATE TABLE IF NOT EXISTS object_cache_directory_children (parent_directory_version_id TEXT NOT NULL, child_directory_version_id TEXT NOT NULL, ordinal INTEGER NOT NULL, PRIMARY KEY (parent_directory_version_id, child_directory_version_id), FOREIGN KEY (parent_directory_version_id) REFERENCES object_cache_directories(directory_version_id) ON DELETE CASCADE, FOREIGN KEY (child_directory_version_id) REFERENCES object_cache_directories(directory_version_id) ON DELETE RESTRICT);"
             "CREATE INDEX IF NOT EXISTS ix_object_cache_children_parent ON object_cache_directory_children(parent_directory_version_id);"
-            "CREATE TABLE IF NOT EXISTS object_cache_directory_files (directory_version_id TEXT NOT NULL, relative_path TEXT NOT NULL, sha256_hash TEXT NOT NULL, blake3_hash TEXT NOT NULL, is_binary INTEGER NOT NULL, size_bytes INTEGER NOT NULL, created_at_unix_ticks INTEGER NOT NULL, uploaded_to_object_storage INTEGER NOT NULL, last_write_time_utc_ticks INTEGER NOT NULL, PRIMARY KEY (directory_version_id, relative_path), FOREIGN KEY (directory_version_id) REFERENCES object_cache_directories(directory_version_id) ON DELETE CASCADE);"
+            "CREATE TABLE IF NOT EXISTS object_cache_directory_files (directory_version_id TEXT NOT NULL, relative_path TEXT NOT NULL, sha256_hash TEXT NOT NULL, blake3_hash TEXT NOT NULL, is_binary INTEGER NOT NULL, size_bytes INTEGER NOT NULL, created_at_unix_ticks INTEGER NOT NULL, uploaded_to_object_storage INTEGER NOT NULL, last_write_time_utc_ticks INTEGER NOT NULL, saved_content_reference TEXT, PRIMARY KEY (directory_version_id, relative_path), FOREIGN KEY (directory_version_id) REFERENCES object_cache_directories(directory_version_id) ON DELETE CASCADE);"
             "CREATE INDEX IF NOT EXISTS ix_object_cache_files_path_hash ON object_cache_directory_files(relative_path, sha256_hash);"
             "CREATE TABLE IF NOT EXISTS watch_journal (sequence INTEGER PRIMARY KEY AUTOINCREMENT, created_at_unix_ticks INTEGER NOT NULL, repository_id TEXT, branch_id TEXT, workspace_root TEXT, watch_root TEXT, root_directory_version_id TEXT, root_directory_sha256_hash TEXT, root_directory_blake3_hash TEXT, watch_mode TEXT, difference_type TEXT NOT NULL, entry_type TEXT NOT NULL, relative_path TEXT NOT NULL, quarantined_at_unix_ticks INTEGER, quarantine_reason TEXT);"
             "CREATE TABLE IF NOT EXISTS watch_lifecycle_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, created_at_unix_ticks INTEGER NOT NULL, repository_id TEXT, branch_id TEXT, workspace_root TEXT, watch_root TEXT, root_directory_version_id TEXT, root_directory_sha256_hash TEXT, root_directory_blake3_hash TEXT, watch_mode TEXT, event_type TEXT NOT NULL, message TEXT NOT NULL, replayable INTEGER NOT NULL CHECK (replayable = 0));"
@@ -543,65 +555,6 @@ module LocalStateDb =
     /// Reports whether SQLite declared a column with TEXT affinity for trusted local metadata.
     let private isTextColumnType (typeName: string) = StringComparer.OrdinalIgnoreCase.Equals(typeName.Trim(), "TEXT")
 
-    /// Quotes SQLite identifiers used by schema PRAGMA calls against Grace-owned table and index names.
-    let private quoteSqlIdentifier (identifier: string) = "\"" + identifier.Replace("\"", "\"\"") + "\""
-
-    /// Reads the ordered table columns that make up an SQLite index, rejecting expression index entries.
-    let private readIndexColumnNames (connection: SqliteConnection) indexName =
-        use command = connection.CreateCommand()
-        command.CommandText <- $"PRAGMA index_info({quoteSqlIdentifier indexName});"
-        use reader = command.ExecuteReader()
-        let columns = ResizeArray<int * string>()
-        let mutable containsExpression = false
-
-        while reader.Read() do
-            if reader.IsDBNull(2) then
-                containsExpression <- true
-            else
-                columns.Add(reader.GetInt32(0), reader.GetString(2))
-
-        if containsExpression then
-            None
-        else
-            columns
-            |> Seq.sortBy fst
-            |> Seq.map snd
-            |> Seq.toArray
-            |> Some
-
-    /// Verifies that SQLite enforces one metadata row for each key before INSERT OR IGNORE can be trusted.
-    let private hasUniqueMetaKeyConstraint (connection: SqliteConnection) =
-        let columns = readTableColumnShapes connection "meta"
-
-        let keyIsPrimaryKey =
-            columns
-            |> Array.filter (fun column -> column.PrimaryKeyOrdinal > 0)
-            |> function
-                | [| column |] ->
-                    StringComparer.OrdinalIgnoreCase.Equals(column.Name, "key")
-                    && column.PrimaryKeyOrdinal = 1
-                | _ -> false
-
-        if keyIsPrimaryKey then
-            true
-        else
-            use command = connection.CreateCommand()
-            command.CommandText <- "PRAGMA index_list(meta);"
-            use reader = command.ExecuteReader()
-            let uniqueIndexNames = ResizeArray<string>()
-
-            while reader.Read() do
-                let isUnique = reader.GetInt32(2) <> 0
-                let isPartial = reader.FieldCount > 4 && reader.GetInt32(4) <> 0
-
-                if isUnique && not isPartial then uniqueIndexNames.Add(reader.GetString(1))
-
-            uniqueIndexNames
-            |> Seq.exists (fun indexName ->
-                match readIndexColumnNames connection indexName with
-                | Some [| columnName |] -> StringComparer.OrdinalIgnoreCase.Equals(columnName, "key")
-                | _ -> false)
-
     /// Verifies that Grace-owned metadata can accept key/value writes without hidden required columns.
     let private hasRequiredMetaKeyValueShape (connection: SqliteConnection) =
         let columns = readTableColumnShapes connection "meta"
@@ -621,7 +574,6 @@ module LocalStateDb =
                    && column.PrimaryKeyOrdinal = 0)
 
         hasOnlyKeyAndValueColumns
-        && hasUniqueMetaKeyConstraint connection
 
     /// Locates the top-level column list inside SQLite's stored CREATE TABLE statement.
     let private tryGetCreateTableColumnList (sql: string) =
@@ -1513,6 +1465,9 @@ module LocalStateDb =
             | "quarantined" -> normalized
             | _ -> invalidArg (nameof stateFilter) "Watch journal state must be one of: all, applied, pending, quarantined."
 
+    /// Determines whether a journal path contains the path filter, ignoring case with .NET's ordinal rules.
+    let private watchJournalPathMatches (pathFilter: string) (relativePath: string) = relativePath.Contains(pathFilter, StringComparison.OrdinalIgnoreCase)
+
     /// Determines whether a diagnostic journal row should be returned for the requested filters.
     let private watchJournalRowMatches stateFilter pathFilter (row: WatchJournalRow) =
         let stateMatches =
@@ -1526,7 +1481,7 @@ module LocalStateDb =
         let pathMatches =
             match pathFilter, row.RelativePath with
             | None, _ -> true
-            | Some filter, Some relativePath -> relativePath.Contains((filter: string), StringComparison.OrdinalIgnoreCase)
+            | Some filter, Some relativePath -> watchJournalPathMatches filter relativePath
             | Some _, None -> false
 
         stateMatches && pathMatches
@@ -1591,10 +1546,11 @@ module LocalStateDb =
         | _ -> ()
 
         if File.Exists(dbPath) then
-            let timestamp = DateTime.UtcNow.ToString("yyyyMMddHHmmss")
+            let timestamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff")
             let directoryPath = Path.GetDirectoryName(dbPath)
             let corruptPath = Path.Combine(directoryPath, $"grace-local.corrupt.{timestamp}.db")
-            File.Move(dbPath, corruptPath, true)
+            // Never overwrite an earlier backup. It may be the only copy of the original database.
+            File.Move(dbPath, corruptPath, false)
 
         let sidecars = [| "-wal"; "-shm"; "-journal" |]
 
@@ -1603,7 +1559,40 @@ module LocalStateDb =
             let sidecarPath = dbPath + suffix
             if File.Exists(sidecarPath) then File.Delete(sidecarPath))
 
-    /// Ensures required command context is present.
+    /// Waits for exclusive use of the lock file beside the local database. Windows cannot move a database that another process has open, so a process must take this lock before it opens SQLite to check the schema, and keep it until any recreation is complete.
+    /// The operating system releases the lock when its holder exits. The empty file stays behind because deleting it could let two processes lock different files.
+    let private acquireInitLock (dbPath: string) =
+        let lockPath = dbPath + ".init.lock"
+
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath))
+        |> ignore
+
+        let stopwatch = Stopwatch.StartNew()
+
+        /// Opens the lock file, trying again until the time limit passes.
+        let rec tryOpen () =
+            task {
+                try
+                    return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+                with
+                | :? IOException as ex ->
+                    if stopwatch.ElapsedMilliseconds
+                       >= int64 InitLockTimeoutMs then
+                        return
+                            raise (
+                                IOException(
+                                    $"Could not lock {lockPath} within {InitLockTimeoutMs / 1000} seconds. Another Grace process may still be preparing the local database. {ex.Message}",
+                                    ex
+                                )
+                            )
+                    else
+                        do! Task.Delay(50)
+                        return! tryOpen ()
+            }
+
+        tryOpen ()
+
+    /// Prepares the local database once per process. The schema check and any recreation run under a lock shared with other Grace processes, so a process that waited checks the version again and uses the database the first process prepared.
     let ensureDbInitialized (dbPath: string) =
         task {
             let normalizedPath = Path.GetFullPath(dbPath)
@@ -1625,18 +1614,32 @@ module LocalStateDb =
 
                 try
                     if not (initializedDatabaseStillExists ()) then
+                        use! _initLock = acquireInitLock normalizedPath
+
                         do!
                             executeWithRetry (fun () ->
                                 task {
-                                    /// Coordinates local SQLite state for run schema, including Grace status, object cache, or watch metadata.
+                                    /// Creates the whole schema in one transaction. Another Grace process that saw only some of the tables would treat the database as damaged and recreate it while this process still has it open.
                                     let runSchema (connection: SqliteConnection) =
                                         ensureJournalMode connection
+                                        executeNonQuery connection "BEGIN IMMEDIATE;"
+                                        let mutable committed = false
 
-                                        schemaStatements
-                                        |> Array.iteri (fun index statement ->
-                                            logTraceStatement $"schema[{index}] start" statement
-                                            executeNonQuery connection statement
-                                            logTrace $"schema[{index}] done")
+                                        try
+                                            schemaStatements
+                                            |> Array.iteri (fun index statement ->
+                                                logTraceStatement $"schema[{index}] start" statement
+                                                executeNonQuery connection statement
+                                                logTrace $"schema[{index}] done")
+
+                                            executeNonQuery connection "COMMIT;"
+                                            committed <- true
+                                        finally
+                                            if not committed then
+                                                try
+                                                    executeNonQuery connection "ROLLBACK;"
+                                                with
+                                                | _ -> ()
 
                                     /// Coordinates local SQLite state for schema exists, including Grace status, object cache, or watch metadata.
                                     let schemaExists (connection: SqliteConnection) =
@@ -1684,6 +1687,25 @@ module LocalStateDb =
                                                     recreate <- true
 
                                                 if not recreate then
+                                                    // Older databases have the same status rows without the optional reference.
+                                                    for table in
+                                                        [
+                                                            "status_files"
+                                                            "object_cache_directory_files"
+                                                        ] do
+                                                        if not (columnExists connection table "saved_content_reference") then
+                                                            executeNonQuery connection "BEGIN IMMEDIATE;"
+
+                                                            try
+                                                                if not (columnExists connection table "saved_content_reference") then
+                                                                    executeNonQuery connection $"ALTER TABLE {table} ADD COLUMN saved_content_reference TEXT;"
+
+                                                                executeNonQuery connection "COMMIT;"
+                                                            with
+                                                            | ex ->
+                                                                executeNonQuery connection "ROLLBACK;"
+                                                                raise ex
+
                                                     logTrace "status_meta ensuring default row"
                                                     insertStatusMetaIfMissing connection
                                                     insertWatchJournalAppliedThroughIfMissing connection
@@ -1868,10 +1890,9 @@ module LocalStateDb =
 
             match normalizedPathFilter with
             | Some filter ->
-                whereClauses.Add("instr(lower(relative_path), lower($path_filter)) > 0")
-
-                command.Parameters.AddWithValue("$path_filter", filter)
-                |> ignore
+                // SQLite's lower() changes only A to Z, so SQL calls the .NET comparison. It stays in the WHERE clause so LIMIT counts only matching rows.
+                connection.CreateFunction("grace_path_matches", Func<string, bool>(watchJournalPathMatches filter), true)
+                whereClauses.Add("grace_path_matches(relative_path)")
             | None -> ()
 
             let whereSql =
@@ -2212,9 +2233,6 @@ module LocalStateDb =
                   (DifferenceType.Add
                   | DifferenceType.Delete) -> None
         | _ -> None
-
-    /// Reads a nullable text column from a journal query without converting database null into a trusted value.
-    let private readNullableText (reader: SqliteDataReader) ordinal = if reader.IsDBNull(ordinal) then None else Some(reader.GetString(ordinal))
 
     /// Reads a nullable journal text field without trusting SQLite's dynamic type coercion.
     let private tryReadNullableJournalText (reader: SqliteDataReader) ordinal fieldName =
@@ -3051,7 +3069,7 @@ module LocalStateDb =
             |> Seq.iter (fun file ->
                 executeNonQueryWithParams
                     connection
-                    "INSERT INTO object_cache_directory_files (directory_version_id, relative_path, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks) VALUES ($directory_version_id, $relative_path, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write) ON CONFLICT(directory_version_id, relative_path) DO UPDATE SET sha256_hash = excluded.sha256_hash, blake3_hash = excluded.blake3_hash, is_binary = excluded.is_binary, size_bytes = excluded.size_bytes, created_at_unix_ticks = excluded.created_at_unix_ticks, uploaded_to_object_storage = excluded.uploaded_to_object_storage, last_write_time_utc_ticks = excluded.last_write_time_utc_ticks;"
+                    "INSERT INTO object_cache_directory_files (directory_version_id, relative_path, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($directory_version_id, $relative_path, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference) ON CONFLICT(directory_version_id, relative_path) DO UPDATE SET sha256_hash = excluded.sha256_hash, blake3_hash = excluded.blake3_hash, is_binary = excluded.is_binary, size_bytes = excluded.size_bytes, created_at_unix_ticks = excluded.created_at_unix_ticks, uploaded_to_object_storage = excluded.uploaded_to_object_storage, last_write_time_utc_ticks = excluded.last_write_time_utc_ticks, saved_content_reference = excluded.saved_content_reference;"
                     (fun parameters ->
                         parameters.AddWithValue("$directory_version_id", directoryVersionId)
                         |> ignore
@@ -3072,6 +3090,14 @@ module LocalStateDb =
                         |> ignore
 
                         parameters.AddWithValue("$created_at", file.CreatedAt.ToUnixTimeTicks())
+                        |> ignore
+
+                        parameters.AddWithValue(
+                            "$reference",
+                            file.SavedContentReference
+                            |> Option.map box
+                            |> Option.defaultValue (box DBNull.Value)
+                        )
                         |> ignore
 
                         parameters.AddWithValue("$uploaded", (if file.UploadedToObjectStorage then 1 else 0))
@@ -3280,7 +3306,7 @@ module LocalStateDb =
                             use fileCommand = connection.CreateCommand()
 
                             fileCommand.CommandText <-
-                                "INSERT OR REPLACE INTO status_files (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write);"
+                                "INSERT OR REPLACE INTO status_files (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference);"
 
                             fileCommand.Parameters.Add("$relative_path", SqliteType.Text)
                             |> ignore
@@ -3304,6 +3330,9 @@ module LocalStateDb =
                             |> ignore
 
                             fileCommand.Parameters.Add("$created_at", SqliteType.Integer)
+                            |> ignore
+
+                            fileCommand.Parameters.Add("$reference", SqliteType.Text)
                             |> ignore
 
                             fileCommand.Parameters.Add("$uploaded", SqliteType.Integer)
@@ -3339,6 +3368,11 @@ module LocalStateDb =
                                     fileCommand.Parameters["$is_binary"].Value <- if file.IsBinary then 1 else 0
                                     fileCommand.Parameters["$size_bytes"].Value <- file.Size
                                     fileCommand.Parameters["$created_at"].Value <- file.CreatedAt.ToUnixTimeTicks()
+
+                                    fileCommand.Parameters["$reference"].Value <- file.SavedContentReference
+                                                                                  |> Option.map box
+                                                                                  |> Option.defaultValue (box DBNull.Value)
+
                                     fileCommand.Parameters["$uploaded"].Value <- if file.UploadedToObjectStorage then 1 else 0
                                     fileCommand.Parameters["$last_write"].Value <- file.LastWriteTimeUtc.Ticks
                                     fileCommand.ExecuteNonQuery() |> ignore))
@@ -3523,7 +3557,7 @@ module LocalStateDb =
                             return committedRevision
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     finally
                         connection.Dispose()
@@ -3646,6 +3680,8 @@ module LocalStateDb =
         }
 
     /// Inserts a missing branch boundary only while the exact materialized status root and absent-row decision remain current.
+    /// The expected status needs only its root identity, because the insert itself checks the saved status metadata and root
+    /// DirectoryVersion row in one transaction.
     let private establishRemoteReferenceBoundaryIfAbsentCore
         (dbPath: string)
         (expectedStatus: GraceStatus)
@@ -3654,9 +3690,7 @@ module LocalStateDb =
         (beforeCommit: unit -> unit)
         =
         task {
-            let mutable expectedRoot = LocalDirectoryVersion.Default
-
-            let hasExactMaterializedRoot =
+            let boundaryMatchesExpectedRoot =
                 boundary.RepositoryId <> RepositoryId.Empty
                 && boundary.BranchId <> BranchId.Empty
                 && boundary.DirectoryId <> DirectoryVersionId.Empty
@@ -3666,14 +3700,9 @@ module LocalStateDb =
                 && not (String.IsNullOrWhiteSpace(string boundary.Sha256Hash))
                 && not (String.IsNullOrWhiteSpace(string boundary.Blake3Hash))
                 && not (String.IsNullOrWhiteSpace boundary.EventCursor)
-                && not (isNull expectedStatus.Index)
-                && expectedStatus.Index.TryGetValue(expectedStatus.RootDirectoryId, &expectedRoot)
-                && expectedRoot.RelativePath = Grace.Shared.Constants.RootDirectoryPath
-                && expectedRoot.Sha256Hash = expectedStatus.RootDirectorySha256Hash
-                && expectedRoot.Blake3Hash = boundary.Blake3Hash
 
-            if not hasExactMaterializedRoot then
-                invalidArg (nameof expectedStatus) "Missing-cursor recovery requires a complete materialized status root matching the boundary."
+            if not boundaryMatchesExpectedRoot then
+                invalidArg (nameof expectedStatus) "Missing-cursor recovery requires a status root matching the boundary."
 
             cancellationToken.ThrowIfCancellationRequested()
             do! ensureDbInitialized dbPath
@@ -3722,7 +3751,7 @@ module LocalStateDb =
                             return ()
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
 
@@ -3819,7 +3848,7 @@ module LocalStateDb =
                             return ()
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
 
@@ -4107,7 +4136,7 @@ module LocalStateDb =
                             | value -> invalidOp $"Invalid Working Directory Update completion state '{value}'."
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
         }
@@ -4151,31 +4180,9 @@ module LocalStateDb =
                             executeNonQuery connection "COMMIT;"
                         with
                         | ex ->
-                            executeNonQuery connection "ROLLBACK;"
+                            rollbackAfterFailure connection
                             return raise ex
                     })
-        }
-
-    /// Evaluates is file version in object cache against parsed options and command state.
-    let isFileVersionInObjectCache (dbPath: string) (fileVersion: LocalFileVersion) =
-        task {
-            do! ensureDbInitialized dbPath
-            let connection = openConnection dbPath
-
-            try
-                use cmd = connection.CreateCommand()
-                cmd.CommandText <- "SELECT 1 FROM object_cache_directory_files WHERE relative_path = $relative_path AND sha256_hash = $sha256_hash LIMIT 1;"
-
-                cmd.Parameters.AddWithValue("$relative_path", fileVersion.RelativePath)
-                |> ignore
-
-                cmd.Parameters.AddWithValue("$sha256_hash", fileVersion.Sha256Hash)
-                |> ignore
-
-                use reader = cmd.ExecuteReader()
-                return reader.Read()
-            finally
-                connection.Dispose()
         }
 
     /// Evaluates is directory version in object cache against parsed options and command state.
@@ -4221,7 +4228,7 @@ module LocalStateDb =
                                 executeNonQuery connection "COMMIT;"
                             with
                             | ex ->
-                                executeNonQuery connection "ROLLBACK;"
+                                rollbackAfterFailure connection
                                 return raise ex
                         finally
                             connection.Dispose()
@@ -4310,7 +4317,7 @@ module LocalStateDb =
                                 use fileUpsertCommand = connection.CreateCommand()
 
                                 fileUpsertCommand.CommandText <-
-                                    "INSERT OR REPLACE INTO status_files (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write);"
+                                    "INSERT OR REPLACE INTO status_files (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference);"
 
                                 fileUpsertCommand.Parameters.Add("$relative_path", SqliteType.Text)
                                 |> ignore
@@ -4334,6 +4341,9 @@ module LocalStateDb =
                                 |> ignore
 
                                 fileUpsertCommand.Parameters.Add("$created_at", SqliteType.Integer)
+                                |> ignore
+
+                                fileUpsertCommand.Parameters.Add("$reference", SqliteType.Text)
                                 |> ignore
 
                                 fileUpsertCommand.Parameters.Add("$uploaded", SqliteType.Integer)
@@ -4369,6 +4379,11 @@ module LocalStateDb =
                                     fileUpsertCommand.Parameters["$is_binary"].Value <- if file.IsBinary then 1 else 0
                                     fileUpsertCommand.Parameters["$size_bytes"].Value <- file.Size
                                     fileUpsertCommand.Parameters["$created_at"].Value <- file.CreatedAt.ToUnixTimeTicks()
+
+                                    fileUpsertCommand.Parameters["$reference"].Value <- file.SavedContentReference
+                                                                                        |> Option.map box
+                                                                                        |> Option.defaultValue (box DBNull.Value)
+
                                     fileUpsertCommand.Parameters["$uploaded"].Value <- if file.UploadedToObjectStorage then 1 else 0
                                     fileUpsertCommand.Parameters["$last_write"].Value <- file.LastWriteTimeUtc.Ticks
                                     fileUpsertCommand.ExecuteNonQuery() |> ignore)
@@ -4388,7 +4403,7 @@ module LocalStateDb =
                                 return committedRevision
                             with
                             | ex ->
-                                executeNonQuery connection "ROLLBACK;"
+                                rollbackAfterFailure connection
                                 return raise ex
                         finally
                             connection.Dispose()
@@ -4458,6 +4473,7 @@ module LocalStateDb =
             SizeBytes: int64
             CreatedAt: Instant
             UploadedToObjectStorage: bool
+            SavedContentReference: string option
             LastWriteTimeUtc: DateTime
         }
 
@@ -4518,7 +4534,7 @@ module LocalStateDb =
                 use fileCommand = connection.CreateCommand()
 
                 fileCommand.CommandText <-
-                    "SELECT relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks FROM status_files;"
+                    "SELECT relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference FROM status_files;"
 
                 use fileReader = fileCommand.ExecuteReader()
 
@@ -4545,6 +4561,7 @@ module LocalStateDb =
                             SizeBytes = sizeBytes
                             CreatedAt = createdAt
                             UploadedToObjectStorage = uploaded
+                            SavedContentReference = if fileReader.IsDBNull(10) then None else Some(fileReader.GetString(10))
                             LastWriteTimeUtc = lastWriteTimeUtc
                         }
                     )
@@ -4574,6 +4591,8 @@ module LocalStateDb =
                             file.CreatedAt
                             file.UploadedToObjectStorage
                             file.LastWriteTimeUtc
+
+                    let localFile = { localFile with SavedContentReference = file.SavedContentReference }
 
                     let mutable existing = Unchecked.defaultof<List<LocalFileVersion>>
 
@@ -4731,8 +4750,14 @@ module LocalStateDb =
 
                                 use fileCommand = connection.CreateCommand()
 
+                                let referenceColumn =
+                                    if columnExists connection "status_files" "saved_content_reference" then
+                                        "saved_content_reference"
+                                    else
+                                        "NULL"
+
                                 fileCommand.CommandText <-
-                                    "SELECT relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks FROM status_files;"
+                                    $"SELECT relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, {referenceColumn} FROM status_files;"
 
                                 use fileReader = fileCommand.ExecuteReader()
 
@@ -4748,6 +4773,7 @@ module LocalStateDb =
                                             SizeBytes = fileReader.GetInt64(6)
                                             CreatedAt = Instant.FromUnixTimeTicks(fileReader.GetInt64(7))
                                             UploadedToObjectStorage = fileReader.GetInt64(8) = 1L
+                                            SavedContentReference = if fileReader.IsDBNull(10) then None else Some(fileReader.GetString(10))
                                             LastWriteTimeUtc = DateTime(fileReader.GetInt64(9), DateTimeKind.Utc)
                                         }
                                     )
@@ -4854,6 +4880,8 @@ module LocalStateDb =
                                                 file.CreatedAt
                                                 file.UploadedToObjectStorage
                                                 file.LastWriteTimeUtc
+
+                                        let localFile = { localFile with SavedContentReference = file.SavedContentReference }
 
                                         let mutable existing = Unchecked.defaultof<List<LocalFileVersion>>
 

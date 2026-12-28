@@ -1,34 +1,24 @@
 namespace Grace.Server.Tests
 
-open FSharp.Control
 open FSharpPlus
 open Grace.Server.Tests.Services
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Errors
-open Microsoft.Extensions.Logging
 open NUnit.Framework
 open System
-open System.Net.Http.Json
 open System.Net
 open System.Threading.Tasks
 open System.IO
-open System.Text
 open System.Diagnostics
 open Grace.Types.Common
 open Grace.Types
 open Grace.Types.Library
 open System.Net.Http
-open Grace.Shared.Validation
 
 /// Covers repository scenarios.
 [<Parallelizable(ParallelScope.All)>]
 type Repository() =
-
-    let log =
-        LoggerFactory
-            .Create(fun builder -> builder.AddConsole().AddDebug() |> ignore)
-            .CreateLogger("RepositoryTests")
 
     /// Grant a role on just the Repository under test.
     let grantRepositoryRoleAsync repositoryId user role =
@@ -209,9 +199,6 @@ type Repository() =
         Assert.That(status, Is.EqualTo(HttpStatusCode.BadRequest), responseText)
         let error = deserialize<GraceError> responseText
         Assert.That(error.Error, Is.EqualTo(getErrorMessage RepositoryError.RepositoryNameAlreadyExists), responseText)
-
-    /// Exposes test context for test diagnostics.
-    member val public TestContext = TestContext.CurrentContext with get, set
 
     /// Verifies a second repository can't take a name its organization already uses, so a name means one repository.
     [<Test>]
@@ -431,12 +418,11 @@ type Repository() =
 
     /// Verifies the set description with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithValidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
             let parameters = Parameters.Repository.SetRepositoryDescriptionParameters()
-            let expectedDescription = $"Description set at {getCurrentInstantGeneral ()}."
+            let expectedDescription = $"Description set at {getCurrentInstantExtended ()}."
 
             parameters.Description <- expectedDescription
             parameters.OwnerId <- ownerId
@@ -458,11 +444,10 @@ type Repository() =
 
     /// Verifies the set description with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryDescriptionParameters()
-            parameters.Description <- $"Description set at {getCurrentInstantGeneral ()}."
+            parameters.Description <- $"Description set at {getCurrentInstantExtended ()}."
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- "not a guid"
@@ -475,7 +460,6 @@ type Repository() =
 
     /// Verifies the set description with empty description scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetDescriptionWithEmptyDescription() =
         task {
             let! repositoryId = createRepositoryAsync ()
@@ -513,10 +497,10 @@ type Repository() =
 
     /// Verifies the set save days with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSaveDaysWithValidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
+            do! grantRepositoryAdminAsync repositoryId
             let parameters = Parameters.Repository.SetSaveDaysParameters()
             parameters.SaveDays <- 17.5f
             parameters.OwnerId <- ownerId
@@ -533,14 +517,15 @@ type Repository() =
 
     /// Verifies the set save days with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetSaveDaysWithInvalidValues() =
         task {
+            let! repositoryId = createRepositoryAsync ()
+            do! grantRepositoryAdminAsync repositoryId
             let parameters = Parameters.Repository.SetSaveDaysParameters()
             parameters.SaveDays <- -1f
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryIds[(rnd.Next(0, numberOfRepositories))]
+            parameters.RepositoryId <- repositoryId
 
             let! response = Client.PostAsync("/repository/setSaveDays", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
@@ -551,10 +536,10 @@ type Repository() =
 
     /// Verifies the set checkpoint days with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetCheckpointDaysWithValidValues() =
         task {
             let! repositoryId = createRepositoryAsync ()
+            do! grantRepositoryAdminAsync repositoryId
             let parameters = Parameters.Repository.SetCheckpointDaysParameters()
             parameters.CheckpointDays <- 17.5f
             parameters.OwnerId <- ownerId
@@ -571,14 +556,15 @@ type Repository() =
 
     /// Verifies the set checkpoint days with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetCheckpointDaysWithInvalidValues() =
         task {
+            let! repositoryId = createRepositoryAsync ()
+            do! grantRepositoryAdminAsync repositoryId
             let parameters = Parameters.Repository.SetCheckpointDaysParameters()
             parameters.CheckpointDays <- -1f
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryIds[(rnd.Next(0, numberOfRepositories))]
+            parameters.RepositoryId <- repositoryId
 
             let! response = Client.PostAsync("/repository/setCheckpointDays", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest))
@@ -589,7 +575,6 @@ type Repository() =
 
     /// Verifies the get branches with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.GetBranchesWithValidValues() =
         task {
             let parameters = Parameters.Repository.GetBranchesParameters()
@@ -605,7 +590,6 @@ type Repository() =
 
     /// Verifies the get branches with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.GetBranchesWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.GetBranchesParameters()
@@ -619,34 +603,48 @@ type Repository() =
             Assert.That(error.Error, Is.EqualTo(getErrorMessage RepositoryError.InvalidOwnerId))
         }
 
-    /// A Repository grant must survive logical deletion without giving the administrator system access.
+    /// Contributors can Save and Checkpoint, but only administrators can change retention, even after restoration.
     [<Test>]
-    member _.RepositoryAdministrationRequiresAdmin() =
+    member this.RepositoryAdministrationRequiresAdmin() =
+        /// Send the same change as each caller with a fresh correlation ID. This generic helper stays outside the task because a Debug
+        /// build can't statically compile a task that defines one (FS3511).
+        let post (repo: string) (client: HttpClient) (expected: HttpStatusCode) route (request: #Parameters.Repository.RepositoryParameters) =
+            task {
+                request.OwnerId <- ownerId
+                request.OrganizationId <- organizationId
+                request.RepositoryId <- repo
+                request.CorrelationId <- generateCorrelationId ()
+                use! response = client.PostAsync("/repository/" + route, createJsonContent request)
+                Assert.That(response.StatusCode, Is.EqualTo(expected), route)
+            }
+
         task {
             let! repo = createRepositoryAsync ()
+            do! grantRepositoryAdminAsync repo
             let user = string (Guid.NewGuid())
             do! grantRepositoryRoleAsync repo user "RepositoryContributor"
             use contributor = clientFor user
             let adminId = string (Guid.NewGuid())
             use admin = clientFor adminId
 
-            /// Send the same change as each caller with a fresh correlation ID.
-            let post (client: HttpClient) (expected: HttpStatusCode) route (request: #Parameters.Repository.RepositoryParameters) =
-                task {
-                    request.OwnerId <- ownerId
-                    request.OrganizationId <- organizationId
-                    request.RepositoryId <- repo
-                    request.CorrelationId <- generateCorrelationId ()
-                    use! response = client.PostAsync("/repository/" + route, createJsonContent request)
-                    Assert.That(response.StatusCode, Is.EqualTo(expected), route)
-                }
-
             /// Exercise each setting with a value different from the initial value.
             let changeSettings client expected =
                 task {
-                    do! post client expected "setAnonymousAccess" (Parameters.Repository.SetAnonymousAccessParameters(AnonymousAccess = true))
-                    do! post client expected "setLogicalDeleteDays" (Parameters.Repository.SetLogicalDeleteDaysParameters(LogicalDeleteDays = 17.0f))
-                    do! post client expected "setStatus" (Parameters.Repository.SetRepositoryStatusParameters(Status = "Suspended"))
+                    do! post repo client expected "setAnonymousAccess" (Parameters.Repository.SetAnonymousAccessParameters(AnonymousAccess = true))
+                    do! post repo client expected "setLogicalDeleteDays" (Parameters.Repository.SetLogicalDeleteDaysParameters(LogicalDeleteDays = 17.0f))
+                    do! post repo client expected "setSaveDays" (Parameters.Repository.SetSaveDaysParameters(SaveDays = 12.0f))
+                    do! post repo client expected "setCheckpointDays" (Parameters.Repository.SetCheckpointDaysParameters(CheckpointDays = 42.0f))
+                    do! post repo client expected "setDiffCacheDays" (Parameters.Repository.SetDiffCacheDaysParameters(DiffCacheDays = 3.0f))
+
+                    do!
+                        post
+                            repo
+                            client
+                            expected
+                            "setDirectoryVersionCacheDays"
+                            (Parameters.Repository.SetDirectoryVersionCacheDaysParameters(DirectoryVersionCacheDays = 4.0f))
+
+                    do! post repo client expected "setStatus" (Parameters.Repository.SetRepositoryStatusParameters(Status = "Suspended"))
                 }
 
             let! before = getRepositoryAsync repo
@@ -655,7 +653,40 @@ type Repository() =
             let! unchanged = getRepositoryAsync repo
             Assert.That(unchanged.AnonymousAccess, Is.EqualTo(before.AnonymousAccess))
             Assert.That(unchanged.LogicalDeleteDays, Is.EqualTo(before.LogicalDeleteDays))
+            Assert.That(unchanged.SaveDays, Is.EqualTo(before.SaveDays))
+            Assert.That(unchanged.CheckpointDays, Is.EqualTo(before.CheckpointDays))
+            Assert.That(unchanged.DiffCacheDays, Is.EqualTo(before.DiffCacheDays))
+            Assert.That(unchanged.DirectoryVersionCacheDays, Is.EqualTo(before.DirectoryVersionCacheDays))
             Assert.That(unchanged.RepositoryStatus, Is.EqualTo(before.RepositoryStatus))
+
+            // The initial Branch disallows Save and Checkpoint. Use a contributor's child Branch with the default permissions.
+            let! parent = this.GetDefaultBranchAsync repo
+            let child = Parameters.Branch.CreateBranchParameters()
+            child.OwnerId <- ownerId
+            child.OrganizationId <- organizationId
+            child.RepositoryId <- repo
+            child.BranchId <- string (Guid.NewGuid())
+            child.BranchName <- $"Retention{Guid.NewGuid():N}"
+            child.ParentBranchId <- string parent.BranchId
+            child.ParentBranchName <- parent.BranchName
+            child.ReferenceId <- Guid.NewGuid()
+            child.CorrelationId <- generateCorrelationId ()
+            use! created = contributor.PostAsync("/branch/create", createJsonContent child)
+            Assert.That(created.StatusCode, Is.EqualTo(HttpStatusCode.OK), "create Branch")
+
+            for route in [ "/branch/save"; "/branch/checkpoint" ] do
+                let request = Parameters.Branch.CreateReferenceParameters()
+                request.OwnerId <- ownerId
+                request.OrganizationId <- organizationId
+                request.RepositoryId <- repo
+                request.BranchId <- child.BranchId
+                request.ReferenceId <- Guid.NewGuid()
+                request.DirectoryVersionId <- parent.LatestPromotion.DirectoryId
+                request.Sha256Hash <- parent.LatestPromotion.Sha256Hash
+                request.Message <- "Contributor retention test"
+                request.CorrelationId <- generateCorrelationId ()
+                use! response = contributor.PostAsync(route, createJsonContent request)
+                Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), route)
 
             do! grantRepositoryRoleAsync repo adminId "RepositoryAdmin"
             let systemRoles = Parameters.Access.ListRoleAssignmentsParameters(ScopeKind = "system", CorrelationId = generateCorrelationId ())
@@ -663,21 +694,24 @@ type Repository() =
             Assert.That(systemResponse.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden))
 
             do! deleteRepositoryAsync organizationId repo
-            do! post contributor HttpStatusCode.Forbidden "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
+            do! post repo contributor HttpStatusCode.Forbidden "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
             let! deleted = getRepositoryAsync repo
             Assert.That(deleted.DeletedAt.IsSome, Is.True)
-            do! post admin HttpStatusCode.OK "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
+            do! post repo admin HttpStatusCode.OK "undelete" (Parameters.Repository.UndeleteRepositoryParameters())
             do! changeSettings admin HttpStatusCode.OK
             let! restored = getRepositoryAsync repo
             Assert.That(restored.DeletedAt.IsNone, Is.True)
             Assert.That(restored.AnonymousAccess, Is.True)
             Assert.That(restored.LogicalDeleteDays, Is.EqualTo(17.0f))
+            Assert.That(restored.SaveDays, Is.EqualTo(12.0f))
+            Assert.That(restored.CheckpointDays, Is.EqualTo(42.0f))
+            Assert.That(restored.DiffCacheDays, Is.EqualTo(3.0f))
+            Assert.That(restored.DirectoryVersionCacheDays, Is.EqualTo(4.0f))
             Assert.That(restored.RepositoryStatus, Is.EqualTo(RepositoryStatus.Suspended))
         }
 
     /// Verifies the set status with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetStatusWithValidValues() =
         task {
             let! repo = createRepositoryAsync ()
@@ -699,7 +733,6 @@ type Repository() =
 
     /// Verifies the set status with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetStatusWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryStatusParameters()
@@ -716,7 +749,6 @@ type Repository() =
 
     /// Verifies the set status with empty status scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetStatusWithEmptyStatus() =
         task {
             let! repo = createRepositoryAsync ()
@@ -736,7 +768,6 @@ type Repository() =
 
     /// Verifies the set visibility with valid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetVisibilityWithValidValues() =
         task {
             let! repositoryId, before = this.CreateFreshRepositoryForConnectAsync()
@@ -767,7 +798,6 @@ type Repository() =
 
     /// Verifies the set visibility with invalid values scenario.
     [<Test>]
-    [<Repeat(1)>]
     member public this.SetVisibilityWithInvalidValues() =
         task {
             let parameters = Parameters.Repository.SetRepositoryVisibilityParameters()

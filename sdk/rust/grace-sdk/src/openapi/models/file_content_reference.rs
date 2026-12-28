@@ -47,9 +47,9 @@ impl Default for Class {
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum ReferenceType {
-    #[serde(rename = "WholeFileContent")]
+    #[serde(rename = "wholeFileContent")]
     WholeFileContent,
-    #[serde(rename = "FileManifest")]
+    #[serde(rename = "fileManifest")]
     FileManifest,
 }
 

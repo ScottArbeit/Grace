@@ -1,6 +1,5 @@
 namespace Grace.Actors
 
-open FSharp.Control
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
@@ -18,19 +17,36 @@ open Grace.Types.Owner
 open Grace.Types.Reminder
 open Grace.Types.Common
 open Microsoft.Extensions.Logging
-open NodaTime
 open Orleans
 open Orleans.Runtime
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Linq
-open System.Runtime.Serialization
-open System.Text.Json
 open System.Threading.Tasks
 
 /// Groups Orleans actor helpers for owner keys, proxies, state, or workflow transitions.
 module Owner =
+
+    /// Clear the affected names before saving so local lookups can only repopulate them from saved events.
+    let internal saveOwnerEvent currentName eventType (clearOwnerId: string -> Task) (write: unit -> Task) : Task =
+        let names =
+            match eventType with
+            | OwnerEventType.Created (_, name) -> [ name ]
+            | OwnerEventType.NameSet name -> [ currentName; name ]
+            | _ -> []
+
+        if names.IsEmpty then
+            write ()
+        else
+            clearNamesThenWrite
+                nameLookupGate
+                names
+                ownerNameKey
+                (fun name ->
+                    memoryCache.RemoveOwnerNameEntry name
+                    clearOwnerId name)
+                write
 
     /// Implements the Orleans grain for owner actor.
     type OwnerActor([<PersistentState(StateName.Owner, Constants.GraceActorStorage)>] state: IPersistentState<List<OwnerEvent>>) =
@@ -64,19 +80,28 @@ module Owner =
             Task.CompletedTask
 
         /// Applies one persisted Owner event to this activation's in-memory state.
-        member private this.ApplyEvent ownerEvent =
+        member private this.ApplyEvent(ownerEvent: OwnerEvent) =
             task {
                 try
-                    state.State.Add(ownerEvent)
+                    /// Append only after the name grains have been cleared, so a failed clear cannot leave an unsaved event.
+                    let write () =
+                        log.LogInformation(
+                            "{CurrentInstant}: Owner.Actor writing state. CorrelationId: {CorrelationId}; OwnerId: {OwnerId}.",
+                            getCurrentInstantExtended (),
+                            ownerEvent.Metadata.CorrelationId,
+                            ownerDto.OwnerId
+                        )
 
-                    log.LogInformation(
-                        "{CurrentInstant}: Owner.Actor writing state. CorrelationId: {CorrelationId}; OwnerId: {OwnerId}.",
-                        getCurrentInstantExtended (),
-                        ownerEvent.Metadata.CorrelationId,
-                        ownerDto.OwnerId
-                    )
+                        state.State.Add(ownerEvent)
+                        state.WriteStateAsync()
 
-                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                    /// Clear the grain for the spelling being released or claimed.
+                    let clearOwnerId name =
+                        let correlationId = ownerEvent.Metadata.CorrelationId
+                        let actor = OwnerName.CreateActorProxy name correlationId
+                        actor.ClearOwnerId correlationId
+
+                    do! saveOwnerEvent ownerDto.OwnerName ownerEvent.Event clearOwnerId write
 
                     if Option.isSome (PhysicalDeletionGuard.ownerDeletionEvent ownerEvent) then
                         this.ForgetCachedDeletedState()
@@ -322,18 +347,7 @@ module Owner =
                                 task {
                                     match command with
                                     | OwnerCommand.Create (ownerId, ownerName) -> return Ok(OwnerEventType.Created(ownerId, ownerName))
-                                    | OwnerCommand.SetName newName ->
-                                        // Clear the OwnerNameActor for the old name.
-                                        let ownerNameActor = OwnerName.CreateActorProxy ownerDto.OwnerName metadata.CorrelationId
-                                        do! ownerNameActor.ClearOwnerId metadata.CorrelationId
-                                        memoryCache.RemoveOwnerNameEntry ownerDto.OwnerName
-
-                                        // Set the OwnerNameActor for the new name.
-                                        let ownerNameActor = OwnerName.CreateActorProxy ownerDto.OwnerName metadata.CorrelationId
-                                        do! ownerNameActor.SetOwnerId ownerDto.OwnerId metadata.CorrelationId
-                                        memoryCache.CreateOwnerNameEntry newName ownerDto.OwnerId
-
-                                        return Ok(OwnerEventType.NameSet newName)
+                                    | OwnerCommand.SetName newName -> return Ok(OwnerEventType.NameSet newName)
                                     | OwnerCommand.SetType ownerType -> return Ok(OwnerEventType.TypeSet ownerType)
                                     | OwnerCommand.SetSearchVisibility searchVisibility -> return Ok(OwnerEventType.SearchVisibilitySet searchVisibility)
                                     | OwnerCommand.SetDescription description -> return Ok(OwnerEventType.DescriptionSet description)

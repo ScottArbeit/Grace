@@ -1,5 +1,5 @@
 // Calls the built generated GetBranch operation against an in-process HTTP endpoint. The response bodies below are
-// handwritten PascalCase Grace envelopes, so the check does not depend on the generated serializer.
+// handwritten Grace envelopes with the camelCase enum values Grace Server sends, so the check does not depend on the generated serializer.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
@@ -25,7 +25,7 @@ const promotion = {
   DirectoryId: "33a4e36b-828f-4fae-9343-50b6560dc842",
   Sha256Hash: "805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243",
   Blake3Hash: "9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d",
-  ReferenceType: "Promotion",
+  ReferenceType: "promotion",
   ReferenceText: "Promote release candidate.",
   Links: [],
   CreatedAt: "2026-06-04T18:15:00Z",
@@ -42,7 +42,7 @@ const absent = {
   DirectoryId: zero,
   Sha256Hash: "",
   Blake3Hash: "",
-  ReferenceType: "Save",
+  ReferenceType: "save",
   ReferenceText: "",
   Links: [],
   CreatedAt: "2000-01-01T00:00:00Z",
@@ -102,7 +102,7 @@ function readLatestSlot(name, slot) {
       [slot.OwnerId, slot.OrganizationId, slot.RepositoryId, slot.BranchId, slot.DirectoryId].every((id) => id === zero) &&
       slot.Sha256Hash === "" &&
       slot.Blake3Hash === "" &&
-      slot.ReferenceType === "Save" &&
+      slot.ReferenceType === "save" &&
       slot.ReferenceText === "" &&
       Array.isArray(slot.Links) &&
       slot.Links.length === 0 &&

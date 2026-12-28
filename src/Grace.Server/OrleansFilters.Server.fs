@@ -3,6 +3,8 @@ namespace Grace.Server
 #nowarn "44"
 
 open Grace.Actors.Constants
+open Grace.Actors.BranchRelationships
+open Grace.Types.Branch
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Types
@@ -10,6 +12,7 @@ open Grace.Server.ApplicationContext
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
+open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open Orleans
 open Orleans.Hosting
@@ -42,6 +45,15 @@ module Orleans =
                         /// Implements first grain key segment for the server request pipeline.
                         let firstGrainKeySegment () = $"{grainId.Key}".Split('|')[0]
 
+                        /// Reads the parent's ID from the grain's own key, so no request can choose where the record is read or written.
+                        let parentKey () =
+                            let mutable parentId: string = null
+                            grainId.GetGuidKey(&parentId) |> ignore
+
+                            match Guid.TryParse parentId with
+                            | true, id when id <> Guid.Empty -> $"{id}"
+                            | _ -> invalidOp $"Grain {grainId} has no parent ID in its key. Create its proxy with ActorProxy."
+
                         let partitionKey =
                             match grainType with
                             | StateName.AccessControl -> Grace.Actors.AccessControl.getPartitionScope (grainId.Key.ToString())
@@ -54,7 +66,6 @@ module Orleans =
                             | StateName.DedupeBlockWindows -> grainId.Key.ToString()
                             | StateName.DedupeTokenPosting -> grainId.Key.ToString()
                             | StateName.FileAppearance -> repositoryId ()
-                            | StateName.NamedSection -> repositoryId ()
                             | StateName.Organization -> StateName.Organization
                             | StateName.Owner -> StateName.Owner
                             | StateName.PersonalAccessToken -> grainId.Key.ToString()
@@ -77,7 +88,9 @@ module Orleans =
                             | StateName.Review -> repositoryId ()
                             | StateName.User -> StateName.User
                             | StateName.UploadSession -> repositoryId ()
-                            | StateName.WorkItem -> repositoryId ()
+                            // Keyed by the grain's own RepositoryId, so no request can choose which Repository's rules are read.
+                            | StateName.WebhookRules -> $"{grainId.GetGuidKey()}"
+                            | StateName.WorkItem -> parentKey ()
                             | StateName.WorkItemNumberCounter -> repositoryId ()
                             | _ ->
                                 raise (
@@ -125,6 +138,70 @@ module Orleans =
                         return Cosmos.CosmosDocumentKey(ids.GetId(grainType, grainId), values)
                     }
                 )
+
+    /// Resolve Branch ids using exactly the provider used for Orleans activation reads.
+    type private BranchDocumentIds(options: Microsoft.Extensions.Options.IOptions<Orleans.Configuration.ClusterOptions>) =
+        let ids = Cosmos.DefaultDocumentIdProvider(options)
+
+        interface IDocumentIds with
+            member _.Id grain = ids.GetId(StateName.Branch, grain)
+
+    /// Keep Orleans reads and other grain types unchanged. Write the index in the same item as the events.
+    type private BranchStorage(inner: Storage.IGrainStorage, ids: IDocumentIds) =
+        interface Storage.IGrainStorage with
+            member _.ReadStateAsync<'T>(name, grain, state: IGrainState<'T>) = inner.ReadStateAsync(name, grain, state)
+
+            member _.WriteStateAsync<'T>(name, grain, state: IGrainState<'T>) : Task =
+                if name <> StateName.Branch then
+                    inner.WriteStateAsync(name, grain, state)
+                else
+                    task {
+                        let repository = getRepositoryId ()
+                        let id = ids.Id grain
+                        let events = unbox<List<BranchEvent>> (box state.State)
+                        let document = envelope repository grain id events
+                        let! version = write repository grain id state.ETag document
+                        state.ETag <- version
+                        state.RecordExists <- true
+                    }
+                    :> Task
+
+            member _.ClearStateAsync<'T>(name, grain, state: IGrainState<'T>) : Task =
+                if name <> StateName.Branch then
+                    inner.ClearStateAsync(name, grain, state)
+                else
+                    task {
+                        let repository = getRepositoryId ()
+                        let id = ids.Id grain
+                        require (not (String.IsNullOrWhiteSpace state.ETag))
+                        let! version = write repository grain id state.ETag (envelope repository grain id null)
+                        state.ETag <- version
+                        state.State <- unbox<'T> (box (List<BranchEvent>()))
+                        state.RecordExists <- false
+                    }
+                    :> Task
+
+    type ISiloBuilder with
+
+        /// Registers the Cosmos DB storage that Grace's actors save through. Every actor save passes through the wrapper that
+        /// retires the actor when the save fails (Issue #1674). Grace Server and the silo tests both call this.
+        member silo.AddGraceActorStorage(configure: Cosmos.CosmosGrainStorageOptions -> unit) =
+            // Only the wrapper asks for the storage under this name. Actors ask for GraceActorStorage.
+            let cosmosStorage = "cosmosactorstorage"
+
+            silo.Services.AddKeyedSingleton<Cosmos.IDocumentIdProvider, GraceDocumentIdProvider>(cosmosStorage)
+            |> ignore
+
+            silo.Services.AddSingleton<IDocumentIds, BranchDocumentIds>()
+            |> ignore
+
+            silo.Services.AddSingleton<IStore, CosmosStore>()
+            |> ignore
+
+            Grace.Actors.RetireOnFailedSave.addStorage silo.Services Constants.GraceActorStorage Constants.backoffWithJitter (fun services ->
+                BranchStorage(services.GetRequiredKeyedService<Storage.IGrainStorage> cosmosStorage, services.GetRequiredService<IDocumentIds>()))
+
+            silo.AddCosmosGrainStorage(cosmosStorage, configure)
 
     /// Centralizes pre‑ and post‑invoke behavior for all grains.
     type CorrelationLoggingFilter() =

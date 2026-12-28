@@ -800,8 +800,22 @@ module WebhookDispatch =
             return result
         }
 
-    /// Dispatches a committed event to every enabled matching rule. The event-level current-source read gates the
-    /// whole dispatch, and `recheckSource` runs again for each rule just before its initial delivery.
+    /// Reads the saved webhook rules of the Repository an event belongs to. An event that sends no webhook reads nothing.
+    /// A failed read raises, so the event is retried instead of being treated as having no rules.
+    let readRulesForEvent
+        (readRules: RepositoryId -> CorrelationId -> Task<WebhookRule array>)
+        currentSourceAllowsProjection
+        (correlationId: CorrelationId)
+        (graceEvent: GraceEvent)
+        =
+        task {
+            match tryCreateDispatchEvent currentSourceAllowsProjection graceEvent with
+            | Option.None -> return Array.empty
+            | Option.Some (_, scope, _, _) -> return! readRules scope.RepositoryId correlationId
+        }
+
+    /// Dispatches a committed event to every enabled rule in `savedRules` that matches it. The event-level current-source
+    /// read gates the whole dispatch, and `recheckSource` runs again for each rule just before its initial delivery.
     let dispatchCommittedEventAsyncWithCurrentVisibility
         (logger: ILogger)
         (configuration: IConfiguration)
@@ -809,6 +823,7 @@ module WebhookDispatch =
         (transport: IOutboundWebhookTransport)
         (recheckSource: DeliverySourceRecheck)
         currentSourceAllowsProjection
+        (savedRules: WebhookRule array)
         (graceEvent: GraceEvent)
         (cancellationToken: CancellationToken)
         =
@@ -817,7 +832,7 @@ module WebhookDispatch =
                 match tryCreateDispatchEvent currentSourceAllowsProjection graceEvent with
                 | Option.None -> return DispatchResult.Empty
                 | Option.Some (definition, scope, dedupeKey, payloadJson) ->
-                    let rules = WebhookStore.listEnabledRulesForEvent scope definition.Name definition.Version
+                    let rules = WebhookStore.listEnabledRulesForEvent scope definition.Name definition.Version savedRules
                     let mutable deliveredCount = 0
                     let mutable failedCount = 0
                     let mutable duplicateCount = 0

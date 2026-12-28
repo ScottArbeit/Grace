@@ -8,7 +8,6 @@ open Grace.Shared.Utilities
 open Grace.Types
 open Grace.Types.Branch
 open Grace.Types.Common
-open Grace.Types.DirectoryVersion
 open Grace.Types.Events
 open Grace.Types.Organization
 open Grace.Types.Owner
@@ -151,7 +150,7 @@ module private DeadLetterRuntime =
             | _ -> false
         | GraceEvent.DirectoryVersionEvent directoryVersionEvent ->
             match directoryVersionEvent.Event with
-            | DirectoryVersionEventType.Created directoryVersion ->
+            | DirectoryVersionNotificationType.Created directoryVersion ->
                 directoryVersion.DirectoryVersionId = fixture.DirectoryVersionId
                 && directoryVersion.OwnerId = fixture.OwnerId
                 && directoryVersion.OrganizationId = fixture.OrganizationId
@@ -412,10 +411,9 @@ type ManifestContributionDeadLetterMeasurementTests() =
                         "--untracked-files=all"
                     |]
 
-            let worktreeState = if String.IsNullOrWhiteSpace status then "clean" else status
             use writer = new EvidenceWriter(evidenceDirectory, BaselineRuntime.MaximumRecordBytes)
             let plan = [| "dead-letter" |]
-            writer.Append(MeasurementRun.Create(runId, commitSha, worktree, worktreeState, command, evidenceDirectory, plan))
+            writer.Append(MeasurementRun.Create(runId, commitSha, worktree, status, command, evidenceDirectory, plan))
             let assertions = ResizeArray<MeasurementAssertion>()
             let failures = ResizeArray<string>()
             let mutable host: TestHostState option = None

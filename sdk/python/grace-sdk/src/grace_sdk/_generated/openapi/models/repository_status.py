@@ -27,10 +27,10 @@ class RepositoryStatus(str, Enum):
     """
     allowed enum values
     """
-    ACTIVE = 'Active'
-    SUSPENDED = 'Suspended'
-    CLOSED = 'Closed'
-    DELETED = 'Deleted'
+    ACTIVE = 'active'
+    SUSPENDED = 'suspended'
+    CLOSED = 'closed'
+    DELETED = 'deleted'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

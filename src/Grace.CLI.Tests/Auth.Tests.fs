@@ -4,7 +4,11 @@ open FsUnit
 open Grace.CLI
 open Grace.CLI.Command
 open Grace.Shared
+open Grace.Shared.Client.Configuration
+open Grace.Shared.Parameters.Auth
+open Grace.Shared.Parameters.Storage
 open Grace.Types
+open Grace.Types.Common
 open NodaTime
 open NUnit.Framework
 open Spectre.Console
@@ -178,10 +182,14 @@ module AuthTests =
                         let! read = stream.ReadAsync(buffer, 0, min buffer.Length remaining)
 
                         if read = 0 then streamOpen <- false else remaining <- remaining - read
+
+            let requestLine = Encoding.ASCII.GetString(received.ToArray(), 0, headerEnd)
+            return requestLine.Split(' ')[1]
         }
 
-    /// Runs the supplied action with single http response applied.
-    let private withSingleHttpResponse (statusCode: int) (reasonPhrase: string) (body: string) (action: unit -> unit) =
+    /// Records each request path before sending the scripted response.
+    let private withRecordedResponses (statusCode: int) (reasonPhrase: string) (body: string) action =
+        let paths = Collections.Concurrent.ConcurrentQueue<string>()
         use listener = new TcpListener(IPAddress.Loopback, 0)
         use cancellation = new CancellationTokenSource()
         listener.Start()
@@ -191,7 +199,8 @@ module AuthTests =
             task {
                 use client = client
                 use stream = client.GetStream()
-                do! readFullRequestAsync stream
+                let! path = readFullRequestAsync stream
+                paths.Enqueue(path)
                 let bodyBytes = Encoding.UTF8.GetBytes(body)
 
                 let responseHeaders = $"HTTP/1.1 {statusCode} {reasonPhrase}\r\nContent-Length: {bodyBytes.Length}\r\nConnection: close\r\n\r\n"
@@ -225,13 +234,142 @@ module AuthTests =
         let port = (listener.LocalEndpoint :?> IPEndPoint).Port
 
         try
-            withEnv Constants.EnvironmentVariables.GraceServerUri (Some $"http://127.0.0.1:{port}") action
+            action $"http://127.0.0.1:{port}" paths
         finally
             cancellation.Cancel()
             listener.Stop()
 
             if not (serverTask.Wait(TimeSpan.FromSeconds(5.0))) then
                 Assert.Fail("Timed out waiting for the test HTTP responder to stop.")
+
+    /// Sets the environment URI for tests that only need the response.
+    let private withSingleHttpResponse statusCode reasonPhrase body action =
+        withRecordedResponses statusCode reasonPhrase body (fun uri _ -> withEnv Constants.EnvironmentVariables.GraceServerUri (Some uri) action)
+
+    /// Keeps configuration reads and SDK authentication inside a disposable test directory.
+    let private withServerSelection action =
+        let original = Environment.CurrentDirectory
+        let root = Directory.CreateTempSubdirectory()
+        let token = PersonalAccessToken.formatToken "user-1" (Guid.NewGuid()) (Array.zeroCreate 32)
+
+        try
+            Environment.CurrentDirectory <- root.FullName
+            resetConfiguration ()
+            withEnv Constants.EnvironmentVariables.GraceToken (Some token) action
+        finally
+            resetConfiguration ()
+            Environment.CurrentDirectory <- original
+            root.Delete(true)
+
+    /// Writes the server to graceconfig.json so the caller must load it from disk.
+    let private configureServer uri =
+        let directory = Directory.CreateDirectory(Constants.GraceConfigDirectory)
+        let configuration = GraceConfiguration(ServerUri = uri, ObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage)
+        saveConfigFile (Path.Combine(directory.FullName, Constants.GraceConfigFileName)) configuration
+
+    /// Waits for one request so the recorded paths have a known order.
+    let private send (request: Task<_>) = request.GetAwaiter().GetResult() |> ignore
+
+    /// Stops every storage request at the Grace endpoint, before any object storage transfer.
+    [<Test>]
+    let ``Storage requests use the environment server when the Repository names another server`` () =
+        withServerSelection (fun () ->
+            withRecordedResponses 401 "Unauthorized" String.Empty (fun uri paths ->
+                configureServer $"{uri}/configured"
+
+                withEnv Constants.EnvironmentVariables.GraceServerUri (Some $" {uri}/override ") (fun () ->
+                    let file = FileVersion.CreateWithHashes (RelativePath "a.txt") (Sha256Hash "sha") (String.replicate 64 "a") String.Empty false 1L
+                    let metadata = GetUploadMetadataForFilesParameters(FileVersions = [| file |])
+
+                    send (Grace.SDK.Storage.GetUploadMetadataForFiles metadata)
+                    send (Grace.SDK.Storage.GetFileFromObjectStorage (GetDownloadUriParameters()) file "download")
+                    send (Grace.SDK.Storage.GetUploadUri(GetUploadUriParameters()))
+                    send (Grace.SDK.Storage.GetDownloadUri(GetDownloadUriParameters()))
+                    send (Grace.SDK.Storage.GetContentBlockUploadUri(GetContentBlockUploadUriParameters()))
+                    send (Grace.SDK.Storage.GetContentBlockDownloadUri(GetContentBlockDownloadUriParameters()))
+                    send (Grace.SDK.Storage.DiscoverContentBlocks(DiscoverContentBlocksParameters()))
+
+                    paths.ToArray()
+                    |> should
+                        equal
+                        [|
+                            "/override/storage/getUploadMetadataForFiles"
+                            "/override/storage/getDownloadUri"
+                            "/override/storage/getUploadUri"
+                            "/override/storage/getDownloadUri"
+                            "/override/storage/getContentBlockUploadUri"
+                            "/override/storage/getContentBlockDownloadUri"
+                            "/override/storage/discoverContentBlocks"
+                        |])))
+
+    /// Exercises the login discovery step without opening a browser or reading a token store.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``Login discovers the configured server or the environment server outside a Repository`` (configured: bool) =
+        withServerSelection (fun () ->
+            withRecordedResponses 401 "Unauthorized" String.Empty (fun uri paths ->
+                if configured then configureServer uri
+
+                let environment = if configured then None else Some uri
+
+                withEnv Constants.EnvironmentVariables.GraceServerUri environment (fun () ->
+                    let result =
+                        Auth.tryGetOidcCliConfigFromServer "login"
+                        |> fun request -> request.GetAwaiter().GetResult()
+
+                    paths.ToArray()
+                    |> should equal [| "/authenticate/oidc/config" |]
+
+                    Result.isError result |> should equal true
+
+                    let config: Auth.OidcCliConfig = { Authority = "issuer"; Audience = "api"; ClientId = "cli"; RedirectPort = 1; Scopes = [] }
+
+                    Auth.getTokenStoreNamespace config
+                    |> should equal $"issuer|api|cli|{uri}")))
+
+    /// Checks all three token routes when the environment supplies no server.
+    [<Test>]
+    let ``Personal access tokens use the configured server`` () =
+        withServerSelection (fun () ->
+            withRecordedResponses 401 "Unauthorized" String.Empty (fun uri paths ->
+                configureServer uri
+
+                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
+                    send (Grace.SDK.PersonalAccessToken.Create(CreatePersonalAccessTokenParameters()))
+                    send (Grace.SDK.PersonalAccessToken.List(ListPersonalAccessTokensParameters()))
+                    send (Grace.SDK.PersonalAccessToken.Revoke(RevokePersonalAccessTokenParameters()))
+
+                    paths.ToArray()
+                    |> should
+                        equal
+                        [|
+                            "/authenticate/token/create"
+                            "/authenticate/token/list"
+                            "/authenticate/token/revoke"
+                        |])))
+
+    /// Checks the serialized result after the environment changes during Watch.
+    [<TestCase(" https://override.example.test/grace ", "https://override.example.test/grace")>]
+    [<TestCase(" ", "https://configured.example.test")>]
+    let ``Watch JSON reports the server used for notifications`` (environment: string, expected: string) =
+        withServerSelection (fun () ->
+            configureServer "https://configured.example.test"
+
+            withEnv Constants.EnvironmentVariables.GraceServerUri (Some environment) (fun () ->
+                let server, notifications = Watch.resolveWatchServer ()
+
+                notifications.AbsoluteUri
+                |> should equal $"{expected}/notifications"
+
+                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
+                    let dto = Watch.watchResult server true true "done"
+                    use json = JsonDocument.Parse(JsonSerializer.Serialize(dto, Constants.JsonSerializerOptions))
+
+                    json
+                        .RootElement
+                        .GetProperty("ServerUri")
+                        .GetString()
+                    |> should equal expected)))
 
     /// Asserts that auth status json matches the expected contract.
     let private assertAuthStatusJson (output: string) =

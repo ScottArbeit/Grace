@@ -162,14 +162,10 @@ type SignInOnlyRouteListTests() =
                               "getBranchesByBranchId"
                               "isEmpty"
                               "setAllowsLargeFiles"
-                              "setCheckpointDays"
-                              "setDiffCacheDays"
-                              "setDirectoryVersionCacheDays"
                               "setDefaultServerApiVersion"
                               "setConflictResolutionPolicy"
                               "setName"
                               "setRecordSaves"
-                              "setSaveDays"
                           ]
                       gaps
                           "/owner"
@@ -230,7 +226,6 @@ type SignInOnlyRouteListTests() =
                               "candidate/gate-rerun"
                               "checkpoint"
                               "resolve"
-                              "deepen"
                           ]
                       gaps
                           "/queue"

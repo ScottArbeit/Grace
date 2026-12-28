@@ -88,7 +88,9 @@ type DirectoryVersionSerializationTests() =
             | DirectoryVersionCommand.Create (value, _) -> value.Size
             | other -> failwith $"Unexpected command {other}."
 
-        let recursiveDtos = roundTrip [| directoryVersionDto |]
+        let recursiveDtos =
+            (roundTrip (Orleans.Concurrency.Immutable [| directoryVersionDto |]))
+                .Value
 
         Assert.That(recursiveDtos[0].DirectoryVersion.Size, Is.EqualTo(size))
 

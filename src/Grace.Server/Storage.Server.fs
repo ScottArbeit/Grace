@@ -66,10 +66,6 @@ module Storage =
 
         StorageKeys.wholeFileContentObjectKey fileVersion
 
-    /// Builds the object key for readable whole-file content returned by storage materialization.
-    let private getReadableWholeFileContentObjectKey (repositoryDto: RepositoryDto) (fileVersion: FileVersion) correlationId =
-        task { return getWholeFileContentObjectKey fileVersion }
-
     /// Implements append shard evidence fragment for the server request pipeline.
     let private appendShardEvidenceFragment (storageAccountName: StorageAccountName) (uri: Uri) =
         let builder = UriBuilder(uri)
@@ -679,17 +675,6 @@ module Storage =
             | Some metadata -> return Ok(Some metadata)
         }
 
-    /// Coordinates load authoritative content block metadata for finalize processing for Grace Server.
-    let private loadAuthoritativeContentBlockMetadataForFinalize requestContext contentBlockAddress correlationId =
-        task {
-            match! tryLoadAuthoritativeContentBlockMetadataForFinalize requestContext contentBlockAddress correlationId with
-            | Ok (Some metadata) -> return Ok metadata
-            | Ok None ->
-                return
-                    Error(GraceError.Create $"Authoritative ContentBlockMetadata is absent for finalized manifest block {contentBlockAddress}." correlationId)
-            | Error error -> return Error error
-        }
-
     /// Attempts to read finalize block payload from authoritative metadata and returns an option or result instead of throwing.
     let private tryReadFinalizeBlockPayloadFromAuthoritativeMetadata (requestContext: UploadSessionRequestContext) contentBlockAddress correlationId =
         task {
@@ -1150,51 +1135,6 @@ module Storage =
                     else
                         Ok())
 
-    /// Advertises the conservative content-block discovery limits used while positive candidate reuse is disabled.
-    let private createDiscoveryPolicy () : StorageParameterContracts.ContentBlockDiscoveryPolicy =
-        {
-            MaxKeyChunkAddresses = StorageParameterContracts.MaxDiscoveryKeyChunkAddresses
-            MaxCandidateWindowsPerKeyChunk = StorageParameterContracts.MaxCandidateWindowsPerKeyChunk
-            MaxWindowChunks = StorageParameterContracts.MaxWindowChunks
-            MaxResponseProtectedChunks = StorageParameterContracts.MaxResponseProtectedChunks
-            ResponseTtlSeconds = StorageParameterContracts.ResponseTtlSeconds
-            MinimumAcceptedReuseRunLength = StorageParameterContracts.MinimumAcceptedReuseRunLength
-            PositiveCandidatesEnabled = false
-            EmptyResponseMeansAbsent = false
-            IsAuthoritative = false
-        }
-
-    /// Returns a partial, non-authoritative discovery response when the server has no reusable candidates to expose.
-    let private createEmptyDiscoveryResult requestedKeyChunkCount : StorageParameterContracts.DiscoverContentBlocksResult =
-        {
-            RequestedKeyChunkCount = requestedKeyChunkCount
-            AcceptedKeyChunkCount = requestedKeyChunkCount
-            Policy = createDiscoveryPolicy ()
-            CandidateContentBlocks = Array.empty
-            IsPartial = true
-            Message = "No positive ContentBlock candidates are returned yet. Empty discovery results are non-authoritative and do not prove absence."
-        }
-
-    /// Gets the metadata stored in the object storage provider for the specified file.
-    let getFileMetadata (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (context: HttpContext) =
-        task {
-            match repositoryDto.ObjectStorageProvider with
-            | AzureBlobStorage ->
-                let! blobName = getReadableWholeFileContentObjectKey repositoryDto fileVersion (getCorrelationId context)
-                let! blobClient = getAzureBlobClient repositoryDto blobName (getCorrelationId context)
-                let! azureResponse = blobClient.GetPropertiesAsync()
-                let blobProperties = azureResponse.Value
-                return Ok(blobProperties.Metadata :?> IReadOnlyDictionary<string, string>)
-            | AWSS3 -> return Error(getErrorMessage StorageError.NotImplemented)
-            | GoogleCloudStorage -> return Error(getErrorMessage StorageError.NotImplemented)
-            | ObjectStorageProvider.Unknown ->
-                logToConsole
-                    $"Error: Unknown ObjectStorageProvider in getFileMetadata for repository {repositoryDto.RepositoryId} - {repositoryDto.RepositoryName}."
-
-                logToConsole (sprintf "%A" repositoryDto)
-                return Error(getErrorMessage StorageError.UnknownObjectStorageProvider)
-        }
-
     /// Determines whether active upload session lifecycle.
     let private isActiveUploadSessionLifecycle lifecycleState =
         match lifecycleState with
@@ -1534,7 +1474,7 @@ module Storage =
                     let! recursiveDirectoryVersions = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
 
                     return
-                        recursiveDirectoryVersions
+                        recursiveDirectoryVersions.Value
                         |> Seq.collect (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.Files)
                         |> Seq.tryFind (fileVersionMatchesDownloadProof parameters)
         }
@@ -1621,7 +1561,7 @@ module Storage =
                                         task {
                                             let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto blobName correlationId
                                             ctx.SetStatusCode StatusCodes.Status200OK
-                                            return! ctx.WriteStringAsync $"{downloadUri}"
+                                            return! ctx.WriteTextAsync $"{downloadUri}"
                                         }
 
                                     return!
@@ -1674,7 +1614,7 @@ module Storage =
                                 | Ok uploadUri ->
                                     let uploadUri = appendShardEvidenceFragment route.Shard.StorageAccountName uploadUri
                                     context.SetStatusCode StatusCodes.Status200OK
-                                    return! context.WriteStringAsync uploadUri.AbsoluteUri
+                                    return! context.WriteTextAsync uploadUri.AbsoluteUri
                 with
                 | ex ->
                     context.SetStatusCode StatusCodes.Status500InternalServerError
@@ -1734,7 +1674,7 @@ module Storage =
                                             | Error error -> return! context |> result400BadRequest error
                                             | Ok downloadUri ->
                                                 context.SetStatusCode StatusCodes.Status200OK
-                                                return! context.WriteStringAsync downloadUri.AbsoluteUri
+                                                return! context.WriteTextAsync downloadUri.AbsoluteUri
                                         }
 
                                     return! authorize resource issue context
@@ -2353,7 +2293,7 @@ module Storage =
                             do!
                                 Parallel.ForEachAsync(
                                     parameters.FileVersions,
-                                    Constants.ParallelOptions,
+                                    Constants.ServerStorageParallelOptions,
                                     (fun fileVersion ct ->
                                         ValueTask(
                                             task {

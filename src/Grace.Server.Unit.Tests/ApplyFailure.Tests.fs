@@ -31,10 +31,15 @@ type ApplyFailureTests() =
         let scopes = LoggerExternalScopeProvider() :> IExternalScopeProvider
         let logger = Grace.Server.Program.FileLogger("ValidateIdsMiddleware.Server", LogLevel.Error, writer, (fun () -> scopes)) :> ILogger
         use scope = scopes.Push($"SpanId:1234567890abcdef, TraceId:{trace}, ParentId:0123456789abcdef => {detail}")
-        logger.LogError(error, "2026-12-12T12:36:29Z: An unhandled exception occurred in the ValidateIdsMiddleware middleware.")
+        logger.LogError(error, "2026-12-12T12:36:29Z: An unhandled exception occurred while handling the request.")
 
     /// Write a middleware failure with private scope data.
     let log = logWithScope "private-scope"
+
+    /// Orleans' warning or exception text for one call that got no response, as the server log records it.
+    let unanswered (caller: string) (callee: string) (grain: string) (call: string) =
+        $"for message: 'Request [S127.0.0.1:1:1 {caller}]->[S127.0.0.1:1:1 {callee}] Grace.Actors.Interfaces.I{grain}Actor"
+        + $"[(Grace.Actors.Interfaces.I{grain}Actor)Grace.Actors.{grain}+{grain}Actor].{call}(System.String) #1'."
 
     /// Other traces can exceed the old budget on both sides of the target.
     [<TestCase(true, "timeout")>]
@@ -120,6 +125,109 @@ type ApplyFailureTests() =
                         writer
                         (if sameTrace then trace else ActivityTraceId.CreateRandom())
                         (Exception($"private, TraceId:{trace}, ParentId:private\nSystem.TimeoutException: private"))
+
+                    Task.CompletedTask)
+
+            Assert.That(actual, Is.EqualTo($"unknown reason={reason}"))
+        }
+
+    /// Orleans logs each unanswered call separately, before or after the middleware error. Only a call sent by the grain
+    /// this request waited on may be reported. Its absence must be stated, because Orleans can log it after the response.
+    [<TestCase("before", "Branch.MarkForRecompute")>]
+    [<TestCase("after", "Branch.MarkForRecompute")>]
+    [<TestCase("two", "ambiguous")>]
+    [<TestCase("other", "not-logged")>]
+    member _.TimeoutNamesOnlyTheCallItsGrainWaitedOn(order: string, inner: string) =
+        task {
+            let! actual =
+                capture "" (fun writer trace ->
+                    let orleans = Grace.Server.Program.FileLogger("Orleans.Runtime.CallbackData", LogLevel.Warning, writer, (fun () -> null)) :> ILogger
+
+                    let warn caller grain call =
+                        orleans.LogWarning(
+                            "Response did not arrive on time in '00:01:00' {Call} About to break its promise.",
+                            unanswered caller "privateactor/private-callee" grain call
+                        )
+
+                    let mark () = warn "promotionsetactor/private-key" "Branch" "MarkForRecompute"
+                    warn "promotionsetactor/private-other" "Reference" "Handle"
+                    if order = "before" || order = "two" then mark ()
+                    let request = unanswered "sys.client/private" "promotionsetactor/private-key" "PromotionSet" "Handle"
+                    log writer trace (TimeoutException($"Response did not arrive on time in 00:01:00 {request}"))
+                    if order = "after" then mark ()
+
+                    if order = "two" then
+                        warn "promotionsetactor/private-key" "PromotionQueue" "Exists"
+
+                    Task.CompletedTask)
+
+            Assert.That(actual, Is.EqualTo($"timeout call=PromotionSet.Handle inner={inner}"))
+        }
+
+    /// The deepest Grace source line in this request's exception is reported without its path or message. Frames in
+    /// another request's exception are ignored, on either side of this one.
+    [<Test>]
+    member _.ExceptionNamesItsDeepestGraceSourceLine() =
+        task {
+            /// An exception whose stack trace is text, as Orleans returns one from another grain.
+            let thrown (frames: string list) =
+                { new InvalidOperationException("private-message") with
+                    member _.StackTrace = String.Join(Environment.NewLine, frames)
+                }
+
+            let frame file line = $"   at Grace.Private.Stack@1.MoveNext() in /private/src/{file}:line {line}"
+            let other = thrown [ frame "Grace.Actors/Reference.Actor.fs" 7 ]
+
+            let! actual =
+                capture "" (fun writer trace ->
+                    log writer (ActivityTraceId.CreateRandom()) other
+
+                    log
+                        writer
+                        trace
+                        (thrown [ "   at Orleans.Runtime.GrainMethodInvoker.Invoke() in /_/src/Orleans.Core/Core/GrainMethodInvoker.cs:line 94"
+                                  frame "Grace.Actors/PromotionSet.Actor.fs" 2741
+                                  frame "Grace.Server/PromotionSet.Server.fs" 487 ])
+
+                    log writer (ActivityTraceId.CreateRandom()) other
+                    Task.CompletedTask)
+
+            // The object expression's type name is not System.InvalidOperationException, so the category stays unknown.
+            Assert.That(actual, Is.EqualTo("unknown reason=unrecognized source=PromotionSet.Actor.fs:2741"))
+        }
+
+    /// Exception text can imitate a stack frame or an Orleans call. Only names from Grace's source and a short line
+    /// number may reach public CI output, whatever the log contains.
+    [<TestCase("private\n   at P.Q() in /home/private/src/Grace.Actors/PrivateCustomer.fs:line 42", "timeout source=other")>]
+    [<TestCase("private\n   at P.Q() in /home/private/src/Grace.Actors/Branch.Actor.fs:line 4111111111111111", "timeout")>]
+    [<TestCase("private\n   at P.Q() in /home/private/src/Grace.Actors/Branch.Actor.fs:line ٤٢", "timeout")>]
+    [<TestCase("[a private/1]->[b private/2] Grace.Actors.Interfaces.IPrivateActor.Customer(", "timeout call=other inner=not-logged")>]
+    [<TestCase("[a private/1]->[b private/2] Grace.Actors.Interfaces.IBranchActor.Customer(", "timeout call=other inner=not-logged")>]
+    [<TestCase("[a private/1]->[b private/2] Grace.Actors.Interfaces.IBranchActor.Get", "timeout")>]
+    member _.ImitatedEvidenceExposesNothingPrivate(message: string, expected: string) =
+        task {
+            let! actual =
+                capture "" (fun writer trace ->
+                    log writer trace (TimeoutException message)
+                    Task.CompletedTask)
+
+            Assert.That(actual, Is.EqualTo expected)
+        }
+
+    /// Lost evidence reports only its fixed reason, even when the readable part names a stage.
+    [<TestCase(true, "ambiguous")>]
+    [<TestCase(false, "incomplete")>]
+    member _.UnusableIntervalsOmitTheStage(duplicate: bool, reason: string) =
+        task {
+            let! actual =
+                capture "" (fun writer trace ->
+                    let request = unanswered "sys.client/private" "promotionsetactor/private-key" "PromotionSet" "Handle"
+                    log writer trace (TimeoutException request)
+
+                    if duplicate then
+                        log writer trace (TimeoutException request)
+                    else
+                        writer.Write "private partial"
 
                     Task.CompletedTask)
 

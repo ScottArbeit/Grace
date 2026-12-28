@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum ApprovalTimeoutAction {
-    #[serde(rename = "Reject")]
+    #[serde(rename = "reject")]
     Reject,
-    #[serde(rename = "Expire")]
+    #[serde(rename = "expire")]
     Expire,
 
 }
@@ -24,8 +24,8 @@ pub enum ApprovalTimeoutAction {
 impl std::fmt::Display for ApprovalTimeoutAction {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Reject => write!(f, "Reject"),
-            Self::Expire => write!(f, "Expire"),
+            Self::Reject => write!(f, "reject"),
+            Self::Expire => write!(f, "expire"),
         }
     }
 }

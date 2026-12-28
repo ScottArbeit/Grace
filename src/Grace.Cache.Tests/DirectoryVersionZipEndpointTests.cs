@@ -15,7 +15,7 @@ using NUnit.Framework;
 
 namespace Grace.Cache.Tests;
 
-/// <summary>Proves the localhost Cache host serves only independently verified Complete DirectoryVersion ZIP bytes.</summary>
+/// <summary>Checks grant validation and streaming of Complete DirectoryVersion ZIPs for verification by Connect.</summary>
 [TestFixture]
 public sealed class DirectoryVersionZipEndpointTests
 {
@@ -92,19 +92,38 @@ public sealed class DirectoryVersionZipEndpointTests
         Assert.That(fixture.Snapshot(), Is.EqualTo(before), "Cache startup or requests changed the database or managed root.");
     }
 
-    /// <summary>Confirms a Complete row whose final bytes changed fails closed without repairing either authority.</summary>
+    /// <summary>A sharing violation must not escape as a server error or prevent a later GET.</summary>
     [Test]
-    public async Task CompleteByteDisagreementReturnsNotFoundWithoutMutation()
+    [Platform("Win")]
+    public async Task LockedZipReturnsNotFoundUntilReleased()
     {
         using var fixture = CacheHostFixture.Create();
-        File.WriteAllBytes(fixture.FinalPath, "different-cache-bytes"u8.ToArray());
+        await using var factory = fixture.CreateFactory();
+        using var client = factory.CreateClient();
+        using (File.Open(fixture.FinalPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            using var blocked = await client.SendAsync(fixture.CreateReadRequest(fixture.ExactRequestUri));
+            Assert.That(blocked.StatusCode, Is.EqualTo(HttpStatusCode.NotFound));
+        }
+
+        using var retry = await client.SendAsync(fixture.CreateReadRequest(fixture.ExactRequestUri));
+        Assert.That(retry.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+    }
+
+    /// <summary>Connect detects changed bytes. A granted GET streams the Complete file without scanning or replacing it.</summary>
+    [Test]
+    public async Task GrantedGetStreamsCompleteFileWithoutCheckingItAgain()
+    {
+        using var fixture = CacheHostFixture.Create();
+        var changed = "different-cache-bytes"u8.ToArray();
+        File.WriteAllBytes(fixture.FinalPath, changed);
         var before = fixture.Snapshot();
         await using var factory = fixture.CreateFactory();
         using var client = factory.CreateClient();
         using var response = await client.SendAsync(fixture.CreateReadRequest(fixture.ExactRequestUri));
 
-        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.NotFound));
-        Assert.That(await response.Content.ReadAsByteArrayAsync(), Is.Empty);
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+        Assert.That(await response.Content.ReadAsByteArrayAsync(), Is.EqualTo(changed));
         Assert.That(fixture.Snapshot(), Is.EqualTo(before));
     }
 
@@ -124,7 +143,10 @@ public sealed class DirectoryVersionZipEndpointTests
         Assert.That(response.StatusCode, state == "Staging" ? Is.EqualTo(HttpStatusCode.OK) : Is.EqualTo(HttpStatusCode.NotFound));
 
         if (state != "Staging")
+        {
             Assert.That(await response.Content.ReadAsByteArrayAsync(), Is.Empty);
+            Assert.That(fixture.Snapshot(), Is.EqualTo(before));
+        }
     }
 
     /// <summary>Confirms missing required locations fail startup without creating a database, root, schema, or lock.</summary>
@@ -355,7 +377,7 @@ internal sealed class CacheHostFixture : IDisposable
         using var command = connection.CreateCommand();
         command.CommandText = "SELECT kind || ':' || canonical_identity || ':' || repository_id || ':' || directory_version_id || ':' || expected_blake3 || ':' || state || ':' || COALESCE(operation_identity, '') FROM cache_artifact_states ORDER BY artifact_key;";
         var state = Convert.ToString(command.ExecuteScalar()) ?? string.Empty;
-        var final = File.Exists(FinalPath) ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(FinalPath))) : "missing";
+        var final = File.Exists(FinalPath) ? Hasher.Hash(File.ReadAllBytes(FinalPath)).ToString() : "missing";
         return $"{state}\n{final}";
     }
 

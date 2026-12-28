@@ -594,9 +594,9 @@ type AutomationEventingTests() =
         let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.WorkItemEvent workItemEvent)
         Assert.That(envelope.IsNone, Is.True)
 
-    /// Verifies description-bearing WorkItem events never enter automation or SignalR envelopes with storage implementation data.
+    /// Verifies WorkItem events that reference stored text never enter automation or SignalR envelopes with storage implementation data.
     [<Test>]
-    member _.WorkItemDescriptionEventsAreSuppressedFromAutomationEnvelopes() =
+    member _.WorkItemTextEventsAreSuppressedFromAutomationEnvelopes() =
         let repositoryId = Guid.NewGuid()
         let textContent: TextContent = { TextContentId = Guid.NewGuid(); Blake3Hash = Blake3Hash(String.replicate 64 "a"); Utf8ByteLength = 42L }
 
@@ -608,13 +608,20 @@ type AutomationEventingTests() =
                 WorkItemEventType.Created(Guid.NewGuid(), 1L, Guid.NewGuid(), Guid.NewGuid(), repositoryId, "title", Some description)
                 WorkItemEventType.DescriptionSet description
                 WorkItemEventType.DescriptionCleared clearedDescription
+                WorkItemEventType.CommentAdded
+                    {
+                        CommentId = Guid.NewGuid()
+                        TextContent = textContent
+                        CorrectsCommentId = Microsoft.FSharp.Core.Option.None
+                        CreatorUserId = System.Text.Json.Serialization.Skippable.Include "commenter"
+                    }
             ]
 
         events
         |> List.iter (fun eventType ->
             let workItemEvent: WorkItemEvent = { Event = eventType; Metadata = metadata "corr-work-item-description" repositoryId }
             let envelope = EventingPublisher.tryCreateEnvelopeWithCurrentVisibility (Some true) (GraceEvent.WorkItemEvent workItemEvent)
-            Assert.That(envelope.IsNone, Is.True, "Description events must not expose immutable storage facts through automation or SignalR."))
+            Assert.That(envelope.IsNone, Is.True, "Stored text events must not expose immutable storage facts through automation or SignalR."))
 
     /// Verifies that agent Session Envelope Retains Correlation And Identity Metadata.
     [<Test>]

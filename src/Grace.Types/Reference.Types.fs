@@ -46,6 +46,9 @@ module Reference =
         | DeleteLogical of force: bool * DeleteReason: DeleteReason
         | DeletePhysical
         | Reveal of operationId: string * reason: string
+        /// Reveals this Reference because its Branch was revealed with its history (#1521). It stores the same Revealed
+        /// event as Reveal. It publishes nothing, because the Branch Reveal's own event is the one notification.
+        | RevealWithBranch of operationId: string * reason: string
         | Undelete
 
         /// Returns known nested union types for serializers.
@@ -216,7 +219,8 @@ module Reference =
                             currentReferenceDto.Links
                             |> Seq.except (Seq.singleton link)
                     }
-                | LogicalDeleted (force, deleteReason) -> { currentReferenceDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }
+                | LogicalDeleted (force, deleteReason) ->
+                    { currentReferenceDto with DeletedAt = Some referenceEvent.Metadata.Timestamp; DeleteReason = deleteReason }
                 | PhysicalDeleted -> currentReferenceDto // Do nothing because it's about to be deleted anyway.
                 | Revealed (operationId, revealedBy, reason, _, toVisibility) ->
                     { currentReferenceDto with

@@ -90,9 +90,9 @@ module ValidateIdsDecisions =
         ignoredPaths
         |> Seq.exists (fun ignoredPath -> path.StartsWith(ignoredPath, StringComparison.InvariantCultureIgnoreCase))
 
-    /// The path the deleted-repository gate decides on: the selected endpoint's route pattern, so every request path that
-    /// routing maps to one endpoint, such as `/repository/get/` and `/repository/get`, gets that endpoint's decision. Falls
-    /// back to the request path when no route endpoint was selected.
+    /// The path ValidateIds makes its route decisions on, such as whether a request creates its entity: the selected
+    /// endpoint's route pattern, so every request path that routing maps to one endpoint, such as `/repository/get/` and
+    /// `/repository/get`, gets that endpoint's decision. Falls back to the request path when no route endpoint was selected.
     let endpointPath (endpoint: Endpoint) (requestPath: string) =
         match endpoint with
         | :? RouteEndpoint as routeEndpoint when not (String.IsNullOrEmpty routeEndpoint.RoutePattern.RawText) ->

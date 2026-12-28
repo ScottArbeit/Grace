@@ -24,6 +24,7 @@
         { "method": "POST", "path": "/admin/artifact-size/diagnose" },
         { "method": "POST", "path": "/admin/library-content-size/diagnose" },
         { "method": "POST", "path": "/admin/manifest-contribution/diagnose" },
+        { "method": "POST", "path": "/admin/manifest-contribution/compare" },
         { "method": "POST", "path": "/admin/manifest-contribution/repair" }
       ]
     },
@@ -36,14 +37,6 @@
         { "method": "POST", "path": "/admin/deleteAllRemindersFromCosmosDB" },
         { "method": "POST", "path": "/approval/request/_seedGenerated" },
         { "method": "POST", "path": "/policy/_seedSnapshot" }
-      ]
-    },
-    {
-      "classification": "incompleteUnimplementedSurface",
-      "reason": "The route is wired but Review.Deepen currently returns a not-implemented response, so it must not be promoted into the public OpenAPI contract yet.",
-      "traceIds": [ "B-056", "drift-005", "split-005", "surf-review-queue-promotion" ],
-      "routes": [
-        { "method": "POST", "path": "/review/deepen" }
       ]
     },
     {
@@ -144,6 +137,7 @@
         { "method": "POST", "path": "/validation-set/create" },
         { "method": "POST", "path": "/validation-set/delete" },
         { "method": "POST", "path": "/validation-set/get" },
+        { "method": "POST", "path": "/validation-set/list" },
         { "method": "POST", "path": "/validation-set/update" }
       ]
     },

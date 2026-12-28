@@ -118,13 +118,15 @@ module DoctorCliTests =
     /// Reads trace needed by the test scenario.
     let private readTrace tracePath = if File.Exists(tracePath) then File.ReadAllText(tracePath) else String.Empty
 
-    /// Runs the supplied action with isolated home applied.
+    /// Runs the supplied action with a new home directory whose .grace directory is the user's Grace directory.
     let private withIsolatedHome (root: string) (action: string -> unit) =
         let home = Path.Combine(root, "home")
         Directory.CreateDirectory(home) |> ignore
 
         withEnv "USERPROFILE" (Some home) (fun () ->
-            withEnv "HOME" (Some home) (fun () -> withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () -> action home)))
+            withEnv "HOME" (Some home) (fun () ->
+                withEnv Constants.EnvironmentVariables.GraceServerUri None (fun () ->
+                    TestUserDirectory.using (Path.Combine(home, Constants.GraceConfigDirectory)) (fun () -> action home))))
 
     /// Writes grace config needed by the test scenario.
     let private writeGraceConfig root serverUri =
@@ -441,6 +443,229 @@ module DoctorCliTests =
                     Configuration.resetConfiguration ()
                     SqliteConnection.ClearAllPools()))
 
+    /// Reads one HTTP request to its end and returns its path, or None when the client sent nothing.
+    let private readRequestPath (stream: Stream) (cancellationToken: CancellationToken) =
+        task {
+            // Latin-1 keeps one character for each byte while lengths are counted.
+            use reader = new StreamReader(stream, Encoding.Latin1, false, 4096, leaveOpen = true)
+            let! requestLine = reader.ReadLineAsync cancellationToken
+            let headers = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            let! firstHeader = reader.ReadLineAsync cancellationToken
+            let mutable header = firstHeader
+
+            while not (String.IsNullOrEmpty header) do
+                let separator = header.IndexOf ':'
+                headers[header.Substring(0, separator)] <- header.Substring(separator + 1).Trim()
+                let! nextHeader = reader.ReadLineAsync cancellationToken
+                header <- nextHeader
+
+            /// Reads the given number of body bytes.
+            let skipBody length =
+                task {
+                    let! read = reader.ReadBlockAsync(Memory(Array.zeroCreate<char> length), cancellationToken)
+                    if read < length then invalidOp "The request ended early."
+                }
+
+            if headers.ContainsKey "Transfer-Encoding" then
+                let mutable remaining = true
+
+                while remaining do
+                    let! size = reader.ReadLineAsync cancellationToken
+                    let length = Convert.ToInt32(size, 16)
+                    do! skipBody length
+                    let! _ = reader.ReadLineAsync cancellationToken
+                    remaining <- length > 0
+            elif headers.ContainsKey "Content-Length" then
+                do! skipBody (Int32.Parse headers["Content-Length"])
+
+            return if isNull requestLine then None else Some(requestLine.Split(' ', '?')[1])
+        }
+
+    /// The write time of both files that `withExactRepair` creates. It doesn't fall on a 10 ms step, which would make every scan hash the files.
+    let private exactRepairWriteTime =
+        DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+            .AddTicks 1_234_567L
+
+    /// Runs repair in a working directory with `edited.txt` and `unchanged.txt`, against a loopback server that knows exactly that tree. Then
+    /// runs the action with the working directory, the exit code and the output.
+    let private withExactRepair (action: string -> int -> string -> unit) =
+        withTempDir (fun root ->
+            withIsolatedHome root (fun _ ->
+                let repositoryRoot = Path.Combine(root, "repository")
+
+                Directory.CreateDirectory(repositoryRoot)
+                |> ignore
+
+                Environment.CurrentDirectory <- repositoryRoot
+
+                for name, content in
+                    [
+                        "edited.txt", "first"
+                        "unchanged.txt", "unchanged"
+                    ] do
+                    let path = Path.Combine(repositoryRoot, name)
+                    File.WriteAllText(path, content)
+                    File.SetLastWriteTimeUtc(path, exactRepairWriteTime)
+
+                // The listener keeps its port from here to the end, so no other process can take it.
+                use listener = new Sockets.TcpListener(IPAddress.Loopback, 0)
+                listener.Start()
+                let uri = $"http://127.0.0.1:{(listener.LocalEndpoint :?> IPEndPoint).Port}"
+                writeGraceConfig repositoryRoot uri |> ignore
+                Configuration.resetConfiguration ()
+                let configuration = Configuration.Current()
+
+                let serverRoot =
+                    (Services.createNewGraceStatusFile GraceStatus.Default (GraceCommand.fullRootCommand.Value.Parse(Array.empty<string>)))
+                        .GetAwaiter()
+                        .GetResult()
+                        .Index
+                        .Values
+                    |> Seq.exactlyOne
+                    |> fun directory -> directory.ToDirectoryVersion
+
+                let boundary =
+                    { Reference.ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = serverRoot.DirectoryVersionId
+                        Sha256Hash = serverRoot.Sha256Hash
+                        Blake3Hash = serverRoot.Blake3Hash
+                        EventCursor = "branch-event-v1:1201"
+                    }
+
+                let reference =
+                    { Reference.ReferenceDto.Default with
+                        ReferenceId = ReferenceId.NewGuid()
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = serverRoot.DirectoryVersionId
+                        Sha256Hash = serverRoot.Sha256Hash
+                        Blake3Hash = serverRoot.Blake3Hash
+                    }
+
+                use stop = new CancellationTokenSource()
+
+                /// Serializes one successful SDK response.
+                let envelope value = HttpStatusCode.OK, Encoding.UTF8.GetBytes(Utilities.serialize (GraceReturnValue.Create value "loopback"))
+
+                /// Returns the status and body for one route.
+                let answer (route: string) =
+                    match route.ToLowerInvariant() with
+                    | "/directory/getbysha256hash" -> envelope serverRoot
+                    | "/branch/getreferences" -> envelope [| reference |]
+                    | "/branch/resolvereferenceeventboundary" -> envelope boundary
+                    | "/directory/getdirectoryversionsrecursive" ->
+                        envelope [| { DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = serverRoot } |]
+                    | _ -> HttpStatusCode.NotFound, Array.empty
+
+                let server =
+                    task {
+                        try
+                            try
+                                while not stop.IsCancellationRequested do
+                                    use! client = listener.AcceptTcpClientAsync stop.Token
+                                    use stream = client.GetStream()
+
+                                    match! readRequestPath stream stop.Token with
+                                    | None -> ()
+                                    | Some route ->
+                                        let status, body = answer route
+
+                                        let head =
+                                            $"HTTP/1.1 {int status} {status}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n"
+
+                                        do! stream.WriteAsync(ReadOnlyMemory(Encoding.ASCII.GetBytes head))
+                                        do! stream.WriteAsync(ReadOnlyMemory body)
+                            with
+                            | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                        finally
+                            // If the server fails, repair gets a refused connection instead of waiting for an answer.
+                            listener.Stop()
+                    }
+
+                let token = PersonalAccessToken.formatToken "reader" (Guid.NewGuid()) (Array.zeroCreate 32)
+
+                try
+                    withEnv Constants.EnvironmentVariables.GraceToken (Some token) (fun () ->
+                        let exitCode, standardOut, _ =
+                            runWithCapturedStdoutAndStderr [| "--output"
+                                                              "Json"
+                                                              "doctor"
+                                                              "--repair-local-state" |]
+
+                        action repositoryRoot exitCode standardOut)
+                finally
+                    Configuration.resetConfiguration ()
+                    SqliteConnection.ClearAllPools()
+                    stop.Cancel()
+                    server.GetAwaiter().GetResult()))
+
+    /// After a repair, a scan opens no unchanged file, and still finds an edit made later that keeps the size.
+    [<Test>]
+    let ``scan after doctor repair reads no unchanged file and finds a later edit`` () =
+        withExactRepair (fun root exitCode output ->
+            Assert.That(exitCode, Is.Zero, output)
+            Configuration.resetConfiguration ()
+
+            let scan () =
+                let configuration = Configuration.Current()
+
+                let status =
+                    (Services.readGraceStatusFile ())
+                        .GetAwaiter()
+                        .GetResult()
+
+                let scanInput: Services.WorkingTreeScanInput =
+                    {
+                        RootDirectory = root
+                        GraceDirectory = configuration.GraceDirectory
+                        GraceStatusFile = configuration.GraceStatusFile
+                        DirectoryIgnoreEntries = Array.empty
+                        FileIgnoreEntries = Array.empty
+                        Libraries = Array.empty
+                    }
+
+                match (Services.scanWorkingTreeForDifferencesReadOnly scanInput status)
+                    .GetAwaiter()
+                    .GetResult()
+                    with
+                | Ok differences ->
+                    differences
+                    |> Seq.map (fun difference -> string difference.RelativePath)
+                    |> Seq.toArray
+                | Error error -> failwith $"The scan read a file: {error}"
+
+            let edited = Path.Combine(root, "edited.txt")
+
+            let whileLocked =
+                use _edited = new FileStream(edited, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                use _unchanged = new FileStream(Path.Combine(root, "unchanged.txt"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                scan ()
+
+            Assert.That(whileLocked, Is.Empty)
+            File.WriteAllText(edited, "later")
+            File.SetLastWriteTimeUtc(edited, exactRepairWriteTime.AddSeconds 3.)
+            Assert.That(scan (), Is.EqualTo<_ array>([| "edited.txt" |])))
+
+    /// Repair reads every file again just before it saves local status, so it refuses even an edit that keeps the size and the write time.
+    [<Test>]
+    let ``doctor repair refuses an edit made during the repair that keeps size and write time`` () =
+        Doctor.setBeforeRepairFinalValidationForTests (fun () ->
+            let path = Path.Combine(Configuration.Current().RootDirectory, "edited.txt")
+            let lastWriteTimeUtc = File.GetLastWriteTimeUtc path
+            File.WriteAllText(path, "other")
+            File.SetLastWriteTimeUtc(path, lastWriteTimeUtc))
+
+        try
+            withExactRepair (fun root exitCode output ->
+                Assert.That(exitCode, Is.Not.Zero, output)
+                Assert.That(output, Does.Contain "changed before local-state repair could commit")
+
+                Assert.That(File.Exists(localStateDbPath root), Is.False))
+        finally
+            Doctor.resetBeforeRepairFinalValidationForTests ()
+
     /// Verifies repair rejects a persisted rewrite after cached configuration acquisition before server or SQLite work.
     [<Test; Category("OperationalConfigurationSnapshotRace")>]
     let ``doctor repair rejects cached and first persisted configuration mismatch before side effects`` () =
@@ -688,26 +913,6 @@ module DoctorCliTests =
     /// Builds open exclusive read lock test data used to exercise CLI doctor behavior.
     let private openExclusiveReadLock path = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None)
 
-    /// Runs the supplied action with user config temporarily missing applied.
-    let private withUserConfigTemporarilyMissing (action: string -> unit) =
-        let userConfigPath = UserConfiguration.getUserConfigurationPath ()
-        let backupPath = Path.Combine(Path.GetTempPath(), $"grace-userconfig-backup-{Guid.NewGuid():N}.json")
-        let existed = File.Exists(userConfigPath)
-        let userConfigDirectory = Path.GetDirectoryName(userConfigPath)
-
-        try
-            if existed then File.Move(userConfigPath, backupPath)
-
-            action userConfigPath
-        finally
-            if File.Exists(userConfigPath) then File.Delete(userConfigPath)
-
-            if existed then
-                Directory.CreateDirectory(userConfigDirectory)
-                |> ignore
-
-                File.Move(backupPath, userConfigPath)
-
     /// Parses json output for test assertions.
     let private parseJsonOutput (output: string) =
         output
@@ -874,12 +1079,12 @@ module DoctorCliTests =
             |> should equal "Ok"
 
             returnValue.GetProperty("Checks").GetArrayLength()
-            |> should equal 28
+            |> should equal 26
 
             returnValue
                 .GetProperty("Catalog")
                 .GetArrayLength()
-            |> should equal 28
+            |> should equal 26
 
             let catalogIds =
                 returnValue
@@ -929,10 +1134,6 @@ module DoctorCliTests =
 
             catalogIds |> should contain "working-tree.scan"
 
-            catalogIds
-            |> should contain "identity.auth-session"
-
-            catalogIds |> should contain "server.connectivity"
             catalogIds |> should contain "config.file.parse"
 
             for checkId in serverCheckIds do
@@ -984,7 +1185,7 @@ module DoctorCliTests =
                         |> Seq.map (fun check -> check.GetProperty("Id").GetString())
                         |> Set.ofSeq
 
-                    catalogIds.Count |> should equal 28
+                    catalogIds.Count |> should equal 26
 
                     catalogIds |> should contain "config.file.parse"
 
@@ -1011,9 +1212,6 @@ module DoctorCliTests =
 
                     catalogIds
                     |> should contain "object-cache.index-readable"
-
-                    catalogIds
-                    |> should contain "identity.auth-session"
 
                     for checkId in serverCheckIds do
                         catalogIds |> should contain checkId
@@ -1719,8 +1917,9 @@ module DoctorCliTests =
                 runWithCapturedStdoutAndStderr [| "--output"
                                                   "Json"
                                                   "doctor"
+                                                  "--offline"
                                                   "--check"
-                                                  "identity.auth-session" |]
+                                                  "server.healthz.reachable" |]
 
             exitCode |> should equal 0
 
@@ -1735,7 +1934,7 @@ module DoctorCliTests =
             checks.GetArrayLength() |> should equal 1
 
             checks[ 0 ].GetProperty("Id").GetString()
-            |> should equal "identity.auth-session")
+            |> should equal "server.healthz.reachable")
 
     /// Verifies that doctor auth detects valid grace token without printing raw value.
     [<Test>]
@@ -3683,41 +3882,41 @@ notes.txt # inline comment
     let ``doctor missing user config reports warning without creating user grace directory`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun home ->
-                withUserConfigTemporarilyMissing (fun userConfigPath ->
-                    let beforeHome = snapshotFiles home
-                    let beforeUserConfigExists = File.Exists(userConfigPath)
+                let userConfigPath = UserConfiguration.getUserConfigurationPath ()
+                let beforeHome = snapshotFiles home
+                let beforeUserConfigExists = File.Exists(userConfigPath)
 
-                    /// Verifies that the CLI doctor scenario exits with the expected process status.
-                    let exitCode, standardOut, standardError =
-                        runWithCapturedStdoutAndStderr [| "--output"
-                                                          "Json"
-                                                          "doctor"
-                                                          "--check"
-                                                          "user-config.file.discover" |]
+                /// Verifies that the CLI doctor scenario exits with the expected process status.
+                let exitCode, standardOut, standardError =
+                    runWithCapturedStdoutAndStderr [| "--output"
+                                                      "Json"
+                                                      "doctor"
+                                                      "--check"
+                                                      "user-config.file.discover" |]
 
-                    exitCode |> should equal 0
+                exitCode |> should equal 0
 
-                    use document = assertCleanJsonOutput standardOut standardError
+                use document = assertCleanJsonOutput standardOut standardError
 
-                    let check =
-                        document
-                            .RootElement
-                            .GetProperty("ReturnValue")
-                            .GetProperty("Checks")[0]
+                let check =
+                    document
+                        .RootElement
+                        .GetProperty("ReturnValue")
+                        .GetProperty("Checks")[0]
 
-                    check.GetProperty("Status").GetString()
-                    |> should equal "Warning"
+                check.GetProperty("Status").GetString()
+                |> should equal "Warning"
 
-                    check.GetProperty("Summary").GetString()
-                    |> should contain "no file was created"
+                check.GetProperty("Summary").GetString()
+                |> should contain "no file was created"
 
-                    snapshotFiles home |> should equal beforeHome
+                snapshotFiles home |> should equal beforeHome
 
-                    File.Exists(userConfigPath)
-                    |> should equal beforeUserConfigExists
+                File.Exists(userConfigPath)
+                |> should equal beforeUserConfigExists
 
-                    Directory.Exists(Path.Combine(home, Constants.GraceConfigDirectory))
-                    |> should equal false)))
+                Directory.Exists(Path.Combine(home, Constants.GraceConfigDirectory))
+                |> should equal false))
 
     /// Verifies that doctor invalid check emits grace error in json mode.
     [<Test>]

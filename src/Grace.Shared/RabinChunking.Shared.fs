@@ -46,18 +46,23 @@ module RabinChunking =
     let private cutValue = cutMask
     let private topFingerprintBit = 0x8000000000000000UL
 
+    /// For each value of the fingerprint's top byte, what remains after shifting that byte out and reducing by the polynomial.
+    let private reductionTable =
+        Array.init 256 (fun topByte ->
+            let mutable candidate = uint64 topByte <<< 56
+
+            for _ in 1..8 do
+                let reduce = candidate &&& topFingerprintBit <> 0UL
+                candidate <- candidate <<< 1
+
+                if reduce then candidate <- candidate ^^^ Polynomial
+
+            candidate)
+
     /// Feeds one byte into the rolling Rabin window used for content-defined chunking.
     let private appendByte (fingerprint: uint64) (value: byte) =
-        let mutable candidate = fingerprint
-        let input = uint64 value
-
-        for bit in 7..-1..0 do
-            let reduce = candidate &&& topFingerprintBit <> 0UL
-            candidate <- (candidate <<< 1) ||| ((input >>> bit) &&& 1UL)
-
-            if reduce then candidate <- candidate ^^^ Polynomial
-
-        candidate
+        ((fingerprint <<< 8) ||| uint64 value)
+        ^^^ reductionTable[int (fingerprint >>> 56)]
 
     let private outgoingByteTable =
         Array.init 256 (fun value ->

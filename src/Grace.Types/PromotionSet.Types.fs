@@ -342,7 +342,9 @@ module PromotionSet =
         | UpdateInputPromotions of promotionPointers: PromotionPointer list
         | RecomputeStepsIfStale of reason: string option
         | ResolveConflicts of stepId: PromotionSetStepId * blockedCorrelationId: CorrelationId * resolutions: ConflictResolutionDecision list
-        | Apply of approvalPolicies: PromotionSetApprovalPolicySnapshot list
+        /// `callerUserId` is the authenticated Grace user, recorded as the creator of an ApprovalRequest that Apply saves.
+        /// Without one, that ApprovalRequest records the event metadata's Principal.
+        | Apply of approvalPolicies: PromotionSetApprovalPolicySnapshot list * callerUserId: UserId option
         | DeleteLogical of force: bool * deleteReason: DeleteReason
 
         /// Returns known nested union types for serializers.
@@ -520,7 +522,8 @@ module PromotionSet =
                 | ApplyStarted -> { currentDto with Status = PromotionSetStatus.Running }, false
                 | Applied _ -> { currentDto with Status = PromotionSetStatus.Succeeded }, false
                 | ApplyFailed reason -> { currentDto with Status = PromotionSetStatus.Failed; StepsComputationError = Some reason }, false
-                | LogicalDeleted (_, deleteReason) -> { currentDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }, false
+                | LogicalDeleted (_, deleteReason) ->
+                    { currentDto with DeletedAt = Some promotionSetEvent.Metadata.Timestamp; DeleteReason = deleteReason }, false
 
             let onBehalfOf =
                 updatedDto.OnBehalfOf
@@ -562,28 +565,38 @@ module PromotionSetConflictModel =
     /// Converts option.
     let private toOption (value: string) = if String.IsNullOrWhiteSpace value then Option.None else Option.Some value
 
-    /// Caps file content included in model prompts so conflict-resolution requests stay within a bounded size.
-    let private truncateForPrompt (content: string option) =
-        let maxLength = 12000
+    /// The most characters of any one file version that Grace sends to the model.
+    let private maxPromptVersionLength = 12000
 
-        content
-        |> Option.map (fun text ->
-            if String.IsNullOrEmpty text then text
-            elif text.Length <= maxLength then text
-            else text[.. (maxLength - 1)])
+    /// Returns an error when any version of the file is too long to send whole. The model's answer replaces the whole file, so it must see every character.
+    let tryGetLengthError (request: ConflictResolutionModelRequest) =
+        [
+            "base", request.BaseContent
+            "ours", request.OursContent
+            "theirs", request.TheirsContent
+        ]
+        |> List.tryPick (fun (version, content) ->
+            match content with
+            | Option.Some text when
+                not (isNull text)
+                && text.Length > maxPromptVersionLength
+                ->
+                Option.Some
+                    $"The {version} version of '{request.FilePath}' has {text.Length} characters. Automatic conflict resolution accepts at most {maxPromptVersionLength}. Supply override content for this file."
+            | _ -> Option.None)
 
-    /// Builds prompt.
+    /// Builds the prompt from the whole of each file version. Callers check the lengths first with tryGetLengthError.
     let private buildPrompt (request: ConflictResolutionModelRequest) =
         let baseContent =
-            truncateForPrompt request.BaseContent
+            request.BaseContent
             |> Option.defaultValue "<none>"
 
         let oursContent =
-            truncateForPrompt request.OursContent
+            request.OursContent
             |> Option.defaultValue "<none>"
 
         let theirsContent =
-            truncateForPrompt request.TheirsContent
+            request.TheirsContent
             |> Option.defaultValue "<none>"
 
         String.Join(
@@ -723,71 +736,74 @@ module PromotionSetConflictModel =
             /// Identifies the conflict-resolution provider in diagnostics and result metadata.
             member _.ProviderName = "OpenRouter"
 
-            /// Requests a model-backed conflict-resolution proposal for the supplied file contents.
+            /// Requests a model-backed conflict-resolution proposal. Refuses a file version that is too long before reading the API key or calling the model.
             member _.SuggestResolution(request: ConflictResolutionModelRequest) =
-                task {
-                    let apiKey = Environment.GetEnvironmentVariable(settings.ApiKeyEnvVar)
+                match tryGetLengthError request with
+                | Option.Some errorText -> Task.FromResult(Error errorText)
+                | Option.None ->
+                    task {
+                        let apiKey = Environment.GetEnvironmentVariable(settings.ApiKeyEnvVar)
 
-                    if String.IsNullOrWhiteSpace apiKey then
-                        return Error $"Conflict resolution model API key is not configured in environment variable '{settings.ApiKeyEnvVar}'."
-                    else
-                        try
-                            let payload =
-                                {|
-                                    model = settings.Model
-                                    temperature = 0.0
-                                    messages =
-                                        [|
-                                            {|
-                                                role = "system"
-                                                content = "You are a merge-conflict resolver. Return strict JSON only and no additional text."
-                                            |}
-                                            {| role = "user"; content = buildPrompt request |}
-                                        |]
-                                |}
+                        if String.IsNullOrWhiteSpace apiKey then
+                            return Error $"Conflict resolution model API key is not configured in environment variable '{settings.ApiKeyEnvVar}'."
+                        else
+                            try
+                                let payload =
+                                    {|
+                                        model = settings.Model
+                                        temperature = 0.0
+                                        messages =
+                                            [|
+                                                {|
+                                                    role = "system"
+                                                    content = "You are a merge-conflict resolver. Return strict JSON only and no additional text."
+                                                |}
+                                                {| role = "user"; content = buildPrompt request |}
+                                            |]
+                                    |}
 
-                            let payloadJson = JsonSerializer.Serialize(payload)
-                            use requestMessage = new HttpRequestMessage(HttpMethod.Post, requestUri)
-                            requestMessage.Headers.Authorization <- AuthenticationHeaderValue("Bearer", apiKey)
+                                let payloadJson = JsonSerializer.Serialize(payload)
+                                use requestMessage = new HttpRequestMessage(HttpMethod.Post, requestUri)
+                                requestMessage.Headers.Authorization <- AuthenticationHeaderValue("Bearer", apiKey)
 
-                            settings.RequestHeaders
-                            |> Option.defaultValue (Dictionary<string, string>())
-                            |> Seq.iter (fun header ->
-                                if not <| String.IsNullOrWhiteSpace header.Key then
-                                    requestMessage.Headers.TryAddWithoutValidation(header.Key, header.Value)
-                                    |> ignore)
+                                settings.RequestHeaders
+                                |> Option.defaultValue (Dictionary<string, string>())
+                                |> Seq.iter (fun header ->
+                                    if not <| String.IsNullOrWhiteSpace header.Key then
+                                        requestMessage.Headers.TryAddWithoutValidation(header.Key, header.Value)
+                                        |> ignore)
 
-                            requestMessage.Content <- new StringContent(payloadJson, Encoding.UTF8, "application/json")
+                                requestMessage.Content <- new StringContent(payloadJson, Encoding.UTF8, "application/json")
 
-                            use! responseMessage = httpClient.SendAsync(requestMessage)
-                            let! responseBody = responseMessage.Content.ReadAsStringAsync()
+                                use! responseMessage = httpClient.SendAsync(requestMessage)
+                                let! responseBody = responseMessage.Content.ReadAsStringAsync()
 
-                            if not responseMessage.IsSuccessStatusCode then
-                                return
-                                    Error(
-                                        $"Conflict resolution model request failed with status {(int responseMessage.StatusCode)} ({responseMessage.ReasonPhrase})."
-                                    )
-                            else
-                                try
-                                    use responseDocument = JsonDocument.Parse(responseBody)
-                                    let rootElement = responseDocument.RootElement
-                                    let choicesElement = rootElement.GetProperty("choices")
+                                if not responseMessage.IsSuccessStatusCode then
+                                    return
+                                        Error(
+                                            $"Conflict resolution model request failed with status {(int responseMessage.StatusCode)} ({responseMessage.ReasonPhrase})."
+                                        )
+                                else
+                                    try
+                                        use responseDocument = JsonDocument.Parse(responseBody)
+                                        let rootElement = responseDocument.RootElement
+                                        let choicesElement = rootElement.GetProperty("choices")
 
-                                    if choicesElement.GetArrayLength() = 0 then
-                                        return Error "Conflict resolution model response did not include choices."
-                                    else
-                                        let firstChoiceElement = choicesElement[0]
-                                        let messageElement = firstChoiceElement.GetProperty("message")
-                                        let content = messageElement.GetProperty("content").GetString()
+                                        if choicesElement.GetArrayLength() = 0 then
+                                            return Error "Conflict resolution model response did not include choices."
+                                        else
+                                            let firstChoiceElement = choicesElement[0]
+                                            let messageElement = firstChoiceElement.GetProperty("message")
+                                            let content = messageElement.GetProperty("content").GetString()
 
-                                        match tryParseModelResponse content with
-                                        | Ok parsedResponse -> return Ok parsedResponse
-                                        | Error errorText -> return Error errorText
-                                with
-                                | ex -> return Error($"Conflict resolution model response was malformed and could not be parsed: {ex.Message}")
-                        with
-                        | ex -> return Error $"Conflict resolution model request failed: {ex.Message}"
-                }
+                                            match tryParseModelResponse content with
+                                            | Ok parsedResponse -> return Ok parsedResponse
+                                            | Error errorText -> return Error errorText
+                                    with
+                                    | ex -> return Error($"Conflict resolution model response was malformed and could not be parsed: {ex.Message}")
+                            with
+                            | ex -> return Error $"Conflict resolution model request failed: {ex.Message}"
+                    }
 
     /// Attempts to get settings.
     let private tryGetSettings (configuration: IConfiguration) =

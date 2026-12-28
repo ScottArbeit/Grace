@@ -23,9 +23,9 @@ open System.Collections.Generic
 open System.Threading
 open System.Threading.Tasks
 
-/// In-memory object storage for one CAS container: the keys that exist, every key a delete asked for, and the delete
+/// In-memory object storage for one container: the keys that exist, every key a delete asked for, and the delete
 /// calls (counted from one) that fail the way Azure reports a failed request.
-type private InMemoryStagingStore(existing: string seq) =
+type internal InMemoryStagingStore(existing: string seq) =
     member val Existing = HashSet<string>(existing, StringComparer.Ordinal)
     member val Read: string -> byte array = fun _ -> failwith "Unexpected download" with get, set
     member val Put: string -> byte array -> unit = fun _ _ -> failwith "Unexpected upload" with get, set
@@ -63,6 +63,75 @@ type private InMemoryStagingContainer(store: InMemoryStagingStore) =
     inherit Azure.Storage.Blobs.BlobContainerClient()
 
     override _.GetBlockBlobClientCore(blobName) = InMemoryStagingBlob(store, blobName)
+
+/// In-memory object storage that keeps each blob's bytes and gives every write a new ETag, as Azure does, so an
+/// overwrite or a delete followed by a new write is visible even when the bytes are the same.
+type internal VersionedBlobStore() =
+    let mutable version = 0
+
+    member val Blobs = Dictionary<string, byte array * string>(StringComparer.Ordinal)
+
+    /// The ETag returned by the first conditional creation of each key.
+    member val Created = Dictionary<string, string>(StringComparer.Ordinal)
+
+    /// Every key a delete asked for, in order.
+    member val Deletes = ResizeArray<string>()
+
+    /// Runs after a conditional creation has taken effect and before its reply.
+    member val AfterCreate: unit -> unit = ignore with get, set
+
+    /// Runs after a delete has taken effect and before its reply; throwing there models a lost reply.
+    member val AfterDelete: unit -> unit = ignore with get, set
+
+    /// Writes `key` unconditionally, as an upload through a session's staging grant does.
+    member this.Write key (payload: byte array) =
+        version <- version + 1
+        this.Blobs[ key ] <- (Array.copy payload, $"\"v{version}\"")
+
+    /// The container's contents as comparable values.
+    member this.Snapshot() =
+        this.Blobs
+        |> Seq.map (fun blob -> blob.Key, (Convert.ToHexString(fst blob.Value), snd blob.Value))
+        |> Map.ofSeq
+
+/// One blob in the versioned store, answering the four Azure calls that confirmation and cleanup make.
+type private VersionedBlob(store: VersionedBlobStore, key: string) =
+    inherit Azure.Storage.Blobs.Specialized.BlockBlobClient()
+
+    override _.DownloadContentAsync(_ct: CancellationToken) =
+        match store.Blobs.TryGetValue key with
+        | true, (payload, etag) ->
+            let details = BlobsModelFactory.BlobDownloadDetails(eTag = Azure.ETag etag)
+            Task.FromResult(Azure.Response.FromValue(BlobsModelFactory.BlobDownloadResult(content = BinaryData payload, details = details), null))
+        | _ -> Task.FromException<_>(Azure.RequestFailedException(404, "missing", "BlobNotFound", null))
+
+    override _.UploadAsync(stream: Stream, options: BlobUploadOptions, _ct: CancellationToken) =
+        Assert.That(options.Conditions.IfNoneMatch.Value, Is.EqualTo Azure.ETag.All, "Final bytes are only ever created")
+
+        if store.Blobs.ContainsKey key then
+            Task.FromException<_>(Azure.RequestFailedException(409, "existing", "BlobAlreadyExists", null))
+        else
+            use bytes = new MemoryStream()
+            stream.CopyTo bytes
+            store.Write key (bytes.ToArray())
+            let etag = snd store.Blobs[key]
+            store.Created.TryAdd(key, etag) |> ignore
+            store.AfterCreate()
+            Task.FromResult(Azure.Response.FromValue(BlobsModelFactory.BlobContentInfo(eTag = Azure.ETag etag), null))
+
+    override _.DeleteIfExistsAsync(_snapshots, _conditions, _cancellationToken) =
+        task {
+            store.Deletes.Add key
+            let existed = store.Blobs.Remove key
+            store.AfterDelete()
+            return Azure.Response.FromValue(existed, null)
+        }
+
+/// The CAS container backed by the versioned store.
+type private VersionedBlobContainer(store: VersionedBlobStore) =
+    inherit Azure.Storage.Blobs.BlobContainerClient()
+
+    override _.GetBlockBlobClientCore(blobName) = VersionedBlob(store, blobName)
 
 /// The server caches the grain identity when routing a confirmation.
 type IConfirmationSessionReference =
@@ -249,6 +318,9 @@ type UploadSessionRestartActorTests() =
         |> Array.fold (fun dto e -> ContentBlockMetadataDto.UpdateDto e dto) ContentBlockMetadataDto.Empty
 
     member val private Block = Unchecked.defaultof<IContentBlockMetadataActor> with get, set
+
+    /// The stored events of every other block a scenario touches, by grain key.
+    member val private OtherBlockEvents = Dictionary<string, StoredGrainDocument<List<ContentBlockMetadataEvent>>>()
     member val private Reminders = ResizeArray<ReminderDto>()
     member val private ReminderWrites = 0 with get, set
 
@@ -260,20 +332,26 @@ type UploadSessionRestartActorTests() =
     /// The activation clock can cross the deadline while a block read is in progress.
     member val private Clock: IClock = SystemClock.Instance with get, set
 
-    /// Runs `body` with a real UploadSession grain over `stored`, a real ContentBlockMetadata grain, and doubles for
-    /// the reminder and dedupe grains. The first finalize Reminder write fails when `stopBeforeReminder` is set.
+    /// Runs `body` with a real UploadSession grain over `stored`, a real ContentBlockMetadata grain for each block
+    /// address, and doubles for the reminder and dedupe grains. The first finalize Reminder write fails when
+    /// `stopBeforeReminder` is set.
     member private this.WithUploadSession
         (stored: StoredGrainDocument<List<UploadSessionEvent>>)
         stopBeforeReminder
         (body: (unit -> Task<IUploadSessionActor>) -> Task)
         =
-        let metadataEvents =
+        let blockDocument () =
             StoredGrainDocument<List<ContentBlockMetadataEvent>>(
                 (fun events -> box (events.ToArray())),
                 (fun stored -> List<ContentBlockMetadataEvent>(unbox<ContentBlockMetadataEvent array> stored)),
                 (fun () -> List<ContentBlockMetadataEvent>())
             )
 
+        let metadataEvents = blockDocument ()
+        let blockKey = Grace.Actors.ContentBlockMetadataActorKey.Create storagePoolId block.Address
+        let otherBlocks = Dictionary<string, IContentBlockMetadataActor>()
+        let mutable activateOther: string -> IContentBlockMetadataActor = fun key -> failwith $"Block {key} was requested before activation."
+        this.OtherBlockEvents.Clear()
         this.Reminders.Clear()
         this.LastEvidenceRead <- Instant.MinValue
         this.OnEvidenceRead <- ignore
@@ -344,11 +422,12 @@ type UploadSessionRestartActorTests() =
                     methodInfo.Invoke(current, arguments))
 
         let factory =
-            ActorTestHarness.grainFactory (fun grainInterface _ ->
+            ActorTestHarness.grainFactory (fun grainInterface key ->
                 if grainInterface = typeof<IUploadSessionActor> then
                     box reference
                 elif grainInterface = typeof<IContentBlockMetadataActor> then
-                    box evidence
+                    let key = unbox<string> key
+                    if key = blockKey then box evidence else box (activateOther key)
                 elif grainInterface = typeof<IReminderActor> then
                     box reminder
                 elif grainInterface = typeof<IDedupeManifestActor> then
@@ -358,15 +437,31 @@ type UploadSessionRestartActorTests() =
                 else
                     failwith $"Unexpected grain {grainInterface.Name}.")
 
+        // Another block's grain starts on first use and, like the main one, is replaced at every activation.
+        activateOther <-
+            fun key ->
+                match otherBlocks.TryGetValue key with
+                | true, grain -> grain
+                | _ ->
+                    if not (this.OtherBlockEvents.ContainsKey key) then
+                        this.OtherBlockEvents.Add(key, blockDocument ())
+
+                    let grain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(this.OtherBlockEvents[ key ].Activate())
+                    ActorTestHarness.attachGrain grain (GrainId.Create("contentblockmetadata", key)) factory ignore
+
+                    grain
+                        .OnActivateAsync(CancellationToken.None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    otherBlocks.Add(key, grain)
+                    grain
+
         let activate () =
             task {
+                otherBlocks.Clear()
                 let metadataGrain = Grace.Actors.ContentBlockMetadata.ContentBlockMetadataActor(metadataEvents.Activate())
-
-                ActorTestHarness.attachGrain
-                    metadataGrain
-                    (GrainId.Create("contentblockmetadata", Grace.Actors.ContentBlockMetadataActorKey.Create storagePoolId block.Address))
-                    factory
-                    ignore
+                ActorTestHarness.attachGrain metadataGrain (GrainId.Create("contentblockmetadata", blockKey)) factory ignore
 
                 do! metadataGrain.OnActivateAsync(CancellationToken.None)
                 contentBlockMetadata <- metadataGrain :> IContentBlockMetadataActor
@@ -901,8 +996,144 @@ type UploadSessionRestartActorTests() =
                     Utilities.memoryCache.Remove containerKey
             })
 
+    /// An upload abandoned by its client expires only because its Reminder is delivered at the inactivity deadline.
+    /// Its staging copy stays until retention ends, then only that session's key is deleted. Every delivery reaches a
+    /// fresh activation, and state is read from the stored document because Get would itself expire an overdue session.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.ReminderExpiryDeletesStagingOnlyAfterRetention() =
+        let stored = storedEvents ()
+
+        /// The committed session, read without asking the grain.
+        let saved () =
+            stored.Activate().State
+            |> Seq.fold (fun dto recorded -> UploadSessionDto.UpdateDto recorded dto) UploadSessionDto.Default
+
+        let route =
+            match StoragePoolRouting.resolveStoragePoolRouteForStoragePoolId repositoryId storagePoolId "route" with
+            | Ok route -> route
+            | Error error -> failwith error.Error
+
+        let stagingKey (sessionId: Guid) =
+            StoragePoolRouting.objectKeyInShard route.Shard $"staging/repositories/{repositoryId}/upload-sessions/{sessionId:N}/content-blocks/{block.Address}"
+
+        let secondKey = stagingKey (Guid.Parse "8e7b1c52-0d4f-4b8e-a1c3-6f9d2e5b3c71")
+        let containerKey = $"CasCon:{route.Shard.StorageAccountName}-{route.Shard.StorageContainerName}"
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let started = Instant.FromUtc(2026, 12, 7, 9, 0)
+                let deadline = started.Plus(Duration.FromHours 1)
+                let retentionEnds = deadline.Plus(Grace.Actors.Constants.DefaultPhysicalDeletionReminderDuration)
+                let tick = Duration.FromTicks 1L
+                let mutable now = started
+
+                this.Clock <-
+                    { new IClock with
+                        member _.GetCurrentInstant() = now
+                    }
+
+                let! first = activate ()
+                let! initial = handle first start (metadata "start" now)
+                let! _ = handle first intent (metadata "intent" now)
+                let ownedKey = stagingKey initial.Session.UploadSessionId
+
+                let storage =
+                    InMemoryStagingStore [ ownedKey
+                                           secondKey ]
+
+                /// Deliver one Reminder to a fresh activation at `instant`; true means it was accepted.
+                let deliver instant reminder =
+                    task {
+                        now <- instant
+                        let! current = activate ()
+
+                        let! result =
+                            (current :> IGraceReminderWithGuidKey)
+                                .ReceiveReminderAsync reminder
+
+                        return Result.isOk result
+                    }
+
+                /// Nothing has been deleted, and the committed session still names the unfinished block.
+                let checkRetained (lifecycle: UploadSessionLifecycleState) step =
+                    let session = saved ()
+                    Assert.That(storage.Deletes, Is.Empty, $"Staging deletes {step}")
+                    Assert.That(session.LifecycleState, Is.EqualTo lifecycle, $"The stored session {step}")
+
+                    Assert.That(
+                        session.BlockUploadIntents
+                        |> Array.map (fun intent -> intent.ContentBlockAddress),
+                        Is.EqualTo [| block.Address |],
+                        $"The stored intents {step}"
+                    )
+
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(
+                    Utilities.memoryCache,
+                    containerKey,
+                    InMemoryStagingContainer storage :> Azure.Storage.Blobs.BlobContainerClient
+                )
+                |> ignore
+
+                try
+                    let inactivity = this.Reminders |> Seq.exactlyOne
+                    Assert.That(inactivity.ReminderTime, Is.EqualTo deadline, "The inactivity Reminder")
+
+                    let! early = deliver (deadline.Minus tick) inactivity
+                    Assert.That(early, Is.False, "A delivery before the deadline stays pending")
+                    checkRetained UploadSessionLifecycleState.UploadingBlocks "before the deadline"
+
+                    let! expired = deliver deadline inactivity
+                    Assert.That(expired, Is.True, "The delivery at the deadline")
+                    checkRetained UploadSessionLifecycleState.RetentionPending "at the deadline"
+
+                    let expirations =
+                        stored.Activate().State
+                        |> Seq.choose (fun recorded ->
+                            match recorded.Event with
+                            | UploadSessionEventType.Expired _ -> Some recorded.Metadata.Timestamp
+                            | _ -> None)
+                        |> Seq.toArray
+
+                    Assert.That(expirations, Is.EqualTo [| deadline |], "Stored Expired events")
+                    let retention = this.Reminders |> Seq.exactlyOne
+                    Assert.That(retention.ReminderTime, Is.EqualTo retentionEnds, "The retention Reminder")
+
+                    let! _ = deliver (retentionEnds.Minus tick) inactivity
+                    checkRetained UploadSessionLifecycleState.RetentionPending "after a repeated inactivity delivery"
+                    Assert.That(this.Reminders |> Seq.exactlyOne, Is.EqualTo retention, "The repeated delivery keeps the retention Reminder")
+
+                    let! beforeEnd = deliver (retentionEnds.Minus tick) retention
+                    Assert.That(beforeEnd, Is.False, "A delivery before retention ends stays pending")
+                    checkRetained UploadSessionLifecycleState.RetentionPending "before retention ends"
+
+                    let! cleaned = deliver retentionEnds retention
+                    Assert.That(cleaned, Is.True, "The delivery when retention ends")
+                    let! reloaded = activate ()
+                    let! deleted = reloaded.Get "deleted"
+
+                    Assert.Multiple(
+                        Action (fun () ->
+                            Assert.That(storage.Deletes, Is.EqualTo [| ownedKey |], "Staging deletes when retention ends")
+                            Assert.That(storage.Existing, Is.EquivalentTo [ secondKey ], "The second session's staging copy stays")
+                            Assert.That(saved().LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The stored session")
+                            Assert.That(deleted.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The reactivated session"))
+                    )
+                finally
+                    Utilities.memoryCache.Remove containerKey
+            })
+
     /// Exercise the HTTP caller and both real actors with a controlled staging read and conditional final PUT.
-    [<TestCase("staging"); TestCase("shared"); TestCase("interrupted"); TestCase("put"); TestCase("hold"); TestCase("lost hold"); TestCase("abandon")>]
+    /// "closed" ends the session during the staging read, after the handler saw it active and before the actor decides.
+    /// A committed final PUT outlives the refusal and the retention cleanup, which deletes only this session's staging.
+    [<TestCase("closed");
+      TestCase("staging");
+      TestCase("shared");
+      TestCase("interrupted");
+      TestCase("put");
+      TestCase("hold");
+      TestCase("lost hold");
+      TestCase("abandon")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member this.ConfirmationAcrossDeadline(scenario: string) =
         let stored = storedEvents ()
@@ -943,6 +1174,7 @@ type UploadSessionRestartActorTests() =
 
                 let mutable puts = 0
                 let mutable reads = 0
+                let mutable response = String.Empty
 
                 storage.Read <-
                     fun key ->
@@ -951,6 +1183,12 @@ type UploadSessionRestartActorTests() =
                         if key = placement.ObjectKey then
                             reads <- reads + 1
                             if scenario = "staging" then now <- deadline
+
+                            if scenario = "closed" then
+                                (handle actor (UploadSessionCommand.Abandon "abandon") (metadata "abandon" now))
+                                    .GetAwaiter()
+                                    .GetResult()
+                                |> ignore
 
                         block.Payload
 
@@ -989,7 +1227,8 @@ type UploadSessionRestartActorTests() =
 
                     let invoke () =
                         task {
-                            let! status, _ = invokeUpload session parameters Grace.Server.Storage.ConfirmContentBlockUpload
+                            let! status, body = invokeUpload session parameters Grace.Server.Storage.ConfirmContentBlockUpload
+                            response <- body
                             TestContext.Out.WriteLine($"{status} reads={reads} puts={puts}")
                             return status
                         }
@@ -1016,8 +1255,12 @@ type UploadSessionRestartActorTests() =
                     let! status = invoke ()
                     this.BlockEvents.AfterCommit <- ignore
 
+                    if scenario = "closed" then
+                        Assert.That(response, Does.Contain "UploadSession is waiting for cleanup and cannot be changed by ConfirmBlockUploaded.")
+
                     let noPut =
-                        scenario = "staging"
+                        scenario = "closed"
+                        || scenario = "staging"
                         || scenario = "hold"
                         || scenario = "lost hold"
 
@@ -1085,8 +1328,410 @@ type UploadSessionRestartActorTests() =
                     Assert.That(after.UploadHolds.Contains(repositoryId, sibling), Is.EqualTo shared)
                     Assert.That(storage.Existing.Contains finalKey, Is.EqualTo(not noPut))
                     Assert.That(storage.Deletes, Does.Not.Contain finalKey)
+
+                    // Restage through the old grant, then deliver the retention Reminder to a fresh activation.
+                    Assert.That(storage.Existing.Add placement.ObjectKey, Is.True, "The handler already removed staging")
+                    storage.Deletes.Clear()
+                    let retention = this.Reminders |> Seq.exactlyOne
+                    now <- retention.ReminderTime
+                    let! closing = activate ()
+
+                    let! cleaned =
+                        (closing :> IGraceReminderWithGuidKey)
+                            .ReceiveReminderAsync retention
+
+                    Assert.That(Result.isOk cleaned, Is.True, "The retention delivery")
+                    Assert.That(storage.Deletes, Is.EqualTo [| placement.ObjectKey |], "Keys deleted by the retention cleanup")
+                    Assert.That(storage.Existing, Is.EquivalentTo(if noPut then [] else [ finalKey ]), "What storage keeps")
+                    Assert.That(this.StoredBlock().UploadHolds.Contains owner, Is.False)
+
+                    Assert.That(
+                        this
+                            .StoredBlock()
+                            .UploadHolds.Contains(repositoryId, sibling),
+                        Is.EqualTo shared
+                    )
                 finally
                     Utilities.memoryCache.Remove cacheKey
+            })
+
+    /// #1276 1276A: retention cleanup is interrupted after storage has already changed, and a fresh activation finishes it.
+    /// Only the closed session's staging disappears. The final bytes it committed keep the ETag their creation returned,
+    /// and another session's staging of the same block is unchanged. ConfirmationAcrossDeadline covers how each session
+    /// closes; StagingDeleteFailureRetainsIntentsForRetry covers a delete that fails without taking effect.
+    [<TestCase("abandoned", "lost delete reply")>]
+    [<TestCase("abandoned", "stopped before save")>]
+    [<TestCase("abandoned", "stopped after save")>]
+    [<TestCase("omitted", "lost delete reply")>]
+    [<TestCase("omitted", "stopped before save")>]
+    [<TestCase("omitted", "stopped after save")>]
+    [<TestCase("late", "lost delete reply")>]
+    [<TestCase("late", "stopped before save")>]
+    [<TestCase("late", "stopped after save")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.InterruptedCleanupKeepsFinalBytesAndOtherStaging(final: string, interruption: string) =
+        let stored = storedEvents ()
+        let sessionId = Guid.NewGuid()
+        let otherSessionId = Guid.NewGuid()
+
+        // Unique bytes give this run its own final and staging keys.
+        let ownBytes = Text.Encoding.UTF8.GetBytes $"bytes owned by upload {sessionId:N}"
+
+        let ownBlock =
+            match ContentBlockFormat.encode [ { PhysicalOffset = 0L; Bytes = ownBytes } ] with
+            | Ok encoded -> encoded
+            | Error error -> failwith $"The owned block did not encode: {error}"
+
+        let startOwned =
+            match start with
+            | UploadSessionCommand.Start started -> UploadSessionCommand.Start { started with UploadSessionId = sessionId }
+            | _ -> failwith "Expected Start"
+
+        let ownIntent =
+            UploadSessionCommand.RegisterBlockUploadIntent
+                {
+                    OperationId = "own-intent"
+                    ContentBlockAddress = ownBlock.Address
+                    LogicalOffset = int64 fileBytes.Length
+                    LogicalLength = int64 ownBytes.Length
+                    ExpectedPayloadLength = ownBlock.Payload.LongLength
+                }
+
+        let route =
+            match StoragePoolRouting.resolveStoragePoolRouteForStoragePoolId repositoryId storagePoolId "route" with
+            | Ok route -> route
+            | Error error -> failwith error.Error
+
+        let staging owner address = Grace.Actors.Services.getContentBlockStagingPlacement route repositoryId owner address None
+        let finalKey address = StoragePoolRouting.objectKeyInShard route.Shard (StorageKeys.contentBlockObjectKey address)
+
+        // Cleanup deletes in the order the intents were registered.
+        let ownStaging =
+            [|
+                (staging sessionId block.Address).ObjectKey
+                (staging sessionId ownBlock.Address).ObjectKey
+            |]
+
+        let store = VersionedBlobStore()
+        store.Write ownStaging[0] block.Payload
+        store.Write ownStaging[1] ownBlock.Payload
+
+        let otherStaging =
+            (staging otherSessionId ownBlock.Address)
+                .ObjectKey
+
+        store.Write otherStaging ownBlock.Payload
+        let otherUpload = store.Snapshot()[otherStaging]
+
+        /// The committed session events, read without asking the grain.
+        let savedEvents () = stored.Activate().State
+
+        /// How many deletions and how many upload intents the committed session records.
+        let recorded () =
+            let count matches = savedEvents () |> Seq.filter matches |> Seq.length
+
+            count (fun e ->
+                match e.Event with
+                | UploadSessionEventType.PhysicalStateDeleted _ -> true
+                | _ -> false),
+            count (fun e ->
+                match e.Event with
+                | UploadSessionEventType.BlockUploadIntentRegistered _ -> true
+                | _ -> false)
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let started = SystemClock.Instance.GetCurrentInstant()
+                let mutable now = started
+
+                this.Clock <-
+                    { new IClock with
+                        member _.GetCurrentInstant() = now
+                    }
+
+                let! actor = activate ()
+                let! initial = handle actor startOwned (metadata "start" now)
+                let! _ = handle actor intent (metadata "intent" now)
+                let! _ = handle actor ownIntent (metadata "own-intent" now)
+                let cacheKey = $"CasCon:{route.Shard.StorageAccountName}-{route.Shard.StorageContainerName}"
+
+                Microsoft.Extensions.Caching.Memory.CacheExtensions.Set(
+                    Utilities.memoryCache,
+                    cacheKey,
+                    VersionedBlobContainer store :> Azure.Storage.Blobs.BlobContainerClient
+                )
+                |> ignore
+
+                try
+                    /// Confirm one staged block through the HTTP handler, which creates its final blob.
+                    let confirmStaged address operationId =
+                        task {
+                            let parameters = Parameters.Storage.ConfirmContentBlockUploadParameters()
+                            parameters.StoragePlacement <- staging sessionId address
+                            parameters.ContentBlockAddress <- address
+                            parameters.OperationId <- operationId
+                            return! invokeUpload initial.Session parameters Grace.Server.Storage.ConfirmContentBlockUpload
+                        }
+
+                    if final = "late" then
+                        now <- started.Plus(Duration.FromMinutes 59L)
+                        store.AfterCreate <- fun () -> now <- started.Plus(Duration.FromHours 1)
+
+                    let! status, body = confirmStaged ownBlock.Address "confirm-own"
+                    Assert.That(status, Is.EqualTo(if final = "late" then 400 else 200), body)
+
+                    match final with
+                    | "abandoned" ->
+                        let! _ = handle actor (UploadSessionCommand.Abandon "abandon") (metadata "abandon" now)
+                        ()
+                    | "omitted" ->
+                        let! included, includedBody = confirmStaged block.Address "confirm-included"
+                        Assert.That(included, Is.EqualTo 200, includedBody)
+                        let! _ = handle actor finalize (metadata "finalize" now)
+                        ()
+                    | _ -> ()
+
+                    // The confirm handler removes its own staging. Delayed uploads through the old grant put both copies back.
+                    store.Write ownStaging[0] block.Payload
+                    store.Write ownStaging[1] ownBlock.Payload
+                    store.Deletes.Clear()
+                    let before = store.Snapshot()
+                    let ownFinal = finalKey ownBlock.Address
+
+                    Assert.That(
+                        before[ownFinal],
+                        Is.EqualTo((Convert.ToHexString ownBlock.Payload, store.Created[ownFinal])),
+                        "The final blob before cleanup is the one the confirmation created"
+                    )
+
+                    Assert.That(before.TryFind otherStaging, Is.EqualTo(Some otherUpload), "The other session's staging before cleanup")
+
+                    let expected =
+                        ownStaging
+                        |> Array.fold (fun blobs key -> Map.remove key blobs) before
+
+                    /// Everything outside the closed session's staging has the bytes and ETag it had before cleanup.
+                    let checkKept step =
+                        let kept =
+                            ownStaging
+                            |> Array.fold (fun blobs key -> Map.remove key blobs) (store.Snapshot())
+
+                        Assert.That(kept, Is.EqualTo expected, $"Blobs outside this session's staging {step}")
+                        Assert.That(store.Deletes |> Seq.distinct, Is.SubsetOf ownStaging, $"Keys deleted {step}")
+
+                    let retention = this.Reminders |> Seq.exactlyOne
+                    now <- retention.ReminderTime
+                    let pending = stored.Document
+                    let mutable interruptions = 0
+
+                    match interruption with
+                    | "lost delete reply" ->
+                        store.AfterDelete <-
+                            fun () ->
+                                interruptions <- interruptions + 1
+                                // The Azure client raises this once its own retries run out.
+                                raise (AggregateException("Retry failed", Azure.RequestFailedException "reply lost"))
+                    | "stopped before save" ->
+                        stored.BeforeCommit <-
+                            fun _ ->
+                                interruptions <- interruptions + 1
+                                failwith "stopped before save"
+                    | "stopped after save" ->
+                        stored.AfterCommit <-
+                            fun _ ->
+                                interruptions <- interruptions + 1
+                                failwith "stopped after save"
+                    | name -> failwith $"Unexpected interruption {name}."
+
+                    /// Deliver the retention Reminder to a fresh activation; true means cleanup reported success.
+                    let deliver () =
+                        task {
+                            let! current = activate ()
+
+                            try
+                                let! result =
+                                    (current :> IGraceReminderWithGuidKey)
+                                        .ReceiveReminderAsync retention
+
+                                return Result.isOk result
+                            with
+                            | _ when interruptions > 0 -> return false
+                        }
+
+                    let! first = deliver ()
+                    Assert.That(first, Is.False, "The interrupted cleanup is not reported as done, so its Reminder stays")
+                    Assert.That(interruptions, Is.EqualTo 1, "The interruption happened")
+                    checkKept "after the interruption"
+
+                    if interruption = "lost delete reply" then
+                        Assert.That(store.Blobs.ContainsKey ownStaging[0], Is.False, "The delete took effect without a reply")
+                        Assert.That(store.Blobs.ContainsKey ownStaging[1], Is.True, "The second delete was never sent")
+                    else
+                        Assert.That(ownStaging |> Array.exists store.Blobs.ContainsKey, Is.False, "Staging was deleted before the stop")
+
+                    if interruption = "stopped after save" then
+                        Assert.That(recorded (), Is.EqualTo((1, 2)), "The deletion is saved and the intents are not yet compacted")
+                    else
+                        Assert.That(stored.Document, Is.EqualTo pending, "The interrupted cleanup saved nothing")
+
+                    store.AfterDelete <- ignore
+                    stored.BeforeCommit <- ignore
+                    stored.AfterCommit <- ignore
+                    let! second = deliver ()
+                    Assert.That(second, Is.True, "Redelivery to a fresh activation finishes cleanup")
+                    checkKept "after cleanup"
+                    Assert.That(store.Snapshot(), Is.EqualTo expected, "This session's staging is gone")
+                    Assert.That(recorded (), Is.EqualTo((1, 0)), "One saved deletion and no intents")
+
+                    let ownKey = Grace.Actors.ContentBlockMetadataActorKey.Create storagePoolId ownBlock.Address
+
+                    let holds =
+                        unbox<ContentBlockMetadataEvent array> this.OtherBlockEvents[ownKey].Document.Value
+                        |> Array.fold (fun dto e -> ContentBlockMetadataDto.UpdateDto e dto) ContentBlockMetadataDto.Empty
+
+                    Assert.That(holds.UploadHolds.Contains(repositoryId, sessionId), Is.False, "The closed session's hold")
+                    Assert.That(holds.RetiredUploadHolds.Contains(repositoryId, sessionId), Is.True, "The closed session's retired hold")
+
+                    TestContext.Out.WriteLine(
+                        $"session={sessionId:N} final={ownFinal} etag={store.Created[ownFinal]} deletes={store.Deletes.Count} kept={expected.Count}"
+                    )
+                finally
+                    Utilities.memoryCache.Remove cacheKey
+            })
+
+    /// #1276 through `/storage/claimReuseRanges`: replaying a recorded claim leaves the deadline one hour after its
+    /// admission. One tick before that deadline a new range is claimed. At the deadline the same request is refused,
+    /// after expiry is saved. One activation serves every request, so a deadline moved only in memory is seen too.
+    [<TestCase(false); TestCase(true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member this.HttpClaimAcrossDeadlineAfterReplay(expired: bool) =
+        let stored = storedEvents ()
+
+        this.WithUploadSession stored false (fun activate ->
+            task {
+                let started = SystemClock.Instance.GetCurrentInstant()
+                let mutable now = started
+
+                this.Clock <-
+                    { new IClock with
+                        member _.GetCurrentInstant() = now
+                    }
+
+                let! actor = activate ()
+                let! initial = handle actor start (metadata "start" now)
+
+                let seed: MergeContentBlockPhysicalRanges =
+                    {
+                        OperationId = "shared"
+                        StoragePoolId = storagePoolId
+                        ContentBlockAddress = block.Address
+                        BlockFormatVersion = 1s
+                        StoragePlacement =
+                            {
+                                StorageAccountName = "cas-account"
+                                StorageContainerName = StorageContainerName "cas-container"
+                                ObjectKey = StorageKeys.contentBlockObjectKey block.Address
+                                ETag = Some "existing"
+                            }
+                        Ranges =
+                            [|
+                                { OrdinalStart = 0; OrdinalCount = 1; PhysicalOffset = 0L; PhysicalLength = 10L; ActiveManifestCount = 1 }
+                                { OrdinalStart = 1; OrdinalCount = 1; PhysicalOffset = 10L; PhysicalLength = 10L; ActiveManifestCount = 1 }
+                            |]
+                        ExpectedMetadataVersion = None
+                        RequireMissingMetadata = true
+                        ExpectedRanges = Array.empty
+                        IsFinalizeContribution = false
+                    }
+
+                let! seeded = this.Block.MergePhysicalRanges seed (metadata "shared" now)
+
+                let version =
+                    match seeded with
+                    | Ok value -> value.ReturnValue.Metadata.MetadataVersion
+                    | Error error -> failwith error.Error
+
+                let hints: ContentBlockReuseRangeHint array =
+                    [| 0; 1 |]
+                    |> Array.map (fun ordinal ->
+                        {
+                            StoragePoolId = storagePoolId
+                            ContentBlockAddress = block.Address
+                            OrdinalStart = ordinal
+                            OrdinalCount = 1
+                            MetadataVersion = version
+                        })
+
+                // The handler reads the system clock for discovery expiry, so a refusal here can come only from the session.
+                let discovery =
+                    UploadSessionCommand.IssueDedupeDiscovery
+                        { OperationId = "discovery"; ExpiresAt = started.Plus(Duration.FromHours 3); MinimumReuseRunLength = 1; Hints = hints }
+
+                let! _ = handle actor discovery (metadata "discovery" now)
+
+                /// Claims one hint through the production handler at the session's current time.
+                let claim operationId hint =
+                    let request =
+                        Parameters.Storage.ClaimReuseRangesParameters(OperationId = operationId, DiscoveryOperationId = "discovery", Hints = [| hint |])
+
+                    invokeUpload initial.Session request Grace.Server.Storage.ClaimReuseRanges
+
+                /// Reads the decision out of a successful response.
+                let decision (status: int, body: string) =
+                    Assert.That(status, Is.EqualTo 200, body)
+
+                    Text
+                        .Json
+                        .JsonSerializer
+                        .Deserialize<GraceReturnValue<UploadSessionDecision>>(
+                            body,
+                            Constants.JsonSerializerOptions
+                        )
+                        .ReturnValue
+
+                /// Folds the committed document, independently of the activation.
+                let saved () =
+                    ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> stored.Document.Value)
+                    |> Seq.fold (fun dto e -> UploadSessionDto.UpdateDto e dto) UploadSessionDto.Default
+
+                now <- started.Plus(Duration.FromMinutes 10L)
+                let deadline = now.Plus(Duration.FromHours 1)
+                let! first = claim "claim" hints[0]
+                Assert.That((decision first).WasIdempotentReplay, Is.False)
+                let recorded = stored.Document.Value
+
+                now <- started.Plus(Duration.FromMinutes 40L)
+                let! replay = claim "claim" hints[0]
+                Assert.That((decision replay).WasIdempotentReplay, Is.True)
+                Assert.That(stored.Document.Value, Is.EqualTo recorded, "The replay writes nothing")
+
+                now <- if expired then deadline else deadline.Minus(Duration.FromTicks 1L)
+                let! next = claim "next" hints[1]
+
+                if expired then
+                    let status, body = next
+                    Assert.That(status, Is.EqualTo 400, body)
+                    Assert.That(body, Does.Contain "UploadSession is waiting for cleanup and cannot be changed by ClaimReuseRanges.")
+                    let closed = saved ()
+                    Assert.That(closed.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                    Assert.That(closed.CompletedAt, Is.EqualTo(Some deadline))
+                    Assert.That(closed.ClaimedReuseRanges, Has.Length.EqualTo 1)
+
+                    // The recorded claim still replays, but it reports the closed session and cannot reopen it.
+                    let refused = stored.Document.Value
+                    now <- deadline.Plus(Duration.FromMinutes 1L)
+                    let! late = claim "claim" hints[0]
+                    let late = decision late
+                    Assert.That(late.WasIdempotentReplay, Is.True)
+                    Assert.That(late.Session.LifecycleState, Is.EqualTo UploadSessionLifecycleState.RetentionPending)
+                    let! retry, retryBody = claim "next" hints[1]
+                    Assert.That(retry, Is.EqualTo 400, retryBody)
+                    Assert.That(stored.Document.Value, Is.EqualTo refused, "Neither retry writes")
+                else
+                    Assert.That((decision next).WasIdempotentReplay, Is.False)
+                    let still = saved ()
+                    Assert.That(still.LifecycleState, Is.EqualTo UploadSessionLifecycleState.ClaimingRanges)
+                    Assert.That(still.ClaimedReuseRanges, Has.Length.EqualTo 2)
             })
 
     /// A previous intent can have the ID that cleanup will use. Check every committed document so a later retry

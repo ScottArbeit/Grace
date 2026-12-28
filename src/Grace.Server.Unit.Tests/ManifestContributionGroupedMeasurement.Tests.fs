@@ -10,35 +10,57 @@ open Grace.Server.Tests.Measurement
 [<TestFixture>]
 type ManifestContributionGroupedMeasurementTests() =
 
-    /// Verifies a failed lifecycle scenario skips every later mutation without invoking its executor.
-    [<Test>]
-    member _.``failed prerequisite propagates skips without later side effects``() =
-        let invoked = ResizeArray<string>()
+    /// Creates the summary a leaf scenario writes when it ran and then hit a runtime failure.
+    let failedSummary scenarioId failure =
+        ScenarioSummary.derive "run" scenarioId (GroupedMeasurement.requiredAssertionsForScenario scenarioId) Array.empty [| failure |] false
 
-        let results =
-            GroupedMeasurement.compose (fun scenario ->
-                invoked.Add scenario.ScenarioId
+    /// Observes a run in which baseline passed and the shared topology test threw, using only synthetic summaries.
+    let observe (topologySummaries: ScenarioSummary array) (registeredTopologies: string array) =
+        let baselineAssertions =
+            Baseline.requiredAssertionIds
+            |> Array.map (fun assertionId -> MeasurementAssertion.Create("run", "baseline", assertionId, true, "synthetic"))
 
-                {
-                    ScenarioId = scenario.ScenarioId
-                    Outcome = if scenario.ScenarioId = "redis-restart" then "Failed" else "Passed"
-                    AssertionIds = Array.empty
-                    RepositoryId = $"repository-{scenario.ScenarioId}"
-                    IdentityIds = [| $"identity-{scenario.ScenarioId}" |]
-                    CleanupSucceeded = scenario.ScenarioId <> "redis-restart"
-                    SideEffectsStarted = true
-                    FailureReason = String.Empty
-                })
+        let baseline = ScenarioSummary.derive "run" "baseline" Baseline.requiredAssertionIds baselineAssertions Array.empty false
+        let summaries = Array.append [| baseline |] topologySummaries
 
-        Assert.That(invoked.ToArray() = GroupedMeasurement.scenarioIds[0..4], Is.True)
+        let attempted =
+            HashSet<string>(
+                [|
+                    "baseline"
+                    "hot-manifest"
+                    "highly-shared"
+                |],
+                StringComparer.Ordinal
+            )
 
-        Assert.That(
-            results[5..]
-            |> Array.forall (fun result ->
-                result.Outcome = "Skipped"
-                && not result.SideEffectsStarted),
-            Is.True
-        )
+        let failures = Dictionary<string, string>(StringComparer.Ordinal)
+        failures["hot-manifest"] <- "synthetic topology failure"
+        failures["highly-shared"] <- "synthetic topology failure"
+
+        let repositories =
+            Array.append [| "baseline" |] registeredTopologies
+            |> Array.map (fun scenarioId -> scenarioId, $"repository-{scenarioId}")
+            |> dict
+
+        GroupedMeasurement.observeResults attempted failures repositories summaries, summaries
+
+    /// Builds the grouped ledger and summaries the same way the hosted grouped run does.
+    let groupedEvidence topologySummaries registeredTopologies =
+        let observed, summaries = observe topologySummaries registeredTopologies
+        let results = GroupedMeasurement.materializeResults observed
+        results, GroupedMeasurement.completeSummaries "run" results summaries
+
+    /// Requires every supplied scenario to be recorded as skipped with no side effects.
+    let assertNeverStarted (results: GroupedScenarioResult array) (summaries: ScenarioSummary array) =
+        Assert.That(results, Is.Not.Empty)
+
+        results
+        |> Array.iter (fun result ->
+            Assert.That(result.Outcome, Is.EqualTo("Skipped"), result.ScenarioId)
+            Assert.That(result.SideEffectsStarted, Is.False, result.ScenarioId))
+
+        summaries
+        |> Array.iter (fun summary -> Assert.That(summary.Outcome, Is.EqualTo("Skipped"), summary.ScenarioId))
 
     /// Verifies a missing failed leaf becomes a truthful failure and every dependent result remains materialized.
     [<Test>]
@@ -49,7 +71,6 @@ type ManifestContributionGroupedMeasurementTests() =
                 {
                     ScenarioId = scenarioId
                     Outcome = "Passed"
-                    AssertionIds = Array.empty
                     RepositoryId = $"repository-{scenarioId}"
                     IdentityIds = [| $"identity-{scenarioId}" |]
                     CleanupSucceeded = true
@@ -61,7 +82,6 @@ type ManifestContributionGroupedMeasurementTests() =
             {
                 ScenarioId = "duplicate-backlog"
                 Outcome = "Failed"
-                AssertionIds = Array.empty
                 RepositoryId = "repository-duplicate-backlog"
                 IdentityIds = [| "identity-duplicate-backlog" |]
                 CleanupSucceeded = true
@@ -93,14 +113,98 @@ type ManifestContributionGroupedMeasurementTests() =
             Is.True
         )
 
+    /// Verifies two scenarios that both ran and failed keep their own failures, and that scenarios after them stay skipped.
+    [<Test>]
+    member _.``failed scenarios that both ran keep their own failures``() =
+        let hotFailure = "synthetic hot-manifest failure"
+        let sharedFailure = "synthetic highly-shared failure"
+
+        let topologySummaries =
+            [|
+                failedSummary "hot-manifest" hotFailure
+                failedSummary "highly-shared" sharedFailure
+            |]
+
+        let results, summaries = groupedEvidence topologySummaries [| "hot-manifest"; "highly-shared" |]
+
+        Assert.That(
+            results[0..2]
+            |> Array.map (fun result -> result.Outcome),
+            Is.EqualTo<string array>([| "Passed"; "Failed"; "Failed" |])
+        )
+
+        Assert.That(results[2].SideEffectsStarted, Is.True)
+        Assert.That(results[1].FailureReason, Does.Contain(hotFailure))
+        Assert.That(results[2].FailureReason, Does.Contain(sharedFailure))
+        Assert.That((summaries[1..2] = topologySummaries), Is.True, "Each scenario must keep the summary it wrote.")
+        assertNeverStarted results[3..] summaries[3..]
+
+        let propagation =
+            GroupedMeasurement.auditAssertion
+                "run"
+                "grouped.lifecycle-dependency-propagation"
+                (GroupedMeasurement.auditLifecycleDependencyPropagation results)
+                "propagated"
+
+        Assert.That(propagation.Passed, Is.False)
+        Assert.That(propagation.Detail, Does.Contain("scenario=highly-shared; expected=Skipped; actual=Failed"))
+
+    /// Verifies the skipped summary written by the shared topology test is not mistaken for a scenario that ran.
+    [<Test>]
+    member _.``scenario skipped inside the shared topology test never starts side effects``() =
+        let skipped = ScenarioSummary.derive "run" "highly-shared" HighlySharedDirectoryVersion.requiredAssertionIds Array.empty Array.empty true
+
+        let topologySummaries =
+            [|
+                failedSummary "hot-manifest" "synthetic hot-manifest failure"
+                skipped
+            |]
+
+        let observed, _ = observe topologySummaries [| "hot-manifest" |]
+
+        Assert.That(
+            (observed
+             |> Array.find (fun result -> result.ScenarioId = "highly-shared"))
+                .SideEffectsStarted,
+            Is.False
+        )
+
+        let results, summaries = groupedEvidence topologySummaries [| "hot-manifest" |]
+
+        Assert.That(results[1].Outcome, Is.EqualTo("Failed"))
+        assertNeverStarted results[2..] summaries[2..]
+        Assert.That(GroupedMeasurement.auditLifecycleDependencyPropagation results, Is.Empty)
+
+    /// Verifies a topology test that dies without summaries reports highly-shared as failed only if that scenario had started.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.``missing topology summaries report only started scenarios as failed``(sharedStarted: bool) =
+        let registered =
+            if sharedStarted then
+                [| "hot-manifest"; "highly-shared" |]
+            else
+                [| "hot-manifest" |]
+
+        let results, summaries = groupedEvidence Array.empty registered
+        Assert.That(results[1].Outcome, Is.EqualTo("Failed"))
+        Assert.That(summaries[1].RuntimeFailures, Has.Some.Contains("synthetic topology failure"))
+
+        if sharedStarted then
+            Assert.That(results[2].Outcome, Is.EqualTo("Failed"))
+            Assert.That(results[2].SideEffectsStarted, Is.True)
+            Assert.That(summaries[2].RuntimeFailures, Has.Some.Contains("synthetic topology failure"))
+            assertNeverStarted results[3..] summaries[3..]
+        else
+            assertNeverStarted results[2..] summaries[2..]
+
     /// Verifies grouped assertion truth is derived from concrete audit errors instead of caller-supplied success.
     [<Test>]
     member _.``grouped audit assertions derive pass and failure from recorded errors``() =
-        let passed = GroupedMeasurement.auditAssertion "run" "grouped.canonical-plan-order" Array.empty "canonical"
-        let failed = GroupedMeasurement.auditAssertion "run" "grouped.canonical-plan-order" [| "reordered" |] "canonical"
+        let passed = GroupedMeasurement.auditAssertion "run" "grouped.artifact-hashes" Array.empty "hashes match"
+        let failed = GroupedMeasurement.auditAssertion "run" "grouped.artifact-hashes" [| "hash mismatch" |] "hashes match"
         Assert.That(passed.Passed, Is.True)
         Assert.That(failed.Passed, Is.False)
-        Assert.That(failed.Detail, Does.Contain("reordered"))
+        Assert.That(failed.Detail, Does.Contain("hash mismatch"))
 
     /// Verifies every canonical scenario contributes exact raw stimulus baseline and terminal metric snapshots.
     [<Test>]
@@ -165,12 +269,12 @@ grace_manifest_contribution_messages_total{otel_scope_name="Grace.ManifestContri
             Is.True
         )
 
-    /// Verifies the exact raw-packet assertion closure contains every leaf ID and the 11 live Issue 763 IDs once.
+    /// Verifies the packet requires each of the 93 leaf and 9 grouped assertions exactly once.
     [<Test>]
     member _.``required assertion closure is exact and unique``() =
         Assert.That(GroupedMeasurement.leafAssertionIds.Length, Is.EqualTo(93))
-        Assert.That(GroupedMeasurement.groupedAssertionIds.Length, Is.EqualTo(11))
-        Assert.That(GroupedMeasurement.requiredAssertionIds.Length, Is.EqualTo(104))
+        Assert.That(GroupedMeasurement.groupedAssertionIds.Length, Is.EqualTo(9))
+        Assert.That(GroupedMeasurement.requiredAssertionIds.Length, Is.EqualTo(102))
         Assert.That(GroupedMeasurement.auditAssertionIds GroupedMeasurement.requiredAssertionIds, Is.Empty)
 
     /// Verifies missing, duplicate, and unknown assertion IDs each fail the closure audit.
@@ -212,7 +316,6 @@ grace_manifest_contribution_messages_total{otel_scope_name="Grace.ManifestContri
             {
                 ScenarioId = scenario
                 Outcome = "Passed"
-                AssertionIds = Array.empty
                 RepositoryId = repository
                 IdentityIds = [| identity |]
                 CleanupSucceeded = true
@@ -225,14 +328,6 @@ grace_manifest_contribution_messages_total{otel_scope_name="Grace.ManifestContri
                                                          result "hot-manifest" "repo" "identity" |]
 
         Assert.That(errors.Length, Is.EqualTo(2))
-
-    /// Verifies the exact local-only and Azure-only claim sets remain disjoint and complete.
-    [<Test>]
-    member _.``local and Azure claim boundary is exact``() =
-        Assert.That(GroupedMeasurement.auditClaimBoundary GroupedMeasurement.localClaims GroupedMeasurement.azureOnlyClaims, Is.Empty)
-
-        let invalidAzure = Array.append GroupedMeasurement.azureOnlyClaims [| GroupedMeasurement.localClaims[0] |]
-        Assert.That(GroupedMeasurement.auditClaimBoundary GroupedMeasurement.localClaims invalidAzure, Is.Not.Empty)
 
     /// Verifies raw packet records are both parseable and bounded after UTF-8 serialization.
     [<Test>]

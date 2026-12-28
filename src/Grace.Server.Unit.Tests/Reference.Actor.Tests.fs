@@ -254,7 +254,7 @@ type ReferenceActorHashValidationTests() =
             Assert.That(publicationCount, Is.EqualTo(1))
         }
 
-    /// Verifies every ReferenceType uses the same deterministic Reference Created broker envelope.
+    /// Verifies deterministic message identity and metadata preservation for every Reference Created envelope.
     [<Test>]
     member _.ReferenceCreatedEnvelopeUsesDeterministicMessageIdentity() =
         let referenceTypes =
@@ -268,9 +268,18 @@ type ReferenceActorHashValidationTests() =
                 ReferenceType.Rebase
             ]
 
+        let properties =
+            dict [ nameof RepositoryId, string repositoryId
+                   "InheritedVisibility", string ResourceVisibility.Private
+                   "InheritedOwnership", string ResourceOwnership.ContributorOwned
+                   "InheritedCreatorUserId", "reference-creator" ]
+
         for referenceType in referenceTypes do
-            let metadata = EventMetadata.New correlationId "reference-publisher-test"
-            metadata.Properties[ nameof RepositoryId ] <- string repositoryId
+            let metadata =
+                { EventMetadata.New correlationId "reference-publisher-test" with
+                    ClientType = Some(ClientType.CLI "1.0.0")
+                    Properties = Dictionary<string, string>(properties)
+                }
 
             let referenceEvent =
                 {
@@ -298,11 +307,21 @@ type ReferenceActorHashValidationTests() =
             Assert.That(message.MessageId, Is.EqualTo($"Reference/{referenceId}/Created"))
             Assert.That(message.CorrelationId, Is.EqualTo(correlationId))
             Assert.That(message.Subject, Is.EqualTo("GraceEvent"))
+            Assert.That(message.ContentType, Is.EqualTo("application/json"))
             Assert.That(message.ApplicationProperties["graceEventType"], Is.EqualTo("GraceEvent.ReferenceEvent"))
+
+            for KeyValue (key, value) in properties do
+                Assert.That(message.ApplicationProperties.ContainsKey(key), Is.True, $"Missing {key} for {referenceType}.")
+                Assert.That(message.ApplicationProperties[key], Is.EqualTo(value), $"Incorrect {key} for {referenceType}.")
 
             match body with
             | GraceEvent.ReferenceEvent bodyEvent ->
                 Assert.That(bodyEvent.Event, Is.EqualTo(referenceEvent.Event), $"Expected {referenceType} to round-trip in the GraceEvent body.")
+                Assert.That(bodyEvent.Metadata.CorrelationId, Is.EqualTo(message.CorrelationId))
+                Assert.That(bodyEvent.Metadata.Timestamp, Is.EqualTo(metadata.Timestamp))
+                Assert.That(bodyEvent.Metadata.Principal, Is.EqualTo(metadata.Principal))
+                Assert.That(bodyEvent.Metadata.ClientType, Is.EqualTo(metadata.ClientType))
+                Assert.That(bodyEvent.Metadata.Properties, Is.EqualTo(properties))
             | _ -> Assert.Fail("Expected a ReferenceEvent GraceEvent body.")
 
     /// #1114: a Created event that carries a Library anchor reaches GraceEvent subscribers with that anchor intact. The

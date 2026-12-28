@@ -1,5 +1,6 @@
 namespace Grace.Actors
 
+open Blake3
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
@@ -31,7 +32,6 @@ open System.Runtime.Serialization
 open System.Text
 open System.Threading.Tasks
 open System.Text.Json
-open System.Net.Http.Json
 open FSharpPlus.Data.MultiMap
 open System.Threading
 
@@ -222,6 +222,144 @@ module Branch =
         | Persisted
         | FailedRecovered _ -> false
 
+    /// Finds the Branch Reveal in a Branch's stored events (#1521). A Branch is revealed once, so there is at most one.
+    let internal tryFindSavedReveal (branchEvents: BranchEvent seq) =
+        branchEvents
+        |> Seq.tryPick (fun branchEvent ->
+            match branchEvent.Event with
+            | BranchEventType.Revealed (operationId, revealAllReferences, _) -> Some(branchEvent, operationId, revealAllReferences)
+            | _ -> None)
+
+    /// Derives the ReferenceId of the Public copy a Branch Reveal creates (#1521) with BLAKE3, so the request, its retries
+    /// and the subscriber all create the same Reference.
+    let internal revealCopyReferenceId (repositoryId: RepositoryId) (branchId: BranchId) (sourceReferenceId: ReferenceId) (operationId: string) =
+        let seed = $"grace.branch-reveal-copy.v1|{repositoryId:N}|{branchId:N}|{sourceReferenceId:N}|{operationId}"
+        let mutable hash = Hasher.Hash(Encoding.UTF8.GetBytes seed)
+        let guidBytes = hash.AsSpan().Slice(0, 16).ToArray()
+        guidBytes[7] <- (guidBytes[7] &&& 0x0Fuy) ||| 0x50uy
+        guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
+        ReferenceId(guidBytes)
+
+    /// Returns the Reference a Rebase, or a Promotion, is based on.
+    let private tryGetBasedOnReferenceId (referenceDto: ReferenceDto) =
+        referenceDto.Links
+        |> Seq.tryPick (fun link ->
+            match link with
+            | ReferenceLinkType.BasedOn referenceId -> Some referenceId
+            | _ -> None)
+
+    /// Makes sure the Public copy that a saved Branch Reveal promised exists, and that its Created event was sent (#1521).
+    /// The request and the subscriber both call it, in any order and any number of times.
+    ///
+    /// - It copies only the ReferenceType and content of the Reference the Reveal names. The copy has no message and no
+    ///   PromotionSet link, and it keeps a BasedOn link only to a Public Reference.
+    /// - It has the Reveal's own time, principal and CorrelationId. However late it's created, it sorts before work saved
+    ///   after the Reveal.
+    /// - A copy that exists isn't changed. Its Created event is sent again, because an earlier attempt may have saved it
+    ///   without Service Bus accepting that event.
+    ///
+    /// Returns None when there is no copy and the source Reference has since been deleted or has expired, so no retry can
+    /// create one.
+    let ensureRevealCopy repositoryId branchId operationId sourceReferenceId (reveal: BranchEvent) =
+        task {
+            let correlationId = reveal.Metadata.CorrelationId
+
+            try
+                let copyId = revealCopyReferenceId repositoryId branchId sourceReferenceId operationId
+                let copyActor = Reference.CreateActorProxy copyId repositoryId correlationId
+                let! copyExists = copyActor.Exists correlationId
+
+                if copyExists then
+                    let! republished = copyActor.RepublishCreated correlationId
+
+                    return
+                        republished
+                        |> Result.map (fun returnValue -> Some returnValue.ReturnValue)
+                else
+                    let sourceActor = Reference.CreateActorProxy sourceReferenceId repositoryId correlationId
+                    let! source = sourceActor.Get correlationId
+
+                    if source.ReferenceId = ReferenceId.Empty
+                       || source.DeletedAt.IsSome then
+                        return Ok None
+                    else
+                        let! links =
+                            task {
+                                match tryGetBasedOnReferenceId source with
+                                | None -> return []
+                                | Some basedOnReferenceId ->
+                                    let basedOnActor = Reference.CreateActorProxy basedOnReferenceId repositoryId correlationId
+                                    let! basedOn = basedOnActor.Get correlationId
+
+                                    if basedOn.ReferenceId <> ReferenceId.Empty
+                                       && basedOn.DeletedAt.IsNone
+                                       && basedOn.Visibility = ResourceVisibility.Public then
+                                        return
+                                            [
+                                                ReferenceLinkType.BasedOn basedOnReferenceId
+                                            ]
+                                    else
+                                        return []
+                            }
+
+                        let metadata = { EventMetadata.New correlationId reveal.Metadata.Principal with Timestamp = reveal.Metadata.Timestamp }
+                        metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+                        metadata.Properties[ nameof ReferenceId ] <- $"{copyId}"
+                        metadata.Properties[ "InheritedVisibility" ] <- $"{ResourceVisibility.Public}"
+                        metadata.Properties[ "InheritedOwnership" ] <- $"{source.Ownership}"
+
+                        source.CreatorUserId
+                        |> Option.iter (fun creatorUserId -> metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}")
+
+                        metadata.Properties[
+                            Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
+                        ] <- string true
+
+                        let! created =
+                            copyActor.Handle
+                                (ReferenceCommand.Create(
+                                    copyId,
+                                    source.OwnerId,
+                                    source.OrganizationId,
+                                    repositoryId,
+                                    branchId,
+                                    source.DirectoryId,
+                                    source.Sha256Hash,
+                                    source.Blake3Hash,
+                                    source.ReferenceType,
+                                    ReferenceText String.Empty,
+                                    links,
+                                    None
+                                ))
+                                metadata
+
+                        return
+                            created
+                            |> Result.map (fun returnValue -> Some returnValue.ReturnValue)
+            with
+            | ex -> return Error(GraceError.CreateWithException ex "The Branch Reveal's Public Reference couldn't be created." correlationId)
+        }
+
+    /// Builds the retryable error for a Branch Reveal that stopped before Grace could answer success (#1521).
+    /// `whatHappened` says what the caller knows so far, and the rest says what to do next. The text says the Branch may be
+    /// Public, because a failed write or a lost reply can hide a saved Reveal. What a retry of a saved Reveal keeps depends
+    /// on its mode: the Reference it copies, or the time that decides which existing References it reveals. It has no quotes
+    /// or apostrophes: a client shows a 400's JSON body as is, and JSON escapes them.
+    let revealRetryError (whatHappened: string) revealAllReferences (repositoryId: RepositoryId) (branchId: BranchId) (operationId: string) correlationId =
+        let whatRetryKeeps =
+            if revealAllReferences then
+                "the retry still covers only the existing References created before the original Reveal and leaves out newer work."
+            else
+                "the retry keeps the original Reference and leaves out newer work."
+
+        (GraceError.Create
+            $"{whatHappened} The Branch may already be Public. While the Repository is Public, a BranchAdmin should retry the same Reveal in the same mode, with the same choice for existing References. If the Branch is already Public, {whatRetryKeeps}"
+            correlationId)
+            .enhance(nameof RepositoryId, repositoryId)
+            .enhance(nameof BranchId, branchId)
+            .enhance("OperationId", operationId)
+            .enhance ("IsRetryable", "true")
+
     /// Extracts the durable Reference projection carried by one Branch Reference transition.
     let internal tryGetReferenceFromBranchEvent branchEventType =
         match branchEventType with
@@ -234,7 +372,9 @@ module Branch =
         | ExternalCreated (referenceDto, _, _, _, _) -> Some referenceDto
         | _ -> None
 
-    /// Reconciles one successfully republished durable Reference into missing or older Branch projection slots.
+    /// Reconciles one successfully republished durable Reference into missing or older Branch projection slots. The slot of
+    /// its own type takes the Reference updated last. LatestReference takes the Reference created last, as a rebuild does,
+    /// so revealing an old Reference doesn't make it the latest (#1521).
     let internal reconcileReferenceProjection (branchDto: BranchDto) (referenceDto: ReferenceDto) =
         let shouldAdvance (currentReference: ReferenceDto) =
             if currentReference.ReferenceId = ReferenceId.Empty then
@@ -245,7 +385,14 @@ module Branch =
                 | Some currentTimestamp, Some referenceTimestamp -> referenceTimestamp > currentTimestamp
                 | _ -> false
 
-        let advanceLatestReference = shouldAdvance branchDto.LatestReference
+        let advanceLatestReference =
+            if branchDto.LatestReference.ReferenceId = referenceDto.ReferenceId then
+                // The same Reference: only its stored state can be newer than the Branch's copy.
+                shouldAdvance branchDto.LatestReference
+            else
+                branchDto.LatestReference.ReferenceId = ReferenceId.Empty
+                || isNewerReference referenceDto branchDto.LatestReference
+
         let mutable recovered = branchDto
         let mutable typedProjectionChanged = false
 
@@ -306,18 +453,9 @@ module Branch =
         task {
             let promotionSetActorProxy = Grace.Actors.Extensions.ActorProxy.PromotionSet.CreateActorProxy promotionSetId repositoryId correlationId
 
-            let! promotionSetDto = promotionSetActorProxy.Get correlationId
-            let! promotionSetEvents = promotionSetActorProxy.GetEvents correlationId
-
-            let expectedTerminalReferenceId =
-                promotionSetEvents
-                |> Seq.rev
-                |> Seq.tryPick (fun promotionSetEvent ->
-                    match promotionSetEvent.Event with
-                    | Grace.Types.PromotionSet.PromotionSetEventType.Applied terminalReferenceId -> Some terminalReferenceId
-                    | _ -> None)
-
-            return promotionSetDto.Status, expectedTerminalReferenceId
+            match! promotionSetActorProxy.GetOutcome correlationId with
+            | Some outcome -> return outcome.CommittedStatus, outcome.AppliedReferenceId
+            | None -> return invalidOp "The PromotionSet write outcome is unknown."
         }
 
     /// Returns the first of the newest-first Promotions that may advance the public Branch projection: a live ordinary
@@ -556,11 +694,58 @@ module Branch =
         else
             branchDto, currentRebase
 
+    /// Reads the latest Reference this activation already returned when the rebuild didn't pick it and it's newer than what
+    /// the rebuild picked, as when the query hasn't caught up and no slot names it (#1521). Returns its stored state when it
+    /// can still be the latest: it's live, on this Branch, and of a type the rebuild reads, or a Promotion that passes the
+    /// Branch projection rule. Reads nothing when it can't win, so a rebuild whose query is current costs no extra read. A
+    /// Promotion the LatestPromotion slot names was already judged by the Promotion lookup.
+    let internal tryKeepKnownLatestReference
+        (branchDto: BranchDto)
+        (referenceTypes: ReferenceType array)
+        (picked: ReferenceDto option)
+        (readPromotionSetOutcome: PromotionSetId -> Task<Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option>)
+        (readReference: ReferenceId -> Task<ReferenceDto>)
+        =
+        task {
+            let known = branchDto.LatestReference
+
+            let isTypeEligible =
+                if known.ReferenceType = ReferenceType.Promotion then
+                    known.ReferenceId
+                    <> branchDto.LatestPromotion.ReferenceId
+                else
+                    referenceTypes
+                    |> Array.contains known.ReferenceType
+
+            // A new Branch's latest Reference is its base, which belongs to the parent Branch and stays the fallback.
+            let couldBeLatest =
+                known.ReferenceId <> ReferenceId.Empty
+                && known.RepositoryId = branchDto.RepositoryId
+                && known.BranchId = branchDto.BranchId
+                && isTypeEligible
+                && picked |> Option.forall (isNewerReference known)
+
+            if couldBeLatest then
+                let! stored = readReference known.ReferenceId
+
+                match selectTypedSlotReference branchDto known.ReferenceType None stored with
+                | Some live when live.ReferenceId <> known.ReferenceId -> return None
+                | Some live when live.ReferenceType = ReferenceType.Promotion ->
+                    if publishesBranchAuthority live then
+                        return! tryFindProjectablePromotion readPromotionSetOutcome [| live |]
+                    else
+                        return None
+                | usable -> return usable
+            else
+                return None
+        }
+
     /// Rebuilds a Branch's latest-Reference projection from the latest-Reference query result, the newest projectable
     /// Promotion, and durable Reference reads. `branchDto` is the current projection, `durableBranchDto` the one folded
     /// from durable Branch events, `currentRebaseId` this activation's latest known Rebase (Empty when it knows none),
-    /// and `readReference` reads one Reference's durable state. Returns the projection and the Rebase it selected, if it
-    /// read Rebases and selected one.
+    /// `readPromotionSetOutcome` reads one PromotionSet's status and terminal ReferenceId, and `readReference` reads one
+    /// Reference's durable state, at most once per ReferenceId. Returns the projection and the Rebase it selected, if it read
+    /// Rebases and selected one.
     let internal projectLatestReferences
         (branchDto: BranchDto)
         (durableBranchDto: BranchDto)
@@ -568,9 +753,21 @@ module Branch =
         (referenceTypes: ReferenceType array)
         (queriedReferences: IReadOnlyDictionary<ReferenceType, ReferenceDto>)
         (latestProjectablePromotion: ReferenceDto option)
+        (readPromotionSetOutcome: PromotionSetId -> Task<Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option>)
         (readReference: ReferenceId -> Task<ReferenceDto>)
         =
         task {
+            let referencesRead = Dictionary<ReferenceId, Task<ReferenceDto>>()
+
+            /// Reads a Reference once, so a slot and the known latest Reference that name the same one share the read.
+            let readReference referenceId =
+                match referencesRead.TryGetValue referenceId with
+                | true, read -> read
+                | false, _ ->
+                    let read = readReference referenceId
+                    referencesRead[referenceId] <- read
+                    read
+
             let mutable newBranchDto = { branchDto with BasedOn = durableBranchDto.BasedOn; LatestPromotion = ReferenceDto.Default }
             let mutable latestRebaseProjection: (ReferenceDto * ReferenceDto) option = None
             let mutable selectedRebase: ReferenceDto option = None
@@ -598,14 +795,7 @@ module Branch =
                     | ReferenceType.Rebase ->
                         selectedRebase <- Some referenceDto
 
-                        let basedOnReferenceId =
-                            referenceDto.Links
-                            |> Seq.tryPick (fun link ->
-                                match link with
-                                | ReferenceLinkType.BasedOn referenceId -> Some referenceId
-                                | _ -> None)
-
-                        match basedOnReferenceId with
+                        match tryGetBasedOnReferenceId referenceDto with
                         | Some referenceId ->
                             let! basedOnReferenceDto = readReference referenceId
                             latestRebaseProjection <- Some(referenceDto, basedOnReferenceDto)
@@ -627,8 +817,9 @@ module Branch =
 
                 typeIndex <- typeIndex + 1
 
-            // The latest Reference of any type.
-            let latestReference =
+            // The latest Reference of any type is the one created last, as the latest-Reference query orders them. Revealing
+            // an old Reference updates it and doesn't make it the latest (#1521).
+            let picked =
                 selectedReferences
                     .Where(fun referenceDto ->
                         referenceDto.ReferenceType
@@ -638,8 +829,16 @@ module Branch =
                         | Some referenceDto -> [| referenceDto |]
                         | None -> Array.Empty<ReferenceDto>()
                     )
-                    .OrderByDescending(fun referenceDto -> referenceDto.UpdatedAt)
-                    .FirstOrDefault(durableBranchDto.BasedOn)
+                    .OrderByDescending(fun referenceDto -> referenceDto.CreatedAt)
+                    .ThenByDescending(fun referenceDto -> referenceDto.ReferenceId)
+                |> Seq.tryHead
+
+            let! kept = tryKeepKnownLatestReference branchDto referenceTypes picked readPromotionSetOutcome readReference
+
+            let latestReference =
+                kept
+                |> Option.orElse picked
+                |> Option.defaultValue durableBranchDto.BasedOn
 
             newBranchDto <- { newBranchDto with LatestReference = latestReference }
 
@@ -653,6 +852,56 @@ module Branch =
                     ShouldRecomputeLatestReferences = false
                 },
                 selectedRebase
+        }
+
+    /// The most References a Branch rebuild reads in its first query, across every type it needs.
+    [<Literal>]
+    let private NewestReferencesRead = 20
+
+    /// Reads the newest live Reference of each type a Branch rebuild needs. `historyOnlyTypes` are the ones among
+    /// `referenceTypes` that only the Branch's history admits; see historyOnlyReconstructionReferenceTypes.
+    ///
+    /// The first query reads the Branch's newest References of all the types together, and only the types those don't
+    /// settle are read again, one query each. A Tag or External has no slot of its own and matters only as the latest
+    /// Reference, so once any type is settled an unsettled one is older than that and isn't read. The result then leaves
+    /// it out.
+    let internal readLatestReferencesByType
+        (referenceTypes: ReferenceType array)
+        (historyOnlyTypes: ReferenceType array)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        =
+        task {
+            let isHistoryOnly referenceType = historyOnlyTypes |> Array.contains referenceType
+
+            // The types only the history admits share one query, so this is how many a read by type opens. A rebuild that
+            // needs only one gains nothing from reading the newest References first.
+            let queriesByType =
+                referenceTypes.Length - historyOnlyTypes.Length
+                + min 1 historyOnlyTypes.Length
+
+            let! newest, unsettled =
+                if queriesByType > 1 then
+                    getLatestReferenceOfEachTypeInOneQuery (Some NewestReferencesRead) referenceTypes repositoryId branchId
+                else
+                    Task.FromResult((Dictionary<ReferenceType, ReferenceDto>() :> IReadOnlyDictionary<ReferenceType, ReferenceDto>), referenceTypes)
+
+            let remaining =
+                unsettled
+                |> Array.filter (fun referenceType ->
+                    newest.Count = 0
+                    || (referenceType <> ReferenceType.Tag
+                        && referenceType <> ReferenceType.External))
+
+            let! provenReferences = getLatestReferenceByReferenceTypes (remaining |> Array.filter (isHistoryOnly >> not)) repositoryId branchId
+            let! historyOnlyReferences, _ = getLatestReferenceOfEachTypeInOneQuery None (remaining |> Array.filter isHistoryOnly) repositoryId branchId
+
+            return
+                Seq.concat [ newest :> seq<KeyValuePair<ReferenceType, ReferenceDto>>
+                             provenReferences
+                             historyOnlyReferences ]
+                |> Dictionary<ReferenceType, ReferenceDto>
+                :> IReadOnlyDictionary<ReferenceType, ReferenceDto>
         }
 
     /// Builds the public Branch command result without mutating the aggregate a second time for exact Commit retries.
@@ -681,14 +930,10 @@ module Branch =
         if branchEvent.Metadata.Properties.ContainsKey(nameof ReferenceId) then
             returnValue.Properties.Add(nameof ReferenceId, Guid.Parse(branchEvent.Metadata.Properties[nameof ReferenceId]))
 
-        if branchEvent.Metadata.Properties.ContainsKey("ChildBranchResults") then
-            returnValue.Properties.Add("ChildBranchResults", branchEvent.Metadata.Properties["ChildBranchResults"])
-
         returnValue
 
-    /// Implements the Orleans grain for branch actor. Orleans admits only MarkForRecompute while another request on this
-    /// activation is suspended (see MayInterleaveWhileBusy), so a PromotionSet that marks this Branch from inside its
-    /// Apply turn never waits on a Branch request that is waiting on that PromotionSet (Issue #1342).
+    /// A rebuild may wait on a PromotionSet that reads or marks this Branch. Structural requests only forward
+    /// to the Repository coordinator. Its versioned steps still require exclusive Branch turns.
     [<Orleans.Concurrency.MayInterleave("MayInterleaveWhileBusy")>]
     type BranchActor([<PersistentState(StateName.Branch, Constants.GraceActorStorage)>] state: IPersistentState<List<BranchEvent>>) =
         inherit Grain()
@@ -699,9 +944,45 @@ module Branch =
 
         let mutable branchDto: BranchDto = BranchDto.Default
 
+        let mutable uncertainWrite = false
+        let forwarding = Dictionary<Guid, CancellationTokenSource>()
+        let forwardingKey = "BranchForwardingId"
+
+        /// Retirement holds queued steps until running requests return. Release unrelated forwarders so the
+        /// coordinator can reach the next activation. The RPC itself keeps its original condition and runs to completion.
+        let releaseForwarders () =
+            let current = RequestContext.Get forwardingKey
+
+            for KeyValue (id, waiter) in forwarding |> Seq.toArray do
+                if not (Object.Equals(current, id)) then waiter.Cancel()
+
+        /// Tag this call chain so a step retiring its own activation can still return its actual result.
+        let forward correlation (send: unit -> Task<Result<'T, GraceError>>) =
+            task {
+                let id = Guid.NewGuid()
+                use waiter = new CancellationTokenSource()
+                let previous = RequestContext.Get forwardingKey
+                forwarding.Add(id, waiter)
+
+                try
+                    RequestContext.Set(forwardingKey, id)
+
+                    try
+                        return! (send ()).WaitAsync(waiter.Token)
+                    with
+                    | :? OperationCanceledException when waiter.IsCancellationRequested -> return Error(BranchRelationships.retry correlation)
+                finally
+                    forwarding.Remove id |> ignore
+
+                    if isNull previous then
+                        RequestContext.Remove forwardingKey |> ignore
+                    else
+                        RequestContext.Set(forwardingKey, previous)
+            }
+
         let mutable currentCommand = String.Empty
 
-        /// Set by MarkForRecompute, which may run while another request is suspended. Only Get consumes it, so a mark
+        /// Set by MarkForRecompute, which may run while another request is suspended. Refresh consumes it, so a mark
         /// never changes the DTO, command or correlation of a request in flight, and survives any rebuild that started
         /// before it.
         let mutable recomputeRequested = false
@@ -745,19 +1026,12 @@ module Branch =
                 let referenceTypes = projectionReconstructionReferenceTypes state.State branchDto
                 let historyOnlyTypes = historyOnlyReconstructionReferenceTypes state.State branchDto
 
-                // Each type the Branch can prove it reads is one query, as before; the types only its history admits share one.
-                let provenTypes =
-                    referenceTypes
-                    |> Array.filter (fun referenceType -> not (historyOnlyTypes |> Array.contains referenceType))
-
-                let! provenReferences = getLatestReferenceByReferenceTypes provenTypes branchDto.RepositoryId branchDto.BranchId
-                let! historyOnlyReferences = getLatestReferenceOfEachTypeInOneQuery historyOnlyTypes branchDto.RepositoryId branchDto.BranchId
-                let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
-
-                for KeyValue (referenceType, referenceDto) in Seq.append provenReferences historyOnlyReferences do
-                    queriedReferences[referenceType] <- referenceDto
-
-                let! latestProjectablePromotion = getLatestProjectablePromotion branchDto correlationId
+                // Neither read depends on the other, so they run together. If either fails, the rebuild fails.
+                let referencesRead = readLatestReferencesByType referenceTypes historyOnlyTypes branchDto.RepositoryId branchDto.BranchId
+                let promotionRead = getLatestProjectablePromotion branchDto correlationId
+                do! Task.WhenAll(referencesRead :> Task, promotionRead :> Task)
+                let! queriedReferences = referencesRead
+                let! latestProjectablePromotion = promotionRead
 
                 let! projected, selectedRebase =
                     projectLatestReferences
@@ -765,8 +1039,9 @@ module Branch =
                         durableBranchDto
                         currentRebase.ReferenceId
                         referenceTypes
-                        (queriedReferences :> IReadOnlyDictionary<ReferenceType, ReferenceDto>)
+                        queriedReferences
                         latestProjectablePromotion
+                        (readPromotionSetOutcome branchDto.RepositoryId correlationId)
                         (fun referenceId ->
                             let referenceActorProxy = Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId
                             referenceActorProxy.Get correlationId)
@@ -774,14 +1049,86 @@ module Branch =
                 selectedRebase
                 |> Option.iter (fun rebase -> currentRebase <- rebase)
 
-                return projected
+                let readReference referenceId =
+                    (Reference.CreateActorProxy referenceId branchDto.RepositoryId correlationId)
+                        .Get correlationId
+
+                /// The Rebase a Branch Reveal copied without its link, because its base is Private (#1521). The copy
+                /// doesn't move the Branch's base.
+                let copiedRebaseId =
+                    match selectedRebase, tryFindSavedReveal state.State with
+                    | Some rebase, Some ({ Event = BranchEventType.Revealed (operationId, _, Some sourceReferenceId) }, _, _) when
+                        (tryGetBasedOnReferenceId rebase).IsNone
+                        && rebase.ReferenceId = revealCopyReferenceId branchDto.RepositoryId branchDto.BranchId sourceReferenceId operationId
+                        ->
+                        Some(rebase, sourceReferenceId)
+                    | _ -> None
+
+                match copiedRebaseId with
+                | None -> return projected
+                | Some (copy, sourceReferenceId) ->
+                    let! source = readReference sourceReferenceId
+
+                    match tryGetBasedOnReferenceId source with
+                    | None -> return projected
+                    | Some basedOnReferenceId ->
+                        let! basedOn = readReference basedOnReferenceId
+
+                        return { projected with BasedOn = selectBasedOnProjection durableBranchDto.BasedOn (Some(copy, basedOn)) latestProjectablePromotion }
             }
 
-        /// Rebuilds the latest-Reference projection when a mark or a new activation left it stale, so the caller sees the
-        /// Branch's current latest Promotion. A pending mark is consumed before the first await, so a mark that arrives
-        /// during the rebuild stays pending, and a failed rebuild leaves the projection marked.
-        let refreshLatestReferences correlationId =
+        // Only this activation can retain a failed call's identity. A restart rebuilds from storage.
+        let mutable uncertainPublication: (PromotionSetId * Guid * ReferenceDto) option = None
+        let mutable uncertainDirect: ReferenceId option = None
+
+        /// Retain a confirmed terminal even when the query client has not caught up.
+        let installPromotion (terminal: ReferenceDto) = branchDto <- { branchDto with LatestPromotion = terminal; ShouldRecomputeLatestReferences = true }
+
+        /// Resolve lost replies before comparing bases. Consume marks before awaiting the rebuild
+        /// so a new mark during that rebuild remains pending.
+        let refreshLatestReferences correlationId publishing =
             task {
+                match uncertainPublication with
+                | Some (id, previousAttempt, terminal) ->
+                    let actor = PromotionSet.CreateActorProxy id branchDto.RepositoryId correlationId
+                    let! outcome = actor.GetOutcome correlationId
+
+                    match outcome with
+                    | None -> invalidOp "The previous publication outcome is unknown."
+                    | Some value when value.AppliedReferenceId = Some terminal.ReferenceId -> installPromotion terminal
+                    // Apply commands on one set are serialized. A different attempt from that same set
+                    // owns the new pending callback. Always reconcile the earlier outcome first.
+                    | Some value when
+                        value.CommitPending
+                        && not (
+                            publishing
+                            |> Option.exists (fun (caller, attempt) -> caller = id && attempt <> previousAttempt)
+                        )
+                        ->
+                        invalidOp "The previous publication is in progress."
+                    | _ -> ()
+
+                    uncertainPublication <- None
+                | None -> ()
+
+                match uncertainDirect with
+                | Some id ->
+                    let! actual =
+                        (Reference.CreateActorProxy id branchDto.RepositoryId correlationId)
+                            .Get correlationId
+
+                    if actual.ReferenceId = id
+                       && actual.RepositoryId = branchDto.RepositoryId
+                       && actual.BranchId = branchDto.BranchId
+                       && isDirectBranchPromotionReference actual
+                       && isNotDeletedReference actual
+                       && isNewerReference actual branchDto.LatestPromotion then
+                        installPromotion actual
+
+                    recomputeRequested <- true
+                    uncertainDirect <- None
+                | None -> ()
+
                 if recomputeRequested then
                     recomputeRequested <- false
                     branchDto <- { branchDto with ShouldRecomputeLatestReferences = true }
@@ -791,17 +1138,24 @@ module Branch =
                     branchDto <- branchDtoWithLatestReferences
             }
 
-        /// Orleans' interleaving predicate: admits IBranchActor.MarkForRecompute while another request is suspended, and
-        /// nothing else.
+        /// Preserve the PromotionSet callbacks and admit only forwarding calls alongside them.
         static member MayInterleaveWhileBusy(request: Orleans.Serialization.Invocation.IInvokable) =
-            request.GetInterfaceType() = typeof<IBranchActor>
-            && request.GetMethod().Name = nameof Unchecked.defaultof<IBranchActor>.MarkForRecompute
+            match request.GetMethod().Name with
+            | "GetLatestPromotion"
+            | "MarkForRecompute" -> request.GetInterfaceType() = typeof<IBranchActor>
+            | "ReceiveReminderAsync" -> true
+            | "Handle"
+            | "HandleWithDirectoryPermissions" when request.GetInterfaceType() = typeof<IBranchActor> ->
+                BranchRelationships.structural (request.GetArgument(0) :?> BranchCommand)
+            | _ -> false
 
         /// Stores the correlation id used by this actor while reporting timings and errors.
         member val private correlationId: CorrelationId = String.Empty with get, set
 
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
-        member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
+        member private this.DeactivateActorOnIdle() =
+            releaseForwarders ()
+            this.DeactivateOnIdle()
 
         /// Release the stored and current names before erasing the history needed to retry a failed clear.
         member private this.EraseBranch correlationId =
@@ -833,7 +1187,9 @@ module Branch =
                         memoryCache.RemoveDeletedBranchIdEntry branchId
                         // Storage may have committed even if the reply failed. Reload before answering another lookup.
                         try
+                            uncertainWrite <- true
                             do! state.ClearStateAsync()
+                            uncertainWrite <- false
                         finally
                             this.DeactivateActorOnIdle()
                     })
@@ -849,34 +1205,90 @@ module Branch =
 
             Task.CompletedTask
 
+        /// Finishes the Branch Reveal this Branch saved, and answers the request with the given CorrelationId (#1521).
+        ///
+        /// It first sends the saved event, exactly as saved. The subscriber then does the work that follows even if this
+        /// request stops, so if Service Bus doesn't accept the event, the caller gets a retryable error. A Reveal that
+        /// didn't ask for the existing References also answers success only once its Public Reference exists. Repeating
+        /// the Reveal does all of this again with the same saved event.
+        member private this.FinishSavedReveal(savedReveal: BranchEvent, operationId: string, revealAllReferences: bool, correlationId: CorrelationId) =
+            task {
+                let answer () =
+                    (createBranchCommandReturnValue branchDto { savedReveal with Metadata = { savedReveal.Metadata with CorrelationId = correlationId } })
+                        .enhance ("OperationId", operationId)
+
+                let unfinished message isRetryable =
+                    (GraceError.Create message correlationId)
+                        .enhance(nameof RepositoryId, branchDto.RepositoryId)
+                        .enhance(nameof BranchId, branchDto.BranchId)
+                        .enhance("OperationId", operationId)
+                        .enhance ("IsRetryable", (if isRetryable then "true" else "false"))
+                    |> Error
+
+                match! tryPublishGraceEvent (GraceEvent.BranchEvent savedReveal) savedReveal.Metadata with
+                | false ->
+                    return
+                        Error(
+                            revealRetryError
+                                "The Reveal has not finished."
+                                revealAllReferences
+                                branchDto.RepositoryId
+                                branchDto.BranchId
+                                operationId
+                                correlationId
+                        )
+                | true ->
+                    match savedReveal.Event with
+                    | BranchEventType.Revealed (_, _, Some sourceReferenceId) ->
+                        match! ensureRevealCopy branchDto.RepositoryId branchDto.BranchId operationId sourceReferenceId savedReveal with
+                        | Ok (Some copy) ->
+                            let withCopy, _ = reconcileReferenceProjection branchDto copy
+                            branchDto <- withCopy
+
+                            return
+                                Ok(
+                                    (answer ())
+                                        .enhance (nameof ReferenceId, copy.ReferenceId)
+                                )
+                        | Ok None ->
+                            return
+                                unfinished
+                                    "The Branch is Public, but the Reference it was to publish a copy of has been deleted or has expired, so there is no Public Reference."
+                                    false
+                        | Error error ->
+                            log.LogError(
+                                "{CurrentInstant}: CorrelationId: {CorrelationId}; Branch {BranchId} was revealed without its Public Reference: {Error}",
+                                getCurrentInstantExtended (),
+                                correlationId,
+                                branchDto.BranchId,
+                                error
+                            )
+
+                            // Service Bus has the event, so the subscriber also tries to finish the copy.
+                            return
+                                unfinished
+                                    "The Branch is Public, but its new Public Reference is not finished. Grace is also trying to finish it in the background. While the Repository is Public, a BranchAdmin can retry the same Reveal in the same mode to finish it now. The retry keeps the original Reference."
+                                    true
+                    | _ -> return Ok(answer ())
+            }
+
         /// Applies one persisted Branch event to this activation's in-memory state.
         member private this.ApplyEvent branchEvent =
             task {
                 try
-                    // If the branchEvent is Created or Rebased, we need to get the reference that the branch is based on for updating the branchDto.
+                    // Created already carries the snapshot checked before the initial Rebase.
                     match branchEvent.Event with
-                    | Created (branchId, branchName, parentBranchId, basedOn, ownerId, organizationId, repositoryId, branchPermissions, _, _, _) ->
-                        let! basedOnReferenceDto =
-                            if basedOn <> ReferenceId.Empty then
-                                task {
-                                    let referenceActorProxy = Reference.CreateActorProxy basedOn repositoryId branchEvent.Metadata.CorrelationId
-                                    return! referenceActorProxy.Get branchEvent.Metadata.CorrelationId
-                                }
-                            else
-                                ReferenceDto.Default |> returnTask
-
-                        branchEvent.Metadata.Properties[ "basedOnReferenceDto" ] <- serialize basedOnReferenceDto
                     | Rebased basedOn ->
                         let referenceActorProxy = Reference.CreateActorProxy basedOn branchDto.RepositoryId branchEvent.Metadata.CorrelationId
                         let! basedOnReferenceDto = referenceActorProxy.Get branchEvent.Metadata.CorrelationId
                         branchEvent.Metadata.Properties[ "basedOnReferenceDto" ] <- serialize basedOnReferenceDto
                     | _ -> ()
 
-                    // Update the branchDto with the event.
-                    branchDto <- branchDto |> BranchDto.UpdateDto branchEvent
-                    branchEvent.Metadata.Properties[ nameof RepositoryId ] <- $"{branchDto.RepositoryId}"
+                    // Keep the current projection until storage accepts the complete event and metadata.
+                    let nextBranch = branchDto |> BranchDto.UpdateDto branchEvent
+                    branchEvent.Metadata.Properties[ nameof RepositoryId ] <- $"{nextBranch.RepositoryId}"
 
-                    // Reference actors own the durable event and its publication; this activation only records the ReferenceId.
+                    // Record the identity the subscriber needs for this event. Reference actors publish their own events.
                     match branchEvent.Event with
                     | Assigned (referenceDto, _, _, _, _)
                     | Promoted (referenceDto, _, _, _, _)
@@ -886,14 +1298,45 @@ module Branch =
                     | Tagged (referenceDto, _, _, _, _)
                     | ExternalCreated (referenceDto, _, _, _, _) -> branchEvent.Metadata.Properties[ nameof ReferenceId ] <- $"{referenceDto.ReferenceId}"
                     | Rebased referenceId -> applyReferenceIdMetadata branchEvent.Metadata.Properties referenceId
+                    // Watch subscribes to the child. The event case itself names only the new parent.
+                    | ParentBranchUpdated _ -> branchEvent.Metadata.Properties[ nameof BranchId ] <- $"{nextBranch.BranchId}"
                     | _ -> ()
+
+                    if shouldPersistAndPublishBranchEvent branchEvent.Event then
+                        BranchStorage.prepare branchEvent
+
+                    branchDto <- nextBranch
 
                     // Physical deletion already cleared storage. Publish the event without recreating the record.
                     if branchEvent.Event <> PhysicalDeleted
                        && shouldPersistAndPublishBranchEvent branchEvent.Event then
-                        match! persistBranchEventWithDurableRecovery state branchEvent with
+                        let! outcome =
+                            task {
+                                match branchEvent.Event with
+                                | Created _
+                                | ParentBranchUpdated _
+                                | LogicalDeleted _
+                                | Undeleted ->
+                                    state.State.Add branchEvent
+                                    uncertainWrite <- true
+
+                                    try
+                                        do! state.WriteStateAsync()
+                                        uncertainWrite <- false
+                                        return Persisted
+                                    with
+                                    | ex ->
+                                        this.DeactivateActorOnIdle()
+                                        return raise ex
+                                | _ -> return! persistBranchEventWithDurableRecovery state branchEvent
+                            }
+
+                        match outcome with
                         | Persisted -> ()
                         | FailedRecovered writeError ->
+                            // RetireOnFailedSave has already requested deactivation even when the reload succeeded.
+                            releaseForwarders ()
+
                             branchDto <-
                                 state.State
                                 |> Seq.fold (fun durableBranch branchEvent -> durableBranch |> BranchDto.UpdateDto branchEvent) BranchDto.Default
@@ -905,12 +1348,41 @@ module Branch =
 
                             raise (AggregateException("Branch persistence failed and durable state could not be reloaded.", writeError, reloadError))
 
-                    if shouldPersistAndPublishBranchEvent branchEvent.Event then
-                        let graceEvent = GraceEvent.BranchEvent branchEvent
-                        do! publishGraceEvent graceEvent branchEvent.Metadata
+                    match branchEvent.Event with
+                    | BranchEventType.Revealed (operationId, revealAllReferences, _) ->
+                        return! this.FinishSavedReveal(branchEvent, operationId, revealAllReferences, branchEvent.Metadata.CorrelationId)
+                    | _ ->
+                        if shouldPersistAndPublishBranchEvent branchEvent.Event then
+                            let graceEvent = GraceEvent.BranchEvent branchEvent
+                            do! publishGraceEvent graceEvent branchEvent.Metadata
 
-                    return Ok(createBranchCommandReturnValue branchDto branchEvent)
+                        return Ok(createBranchCommandReturnValue branchDto branchEvent)
                 with
+                | ex when branchEvent.Event.IsRevealed ->
+                    // The write failed, or it was saved and the reply was lost. Nothing was sent yet.
+                    log.LogError(
+                        ex,
+                        "{CurrentInstant}: CorrelationId: {CorrelationId}; The Reveal of branch {BranchId} stopped before its event was sent.",
+                        getCurrentInstantExtended (),
+                        branchEvent.Metadata.CorrelationId,
+                        branchDto.BranchId
+                    )
+
+                    let operationId, revealAllReferences =
+                        match branchEvent.Event with
+                        | BranchEventType.Revealed (operationId, revealAllReferences, _) -> operationId, revealAllReferences
+                        | _ -> String.Empty, false
+
+                    return
+                        Error(
+                            revealRetryError
+                                "The Reveal has not finished."
+                                revealAllReferences
+                                branchDto.RepositoryId
+                                branchDto.BranchId
+                                operationId
+                                branchEvent.Metadata.CorrelationId
+                        )
                 | ex ->
                     let graceError = GraceError.CreateWithException ex (getErrorMessage BranchError.FailedWhileApplyingEvent) branchEvent.Metadata.CorrelationId
 
@@ -952,104 +1424,107 @@ module Branch =
 
             /// Receives a Grace reminder.
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
-                this.correlationId <- reminder.CorrelationId
+                let coordinator = orleansClient.GetGrain<BranchRelationships.ICoordinator>(getRepositoryId ())
+                forward reminder.CorrelationId (fun () -> coordinator.Remind(this.GetPrimaryKey(), reminder))
 
-                task {
-                    match reminder.ReminderType, reminder.State with
-                    | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState when
-                        not
-                            (
-                                PhysicalDeletionGuard.isCurrentDeletion
-                                    PhysicalDeletionGuard.branchDeletionEvent
-                                    state.State
-                                    physicalDeletionReminderState.CorrelationId
-                            )
-                        ->
-                        // The delete that stored this reminder failed to store its event, or an undelete or a later
-                        // delete followed it (#1405). Answer Ok so the reminder is cleared, and keep the branch; a later
-                        // delete's own reminder erases it when that delete's retention ends.
+        /// Recheck deletion and outstanding References before clearing the validated version.
+        member private this.ProcessReminder(reminder: ReminderDto) =
+            this.correlationId <- reminder.CorrelationId
+
+            task {
+                match reminder.ReminderType, reminder.State with
+                | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState when
+                    not
+                        (
+                            PhysicalDeletionGuard.isCurrentDeletion
+                                PhysicalDeletionGuard.branchDeletionEvent
+                                state.State
+                                physicalDeletionReminderState.CorrelationId
+                        )
+                    ->
+                    // The delete that stored this reminder failed to store its event, or an undelete or a later
+                    // delete followed it (#1405). Answer Ok so the reminder is cleared, and keep the branch; a later
+                    // delete's own reminder erases it when that delete's retention ends.
+                    log.LogInformation(
+                        "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a branch whose logical delete isn't current; RepositoryId: {repositoryId}; BranchId: {branchId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        physicalDeletionReminderState.CorrelationId,
+                        physicalDeletionReminderState.RepositoryId,
+                        physicalDeletionReminderState.BranchId
+                    )
+
+                    return Ok()
+                | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState ->
+                    this.correlationId <- physicalDeletionReminderState.CorrelationId
+
+                    // The References follow the current delete through its LogicalDeleted event (#1405). If that
+                    // event never reached Service Bus, or its cascade hasn't finished, some References still need
+                    // it: try to send the stored event again and keep the Branch. The retryable error makes the
+                    // Reminder actor defer this same reminder by the usual delay, so other due reminders go first,
+                    // and a later delivery erases once the cascade is done.
+                    let undoneBy, currentDeletes = ReferenceCascade.deletionHistory state.State
+
+                    let deletion =
+                        currentDeletes
+                        |> List.find (fun deletion -> deletion.Metadata.CorrelationId = physicalDeletionReminderState.CorrelationId)
+
+                    let! histories = getReferenceHistories branchDto.RepositoryId branchDto.BranchId this.correlationId
+                    let pending = ReferenceCascade.plan (Some deletion) undoneBy histories
+
+                    if pending.Length > 0 then
+                        // The resend carries the original delete's time, so the References' retention counts from
+                        // it (decision 13A). Only this recovery path adds the property; the stored event is unchanged.
+                        let resendMetadata = { deletion.Metadata with Properties = Dictionary<string, string>(deletion.Metadata.Properties) }
+
+                        resendMetadata.Properties[ ReferenceCascade.RetentionStartsAt ] <-
+                            NodaTime.Text.InstantPattern.ExtendedIso.Format deletion.Metadata.Timestamp
+
+                        let! accepted = tryPublishGraceEvent (GraceEvent.BranchEvent { deletion with Metadata = resendMetadata }) resendMetadata
+                        let outcome = if accepted then "Service Bus accepted it" else "Service Bus did not accept it"
+
                         log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a branch whose logical delete isn't current; RepositoryId: {repositoryId}; BranchId: {branchId}.",
+                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a deleted branch whose References still need its delete; tried to send its LogicalDeleted event again and {Outcome}; RepositoryId: {repositoryId}; BranchId: {branchId}; References pending: {pendingCount}.",
+                            getCurrentInstantExtended (),
+                            getMachineName,
+                            physicalDeletionReminderState.CorrelationId,
+                            outcome,
+                            physicalDeletionReminderState.RepositoryId,
+                            physicalDeletionReminderState.BranchId,
+                            pending.Length
+                        )
+
+                        return
+                            Error(
+                                (GraceError.Create
+                                    $"Branch {branchDto.BranchId} is kept: {pending.Length} of its References still need its delete. Tried to send its LogicalDeleted event again, and {outcome}."
+                                    this.correlationId)
+                                    .enhance ("IsRetryable", "true")
+                            )
+                    else
+                        do! this.EraseBranch this.correlationId
+
+                        log.LogInformation(
+                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for branch; RepositoryId: {repositoryId}; BranchId: {branchId}; BranchName: {branchName}; ParentBranchId: {parentBranchId}; deleteReason: {deleteReason}.",
                             getCurrentInstantExtended (),
                             getMachineName,
                             physicalDeletionReminderState.CorrelationId,
                             physicalDeletionReminderState.RepositoryId,
-                            physicalDeletionReminderState.BranchId
+                            physicalDeletionReminderState.BranchId,
+                            physicalDeletionReminderState.BranchName,
+                            physicalDeletionReminderState.ParentBranchId,
+                            physicalDeletionReminderState.DeleteReason
                         )
 
                         return Ok()
-                    | ReminderTypes.PhysicalDeletion, ReminderState.BranchPhysicalDeletion physicalDeletionReminderState ->
-                        this.correlationId <- physicalDeletionReminderState.CorrelationId
-
-                        // The References follow the current delete through its LogicalDeleted event (#1405). If that
-                        // event never reached Service Bus, or its cascade hasn't finished, some References still need
-                        // it: try to send the stored event again and keep the Branch. The retryable error makes the
-                        // Reminder actor defer this same reminder by the usual delay, so other due reminders go first,
-                        // and a later delivery erases once the cascade is done.
-                        let undoneBy, currentDeletes = ReferenceCascade.deletionHistory state.State
-
-                        let deletion =
-                            currentDeletes
-                            |> List.find (fun deletion -> deletion.Metadata.CorrelationId = physicalDeletionReminderState.CorrelationId)
-
-                        let! histories = getReferenceHistories branchDto.RepositoryId branchDto.BranchId this.correlationId
-                        let pending = ReferenceCascade.plan (Some deletion) undoneBy histories
-
-                        if pending.Length > 0 then
-                            // The resend carries the original delete's time, so the References' retention counts from
-                            // it (decision 13A). Only this recovery path adds the property; the stored event is unchanged.
-                            let resendMetadata = { deletion.Metadata with Properties = Dictionary<string, string>(deletion.Metadata.Properties) }
-                            resendMetadata.Properties[ ReferenceCascade.RetentionStartsAt ] <- formatInstantExtended deletion.Metadata.Timestamp
-
-                            let! accepted = tryPublishGraceEvent (GraceEvent.BranchEvent { deletion with Metadata = resendMetadata }) resendMetadata
-                            let outcome = if accepted then "Service Bus accepted it" else "Service Bus did not accept it"
-
-                            log.LogInformation(
-                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Kept a deleted branch whose References still need its delete; tried to send its LogicalDeleted event again and {Outcome}; RepositoryId: {repositoryId}; BranchId: {branchId}; References pending: {pendingCount}.",
-                                getCurrentInstantExtended (),
-                                getMachineName,
-                                physicalDeletionReminderState.CorrelationId,
-                                outcome,
-                                physicalDeletionReminderState.RepositoryId,
-                                physicalDeletionReminderState.BranchId,
-                                pending.Length
-                            )
-
-                            return
-                                Error(
-                                    (GraceError.Create
-                                        $"Branch {branchDto.BranchId} is kept: {pending.Length} of its References still need its delete. Tried to send its LogicalDeleted event again, and {outcome}."
-                                        this.correlationId)
-                                        .enhance ("IsRetryable", "true")
-                                )
-                        else
-                            do! this.EraseBranch this.correlationId
-
-                            log.LogInformation(
-                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for branch; RepositoryId: {repositoryId}; BranchId: {branchId}; BranchName: {branchName}; ParentBranchId: {parentBranchId}; deleteReason: {deleteReason}.",
-                                getCurrentInstantExtended (),
-                                getMachineName,
-                                physicalDeletionReminderState.CorrelationId,
-                                physicalDeletionReminderState.RepositoryId,
-                                physicalDeletionReminderState.BranchId,
-                                physicalDeletionReminderState.BranchName,
-                                physicalDeletionReminderState.ParentBranchId,
-                                physicalDeletionReminderState.DeleteReason
-                            )
-
-                            return Ok()
-                    | reminderType, state ->
-                        return
-                            Error(
-                                GraceError.Create
-                                    $"{actorName} does not process reminder type {getDiscriminatedUnionCaseName reminderType} with state {getDiscriminatedUnionCaseName state}."
-                                    this.correlationId
-                            )
-                }
-
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Branch actor state.
-            member this.GetRepositoryId correlationId = branchDto.RepositoryId |> returnTask
+                | reminderType, state ->
+                    return
+                        Error(
+                            GraceError.Create
+                                $"{actorName} does not process reminder type {getDiscriminatedUnionCaseName reminderType} with state {getDiscriminatedUnionCaseName state}."
+                                this.correlationId
+                        )
+            }
 
         /// A scoped name lookup may still point to a deleted or replaced Branch.
         member private this.MatchesDefault(ownerId, organizationId, repositoryId, name) =
@@ -1061,6 +1536,827 @@ module Branch =
             && branchDto.BranchId = this.GetGrainId().GetGuidKey()
             && String.Equals(branchDto.BranchName, name, StringComparison.OrdinalIgnoreCase)
             && branchDto.Ownership = ResourceOwnership.RepositoryOwned
+
+        /// Validate and apply one command in an exclusive Branch turn.
+        member private this.RunCommand (command: BranchCommand) (metadata: EventMetadata) permissions =
+            /// Checks whether command validation succeeded before emitting the domain event.
+            let isValid (command: BranchCommand) (metadata: EventMetadata) referenceDisposition =
+                task {
+                    let hasDuplicateCorrelation =
+                        state.State.Exists(fun ev -> ev.Metadata.CorrelationId = metadata.CorrelationId)
+                        && (state.State.Count > 3)
+
+                    let rejectDuplicateCorrelation =
+                        match referenceDisposition with
+                        | Some disposition -> shouldRejectDuplicateCorrelation hasDuplicateCorrelation disposition
+                        | None -> hasDuplicateCorrelation
+
+                    // These repeats store no event, so they may reuse a stored CorrelationId.
+                    let repeatsStoredChange =
+                        match command with
+                        | BranchCommand.PublishDefault _ -> branchDto.Visibility = ResourceVisibility.Public
+                        | BranchCommand.Reveal _ -> (tryFindSavedReveal state.State).IsSome
+                        | _ -> false
+
+                    if rejectDuplicateCorrelation
+                       && not repeatsStoredChange then
+                        return Error(GraceError.Create (getErrorMessage BranchError.DuplicateCorrelationId) metadata.CorrelationId)
+                    else
+                        match command with
+                        | BranchCommand.Create (_, branchName, _, _, _, _, _, _, _, _, _, _) ->
+                            let matchesDurableCreation =
+                                state.State
+                                |> Seq.tryPick (fun branchEvent ->
+                                    match branchEvent.Event with
+                                    | Created _ -> Some(createCommandMatchesCreationEvent branchEvent.Event command)
+                                    | _ -> None)
+                                |> Option.defaultValue false
+
+                            match branchDto.UpdatedAt with
+                            | Some _ when
+                                matchesDurableCreation
+                                && (referenceDisposition = Some MatchingRetry
+                                    || (branchName = InitialBranchName
+                                        && referenceDisposition.IsNone))
+                                ->
+                                return Ok command
+                            | Some _ -> return Error(GraceError.Create (BranchError.getErrorMessage BranchAlreadyExists) metadata.CorrelationId)
+                            | None -> return Ok command
+                        | BranchCommand.Promote (_, _, _, _, _, _, basedOn) when
+                            basedOn <> ReferenceId.Empty
+                            && branchDto.UpdatedAt.IsSome
+                            ->
+                            match referenceDisposition with
+                            | Some ConflictingReference ->
+                                return Error(GraceError.Create (getErrorMessage BranchError.PromotionAlreadyExistsWithDifferentContent) metadata.CorrelationId)
+                            | Some MatchingRetry -> return Ok command
+                            | _ ->
+                                // The base must still be this Branch's latest Promotion when the new one is written.
+                                // The check runs in this Branch's turn, so no other Promote publishes in between.
+                                do! refreshLatestReferences metadata.CorrelationId None
+
+                                if branchDto.LatestPromotion.ReferenceId = basedOn then
+                                    return Ok command
+                                else
+                                    return Error(GraceError.Create (getErrorMessage BranchError.BranchIsNotBasedOnLatestPromotion) metadata.CorrelationId)
+                        | _ ->
+                            match branchDto.UpdatedAt with
+                            | Some _ -> return Ok command
+                            | None -> return Error(GraceError.Create (getErrorMessage BranchError.BranchDoesNotExist) metadata.CorrelationId)
+                }
+
+            /// Creates a reference DTO for branch promotion, commit, or save-boundary updates.
+            let addReferenceWithId
+                referenceId
+                requiresBrokerAcceptance
+                ownerId
+                organizationId
+                repositoryId
+                branchId
+                directoryId
+                sha256Hash
+                blake3Hash
+                referenceText
+                referenceType
+                links
+                libraryAnchor
+                =
+                task {
+                    let referenceActor = Reference.CreateActorProxy referenceId repositoryId this.correlationId
+
+                    let referenceCommand =
+                        ReferenceCommand.Create(
+                            referenceId,
+                            ownerId,
+                            organizationId,
+                            repositoryId,
+                            branchId,
+                            directoryId,
+                            sha256Hash,
+                            blake3Hash,
+                            referenceType,
+                            referenceText,
+                            links,
+                            libraryAnchor
+                        )
+
+                    /// Adds inherited branch visibility metadata without overwriting create-time command facts.
+                    let addInheritedMetadataIfMissing key value =
+                        if not (metadata.Properties.ContainsKey key) then
+                            metadata.Properties[ key ] <- value
+
+                    metadata.Properties[ nameof (RepositoryId) ] <- $"{repositoryId}"
+                    addInheritedMetadataIfMissing "InheritedVisibility" $"{branchDto.Visibility}"
+                    addInheritedMetadataIfMissing "InheritedOwnership" $"{branchDto.Ownership}"
+                    addInheritedMetadataIfMissing "InheritedCreatorUserId" $"{branchDto.UserId}"
+                    metadata.Properties[ nameof ReferenceId ] <- $"{referenceId}"
+
+                    metadata.Properties[
+                        Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
+                    ] <- string requiresBrokerAcceptance
+
+                    /// Keep the attempted identity if storage or broker acceptance fails after creation.
+                    let create () =
+                        task {
+                            if referenceType = ReferenceType.Promotion then
+                                uncertainDirect <- Some referenceId
+
+                            let! result = referenceActor.Handle referenceCommand metadata
+
+                            if referenceType = ReferenceType.Promotion
+                               && Result.isOk result then
+                                uncertainDirect <- None
+
+                            return result
+                        }
+
+                    match permissions with
+                    | None -> return! create ()
+                    | Some (expectedRepository, expectedBranch, grants, denials) ->
+                        let forbidden = Error(GraceError.Create "Reference path permission denied." metadata.CorrelationId)
+
+                        if expectedRepository <> repositoryId
+                           || expectedBranch <> branchId
+                           || branchDto.DeletedAt.IsSome
+                           || Array.isEmpty grants then
+                            return forbidden
+                        elif Array.isEmpty denials
+                             && Array.contains RootDirectoryPath grants then
+                            return! create ()
+                        else
+                            // A previous Reference can be durable even when its publication failed.
+                            let! destination = updateLatestReferences branchDto metadata.CorrelationId
+
+                            if
+                                not (BranchDto.IsValidPublicProjection destination)
+                                || destination.LatestReference.DirectoryId = Guid.Empty
+                            then
+                                raise (InvalidOperationException "Cannot determine the destination Branch tree.")
+
+                            branchDto <- destination
+                            let mutable missing = None
+
+                            let load id =
+                                task {
+                                    let actor = DirectoryVersion.CreateActorProxy id repositoryId metadata.CorrelationId
+                                    let! dto = actor.Get metadata.CorrelationId
+
+                                    if dto.DirectoryVersion.DirectoryVersionId = Guid.Empty
+                                       || dto.DeletedAt.IsSome then
+                                        missing <- Some id
+
+                                    return dto.DirectoryVersion
+                                }
+
+                            let! allowed =
+                                Authorization.checkDirectoryChanges (grants, denials) repositoryId load destination.LatestReference.DirectoryId directoryId
+
+                            match missing with
+                            | Some id ->
+                                return
+                                    Error(
+                                        GraceError.Create "DirectoryVersion does not exist." metadata.CorrelationId
+                                        |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo [ id ]
+                                    )
+                            | None when allowed -> return! create ()
+                            | None -> return forbidden
+                }
+
+            /// Creates a strict Reference with the identity owned by its producer contract.
+            let addReferenceToCurrentBranch referenceId directoryId sha256Hash blake3Hash referenceText referenceType links libraryAnchor =
+                addReferenceWithId
+                    referenceId
+                    true
+                    branchDto.OwnerId
+                    branchDto.OrganizationId
+                    branchDto.RepositoryId
+                    branchDto.BranchId
+                    directoryId
+                    sha256Hash
+                    blake3Hash
+                    referenceText
+                    referenceType
+                    links
+                    libraryAnchor
+
+            /// Maps every Branch Reference producer to the uniform durable Reference Create contract.
+            let callerOwnedReferenceCommand command (basedOnReference: ReferenceDto) =
+                task {
+                    let createFromCurrentBranch referenceId directoryVersionId sha256Hash blake3Hash referenceType referenceText links libraryAnchor =
+                        referenceId,
+                        branchDto.RepositoryId,
+                        ReferenceCommand.Create(
+                            referenceId,
+                            branchDto.OwnerId,
+                            branchDto.OrganizationId,
+                            branchDto.RepositoryId,
+                            branchDto.BranchId,
+                            directoryVersionId,
+                            sha256Hash,
+                            blake3Hash,
+                            referenceType,
+                            referenceText,
+                            links,
+                            libraryAnchor
+                        )
+
+                    match command with
+                    | BranchCommand.Create (branchId, _, _, basedOn, referenceId, ownerId, organizationId, repositoryId, _, _, _, _) when
+                        basedOn <> ReferenceId.Empty
+                        ->
+                        return
+                            Some(
+                                referenceId,
+                                repositoryId,
+                                ReferenceCommand.Create(
+                                    referenceId,
+                                    ownerId,
+                                    organizationId,
+                                    repositoryId,
+                                    branchId,
+                                    basedOnReference.DirectoryId,
+                                    basedOnReference.Sha256Hash,
+                                    basedOnReference.Blake3Hash,
+                                    ReferenceType.Rebase,
+                                    basedOnReference.ReferenceText,
+                                    [ ReferenceLinkType.BasedOn basedOn ],
+                                    None
+                                )
+                            )
+                    | BranchCommand.Rebase (referenceId, basedOn) ->
+                        let basedOnActor = Reference.CreateActorProxy basedOn branchDto.RepositoryId metadata.CorrelationId
+                        let! basedOnReference = basedOnActor.Get metadata.CorrelationId
+
+                        return
+                            Some(
+                                createFromCurrentBranch
+                                    referenceId
+                                    basedOnReference.DirectoryId
+                                    basedOnReference.Sha256Hash
+                                    basedOnReference.Blake3Hash
+                                    ReferenceType.Rebase
+                                    basedOnReference.ReferenceText
+                                    [ ReferenceLinkType.BasedOn basedOn ]
+                                    None
+                            )
+                    | BranchCommand.Assign (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                        return
+                            Some(
+                                createFromCurrentBranch
+                                    referenceId
+                                    directoryVersionId
+                                    sha256Hash
+                                    blake3Hash
+                                    ReferenceType.Promotion
+                                    referenceText
+                                    List.empty
+                                    None
+                            )
+                    | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor, basedOn) ->
+                        return
+                            Some(
+                                createFromCurrentBranch
+                                    referenceId
+                                    directoryVersionId
+                                    sha256Hash
+                                    blake3Hash
+                                    ReferenceType.Promotion
+                                    referenceText
+                                    (promotionLinks basedOn)
+                                    libraryAnchor
+                            )
+                    | BranchCommand.Commit (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                        return
+                            Some(
+                                createFromCurrentBranch
+                                    referenceId
+                                    directoryVersionId
+                                    sha256Hash
+                                    blake3Hash
+                                    ReferenceType.Commit
+                                    referenceText
+                                    List.empty
+                                    libraryAnchor
+                            )
+                    | BranchCommand.Checkpoint (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                        return
+                            Some(
+                                createFromCurrentBranch
+                                    referenceId
+                                    directoryVersionId
+                                    sha256Hash
+                                    blake3Hash
+                                    ReferenceType.Checkpoint
+                                    referenceText
+                                    List.empty
+                                    libraryAnchor
+                            )
+                    | BranchCommand.Save (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                        return
+                            Some(
+                                createFromCurrentBranch
+                                    referenceId
+                                    directoryVersionId
+                                    sha256Hash
+                                    blake3Hash
+                                    ReferenceType.Save
+                                    referenceText
+                                    List.empty
+                                    libraryAnchor
+                            )
+                    | BranchCommand.Tag (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                        return
+                            Some(
+                                createFromCurrentBranch
+                                    referenceId
+                                    directoryVersionId
+                                    sha256Hash
+                                    blake3Hash
+                                    ReferenceType.Tag
+                                    referenceText
+                                    List.empty
+                                    libraryAnchor
+                            )
+                    | BranchCommand.CreateExternal (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                        return
+                            Some(
+                                createFromCurrentBranch
+                                    referenceId
+                                    directoryVersionId
+                                    sha256Hash
+                                    blake3Hash
+                                    ReferenceType.External
+                                    referenceText
+                                    List.empty
+                                    libraryAnchor
+                            )
+                    | _ -> return None
+                }
+
+            /// Reads durable Reference state before dispatch so an exact retry avoids a second Branch transition.
+            let getReferenceOperationDisposition command creationBase =
+                task {
+                    match! callerOwnedReferenceCommand command creationBase with
+                    | None -> return None
+                    | Some (referenceId, repositoryId, referenceCommand) ->
+                        let referenceActor = Reference.CreateActorProxy referenceId repositoryId metadata.CorrelationId
+                        let! exists = referenceActor.Exists metadata.CorrelationId
+
+                        if exists then
+                            let! referenceDto = referenceActor.Get metadata.CorrelationId
+
+                            return Some(classifyReferenceOperation referenceCommand (Some referenceDto))
+                        else
+                            return Some(classifyReferenceOperation referenceCommand None)
+                }
+
+            /// Runs Branch command decisions, applies emitted events, and persists the result.
+            let processCommand (command: BranchCommand) (metadata: EventMetadata) referenceDisposition (promotionDto: ReferenceDto) initialJson =
+                task {
+                    try
+                        BranchStorage.validateInputs command metadata
+
+                        //logToConsole
+                        //    $"In BranchActor.Handle.processCommand: command: {getDiscriminatedUnionFullName command}; metadata: {serialize metadata}."
+
+                        let! event =
+                            task {
+                                match command with
+                                | Create (branchId,
+                                          branchName,
+                                          parentBranchId,
+                                          basedOn,
+                                          referenceId,
+                                          ownerId,
+                                          organizationId,
+                                          repositoryId,
+                                          branchPermissions,
+                                          visibility,
+                                          ownership,
+                                          creatorUserId) ->
+                                    let createdEvent =
+                                        Created(
+                                            branchId,
+                                            branchName,
+                                            parentBranchId,
+                                            basedOn,
+                                            ownerId,
+                                            organizationId,
+                                            repositoryId,
+                                            branchPermissions,
+                                            visibility,
+                                            ownership,
+                                            creatorUserId
+                                        )
+
+                                    // Add an initial Rebase reference to this branch that points to the BasedOn reference, unless we're creating `main`.
+                                    if branchName = InitialBranchName then
+                                        metadata.Properties[ "basedOnReferenceDto" ] <- initialJson
+                                        memoryCache.CreateBranchNameEntry(repositoryId, branchName, branchId)
+                                        return Ok createdEvent
+                                    else
+                                        metadata.Properties[ "InheritedVisibility" ] <- $"{visibility}"
+                                        metadata.Properties[ "InheritedOwnership" ] <- $"{ownership}"
+                                        metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}"
+
+                                        match!
+                                            addReferenceWithId
+                                                referenceId
+                                                true
+                                                ownerId
+                                                organizationId
+                                                repositoryId
+                                                branchId
+                                                promotionDto.DirectoryId
+                                                promotionDto.Sha256Hash
+                                                promotionDto.Blake3Hash
+                                                promotionDto.ReferenceText
+                                                ReferenceType.Rebase
+                                                [
+                                                    ReferenceLinkType.BasedOn promotionDto.ReferenceId
+                                                ]
+                                                None
+                                            with
+                                        | Ok _ ->
+                                            metadata.Properties[ "basedOnReferenceDto" ] <- initialJson
+                                            memoryCache.CreateBranchNameEntry(repositoryId, branchName, branchId)
+                                            return Ok createdEvent
+                                        | Error error -> return Error error
+                                | BranchCommand.Rebase (referenceId, basedOn) ->
+                                    metadata.Properties[ "BasedOn" ] <- $"{basedOn}"
+                                    metadata.Properties[ nameof ReferenceId ] <- $"{referenceId}"
+                                    metadata.Properties[ nameof RepositoryId ] <- $"{branchDto.RepositoryId}"
+                                    metadata.Properties[ nameof BranchId ] <- $"{this.GetGrainId().GetGuidKey()}"
+                                    metadata.Properties[ nameof BranchName ] <- $"{branchDto.BranchName}"
+
+                                    // We need to get the reference that we're rebasing on, so we can get the directoryId and root hashes.
+                                    let referenceActorProxy = Reference.CreateActorProxy basedOn branchDto.RepositoryId this.correlationId
+                                    let! promotionDto = referenceActorProxy.Get metadata.CorrelationId
+
+                                    // Add the Rebase reference to this branch.
+                                    match!
+                                        addReferenceToCurrentBranch
+                                            referenceId
+                                            promotionDto.DirectoryId
+                                            promotionDto.Sha256Hash
+                                            promotionDto.Blake3Hash
+                                            promotionDto.ReferenceText
+                                            ReferenceType.Rebase
+                                            [
+                                                ReferenceLinkType.BasedOn promotionDto.ReferenceId
+                                            ]
+                                            None
+                                        with
+                                    | Ok returnValue ->
+                                        currentRebase <- currentRebaseAfterRebaseWrite currentRebase returnValue.ReturnValue referenceDisposition
+                                        return Ok(Rebased basedOn)
+                                    | Error error ->
+                                        log.LogError(
+                                            "{CurrentInstant}: Error rebasing on referenceId: {referenceId}; promotionDto: {promotionDto}.\n{Error}",
+                                            getCurrentInstantExtended (),
+                                            basedOn,
+                                            serialize promotionDto,
+                                            error
+                                        )
+
+                                        return Error error
+                                | BranchCommand.PublishDefault (ownerId, organizationId, repositoryId, branchId, name) ->
+                                    // Check the live state in the turn that writes it, including on an explicit retry.
+                                    if
+                                        branchDto.BranchId <> branchId
+                                        || not (this.MatchesDefault(ownerId, organizationId, repositoryId, name))
+                                    then
+                                        return Error(GraceError.Create "Cannot publish the default Branch." metadata.CorrelationId)
+                                    else
+                                        return Ok(VisibilitySet ResourceVisibility.Public)
+                                | BranchCommand.Reveal (operationId, revealAllReferences) ->
+                                    /// Refuses this Reveal without storing or sending anything.
+                                    let refuse message = Error(GraceError.Create message metadata.CorrelationId)
+
+                                    if String.IsNullOrWhiteSpace operationId then
+                                        return refuse "Branch reveal operationId is required."
+                                    elif branchDto.DeletedAt.IsSome then
+                                        return refuse "Deleted branches cannot be revealed."
+                                    else
+                                        match tryFindSavedReveal state.State with
+                                        | Some (savedReveal, _, savedChoice) when savedChoice = revealAllReferences -> return Ok savedReveal.Event
+                                        | Some _ -> return refuse "The branch was already revealed with a different choice for its existing references."
+                                        | None when branchDto.Visibility = ResourceVisibility.Public -> return refuse "The branch is already Public."
+                                        | None ->
+                                            // The subscriber reveals this Branch's References, so the event names it.
+                                            metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
+
+                                            if revealAllReferences then
+                                                return Ok(BranchEventType.Revealed(operationId, true, None))
+                                            else
+                                                // The event names the Reference to copy, so a retry never picks a later one.
+                                                do! refreshLatestReferences metadata.CorrelationId None
+                                                let latest = branchDto.LatestReference
+
+                                                if latest.ReferenceId = ReferenceId.Empty
+                                                   || latest.RepositoryId <> branchDto.RepositoryId
+                                                   || latest.BranchId <> branchDto.BranchId then
+                                                    return refuse "The branch has no Reference of its own to publish a copy of."
+                                                else
+                                                    return Ok(BranchEventType.Revealed(operationId, false, Some latest.ReferenceId))
+                                | SetName branchName -> return Ok(NameSet branchName)
+                                | EnableAssign enabled -> return Ok(EnabledAssign enabled)
+                                | EnablePromotion enabled -> return Ok(EnabledPromotion enabled)
+                                | EnableCommit enabled -> return Ok(EnabledCommit enabled)
+                                | EnableCheckpoint enabled -> return Ok(EnabledCheckpoint enabled)
+                                | EnableSave enabled -> return Ok(EnabledSave enabled)
+                                | EnableTag enabled -> return Ok(EnabledTag enabled)
+                                | EnableExternal enabled -> return Ok(EnabledExternal enabled)
+                                | EnableAutoRebase enabled -> return Ok(EnabledAutoRebase enabled)
+                                | SetPromotionMode promotionMode -> return Ok(PromotionModeSet promotionMode)
+                                | UpdateParentBranch newParentBranchId -> return Ok(ParentBranchUpdated newParentBranchId)
+                                | BranchCommand.Assign (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
+                                    match!
+                                        addReferenceToCurrentBranch
+                                            referenceId
+                                            directoryVersionId
+                                            sha256Hash
+                                            blake3Hash
+                                            referenceText
+                                            ReferenceType.Promotion
+                                            List.empty
+                                            None
+                                        with
+                                    | Ok returnValue -> return Ok(Assigned(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
+                                    | Error error -> return Error error
+                                | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor, basedOn) ->
+                                    match!
+                                        addReferenceToCurrentBranch
+                                            referenceId
+                                            directoryVersionId
+                                            sha256Hash
+                                            blake3Hash
+                                            referenceText
+                                            ReferenceType.Promotion
+                                            (promotionLinks basedOn)
+                                            libraryAnchor
+                                        with
+                                    | Ok returnValue -> return Ok(Promoted(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
+                                    | Error error -> return Error error
+                                | BranchCommand.Commit (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                                    match!
+                                        addReferenceToCurrentBranch
+                                            referenceId
+                                            directoryVersionId
+                                            sha256Hash
+                                            blake3Hash
+                                            referenceText
+                                            ReferenceType.Commit
+                                            List.empty
+                                            libraryAnchor
+                                        with
+                                    | Ok returnValue -> return Ok(Committed(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
+                                    | Error error -> return Error error
+                                | BranchCommand.Checkpoint (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                                    match!
+                                        addReferenceToCurrentBranch
+                                            referenceId
+                                            directoryVersionId
+                                            sha256Hash
+                                            blake3Hash
+                                            referenceText
+                                            ReferenceType.Checkpoint
+                                            List.empty
+                                            libraryAnchor
+                                        with
+                                    | Ok returnValue ->
+                                        return Ok(Checkpointed(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
+                                    | Error error -> return Error error
+                                | BranchCommand.Save (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                                    match!
+                                        addReferenceToCurrentBranch
+                                            referenceId
+                                            directoryVersionId
+                                            sha256Hash
+                                            blake3Hash
+                                            referenceText
+                                            ReferenceType.Save
+                                            List.empty
+                                            libraryAnchor
+                                        with
+                                    | Ok returnValue -> return Ok(Saved(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
+                                    | Error error -> return Error error
+                                | BranchCommand.Tag (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                                    match!
+                                        addReferenceToCurrentBranch
+                                            referenceId
+                                            directoryVersionId
+                                            sha256Hash
+                                            blake3Hash
+                                            referenceText
+                                            ReferenceType.Tag
+                                            List.empty
+                                            libraryAnchor
+                                        with
+                                    | Ok returnValue -> return Ok(Tagged(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
+                                    | Error error -> return Error error
+                                | BranchCommand.CreateExternal (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
+                                    match!
+                                        addReferenceToCurrentBranch
+                                            referenceId
+                                            directoryVersionId
+                                            sha256Hash
+                                            blake3Hash
+                                            referenceText
+                                            ReferenceType.External
+                                            List.empty
+                                            libraryAnchor
+                                        with
+                                    | Ok returnValue ->
+                                        return Ok(ExternalCreated(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
+                                    | Error error -> return Error error
+                                | RemoveReference referenceId -> return Ok(ReferenceRemoved referenceId)
+                                | DeleteLogical (force, deleteReason, reassignChildBranches, newParentBranchId) ->
+                                    /// Reads branch logical-delete retention days from event metadata when the caller supplied it.
+                                    let tryGetLogicalDeleteDaysFromMetadata () =
+                                        match metadata.Properties.TryGetValue("RepositoryLogicalDeleteDays") with
+                                        | true, value ->
+                                            let mutable parsed = 0.0f
+
+                                            if Single.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, &parsed) then
+                                                Some parsed
+                                            else
+                                                None
+                                        | _ -> None
+
+                                    let! logicalDeleteDays =
+                                        match tryGetLogicalDeleteDaysFromMetadata () with
+                                        | Some days -> Task.FromResult days
+                                        | None ->
+                                            task {
+                                                let repositoryActorProxy = Repository.CreateActorProxy branchDto.RepositoryId metadata.CorrelationId
+
+                                                let! repositoryDto = repositoryActorProxy.Get(metadata.CorrelationId)
+                                                return repositoryDto.LogicalDeleteDays
+                                            }
+
+                                    // The References react to the stored and published LogicalDeleted event
+                                    // (#1405): the subscriber deletes them. The event names this branch and
+                                    // carries the retention each Reference delete uses, so a redelivery after
+                                    // this branch is erased still deletes them with the same retention.
+                                    metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
+                                    metadata.Properties[ nameof BranchName ] <- $"{branchDto.BranchName}"
+
+                                    metadata.Properties[ "RepositoryLogicalDeleteDays" ] <- logicalDeleteDays.ToString("R", CultureInfo.InvariantCulture)
+
+                                    // Stored before the event, so a reminder exists for every stored deletion.
+                                    // One whose event was never stored, or was undone, erases nothing.
+                                    let (physicalDeletionReminderState: PhysicalDeletionReminderState) =
+                                        {
+                                            RepositoryId = branchDto.RepositoryId
+                                            BranchId = branchDto.BranchId
+                                            BranchName = branchDto.BranchName
+                                            ParentBranchId = branchDto.ParentBranchId
+                                            DeleteReason = deleteReason
+                                            CorrelationId = metadata.CorrelationId
+                                        }
+
+                                    do!
+                                        (this :> IGraceReminderWithGuidKey)
+                                            .ScheduleReminderAsync
+                                            ReminderTypes.PhysicalDeletion
+                                            (Duration.FromDays(float logicalDeleteDays))
+                                            (ReminderState.BranchPhysicalDeletion physicalDeletionReminderState)
+                                            metadata.CorrelationId
+
+                                    return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
+                                | DeletePhysical ->
+                                    do! this.EraseBranch metadata.CorrelationId
+                                    return Ok PhysicalDeleted
+                                | Undelete ->
+                                    // The subscriber restores the References this branch's undone delete deleted
+                                    // (#1405), so the event names this branch.
+                                    metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
+                                    return Ok Undeleted
+                            }
+
+                        match event, referenceDisposition with
+                        | Ok (BranchEventType.Revealed _ as event), _ ->
+                            // A repeat, with the same operationId or a new one, finishes the saved Reveal.
+                            match tryFindSavedReveal state.State with
+                            | Some (savedReveal, operationId, savedChoice) ->
+                                return! this.FinishSavedReveal(savedReveal, operationId, savedChoice, metadata.CorrelationId)
+                            | None -> return! this.ApplyEvent { Event = event; Metadata = metadata }
+                        | Ok (VisibilitySet visibility as event), _ when branchDto.Visibility = visibility ->
+                            return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
+                        | Ok (Created _ as event), _ when branchDto.UpdatedAt.IsSome ->
+                            return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
+                        | Ok event, Some MatchingRetry when branchDto.UpdatedAt.IsNone -> return! this.ApplyEvent { Event = event; Metadata = metadata }
+                        | Ok (Rebased basedOn as event), Some MatchingRetry ->
+                            match command with
+                            | BranchCommand.Rebase (referenceId, _) ->
+                                let referenceActor = Reference.CreateActorProxy referenceId branchDto.RepositoryId metadata.CorrelationId
+                                let basedOnActor = Reference.CreateActorProxy basedOn branchDto.RepositoryId metadata.CorrelationId
+                                let! referenceDto = referenceActor.Get metadata.CorrelationId
+                                let! basedOnReferenceDto = basedOnActor.Get metadata.CorrelationId
+
+                                // Decision 33A: compare the retry with the latest known Rebase; a later Promotion wins.
+                                let recoveredBranchDto, latestRebase = reconcileRebaseRetry branchDto currentRebase referenceDto basedOnReferenceDto
+                                branchDto <- recoveredBranchDto
+                                currentRebase <- latestRebase
+
+                                return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
+                            | _ -> return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
+                        | Ok event, Some MatchingRetry ->
+                            match tryGetReferenceFromBranchEvent event with
+                            | Some referenceDto ->
+                                let recoveredBranchDto, _ = reconcileReferenceProjection branchDto referenceDto
+                                branchDto <- recoveredBranchDto
+                                return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
+                            | None -> return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
+                        | Ok event, Some disposition when not (shouldApplyReferenceEvent disposition) ->
+                            return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
+                        | Ok event, _ -> return! this.ApplyEvent { Event = event; Metadata = metadata }
+                        | Error error, _ -> return Error error
+                    with
+                    | ex ->
+                        log.LogError(
+                            ex,
+                            "{CurrentInstant}: In Branch.Actor.Handle.processCommand: Error processing command {Command}.",
+                            getCurrentInstantExtended (),
+                            getDiscriminatedUnionFullName command
+                        )
+
+                        return Error(GraceError.CreateWithException ex String.Empty metadata.CorrelationId)
+                }
+
+            task {
+                currentCommand <- getDiscriminatedUnionCaseName command
+                this.correlationId <- metadata.CorrelationId
+
+                match command with
+                | BranchCommand.Assign _
+                | BranchCommand.Promote _ when
+                    uncertainPublication.IsSome
+                    || uncertainDirect.IsSome
+                    ->
+                    do! refreshLatestReferences metadata.CorrelationId None
+                | _ -> ()
+
+                // Use one snapshot for retry matching, the initial Rebase and the stored Branch history.
+                let! creationBase =
+                    match command with
+                    | BranchCommand.Create (_, _, _, basedOn, _, _, _, repositoryId, _, _, _, _) when basedOn <> ReferenceId.Empty ->
+                        let parent = Reference.CreateActorProxy basedOn repositoryId metadata.CorrelationId
+                        parent.Get metadata.CorrelationId
+                    | _ -> returnTask ReferenceDto.Default
+
+                let initialJson =
+                    match command with
+                    | BranchCommand.Create _ -> BranchStorage.tryPrepareInitialReference creationBase
+                    | _ -> Some String.Empty
+
+                match initialJson with
+                | None -> return Error(GraceError.Create "Invalid initial Branch Reference." metadata.CorrelationId)
+                | Some json ->
+                    let! referenceDisposition = getReferenceOperationDisposition command creationBase
+
+                    match! isValid command metadata referenceDisposition with
+                    | Ok command -> return! processCommand command metadata referenceDisposition creationBase json
+                    | Error error -> return Error error
+            }
+
+        /// An earlier plan may never adopt a newer activation version, even after a timeout.
+        member private this.MatchesVersion(repository, version) =
+            uncertainWrite <- false
+
+            let matches =
+                repository = getRepositoryId ()
+                && state.Etag = version
+                && (not state.RecordExists
+                    || (branchDto.RepositoryId = repository
+                        && branchDto.BranchId = this.GetPrimaryKey()))
+
+            if not matches then this.DeactivateActorOnIdle()
+            matches
+
+        interface BranchRelationships.IStep with
+            /// Apply just this step. Descendant work stays in the Repository coordinator.
+            member this.Apply(repository, version, command, metadata, permissions) =
+                task {
+                    BranchRelationships.require (BranchRelationships.structural command)
+
+                    if this.MatchesVersion(repository, version) then
+                        let! result = this.RunCommand command metadata permissions
+                        return result, uncertainWrite
+                    else
+                        return Error(BranchRelationships.retry metadata.CorrelationId), false
+                }
+
+            /// A stale reminder must pass both the version check and the original deletion checks.
+            member this.ClearDeleted(repository, version, reminder) =
+                task {
+                    if this.MatchesVersion(repository, version) then
+                        let! result = this.ProcessReminder reminder
+                        return result, uncertainWrite
+                    else
+                        return Error(BranchRelationships.retry reminder.CorrelationId), false
+                }
 
         interface IBranchActor with
             /// Recheck after the Repository resolves the name a second time.
@@ -1097,857 +2393,17 @@ module Branch =
 
             /// The server supplies the caller's current paths separately from persisted event metadata.
             member this.HandleWithDirectoryPermissions command metadata permissions =
-                /// Checks whether command validation succeeded before emitting the domain event.
-                let isValid (command: BranchCommand) (metadata: EventMetadata) referenceDisposition =
-                    task {
-                        let hasDuplicateCorrelation =
-                            state.State.Exists(fun ev -> ev.Metadata.CorrelationId = metadata.CorrelationId)
-                            && (state.State.Count > 3)
-
-                        let rejectDuplicateCorrelation =
-                            match referenceDisposition with
-                            | Some disposition -> shouldRejectDuplicateCorrelation hasDuplicateCorrelation disposition
-                            | None -> hasDuplicateCorrelation
-
-                        let alreadyPublic =
-                            match command with
-                            | BranchCommand.PublishDefault _ -> branchDto.Visibility = ResourceVisibility.Public
-                            | _ -> false
-
-                        if rejectDuplicateCorrelation && not alreadyPublic then
-                            return Error(GraceError.Create (getErrorMessage BranchError.DuplicateCorrelationId) metadata.CorrelationId)
-                        else
-                            match command with
-                            | BranchCommand.Create (_, branchName, _, _, _, _, _, _, _, _, _, _) ->
-                                let matchesDurableCreation =
-                                    state.State
-                                    |> Seq.tryPick (fun branchEvent ->
-                                        match branchEvent.Event with
-                                        | Created _ -> Some(createCommandMatchesCreationEvent branchEvent.Event command)
-                                        | _ -> None)
-                                    |> Option.defaultValue false
-
-                                match branchDto.UpdatedAt with
-                                | Some _ when
-                                    matchesDurableCreation
-                                    && (referenceDisposition = Some MatchingRetry
-                                        || (branchName = InitialBranchName
-                                            && referenceDisposition.IsNone))
-                                    ->
-                                    return Ok command
-                                | Some _ -> return Error(GraceError.Create (BranchError.getErrorMessage BranchAlreadyExists) metadata.CorrelationId)
-                                | None -> return Ok command
-                            | BranchCommand.Promote (_, _, _, _, _, _, basedOn) when
-                                basedOn <> ReferenceId.Empty
-                                && branchDto.UpdatedAt.IsSome
-                                ->
-                                match referenceDisposition with
-                                | Some ConflictingReference ->
-                                    return
-                                        Error(GraceError.Create (getErrorMessage BranchError.PromotionAlreadyExistsWithDifferentContent) metadata.CorrelationId)
-                                | Some MatchingRetry -> return Ok command
-                                | _ ->
-                                    // The base must still be this Branch's latest Promotion when the new one is written.
-                                    // The check runs in this Branch's turn, so no other Promote publishes in between.
-                                    do! refreshLatestReferences metadata.CorrelationId
-
-                                    if branchDto.LatestPromotion.ReferenceId = basedOn then
-                                        return Ok command
-                                    else
-                                        return Error(GraceError.Create (getErrorMessage BranchError.BranchIsNotBasedOnLatestPromotion) metadata.CorrelationId)
-                            | _ ->
-                                match branchDto.UpdatedAt with
-                                | Some _ -> return Ok command
-                                | None -> return Error(GraceError.Create (getErrorMessage BranchError.BranchDoesNotExist) metadata.CorrelationId)
-                    }
-
-                /// Creates a reference DTO for branch promotion, commit, or save-boundary updates.
-                let addReferenceWithId
-                    referenceId
-                    requiresBrokerAcceptance
-                    ownerId
-                    organizationId
-                    repositoryId
-                    branchId
-                    directoryId
-                    sha256Hash
-                    blake3Hash
-                    referenceText
-                    referenceType
-                    links
-                    libraryAnchor
-                    =
-                    task {
-                        let referenceActor = Reference.CreateActorProxy referenceId repositoryId this.correlationId
-
-                        let referenceCommand =
-                            ReferenceCommand.Create(
-                                referenceId,
-                                ownerId,
-                                organizationId,
-                                repositoryId,
-                                branchId,
-                                directoryId,
-                                sha256Hash,
-                                blake3Hash,
-                                referenceType,
-                                referenceText,
-                                links,
-                                libraryAnchor
-                            )
-
-                        /// Adds inherited branch visibility metadata without overwriting create-time command facts.
-                        let addInheritedMetadataIfMissing key value =
-                            if not (metadata.Properties.ContainsKey key) then
-                                metadata.Properties[ key ] <- value
-
-                        metadata.Properties[ nameof (RepositoryId) ] <- $"{repositoryId}"
-                        addInheritedMetadataIfMissing "InheritedVisibility" $"{branchDto.Visibility}"
-                        addInheritedMetadataIfMissing "InheritedOwnership" $"{branchDto.Ownership}"
-                        addInheritedMetadataIfMissing "InheritedCreatorUserId" $"{branchDto.UserId}"
-                        metadata.Properties[ nameof ReferenceId ] <- $"{referenceId}"
-
-                        metadata.Properties[
-                            Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
-                        ] <- string requiresBrokerAcceptance
-
-                        match permissions with
-                        | None -> return! referenceActor.Handle referenceCommand metadata
-                        | Some (expectedRepository, expectedBranch, grants, denials) ->
-                            let forbidden = Error(GraceError.Create "Reference path permission denied." metadata.CorrelationId)
-
-                            if expectedRepository <> repositoryId
-                               || expectedBranch <> branchId
-                               || branchDto.DeletedAt.IsSome
-                               || Array.isEmpty grants then
-                                return forbidden
-                            elif Array.isEmpty denials
-                                 && Array.contains RootDirectoryPath grants then
-                                return! referenceActor.Handle referenceCommand metadata
-                            else
-                                // A previous Reference can be durable even when its publication failed.
-                                let! destination = updateLatestReferences branchDto metadata.CorrelationId
-
-                                if
-                                    not (BranchDto.IsValidPublicProjection destination)
-                                    || destination.LatestReference.DirectoryId = Guid.Empty
-                                then
-                                    raise (InvalidOperationException "Cannot determine the destination Branch tree.")
-
-                                branchDto <- destination
-                                let mutable missing = None
-
-                                let load id =
-                                    task {
-                                        let actor = DirectoryVersion.CreateActorProxy id repositoryId metadata.CorrelationId
-                                        let! dto = actor.Get metadata.CorrelationId
-
-                                        if dto.DirectoryVersion.DirectoryVersionId = Guid.Empty
-                                           || dto.DeletedAt.IsSome then
-                                            missing <- Some id
-
-                                        return dto.DirectoryVersion
-                                    }
-
-                                let! allowed =
-                                    Authorization.checkDirectoryChanges (grants, denials) repositoryId load destination.LatestReference.DirectoryId directoryId
-
-                                match missing with
-                                | Some id ->
-                                    return
-                                        Error(
-                                            GraceError.Create "DirectoryVersion does not exist." metadata.CorrelationId
-                                            |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo [ id ]
-                                        )
-                                | None when allowed -> return! referenceActor.Handle referenceCommand metadata
-                                | None -> return forbidden
-                    }
-
-                /// Creates a strict Reference with the identity owned by its producer contract.
-                let addReferenceToCurrentBranch referenceId directoryId sha256Hash blake3Hash referenceText referenceType links libraryAnchor =
-                    addReferenceWithId
-                        referenceId
-                        true
-                        branchDto.OwnerId
-                        branchDto.OrganizationId
-                        branchDto.RepositoryId
-                        branchDto.BranchId
-                        directoryId
-                        sha256Hash
-                        blake3Hash
-                        referenceText
-                        referenceType
-                        links
-                        libraryAnchor
-
-                /// Maps every Branch Reference producer to the uniform durable Reference Create contract.
-                let callerOwnedReferenceCommand command =
-                    task {
-                        let createFromCurrentBranch referenceId directoryVersionId sha256Hash blake3Hash referenceType referenceText links libraryAnchor =
-                            referenceId,
-                            branchDto.RepositoryId,
-                            ReferenceCommand.Create(
-                                referenceId,
-                                branchDto.OwnerId,
-                                branchDto.OrganizationId,
-                                branchDto.RepositoryId,
-                                branchDto.BranchId,
-                                directoryVersionId,
-                                sha256Hash,
-                                blake3Hash,
-                                referenceType,
-                                referenceText,
-                                links,
-                                libraryAnchor
-                            )
-
-                        match command with
-                        | BranchCommand.Create (branchId, _, _, basedOn, referenceId, ownerId, organizationId, repositoryId, _, _, _, _) when
-                            basedOn <> ReferenceId.Empty
-                            ->
-                            let basedOnActor = Reference.CreateActorProxy basedOn repositoryId metadata.CorrelationId
-                            let! basedOnReference = basedOnActor.Get metadata.CorrelationId
-
-                            return
-                                Some(
-                                    referenceId,
-                                    repositoryId,
-                                    ReferenceCommand.Create(
-                                        referenceId,
-                                        ownerId,
-                                        organizationId,
-                                        repositoryId,
-                                        branchId,
-                                        basedOnReference.DirectoryId,
-                                        basedOnReference.Sha256Hash,
-                                        basedOnReference.Blake3Hash,
-                                        ReferenceType.Rebase,
-                                        basedOnReference.ReferenceText,
-                                        [ ReferenceLinkType.BasedOn basedOn ],
-                                        None
-                                    )
-                                )
-                        | BranchCommand.Rebase (referenceId, basedOn) ->
-                            let basedOnActor = Reference.CreateActorProxy basedOn branchDto.RepositoryId metadata.CorrelationId
-                            let! basedOnReference = basedOnActor.Get metadata.CorrelationId
-
-                            return
-                                Some(
-                                    createFromCurrentBranch
-                                        referenceId
-                                        basedOnReference.DirectoryId
-                                        basedOnReference.Sha256Hash
-                                        basedOnReference.Blake3Hash
-                                        ReferenceType.Rebase
-                                        basedOnReference.ReferenceText
-                                        [ ReferenceLinkType.BasedOn basedOn ]
-                                        None
-                                )
-                        | BranchCommand.Assign (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
-                            return
-                                Some(
-                                    createFromCurrentBranch
-                                        referenceId
-                                        directoryVersionId
-                                        sha256Hash
-                                        blake3Hash
-                                        ReferenceType.Promotion
-                                        referenceText
-                                        List.empty
-                                        None
-                                )
-                        | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor, basedOn) ->
-                            return
-                                Some(
-                                    createFromCurrentBranch
-                                        referenceId
-                                        directoryVersionId
-                                        sha256Hash
-                                        blake3Hash
-                                        ReferenceType.Promotion
-                                        referenceText
-                                        (promotionLinks basedOn)
-                                        libraryAnchor
-                                )
-                        | BranchCommand.Commit (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                            return
-                                Some(
-                                    createFromCurrentBranch
-                                        referenceId
-                                        directoryVersionId
-                                        sha256Hash
-                                        blake3Hash
-                                        ReferenceType.Commit
-                                        referenceText
-                                        List.empty
-                                        libraryAnchor
-                                )
-                        | BranchCommand.Checkpoint (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                            return
-                                Some(
-                                    createFromCurrentBranch
-                                        referenceId
-                                        directoryVersionId
-                                        sha256Hash
-                                        blake3Hash
-                                        ReferenceType.Checkpoint
-                                        referenceText
-                                        List.empty
-                                        libraryAnchor
-                                )
-                        | BranchCommand.Save (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                            return
-                                Some(
-                                    createFromCurrentBranch
-                                        referenceId
-                                        directoryVersionId
-                                        sha256Hash
-                                        blake3Hash
-                                        ReferenceType.Save
-                                        referenceText
-                                        List.empty
-                                        libraryAnchor
-                                )
-                        | BranchCommand.Tag (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                            return
-                                Some(
-                                    createFromCurrentBranch
-                                        referenceId
-                                        directoryVersionId
-                                        sha256Hash
-                                        blake3Hash
-                                        ReferenceType.Tag
-                                        referenceText
-                                        List.empty
-                                        libraryAnchor
-                                )
-                        | BranchCommand.CreateExternal (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                            return
-                                Some(
-                                    createFromCurrentBranch
-                                        referenceId
-                                        directoryVersionId
-                                        sha256Hash
-                                        blake3Hash
-                                        ReferenceType.External
-                                        referenceText
-                                        List.empty
-                                        libraryAnchor
-                                )
-                        | _ -> return None
-                    }
-
-                /// Reads durable Reference state before dispatch so an exact retry avoids a second Branch transition.
-                let getReferenceOperationDisposition command =
-                    task {
-                        match! callerOwnedReferenceCommand command with
-                        | None -> return None
-                        | Some (referenceId, repositoryId, referenceCommand) ->
-                            let referenceActor = Reference.CreateActorProxy referenceId repositoryId metadata.CorrelationId
-                            let! exists = referenceActor.Exists metadata.CorrelationId
-
-                            if exists then
-                                let! referenceDto = referenceActor.Get metadata.CorrelationId
-
-                                return Some(classifyReferenceOperation referenceCommand (Some referenceDto))
-                            else
-                                return Some(classifyReferenceOperation referenceCommand None)
-                    }
-
-                /// Runs Branch command decisions, applies emitted events, and persists the result.
-                let processCommand (command: BranchCommand) (metadata: EventMetadata) referenceDisposition =
-                    task {
-                        try
-                            //logToConsole
-                            //    $"In BranchActor.Handle.processCommand: command: {getDiscriminatedUnionFullName command}; metadata: {serialize metadata}."
-
-                            let! event =
-                                task {
-                                    match command with
-                                    | Create (branchId,
-                                              branchName,
-                                              parentBranchId,
-                                              basedOn,
-                                              referenceId,
-                                              ownerId,
-                                              organizationId,
-                                              repositoryId,
-                                              branchPermissions,
-                                              visibility,
-                                              ownership,
-                                              creatorUserId) ->
-                                        let createdEvent =
-                                            Created(
-                                                branchId,
-                                                branchName,
-                                                parentBranchId,
-                                                basedOn,
-                                                ownerId,
-                                                organizationId,
-                                                repositoryId,
-                                                branchPermissions,
-                                                visibility,
-                                                ownership,
-                                                creatorUserId
-                                            )
-
-                                        // Add an initial Rebase reference to this branch that points to the BasedOn reference, unless we're creating `main`.
-                                        if branchName = InitialBranchName then
-                                            memoryCache.CreateBranchNameEntry(repositoryId, branchName, branchId)
-                                            return Ok createdEvent
-                                        else
-                                            metadata.Properties[ "InheritedVisibility" ] <- $"{visibility}"
-                                            metadata.Properties[ "InheritedOwnership" ] <- $"{ownership}"
-                                            metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}"
-                                            // We need to get the reference that we're rebasing on, so we can get the DirectoryId and root hashes.
-                                            let referenceActorProxy = Reference.CreateActorProxy basedOn repositoryId this.correlationId
-                                            let! promotionDto = referenceActorProxy.Get this.correlationId
-
-                                            match!
-                                                addReferenceWithId
-                                                    referenceId
-                                                    true
-                                                    ownerId
-                                                    organizationId
-                                                    repositoryId
-                                                    branchId
-                                                    promotionDto.DirectoryId
-                                                    promotionDto.Sha256Hash
-                                                    promotionDto.Blake3Hash
-                                                    promotionDto.ReferenceText
-                                                    ReferenceType.Rebase
-                                                    [
-                                                        ReferenceLinkType.BasedOn promotionDto.ReferenceId
-                                                    ]
-                                                    None
-                                                with
-                                            | Ok _ ->
-                                                //logToConsole $"In BranchActor.Handle.processCommand: rebaseReferenceDto: {rebaseReferenceDto}."
-                                                memoryCache.CreateBranchNameEntry(repositoryId, branchName, branchId)
-                                                return Ok createdEvent
-                                            | Error error -> return Error error
-                                    | BranchCommand.Rebase (referenceId, basedOn) ->
-                                        metadata.Properties[ "BasedOn" ] <- $"{basedOn}"
-                                        metadata.Properties[ nameof ReferenceId ] <- $"{referenceId}"
-                                        metadata.Properties[ nameof RepositoryId ] <- $"{branchDto.RepositoryId}"
-                                        metadata.Properties[ nameof BranchId ] <- $"{this.GetGrainId().GetGuidKey()}"
-                                        metadata.Properties[ nameof BranchName ] <- $"{branchDto.BranchName}"
-
-                                        // We need to get the reference that we're rebasing on, so we can get the directoryId and root hashes.
-                                        let referenceActorProxy = Reference.CreateActorProxy basedOn branchDto.RepositoryId this.correlationId
-                                        let! promotionDto = referenceActorProxy.Get metadata.CorrelationId
-
-                                        // Add the Rebase reference to this branch.
-                                        match!
-                                            addReferenceToCurrentBranch
-                                                referenceId
-                                                promotionDto.DirectoryId
-                                                promotionDto.Sha256Hash
-                                                promotionDto.Blake3Hash
-                                                promotionDto.ReferenceText
-                                                ReferenceType.Rebase
-                                                [
-                                                    ReferenceLinkType.BasedOn promotionDto.ReferenceId
-                                                ]
-                                                None
-                                            with
-                                        | Ok returnValue ->
-                                            currentRebase <- currentRebaseAfterRebaseWrite currentRebase returnValue.ReturnValue referenceDisposition
-                                            return Ok(Rebased basedOn)
-                                        | Error error ->
-                                            log.LogError(
-                                                "{CurrentInstant}: Error rebasing on referenceId: {referenceId}; promotionDto: {promotionDto}.\n{Error}",
-                                                getCurrentInstantExtended (),
-                                                basedOn,
-                                                serialize promotionDto,
-                                                error
-                                            )
-
-                                            return Error error
-                                    | BranchCommand.PublishDefault (ownerId, organizationId, repositoryId, branchId, name) ->
-                                        // Check the live state in the turn that writes it, including on an explicit retry.
-                                        if
-                                            branchDto.BranchId <> branchId
-                                            || not (this.MatchesDefault(ownerId, organizationId, repositoryId, name))
-                                        then
-                                            return Error(GraceError.Create "Cannot publish the default Branch." metadata.CorrelationId)
-                                        else
-                                            return Ok(VisibilitySet ResourceVisibility.Public)
-                                    | SetName branchName -> return Ok(NameSet branchName)
-                                    | EnableAssign enabled -> return Ok(EnabledAssign enabled)
-                                    | EnablePromotion enabled -> return Ok(EnabledPromotion enabled)
-                                    | EnableCommit enabled -> return Ok(EnabledCommit enabled)
-                                    | EnableCheckpoint enabled -> return Ok(EnabledCheckpoint enabled)
-                                    | EnableSave enabled -> return Ok(EnabledSave enabled)
-                                    | EnableTag enabled -> return Ok(EnabledTag enabled)
-                                    | EnableExternal enabled -> return Ok(EnabledExternal enabled)
-                                    | EnableAutoRebase enabled -> return Ok(EnabledAutoRebase enabled)
-                                    | SetPromotionMode promotionMode -> return Ok(PromotionModeSet promotionMode)
-                                    | UpdateParentBranch newParentBranchId -> return Ok(ParentBranchUpdated newParentBranchId)
-                                    | BranchCommand.Assign (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText) ->
-                                        match!
-                                            addReferenceToCurrentBranch
-                                                referenceId
-                                                directoryVersionId
-                                                sha256Hash
-                                                blake3Hash
-                                                referenceText
-                                                ReferenceType.Promotion
-                                                List.empty
-                                                None
-                                            with
-                                        | Ok returnValue ->
-                                            return Ok(Assigned(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
-                                        | Error error -> return Error error
-                                    | BranchCommand.Promote (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor, basedOn) ->
-                                        match!
-                                            addReferenceToCurrentBranch
-                                                referenceId
-                                                directoryVersionId
-                                                sha256Hash
-                                                blake3Hash
-                                                referenceText
-                                                ReferenceType.Promotion
-                                                (promotionLinks basedOn)
-                                                libraryAnchor
-                                            with
-                                        | Ok returnValue ->
-                                            return Ok(Promoted(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
-                                        | Error error -> return Error error
-                                    | BranchCommand.Commit (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                                        match!
-                                            addReferenceToCurrentBranch
-                                                referenceId
-                                                directoryVersionId
-                                                sha256Hash
-                                                blake3Hash
-                                                referenceText
-                                                ReferenceType.Commit
-                                                List.empty
-                                                libraryAnchor
-                                            with
-                                        | Ok returnValue ->
-                                            return Ok(Committed(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
-                                        | Error error -> return Error error
-                                    | BranchCommand.Checkpoint (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                                        match!
-                                            addReferenceToCurrentBranch
-                                                referenceId
-                                                directoryVersionId
-                                                sha256Hash
-                                                blake3Hash
-                                                referenceText
-                                                ReferenceType.Checkpoint
-                                                List.empty
-                                                libraryAnchor
-                                            with
-                                        | Ok returnValue ->
-                                            return Ok(Checkpointed(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
-                                        | Error error -> return Error error
-                                    | BranchCommand.Save (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                                        match!
-                                            addReferenceToCurrentBranch
-                                                referenceId
-                                                directoryVersionId
-                                                sha256Hash
-                                                blake3Hash
-                                                referenceText
-                                                ReferenceType.Save
-                                                List.empty
-                                                libraryAnchor
-                                            with
-                                        | Ok returnValue -> return Ok(Saved(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
-                                        | Error error -> return Error error
-                                    | BranchCommand.Tag (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                                        match!
-                                            addReferenceToCurrentBranch
-                                                referenceId
-                                                directoryVersionId
-                                                sha256Hash
-                                                blake3Hash
-                                                referenceText
-                                                ReferenceType.Tag
-                                                List.empty
-                                                libraryAnchor
-                                            with
-                                        | Ok returnValue ->
-                                            return Ok(Tagged(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
-                                        | Error error -> return Error error
-                                    | BranchCommand.CreateExternal (referenceId, directoryVersionId, sha256Hash, blake3Hash, referenceText, libraryAnchor) ->
-                                        match!
-                                            addReferenceToCurrentBranch
-                                                referenceId
-                                                directoryVersionId
-                                                sha256Hash
-                                                blake3Hash
-                                                referenceText
-                                                ReferenceType.External
-                                                List.empty
-                                                libraryAnchor
-                                            with
-                                        | Ok returnValue ->
-                                            return Ok(ExternalCreated(returnValue.ReturnValue, directoryVersionId, sha256Hash, blake3Hash, referenceText))
-                                        | Error error -> return Error error
-                                    | RemoveReference referenceId -> return Ok(ReferenceRemoved referenceId)
-                                    | DeleteLogical (force, deleteReason, reassignChildBranches, newParentBranchId) ->
-                                        // Check for child branches
-                                        let! childBranches =
-                                            getChildBranches branchDto.RepositoryId branchDto.BranchId Int32.MaxValue false metadata.CorrelationId
-
-                                        if childBranches.Length > 0
-                                           && not reassignChildBranches
-                                           && not force then
-                                            // Cannot delete branch with children without reassigning or forcing deletion
-                                            return
-                                                Error(
-                                                    GraceError.Create
-                                                        (BranchError.getErrorMessage BranchError.CannotDeleteBranchesWithChildrenWithoutReassigningChildren)
-                                                        metadata.CorrelationId
-                                                )
-                                        else
-                                            // Track results for child branch operations
-                                            let childBranchResults = System.Collections.Concurrent.ConcurrentBag<string>()
-                                            let failedChildBranchIds = System.Collections.Concurrent.ConcurrentBag<BranchId>()
-
-                                            // If force is set and there are child branches, delete them recursively
-                                            if force && childBranches.Length > 0 then
-                                                do!
-                                                    Parallel.ForEachAsync(
-                                                        childBranches,
-                                                        Constants.ParallelOptions,
-                                                        (fun childBranch ct ->
-                                                            ValueTask(
-                                                                task {
-                                                                    let childBranchActorProxy =
-                                                                        Branch.CreateActorProxy
-                                                                            childBranch.BranchId
-                                                                            branchDto.RepositoryId
-                                                                            metadata.CorrelationId
-
-                                                                    let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
-
-                                                                    // Recursively delete child branch with force
-                                                                    match!
-                                                                        childBranchActorProxy.Handle
-                                                                            (DeleteLogical(
-                                                                                true,
-                                                                                $"Parent branch {branchDto.BranchName} is being deleted.",
-                                                                                false,
-                                                                                None
-                                                                            ))
-                                                                            childMetadata
-                                                                        with
-                                                                    | Ok _ -> childBranchResults.Add($"Deleted child branch: {childBranch.BranchName}")
-                                                                    | Error error ->
-                                                                        log.LogError(
-                                                                            "{CurrentInstant}: Error deleting child branch {ChildBranchId}: {Error}",
-                                                                            getCurrentInstantExtended (),
-                                                                            childBranch.BranchId,
-                                                                            error
-                                                                        )
-
-                                                                        childBranchResults.Add($"Failed to delete child branch: {childBranch.BranchName}")
-                                                                        failedChildBranchIds.Add childBranch.BranchId
-                                                                }
-                                                                :> Task
-                                                            ))
-                                                    )
-
-                                            // getChildBranches finds children by the parent they were created under, and
-                                            // returns each one's current state. A child an earlier attempt of this delete
-                                            // already moved names its new parent now, so it stays where it was moved.
-                                            let childBranchesToReassign =
-                                                childBranches
-                                                |> Array.filter (fun childBranch -> childBranch.ParentBranchId = branchDto.BranchId)
-
-                                            if reassignChildBranches
-                                               && childBranchesToReassign.Length > 0
-                                               && failedChildBranchIds.IsEmpty then
-                                                let targetParentBranchId =
-                                                    match newParentBranchId with
-                                                    | Some id -> id
-                                                    | None -> branchDto.ParentBranchId // Use the deleted branch's parent
-
-                                                // Reassign the child branches still under this branch to the new parent
-                                                do!
-                                                    Parallel.ForEachAsync(
-                                                        childBranchesToReassign,
-                                                        Constants.ParallelOptions,
-                                                        (fun childBranch ct ->
-                                                            ValueTask(
-                                                                task {
-                                                                    let childBranchActorProxy =
-                                                                        Branch.CreateActorProxy
-                                                                            childBranch.BranchId
-                                                                            branchDto.RepositoryId
-                                                                            metadata.CorrelationId
-
-                                                                    let childMetadata = EventMetadata.New metadata.CorrelationId GraceSystemUser
-
-                                                                    match! childBranchActorProxy.Handle (UpdateParentBranch targetParentBranchId) childMetadata
-                                                                        with
-                                                                    | Ok _ -> childBranchResults.Add($"Reassigned child branch: {childBranch.BranchName}")
-                                                                    | Error error ->
-                                                                        log.LogError(
-                                                                            "{CurrentInstant}: Error updating parent branch for child {ChildBranchId}: {Error}",
-                                                                            getCurrentInstantExtended (),
-                                                                            childBranch.BranchId,
-                                                                            error
-                                                                        )
-
-                                                                        childBranchResults.Add($"Failed to reassign child branch: {childBranch.BranchName}")
-                                                                        failedChildBranchIds.Add childBranch.BranchId
-                                                                }
-                                                                :> Task
-                                                            ))
-                                                    )
-
-                                            // Every child is deleted (forced) or moved (reassigned) before its parent is deleted.
-                                            // While a child fails, the parent stays, with its References and that child, so the
-                                            // request can be retried. Children already deleted or moved stay that way.
-                                            if not failedChildBranchIds.IsEmpty then
-                                                return
-                                                    Error(
-                                                        (GraceError.Create
-                                                            (BranchError.getErrorMessage BranchError.FailedWhileApplyingEvent)
-                                                            metadata.CorrelationId)
-                                                            .enhance(nameof RepositoryId, branchDto.RepositoryId)
-                                                            .enhance(nameof BranchId, branchDto.BranchId)
-                                                            .enhance("FailedChildBranchIds", String.Join(",", failedChildBranchIds))
-                                                            .enhance ("IsRetryable", "true")
-                                                    )
-                                            else
-                                                // No child failed, so the deletion proceeds.
-                                                /// Reads branch logical-delete retention days from event metadata when the caller supplied it.
-                                                let tryGetLogicalDeleteDaysFromMetadata () =
-                                                    match metadata.Properties.TryGetValue("RepositoryLogicalDeleteDays") with
-                                                    | true, value ->
-                                                        let mutable parsed = 0.0f
-
-                                                        if Single.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, &parsed) then
-                                                            Some parsed
-                                                        else
-                                                            None
-                                                    | _ -> None
-
-                                                let! logicalDeleteDays =
-                                                    match tryGetLogicalDeleteDaysFromMetadata () with
-                                                    | Some days -> Task.FromResult days
-                                                    | None ->
-                                                        task {
-                                                            let repositoryActorProxy = Repository.CreateActorProxy branchDto.RepositoryId metadata.CorrelationId
-
-                                                            let! repositoryDto = repositoryActorProxy.Get(metadata.CorrelationId)
-                                                            return repositoryDto.LogicalDeleteDays
-                                                        }
-
-                                                // The References react to the stored and published LogicalDeleted event
-                                                // (#1405): the subscriber deletes them. The event names this branch and
-                                                // carries the retention each Reference delete uses, so a redelivery after
-                                                // this branch is erased still deletes them with the same retention.
-                                                metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
-                                                metadata.Properties[ nameof BranchName ] <- $"{branchDto.BranchName}"
-
-                                                metadata.Properties[ "RepositoryLogicalDeleteDays" ] <-
-                                                    logicalDeleteDays.ToString("R", CultureInfo.InvariantCulture)
-
-                                                // Stored before the event, so a reminder exists for every stored deletion.
-                                                // One whose event was never stored, or was undone, erases nothing.
-                                                let (physicalDeletionReminderState: PhysicalDeletionReminderState) =
-                                                    {
-                                                        RepositoryId = branchDto.RepositoryId
-                                                        BranchId = branchDto.BranchId
-                                                        BranchName = branchDto.BranchName
-                                                        ParentBranchId = branchDto.ParentBranchId
-                                                        DeleteReason = deleteReason
-                                                        CorrelationId = metadata.CorrelationId
-                                                    }
-
-                                                do!
-                                                    (this :> IGraceReminderWithGuidKey)
-                                                        .ScheduleReminderAsync
-                                                        ReminderTypes.PhysicalDeletion
-                                                        (Duration.FromDays(float logicalDeleteDays))
-                                                        (ReminderState.BranchPhysicalDeletion physicalDeletionReminderState)
-                                                        metadata.CorrelationId
-
-                                                // Add child branch results to metadata for output
-                                                if childBranchResults.Count > 0 then
-                                                    metadata.Properties[ "ChildBranchResults" ] <-
-                                                        childBranchResults.ToArray()
-                                                        |> String.concat Environment.NewLine
-
-                                                return Ok(LogicalDeleted(force, deleteReason, reassignChildBranches, newParentBranchId))
-                                    | DeletePhysical ->
-                                        do! this.EraseBranch metadata.CorrelationId
-                                        return Ok PhysicalDeleted
-                                    | Undelete ->
-                                        // The subscriber restores the References this branch's undone delete deleted
-                                        // (#1405), so the event names this branch.
-                                        metadata.Properties[ nameof BranchId ] <- $"{branchDto.BranchId}"
-                                        return Ok Undeleted
-                                }
-
-                            match event, referenceDisposition with
-                            | Ok (VisibilitySet visibility as event), _ when branchDto.Visibility = visibility ->
-                                return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
-                            | Ok (Created _ as event), _ when branchDto.UpdatedAt.IsSome ->
-                                return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
-                            | Ok event, Some MatchingRetry when branchDto.UpdatedAt.IsNone -> return! this.ApplyEvent { Event = event; Metadata = metadata }
-                            | Ok (Rebased basedOn as event), Some MatchingRetry ->
-                                match command with
-                                | BranchCommand.Rebase (referenceId, _) ->
-                                    let referenceActor = Reference.CreateActorProxy referenceId branchDto.RepositoryId metadata.CorrelationId
-                                    let basedOnActor = Reference.CreateActorProxy basedOn branchDto.RepositoryId metadata.CorrelationId
-                                    let! referenceDto = referenceActor.Get metadata.CorrelationId
-                                    let! basedOnReferenceDto = basedOnActor.Get metadata.CorrelationId
-
-                                    // Decision 33A: compare the retry with the latest known Rebase; a later Promotion wins.
-                                    let recoveredBranchDto, latestRebase = reconcileRebaseRetry branchDto currentRebase referenceDto basedOnReferenceDto
-                                    branchDto <- recoveredBranchDto
-                                    currentRebase <- latestRebase
-
-                                    return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
-                                | _ -> return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
-                            | Ok event, Some MatchingRetry ->
-                                match tryGetReferenceFromBranchEvent event with
-                                | Some referenceDto ->
-                                    let recoveredBranchDto, _ = reconcileReferenceProjection branchDto referenceDto
-                                    branchDto <- recoveredBranchDto
-                                    return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
-                                | None -> return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
-                            | Ok event, Some disposition when not (shouldApplyReferenceEvent disposition) ->
-                                return Ok(createBranchCommandReturnValue branchDto { Event = event; Metadata = metadata })
-                            | Ok event, _ -> return! this.ApplyEvent { Event = event; Metadata = metadata }
-                            | Error error, _ -> return Error error
-                        with
-                        | ex ->
-                            log.LogError(
-                                ex,
-                                "{CurrentInstant}: In Branch.Actor.Handle.processCommand: Error processing command {Command}.",
-                                getCurrentInstantExtended (),
-                                getDiscriminatedUnionFullName command
-                            )
-
-                            return Error(GraceError.CreateWithException ex String.Empty metadata.CorrelationId)
-                    }
-
-                task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
-                    this.correlationId <- metadata.CorrelationId
-
-                    let! referenceDisposition = getReferenceOperationDisposition command
-
-                    match! isValid command metadata referenceDisposition with
-                    | Ok command -> return! processCommand command metadata referenceDisposition
-                    | Error error -> return Error error
-                }
+                if BranchRelationships.structural command then
+                    let coordinator = orleansClient.GetGrain<BranchRelationships.ICoordinator>(getRepositoryId ())
+                    forward metadata.CorrelationId (fun () -> coordinator.Change(this.GetPrimaryKey(), command, metadata, permissions))
+                else
+                    this.RunCommand command metadata permissions
 
             /// Returns the current Branch actor state snapshot.
             member this.Get correlationId =
                 task {
                     this.correlationId <- correlationId
-                    do! refreshLatestReferences correlationId
+                    do! refreshLatestReferences correlationId None
 
                     if not (BranchDto.IsValidPublicProjection branchDto) then
                         raise (InvalidOperationException $"Branch '{branchDto.BranchId}' cannot be returned with incomplete or mismatched References.")
@@ -1973,10 +2429,48 @@ module Branch =
                 this.correlationId <- correlationId
                 branchDto.LatestCommit |> returnTask
 
-            /// Returns the latest promotion reference tracked by this branch.
-            member this.GetLatestPromotion correlationId =
-                this.correlationId <- correlationId
-                branchDto.LatestPromotion |> returnTask
+            /// Assign, Promote and committed public sets install their References. A suspended rebuild keeps the previous
+            /// projection until it finishes. Read it without changing the suspended request's correlation.
+            member _.GetLatestPromotion _correlationId = branchDto.LatestPromotion |> returnTask
+
+            /// The Branch owns this turn until the set confirms the Applied append.
+            member _.PublishPromotionSet(setId, attempt, expected, root, terminal, correlationId) =
+                task {
+                    do! refreshLatestReferences correlationId (Some(setId, attempt))
+                    let current = branchDto.LatestPromotion
+
+                    let inherited =
+                        if branchDto.BasedOn.ReferenceId <> ReferenceId.Empty then
+                            branchDto.BasedOn.DirectoryId
+                        else
+                            branchDto.LatestReference.DirectoryId
+
+                    if
+                        current.ReferenceId <> expected
+                        || (expected = ReferenceId.Empty && inherited <> root)
+                        || (expected <> ReferenceId.Empty
+                            && not (isNewerReference terminal current))
+                        || terminal.BranchId <> branchDto.BranchId
+                        || terminal.RepositoryId <> branchDto.RepositoryId
+                        || tryGetPromotionSetId terminal <> Some setId
+                        || not (isPromotionSetTerminalReference setId terminal)
+                        || not (terminalPromotionCanPublishBranchAuthority terminal)
+                        || not (isNotDeletedReference terminal)
+                    then
+                        return false
+                    else
+                        let actor = PromotionSet.CreateActorProxy setId branchDto.RepositoryId correlationId
+                        uncertainPublication <- Some(setId, attempt, terminal)
+                        recomputeRequested <- true
+                        let! committed = actor.CommitApplied(attempt, terminal.ReferenceId)
+
+                        if not committed then
+                            return invalidOp "The PromotionSet commit could not be confirmed."
+                        else
+                            installPromotion terminal
+                            uncertainPublication <- None
+                            return true
+                }
 
             /// Records that the next Get must rebuild the latest-Reference projection. It may run while another request
             /// is suspended, so it sets only recomputeRequested and leaves the DTO and correlation to that request.

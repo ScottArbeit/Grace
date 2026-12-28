@@ -33,7 +33,6 @@ open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Text.Json
@@ -242,8 +241,6 @@ module Branch =
 
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> BranchParameters> = 'T -> ValueTask<Result<unit, BranchError>> array
-
-    let activitySource = new ActivitySource("Branch")
 
     /// Implements branch logger for the server request pipeline.
     let private branchLogger () = ApplicationContext.loggerFactory.CreateLogger("Branch.Server")
@@ -602,7 +599,8 @@ module Branch =
     let private getReferenceContents repositoryId correlationId (referenceDto: Reference.ReferenceDto) =
         task {
             let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-            return! directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+            let! contents = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+            return contents.Value
         }
 
     /// Why an annotation request failed: a request the caller must fix (400), or a branch-read check on a reference in
@@ -702,6 +700,14 @@ module Branch =
                         .ToArray()
         }
 
+    /// Checks whether a Reveal may keep its BasedOn link. A Public base qualifies. So does a RepositoryOwned base on the same
+    /// Branch, because everyone who can read the Branch already sees it. Private contributor work and a private base on
+    /// another Branch don't.
+    let private canRevealBasedOn (referenceDto: Reference.ReferenceDto) (basedOnReference: Reference.ReferenceDto) =
+        basedOnReference.Visibility = ResourceVisibility.Public
+        || (basedOnReference.Ownership = ResourceOwnership.RepositoryOwned
+            && basedOnReference.BranchId = referenceDto.BranchId)
+
     /// Validates that a reveal will not disclose hidden reference or non-terminal promotion-review links.
     let private validateRevealLinks context branchDto repositoryId selectedReferenceId (referenceDto: Reference.ReferenceDto) correlationId =
         task {
@@ -722,8 +728,7 @@ module Branch =
                                     .enhance(nameof ReferenceId, selectedReferenceId)
                                     .enhance ("BasedOnReferenceId", basedOnReferenceId)
                             )
-                    elif basedOnReference.Visibility
-                         <> ResourceVisibility.Public then
+                    elif not (canRevealBasedOn referenceDto basedOnReference) then
                         error <-
                             Some(
                                 (GraceError.Create "Reference reveal cannot disclose a private BasedOn reference." correlationId)
@@ -767,7 +772,7 @@ module Branch =
             return
                 Reference.validateRecursiveDirectoryVersionsComplete
                     referenceDto.DirectoryId
-                    (directoryVersionDtos
+                    (directoryVersionDtos.Value
                      |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion))
                     correlationId
                 |> Result.map (fun _ -> ())
@@ -1086,11 +1091,6 @@ module Branch =
 
             { References = window; SyntheticBasedOnByReferenceId = syntheticBasedOnByReferenceId }
 
-    /// Implements ordered history window for the server request pipeline.
-    let internal orderedHistoryWindow targetReferenceId maxReferences (references: Reference.ReferenceDto array) =
-        (orderedHistoryWindowWithSyntheticBoundaries targetReferenceId maxReferences references)
-            .References
-
     /// Implements include stored based on references for the server request pipeline.
     let private includeStoredBasedOnReferences
         (context: HttpContext)
@@ -1287,7 +1287,6 @@ module Branch =
 
             try
                 let commandName = context.Items["Command"] :?> string
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -1530,14 +1529,6 @@ module Branch =
                 return Services.NoMatches
         }
 
-    /// Resolves try resolve root directory version for hash query data from request or repository state.
-    let private tryResolveRootDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
-        task { return! getRootDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
-
-    /// Resolves try resolve directory version for hash query data from request or repository state.
-    let private tryResolveDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
-        task { return! Services.getDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
-
     /// Checks every path under one resolved root against the Library catalog in a single read. A path the catalog owns
     /// is recorded as this request's rejection, so the Branch command is never sent. Otherwise the command carries the
     /// Library anchor from that same read. A failed read throws, and the request fails before anything is sent.
@@ -1587,7 +1578,7 @@ module Branch =
                 let! descendants = directoryVersionActor.GetRecursiveDirectoryVersions false correlationId
 
                 // The traversal is already read for the Library check; checking it in memory adds no reads.
-                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants
+                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants.Value
 
                 let candidatePaths =
                     seq {
@@ -1598,7 +1589,7 @@ module Branch =
                             |> Seq.map (fun file -> string file.RelativePath)
 
                         yield!
-                            descendants
+                            descendants.Value
                             |> Seq.collect (fun descendant ->
                                 seq {
                                     yield string descendant.DirectoryVersion.RelativePath
@@ -1644,6 +1635,9 @@ module Branch =
     /// Validates the caller-supplied stable identity required by every Reference producer.
     let validateReferenceId referenceId = Guid.isNotEmpty referenceId BranchError.InvalidReferenceId
 
+    /// Assign permits an empty message and has no length limit. Use the optional Reference message null check.
+    let internal validateAssignMessage (parameters: AssignParameters) = String.maxLength parameters.Message Int32.MaxValue BranchError.StringIsTooLong
+
     /// Preserves the focused Commit validation seam while using the Reference-wide identity rule.
     let validateCommitReferenceId (parameters: CommitReferenceParameters) = validateReferenceId parameters.ReferenceId
 
@@ -1656,7 +1650,6 @@ module Branch =
         (query: QueryResult<IBranchActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -1853,23 +1846,6 @@ module Branch =
                 return if isObservable then referenceDto else Reference.ReferenceDto.Default
         }
 
-    /// Checks whether an observable reference's root directory owns the requested directory version.
-    let private referenceOwnsDirectoryVersion
-        (repositoryId: RepositoryId)
-        (correlationId: CorrelationId)
-        (targetDirectoryVersionId: DirectoryVersionId)
-        (referenceDto: Reference.ReferenceDto)
-        =
-        task {
-            if referenceDto.DirectoryId = targetDirectoryVersionId then
-                return true
-            else
-                let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-                let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
-
-                return directoryVersionDtos.Any(fun directoryVersionDto -> directoryVersionDto.DirectoryVersion.DirectoryVersionId = targetDirectoryVersionId)
-        }
-
     /// Checks whether a directory version satisfies the caller's optional SHA-256 and BLAKE3 prefix evidence.
     let private directoryVersionMatchesHashQuery (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) (directoryVersion: Grace.Types.Common.DirectoryVersion) =
         let requestedSha256Hash = string sha256Hash
@@ -1892,7 +1868,41 @@ module Branch =
         directoryVersion.RelativePath = Constants.RootDirectoryPath
         || directoryVersion.RelativePath = "/"
 
+    /// Loads the References that a hash lookup must consider. A root lookup reads only those whose root hashes match, after
+    /// the permission checks that could decide any Reference on the Branch. When those checks can't run it reads every
+    /// Reference instead: if all are public the lookup still answers, and if any is hidden it fails the same way whether or
+    /// not the hash exists. A nested DirectoryVersion's hashes aren't recorded on its Reference, so that lookup always reads
+    /// every Reference.
+    let private getReferencesForHashLookup (context: HttpContext) (branchDto: BranchDto) includeOnlyReferenceRoots sha256Hash blake3Hash =
+        task {
+            let correlationId = getCorrelationId context
+
+            let! canReadMatchesOnly =
+                task {
+                    if includeOnlyReferenceRoots then
+                        try
+                            do! BranchAudience.resolveBranchAudience context branchDto
+                            return true
+                        with
+                        // The visibility filter meets the same failed check again if it needs one. Any other failure, and a
+                        // canceled request, stops here.
+                        | ex when
+                            not context.RequestAborted.IsCancellationRequested
+                            && AuthorizationMiddleware.isUnavailableVisibilityCheck context ex
+                            ->
+                            return false
+                    else
+                        return false
+                }
+
+            if canReadMatchesOnly then
+                return! getReferencesByRootHashPrefix branchDto.RepositoryId branchDto.BranchId sha256Hash blake3Hash correlationId
+            else
+                return! getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
+        }
+
     /// Resolves caller-supplied hash evidence only across directories owned by observable references in the requested branch.
+    /// Also returns, for each match, the observable roots that contain it.
     let private resolveObservableDirectoryVersionByHash
         (context: HttpContext)
         (branchDto: BranchDto)
@@ -1902,65 +1912,76 @@ module Branch =
         =
         task {
             let correlationId = getCorrelationId context
-            let! branchReferences = getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
+            let! branchReferences = getReferencesForHashLookup context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
             let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
+
+            let rootDirectoryVersionIds =
+                visibleReferences
+                |> Array.map (fun referenceDto -> referenceDto.DirectoryId)
+                |> Array.distinct
+
             let matchesByDirectoryVersionId = Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>()
-            let mutable referenceIndex = 0
 
-            while referenceIndex < visibleReferences.Length do
-                let referenceDto = visibleReferences[referenceIndex]
-                let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId branchDto.RepositoryId correlationId
-                let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
-                let mutable directoryIndex = 0
+            let owningRootIds = Dictionary<DirectoryVersionId, List<DirectoryVersionId>>()
 
-                while directoryIndex < directoryVersionDtos.Length do
-                    let directoryVersion =
-                        directoryVersionDtos[directoryIndex]
-                            .DirectoryVersion
+            /// Multiple visible roots can contain the same DirectoryVersion.
+            let addMatch rootDirectoryVersionId directoryVersion =
+                if directoryVersionMatchesHashQuery sha256Hash blake3Hash directoryVersion then
+                    let directoryVersionId = directoryVersion.DirectoryVersionId
 
-                    if (not includeOnlyReferenceRoots
-                        || isReferenceRootDirectoryVersion directoryVersion)
-                       && directoryVersionMatchesHashQuery sha256Hash blake3Hash directoryVersion then
-                        matchesByDirectoryVersionId[directoryVersion.DirectoryVersionId] <- directoryVersion
+                    if matchesByDirectoryVersionId.TryAdd(directoryVersionId, directoryVersion) then
+                        owningRootIds[directoryVersionId] <- List()
 
-                    directoryIndex <- directoryIndex + 1
+                    owningRootIds[directoryVersionId]
+                        .Add rootDirectoryVersionId
 
-                referenceIndex <- referenceIndex + 1
+            for rootDirectoryVersionId in rootDirectoryVersionIds do
+                let directoryActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryVersionId branchDto.RepositoryId correlationId
+
+                if includeOnlyReferenceRoots then
+                    // Only roots can match, so read each root alone. A failed recursive read must not fail this lookup.
+                    let! root = directoryActorProxy.Get correlationId
+
+                    if isReferenceRootDirectoryVersion root.DirectoryVersion then
+                        addMatch rootDirectoryVersionId root.DirectoryVersion
+                else
+                    let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+
+                    for dto in directoryVersionDtos.Value do
+                        addMatch rootDirectoryVersionId dto.DirectoryVersion
 
             let matches = matchesByDirectoryVersionId.Values.ToArray()
 
-            match matches.Length with
-            | 0 -> return Services.NoMatches
-            | 1 -> return Services.UniqueMatch matches[0]
-            | _ -> return Services.AmbiguousMatches matches
+            let resolution =
+                match matches.Length with
+                | 0 -> Services.NoMatches
+                | 1 -> Services.UniqueMatch matches[0]
+                | _ -> Services.AmbiguousMatches matches
+
+            return resolution, owningRootIds
         }
 
-    /// Finds an observable branch reference that owns a directory resolved by caller-supplied hash evidence.
-    let private tryFindObservableDirectoryOwnerReference (context: HttpContext) (branchDto: BranchDto) (targetDirectoryVersionId: DirectoryVersionId) =
+    /// Checks whether the caller can still observe a Reference on the Branch to any of these roots. References are deleted
+    /// when they expire, which can happen while a lookup runs. Stops at the first root that still has one.
+    let private anyRootStillObservable (context: HttpContext) (branchDto: BranchDto) (rootDirectoryVersionIds: List<DirectoryVersionId>) =
         task {
-            let correlationId = getCorrelationId context
-
-            let! branchReferences = getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
-            let! references = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
-
             let mutable index = 0
-            let mutable ownerReference = Reference.ReferenceDto.Default
+            let mutable isObservable = false
 
-            while index < references.Length
-                  && ownerReference.ReferenceId = ReferenceId.Empty do
-                let! ownsDirectory = referenceOwnsDirectoryVersion branchDto.RepositoryId correlationId targetDirectoryVersionId references[index]
+            while not isObservable
+                  && index < rootDirectoryVersionIds.Count do
+                let! references =
+                    getReferencesByDirectoryVersionId branchDto.RepositoryId branchDto.BranchId rootDirectoryVersionIds[index] (getCorrelationId context)
 
-                if ownsDirectory then ownerReference <- references[index]
-
+                let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto 1 references
+                isObservable <- visibleReferences.Length > 0
                 index <- index + 1
 
-            if ownerReference.ReferenceId = ReferenceId.Empty then
-                return None
-            else
-                return Some ownerReference
+            return isObservable
         }
 
-    /// Resolves hash-addressed directory data only when the requested branch has an observable owning reference.
+    /// Resolves hash-addressed directory data only when the requested branch has an observable owning reference, and reads
+    /// that Reference again before answering.
     let private tryResolveObservableDirectoryVersionByHash
         (context: HttpContext)
         (actorProxy: IBranchActor)
@@ -1973,15 +1994,12 @@ module Branch =
         task {
             let correlationId = getCorrelationId context
             let! branchDto = actorProxy.Get correlationId
-            let! resolution = resolveObservableDirectoryVersionByHash context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
+            let! resolution, owningRootIds = resolveObservableDirectoryVersionByHash context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
 
             match! restrict resolution with
             | Services.UniqueMatch directoryVersion ->
-                let! ownerReference = tryFindObservableDirectoryOwnerReference context branchDto directoryVersion.DirectoryVersionId
-
-                match ownerReference with
-                | Some _ -> return Some directoryVersion
-                | None -> return None
+                let! isObservable = anyRootStillObservable context branchDto owningRootIds[directoryVersion.DirectoryVersionId]
+                return if isObservable then Some directoryVersion else None
             | Services.NoMatches -> return None
             | Services.AmbiguousMatches _ ->
                 setAmbiguousBranchHashLookupError context sha256Hash blake3Hash correlationId
@@ -2223,6 +2241,7 @@ module Branch =
                 let validations (parameters: AssignParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
+                        validateAssignMessage parameters
                         String.isEmptyOrValidSha256HashPrefix parameters.Sha256Hash BranchError.InvalidSha256Hash
                         String.isEmptyOrValidBlake3HashPrefix parameters.Blake3Hash BranchError.InvalidBlake3Hash
                         Input.oneOfTheseValuesMustBeProvided
@@ -2272,7 +2291,6 @@ module Branch =
 
                 let! parameters = context |> parse<AssignParameters>
                 context.Items.Add("Command", nameof Assign)
-                context.Items[ "AssignParameters" ] <- parameters
 
                 context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
                 |> ignore
@@ -2812,18 +2830,19 @@ module Branch =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
                 /// Implements validations for the server request pipeline.
-                let validations (parameters: SetPromotionModeParameters) = [||]
+                let validations (parameters: SetPromotionModeParameters) =
+                    [|
+                        Grace.Shared.Validation.Branch.toPromotionMode parameters.PromotionMode
+                        |> Result.map ignore
+                        |> returnValueTask
+                    |]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetPromotionModeParameters) =
-                    let promotionMode =
-                        match parameters.PromotionMode.ToLowerInvariant() with
-                        | "individualonly" -> BranchPromotionMode.IndividualOnly
-                        | "grouponly" -> BranchPromotionMode.GroupOnly
-                        | "hybrid" -> BranchPromotionMode.Hybrid
-                        | _ -> BranchPromotionMode.IndividualOnly
-
-                    SetPromotionMode(promotionMode) |> returnValueTask
+                    match Grace.Shared.Validation.Branch.toPromotionMode parameters.PromotionMode with
+                    | Ok promotionMode -> SetPromotionMode(promotionMode) |> returnValueTask
+                    // The validation above already refused these, so this can't run. It must never fall back to a mode.
+                    | Error error -> invalidOp (BranchError.getErrorMessage error)
 
                 context.Items.Add("Command", nameof SetPromotionMode)
                 return! processCommand context validations command
@@ -3521,6 +3540,14 @@ module Branch =
                         |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
+    /// Leaves out the Reference a Branch Reveal copied (#1521). It can be Private, and everyone who can see the Branch can
+    /// read its events.
+    let private withoutRevealSource (branchEvent: BranchEvent) =
+        match branchEvent.Event with
+        | BranchEventType.Revealed (operationId, revealAllReferences, Some _) ->
+            { branchEvent with Event = BranchEventType.Revealed(operationId, revealAllReferences, None) }
+        | _ -> branchEvent
+
     /// Gets the events handled by this branch.
     let GetEvents: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -3536,7 +3563,7 @@ module Branch =
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchEvents = actorProxy.GetEvents(getCorrelationId context)
-                            return branchEvents.Select(fun branchEvent -> serialize branchEvent)
+                            return branchEvents.Select(fun branchEvent -> serialize (withoutRevealSource branchEvent))
                         //return List<Events.Branch.BranchEvent>()
                         }
 
@@ -3785,7 +3812,94 @@ module Branch =
                             (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
-    /// Reveals one private reference the caller can observe, after revalidating graph completeness and hidden-link safety.
+    /// Reveals the Branch the request names (Issue #1521). Decision 1521G1 requires BranchAdmin on that Branch: a caller with
+    /// only BranchWrite is refused before the Branch grain gets the command, so no event is saved and no notification is
+    /// sent. That includes a repeat, which would send the saved event again. A Branch the caller can't observe answers as
+    /// missing. The Repository must also be Public (Issue #638, decision 7). That is checked last, so only a BranchAdmin learns
+    /// it, and it covers a repeat too: one refused because the Repository is now Private works once it's Public again. The
+    /// subscriber doesn't check it, because a Reveal that Service Bus accepted finishes even if the Repository becomes
+    /// Private.
+    ///
+    /// No route calls this yet. Before one does, the client must also explain a connection that drops without a response.
+    /// Today the SDK returns only the transport error. The text must fit a Reveal that was saved, where a retry finishes the
+    /// original one, and one that wasn't, where the retry is the first Reveal and uses the Branch as it is then.
+    let internal revealBranch (operationId: string) (revealAllReferences: bool) : HttpHandler =
+        let branchFromContext (context: HttpContext) =
+            let graceIds = getGraceIds context
+            Task.FromResult(Resource.Branch(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId, graceIds.BranchId))
+
+        /// Refuses a Reveal in a Repository that isn't Public.
+        let requirePublicRepository: HttpHandler =
+            fun next context ->
+                task {
+                    let correlationId = getCorrelationId context
+
+                    let! repositoryDto =
+                        (Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy (getGraceIds context).RepositoryId correlationId)
+                            .Get correlationId
+
+                    if repositoryDto.RepositoryType = RepositoryType.Public then
+                        return! next context
+                    else
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create "Branch reveal requires a Public Repository." correlationId)
+                }
+
+        /// Sends the command once the checks have passed. When the Branch grain's answer never arrives, for example because
+        /// its silo stopped or the call timed out, the Reveal may or may not be saved. The caller gets a 500 that says how
+        /// to retry it. A cancellation because the caller aborted the request isn't a failure and passes through. If this
+        /// server process stops instead, the caller gets no response, only a connection error.
+        let sendReveal: HttpHandler =
+            fun _ context ->
+                task {
+                    let graceIds = getGraceIds context
+                    let correlationId = getCorrelationId context
+
+                    /// Whether the caller aborted the request, rather than something else cancelling or losing the call.
+                    let callerCancelled (ex: exn) =
+                        ex :? OperationCanceledException
+                        && context.RequestAborted.IsCancellationRequested
+
+                    try
+                        let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+
+                        match! actorProxy.Handle (BranchCommand.Reveal(operationId, revealAllReferences)) (createMetadata context) with
+                        | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | Error graceError -> return! context |> result400BadRequest graceError
+                    with
+                    | ex when
+                        not (callerCancelled ex)
+                        && not context.Response.HasStarted
+                        ->
+                        log.LogError(
+                            ex,
+                            "{CurrentInstant}: CorrelationId: {CorrelationId}; The Reveal of branch {BranchId} got no answer from the Branch grain.",
+                            getCurrentInstantExtended (),
+                            correlationId,
+                            graceIds.BranchId
+                        )
+
+                        return!
+                            context
+                            |> result500ServerError (
+                                Grace.Actors.Branch.revealRetryError
+                                    "Grace cannot tell whether the Reveal finished."
+                                    revealAllReferences
+                                    graceIds.RepositoryId
+                                    graceIds.BranchId
+                                    operationId
+                                    correlationId
+                            )
+                }
+
+        HiddenBranchCommandAsMissing
+        >=> AuthorizationMiddleware.requiresPermission Operation.BranchAdmin branchFromContext
+        >=> requirePublicRepository
+        >=> sendReveal
+
+    /// Reveals one private reference the caller can observe in a Public Repository, after revalidating graph completeness and
+    /// hidden-link safety.
     let RevealReference: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
@@ -3899,16 +4013,31 @@ module Branch =
                                         | Error error -> return! context |> result400BadRequest error
                                     }
 
+                                /// Reveals only in a Public Repository (Issue #638, decision 7), including a repeat of a finished
+                                /// Reveal. It runs after every other check, so those refusals keep their answers.
+                                let revealInPublicRepository () =
+                                    task {
+                                        let repositoryActorProxy = Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy repositoryId correlationId
+                                        let! repositoryDto = repositoryActorProxy.Get correlationId
+
+                                        if repositoryDto.RepositoryType = RepositoryType.Public then
+                                            return! executeReveal ()
+                                        else
+                                            return!
+                                                context
+                                                |> result400BadRequest (badRequest "Reference reveal requires a Public Repository.")
+                                    }
+
                                 if referenceDto.Visibility = ResourceVisibility.Public
                                    && referenceDto.LastRevealOperationId = Some parameters.OperationId then
-                                    return! executeReveal ()
+                                    return! revealInPublicRepository ()
                                 else
                                     match! validateRevealGraph repositoryId referenceDto correlationId with
                                     | Error error -> return! context |> result400BadRequest error
                                     | Ok () ->
                                         match! validateRevealLinks context branchDto repositoryId parameters.ReferenceId referenceDto correlationId with
                                         | Error error -> return! context |> result400BadRequest error
-                                        | Ok () -> return! executeReveal ()
+                                        | Ok () -> return! revealInPublicRepository ()
                 with
                 | ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
@@ -4429,16 +4558,25 @@ module Branch =
                             Number.isPositiveOrZero parameters.MaxCount BranchError.ValueMustBePositive
                         |]
 
-                    /// Implements query for the server request pipeline.
+                    let! parameters = context |> parse<GetReferencesParameters>
+
+                    /// Keep ordinary listing bounded. A named lookup must continue past hidden duplicates.
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getVisibleReferencesByType context branchDto ReferenceType.Tag maxCount
-                            return results
+
+                            if isNull parameters.TagName then
+                                return! getVisibleReferencesByType context branchDto ReferenceType.Tag maxCount
+                            elif maxCount = 0 then
+                                return Array.empty
+                            else
+                                let canObserve = BranchAudience.canObserveReferenceInBranch context branchDto
+                                let! latest = getLatestNamedTag branchDto.RepositoryId branchDto.BranchId parameters.TagName canObserve
+
+                                return latest |> Option.toArray
                         }
 
-                    let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations parameters.MaxCount query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -4684,7 +4822,8 @@ module Branch =
 
                                     if allowed then
                                         let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
-                                        return! proxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
+                                        let! contents = proxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
+                                        return contents.Value
                                     else
                                         return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
                                 }
@@ -4732,7 +4871,7 @@ module Branch =
 
                                     let! contents = directoryActorProxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
 
-                                    return contents
+                                    return contents.Value
                                 | None -> return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
                         }
 
@@ -4837,6 +4976,7 @@ module Branch =
 
                 directoryIds.AddRange(
                     directoryVersionDtos
+                        .Value
                         .Select(fun dv -> dv.DirectoryVersion.DirectoryVersionId)
                         .Where(fun directoryVersionId -> directoryVersionId <> rootDirectoryId)
                 )
