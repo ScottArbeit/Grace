@@ -2766,13 +2766,7 @@ module PromotionSet =
                                     .enhance ("ApprovalSummary", summary)
                             )
                     | Ok Option.None ->
-                        return
-                            Ok(
-                                PromotionSetApprovalSummary.NotRequired
-                                    promotionSetDto.PromotionSetId
-                                    promotionSetDto.TargetBranchId
-                                    promotionSetDto.StepsComputationAttempt
-                            )
+                        return Ok()
                     | Ok (Option.Some policy) ->
                         let scope = approvalScope promotionSetDto policy
 
@@ -2819,7 +2813,7 @@ module PromotionSet =
                             request.Status = ApprovalRequestStatus.Approved
                             && expirationIsValid now request
                             ->
-                            return Ok(approvalSummary promotionSetDto policy (Option.Some request) PromotionSetApprovalState.Approved Option.None)
+                            return Ok()
                         | Option.Some request when
                             request.Status = ApprovalRequestStatus.Pending
                             && expirationIsValid now request
