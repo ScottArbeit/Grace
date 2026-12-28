@@ -27,12 +27,14 @@ module UpdateIndexCliTests =
         | FileUploads
         | DirectoryVersions
 
-    /// Builds a file whose hashes are derived from its path.
+    /// Each in-memory file contains its name padded with spaces to ten bytes.
     let private file (path: string) =
+        let bytes = System.Text.Encoding.UTF8.GetBytes(Path.GetFileName(path).PadRight(10))
+
         LocalFileVersion.CreateWithHashes
             (RelativePath path)
             (Sha256Hash $"sha-{path}")
-            (Blake3Hash $"blake-{path}")
+            (Blake3Hash(ContentAddress.computeBlake3Hex bytes))
             false
             10L
             (getCurrentInstant ())
