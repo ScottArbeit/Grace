@@ -15,6 +15,7 @@ open System
 open System.CommandLine
 open System.CommandLine.Invocation
 open System.CommandLine.Parsing
+open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Tasks
 
@@ -22,6 +23,21 @@ open System.Threading.Tasks
 module ValidationCommand =
     /// The JSON result of validation-set create. Grace Server returns only text, so the CLI supplies the ID it sent.
     type CreateValidationSetResult = { ValidationSetId: ValidationSetId }
+
+    /// Keep false in JSON so scripts can distinguish an optional validation from a missing field.
+    type ListedValidation =
+        {
+            Name: string
+            Version: string
+            [<JsonIgnore(Condition = JsonIgnoreCondition.Never)>]
+            RequiredForApply: bool
+        }
+
+    /// Groups the validation definitions by ValidationSetId.
+    type ListedValidationSet = { ValidationSetId: ValidationSetId; Validations: ListedValidation list }
+
+    /// Gives --select a named property for the server's list, including an empty list.
+    type ListValidationSetsResult = { ValidationSets: ListedValidationSet list }
 
     /// Defines the options parsed by the validation command handlers.
     module private Options =
@@ -353,6 +369,84 @@ module ValidationCommand =
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
 
+    /// Keeps the SDK response metadata when naming the fields that --select can read.
+    let private withResult (response: GraceReturnValue<'T>) value =
+        { ReturnValue = value; EventTime = response.EventTime; CorrelationId = response.CorrelationId; Properties = response.Properties }
+
+    /// Shows the same ID and validation details in text and JSON.
+    let private listedSet (item: ValidationSetDto) =
+        {
+            ValidationSetId = item.ValidationSetId
+            Validations =
+                item.Validations
+                |> List.map (fun validation -> { Name = validation.Name; Version = validation.Version; RequiredForApply = validation.RequiredForApply })
+        }
+
+    /// Lists the current or specified Branch's validation sets without changing any validation.
+    let internal listValidationSetsWith
+        (getBranch: Parameters.Branch.GetBranchParameters -> Task<GraceResult<BranchDto>>)
+        (listSets: Parameters.Validation.ListValidationSetsParameters -> Task<GraceResult<ValidationSetDto list>>)
+        (parseResult: ParseResult)
+        =
+        task {
+            try
+                if verbose parseResult && not (json parseResult) then
+                    printParseResult parseResult
+
+                let ids = getNormalizedIdsAndNames parseResult
+                let correlationId = getCorrelationId parseResult
+                let invalidBranch = GraceError.Create (ValidationSetError.getErrorMessage ValidationSetError.InvalidTargetBranchId) correlationId
+
+                // The shared resolver treats the empty Guid as a name. Refuse it before a lookup.
+                match Guid.TryParse(parseResult.GetValue Options.branch) with
+                | true, id when id = Guid.Empty -> return Error invalidBranch
+                | _ ->
+                    match! PromotionSetCommand.resolveTargetBranchId getBranch Options.branch parseResult ids with
+                    | Error error -> return Error error
+                    | Ok branchId when branchId = BranchId.Empty -> return Error invalidBranch
+                    | Ok branchId ->
+                        let parameters =
+                            Parameters.Validation.ListValidationSetsParameters(
+                                TargetBranchId = string branchId,
+                                OwnerId = ids.OwnerIdString,
+                                OwnerName = ids.OwnerName,
+                                OrganizationId = ids.OrganizationIdString,
+                                OrganizationName = ids.OrganizationName,
+                                RepositoryId = ids.RepositoryIdString,
+                                RepositoryName = ids.RepositoryName,
+                                CorrelationId = correlationId
+                            )
+
+                        match! listSets parameters with
+                        | Error error -> return Error error
+                        | Ok response ->
+                            let sets = response.ReturnValue |> List.map listedSet
+
+                            if sets.IsEmpty then writeForPeople parseResult "No validation sets."
+
+                            for item in sets do
+                                writeForPeople parseResult $"[green]Validation set[/] {item.ValidationSetId}"
+
+                                for validation in item.Validations do
+                                    let status = if validation.RequiredForApply then "required" else "optional"
+                                    writeForPeople parseResult $"  {Markup.Escape validation.Name} {Markup.Escape validation.Version} ({status})"
+
+                            return Ok(withResult response { ValidationSets = sets })
+            with
+            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
+        }
+
+    /// Executes validation-set list through the Grace SDK.
+    type ListValidationSets() =
+        inherit AsynchronousCommandLineAction()
+
+        /// Renders the list or the lookup or service error.
+        override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
+            task {
+                let! result = listValidationSetsWith Grace.SDK.Branch.Get Grace.SDK.ValidationSet.List parseResult
+                return result |> renderOutput parseResult
+            }
+
     /// Executes validation-set create through the Grace SDK.
     type CreateValidationSet() =
         inherit AsynchronousCommandLineAction()
@@ -399,8 +493,16 @@ module ValidationCommand =
 
         createCommand.Action <- new CreateValidationSet()
 
+        let listCommand =
+            new Command("list", Description = "List the validation sets for a Branch.")
+            |> addOption Options.branch
+            |> addRepositoryOptions
+
+        listCommand.Action <- new ListValidationSets()
+
         let validationSetCommand = new Command("validation-set", Description = "Manage the validations a Branch asks for.")
         validationSetCommand.Subcommands.Add createCommand
+        validationSetCommand.Subcommands.Add listCommand
         validationSetCommand
 
     /// Builds the validation-result command.

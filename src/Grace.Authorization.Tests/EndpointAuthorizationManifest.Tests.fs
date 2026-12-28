@@ -1413,6 +1413,11 @@ type EndpointAuthorizationManifestTests() =
         ]
         |> assertRoutesUseSecurity (writeOrAdmin Operation.RepositoryAdmin Operation.RepositoryWrite ResourceKind.Repository)
 
+    /// Listing validation sets requires RepositoryRead.
+    [<Test>]
+    member _.ValidationSetListRequiresRepositoryRead() =
+        assertRouteSecurity "POST" "/validation-set/list" (Authorized(Operation.RepositoryRead, ResourceKind.Repository))
+
     /// Verifies that branch annotate requires branch read and path read.
     [<Test>]
     member _.BranchAnnotateRequiresBranchReadAndPathRead() =
