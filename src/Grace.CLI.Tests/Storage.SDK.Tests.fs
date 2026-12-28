@@ -19,6 +19,23 @@ open System.Threading
 [<Parallelizable(ParallelScope.All)>]
 type StorageSdkTests() =
 
+    /// The CLI and SDK must find the same cached bytes when only the SHA-256 metadata differs.
+    [<Test>]
+    member _.LocalCacheNamesAgreeAndIgnoreSha256() =
+        let blake3 = String.replicate 64 "b"
+        let expected = $"sample_{blake3}.bin"
+
+        for sha256 in
+            [
+                String.replicate 64 "a"
+                String.replicate 64 "c"
+            ] do
+            let file = FileVersion(RelativePath = "src/sample.bin", Sha256Hash = sha256, Blake3Hash = blake3)
+            let cliName = Grace.CLI.Services.getLocalObjectCacheFileName file.RelativePath file.Sha256Hash file.Blake3Hash
+
+            Assert.That(cliName, Is.EqualTo(expected))
+            Assert.That(Storage.getLocalObjectCacheFileName file, Is.EqualTo(cliName))
+
     /// A deserialized FileVersion must not select a SHA-only name or insert malformed text into a path.
     [<Test>]
     member _.CacheNameRejectsInvalidRecordedBlake3() =
@@ -28,12 +45,20 @@ type StorageSdkTests() =
             [
                 null
                 ""
+                String.replicate 63 "a"
+                String.replicate 65 "a"
+                String.replicate 64 "A"
                 String.replicate 64 "G"
                 "../other"
             ] do
             file.Blake3Hash <- hash
 
             Assert.Throws<ArgumentException>(fun () -> Storage.getLocalObjectCacheFileName file |> ignore)
+            |> ignore
+
+            Assert.Throws<ArgumentException> (fun () ->
+                Grace.CLI.Services.getLocalObjectCacheFileName file.RelativePath file.Sha256Hash hash
+                |> ignore)
             |> ignore
 
     /// Refuse a missing digest before dispatching a whole file to another downloader.

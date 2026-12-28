@@ -274,7 +274,7 @@ type ManifestUploadSdkTests() =
                 10L
 
         Assert.That(fileVersion.GetObjectFileName, Is.EqualTo("whole-file_sha256-value.txt"))
-        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo($"whole-file_sha256-value_{fileVersion.Blake3Hash}.txt"))
+        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo($"whole-file_{fileVersion.Blake3Hash}.txt"))
 
     /// Verifies that whole file local object cache name includes blake3 for extensionless files.
     [<Test>]
@@ -283,7 +283,7 @@ type ManifestUploadSdkTests() =
             FileVersion.CreateWithHashes (RelativePath "Dockerfile") (Sha256Hash "sha256-value") (Blake3Hash(String.replicate 64 "a")) String.Empty false 10L
 
         Assert.That(fileVersion.GetObjectFileName, Is.EqualTo("Dockerfile_sha256-value"))
-        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo($"Dockerfile_sha256-value_{fileVersion.Blake3Hash}"))
+        Assert.That(Storage.getLocalObjectCacheFileName fileVersion, Is.EqualTo($"Dockerfile_{fileVersion.Blake3Hash}"))
 
     /// Verifies that upload metadata matching includes blake3 when path and sha collide.
     [<Test>]

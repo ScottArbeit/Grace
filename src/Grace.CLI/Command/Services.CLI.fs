@@ -1037,13 +1037,17 @@ module Services =
         /// Gets the full path for this file in the working directory.
         member this.FullName = Path.Combine(Current().RootDirectory, $"{this.RelativePath}")
 
-    /// Gets the local object-cache file name. Rows without BLAKE3 keep the SHA-only name; dual-hash rows
-    /// include BLAKE3 so same-path SHA-256 collisions do not overwrite or reuse the wrong local bytes.
+    /// Names local cache files by recorded BLAKE3 alone. Callers still pass SHA-256 metadata.
     let getLocalObjectCacheFileName (relativePath: RelativePath) (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) =
-        if String.IsNullOrWhiteSpace(string blake3Hash) then
-            getObjectFileName relativePath sha256Hash
-        else
-            getObjectFileName relativePath (Sha256Hash $"{sha256Hash}_{blake3Hash}")
+        ignore sha256Hash
+
+        if
+            isNull blake3Hash
+            || not (Constants.Blake3FullHashRegex.IsMatch blake3Hash)
+        then
+            invalidArg (nameof blake3Hash) "Expected a BLAKE3 hash of 64 lowercase hexadecimal characters."
+
+        getObjectFileName relativePath blake3Hash
 
     // Extension methods for dealing with local files.
     /// Adds CLI helper members to an existing Grace type.
@@ -5407,10 +5411,10 @@ module Services =
                     let blake3Hash = Blake3Hash $"{fileContentHash}"
                     //logToConsole $"filePath: {filePath}; tempFilePath: {tempFilePath}; SHA256: {sha256Hash}"
 
-                    // I'm going to rename the temp file below, using the SHA-256 hash, so I'll close the file and dispose the stream first.
+                    // Close the temporary file before renaming it.
                     do! tempFileStream.DisposeAsync()
 
-                    // Get the new name for this version of the file, including the SHA-256 hash.
+                    // Name the cached copy with the BLAKE3 hash of the bytes just copied.
                     let relativeDirectoryPath = getLocalRelativeDirectory filePath (Current().RootDirectory)
 
                     let objectFileName = getLocalObjectCacheFileName (RelativePath relativeFilePath) (Sha256Hash $"{sha256Hash}") blake3Hash
@@ -5488,7 +5492,7 @@ module Services =
                 return None
         }
 
-    /// Copies a file to the Object Directory and includes its SHA-256 hash in the object file name.
+    /// Copies a file to the Object Directory under its BLAKE3-based cache name.
     let copyToObjectDirectory (filePath: FilePath) = copyToObjectDirectoryWithRetryDelay Task.Delay filePath
 
     /// Coordinates copy updated files to object cache core behavior for this CLI command path.
