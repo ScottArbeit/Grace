@@ -11502,14 +11502,13 @@ module WatchTests =
                 Watch.resetWatchJournalClientsForWatchTests ()
                 Watch.clearPendingWatchWorkForTests ())
 
-    /// Verifies that existing replay rows remain durable when status application defers before side effects.
-    [<Test>]
-    let ``watch keeps existing startup replay row when status apply defers`` () =
+    /// Replay a pending Add alongside a live deletion and check that both sequences survive a deferred Save.
+    let private verifyDeferredStartupReplay trackedPaths updateGraceStatusFromDifferences =
         withTempRepo (fun root ->
             let relativePath = "deferred-startup-replay.txt"
             let liveRelativePath = "deferred-live-delete.txt"
             let replayFilePath = Path.Combine(root, relativePath)
-            let status = graceStatusTracking [| liveRelativePath |] Array.empty<string>
+            let status = graceStatusTracking (trackedPaths relativePath liveRelativePath) Array.empty<string>
             let dbPath = Current().GraceStatusFile
 
             let scope =
@@ -11550,8 +11549,6 @@ module WatchTests =
                 let upload _ _ = Task.FromResult(())
                 /// Keeps the legacy status helper unused by the current Watch path.
                 let updateGraceStatus currentStatus _ = Task.FromResult(Some currentStatus)
-                /// Simulates status application deferring before durable side effects.
-                let updateGraceStatusFromDifferences _ _ _ = Task.FromResult(None)
                 /// Leaves incremental status writes outside this deferred replay scenario.
                 let applyIncremental _ _ _ = Task.FromResult(())
                 /// Keeps IPC publication deterministic for the deferred replay test.
@@ -11590,6 +11587,54 @@ module WatchTests =
             finally
                 Watch.resetWatchJournalClientsForWatchTests ()
                 Watch.clearPendingWatchWorkForTests ())
+
+    /// Verifies that existing replay rows remain durable when status application defers before side effects.
+    [<Test>]
+    let ``watch keeps existing startup replay row when status apply defers`` () =
+        verifyDeferredStartupReplay (fun _ live -> [| live |]) (fun _ _ _ -> Task.FromResult(None))
+
+    /// A case-sensitive workspace can replay a second spelling that the Repository must refuse to Save.
+    [<Test>]
+    let ``watch keeps a colliding startup Add pending without creating a Save`` () =
+        let mutable refused = false
+
+        /// Any attempt to build or publish the tree means Watch missed the collision.
+        let unexpected _ = failwith "The colliding replay reached a Save client."
+
+        let clients: Watch.WatchSaveClients =
+            {
+                BuildUpdatedGraceStatus = fun _ -> unexpected
+                Recovery =
+                    {
+                        SaveDirectoryVersions = unexpected
+                        EnsureLocalFileContent = unexpected
+                        UploadFileVersions = unexpected
+                        NewDirectoryVersionId = unexpected
+                        GetDirectoryVersion = unexpected
+                    }
+                ReadSavedTree = unexpected
+                CreateSaveReference = fun _ -> unexpected
+                UpdateObjectCache = unexpected
+                ApplyGraceStatusIncremental = fun _ _ -> unexpected
+            }
+
+        /// Keep the tracked spelling distinct from the replayed Add even on a case-insensitive host.
+        let trackedPaths (replay: string) live =
+            Watch.setWatchPathComparisonForWatchTests StringComparison.Ordinal
+            [| live; replay.ToUpperInvariant() |]
+
+        /// Record a completed refusal outside the timer's exception handler.
+        let save status differences correlationId =
+            task {
+                let! result =
+                    Watch.updateGraceStatusFromDifferencesWithClientsForWatchTests (fun () -> true) clients status differences correlationId
+
+                refused <- result.IsNone
+                return result
+            }
+
+        verifyDeferredStartupReplay trackedPaths save
+        refused |> should equal true
 
     /// Verifies that confidence-loss quarantine retires replay keys for the pending differences it discards.
     [<Test>]
