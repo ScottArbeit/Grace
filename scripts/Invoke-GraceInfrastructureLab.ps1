@@ -641,8 +641,6 @@ switch ($Action) {
                 'grace__azure_service_bus__namespace' = "$($outputs.serviceBusNamespace.value).servicebus.windows.net"
                 'grace__azure_service_bus__topic' = $outputs.serviceBusEventTopic.value
                 'grace__azure_service_bus__subscription' = $outputs.serviceBusEventSubscription.value
-                'grace__azure_service_bus__webhook_retry_topic' = $outputs.serviceBusRetryTopic.value
-                'grace__azure_service_bus__webhook_retry_subscription' = $outputs.serviceBusRetrySubscription.value
                 'grace__operations__sql__connectionstring' = $outputs.sqlConnectionString.value
                 'grace__redis__host' = $redisDnsName
                 'grace__redis__port' = "$redisTlsPort"

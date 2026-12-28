@@ -229,8 +229,8 @@ if (([regex]::Matches($serviceBusModule, 'parent:\s*retryTopic\b')).Count -ne 1)
     throw 'A second subscription would receive a copy of each webhook retry.'
 }
 Assert-Pattern $serviceBusModule "resource retryTopic [^\r\n]+\s+parent: serviceBus\s+name: 'gracewebhookretries'" 'Webhook retries need a separate topic.'
-Assert-Pattern $containerAppModule "grace__azure_service_bus__webhook_retry_topic'.*serviceBusRetryTopic" 'Grace Server must publish to the retry topic.'
-Assert-Pattern $containerAppModule "grace__azure_service_bus__webhook_retry_subscription'.*serviceBusRetrySubscription" 'Grace Server must receive from the retry subscription.'
+Assert-PatternAbsent $containerAppModule 'grace__azure_service_bus__webhook_retry_(topic|subscription)' 'Production must leave webhook retries opt-in until lifecycle verification.'
+Assert-PatternAbsent $labRunner 'grace__azure_service_bus__webhook_retry_(topic|subscription).*\$outputs' 'The lab must not enable retry delivery from deployment outputs.'
 Assert-PatternAbsent $serviceBusModule 'enablePartitioning:\s*false' 'The Service Bus module must not create an unpartitioned topic.'
 Assert-Pattern $labRunner "DeploymentSuffix\s*=\s*\(Get-Date\s+-Format\s+'yyyyMMdd'\)" 'The lab runner must derive its default deployment suffix at runtime.'
 Assert-PatternAbsent $labRunner "DeploymentSuffix\s*=\s*'\d{8}'" 'The lab runner must not embed a dated deployment suffix.'

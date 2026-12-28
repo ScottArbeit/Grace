@@ -754,6 +754,8 @@ public partial class Program
                             .WithEnvironment(EnvironmentVariables.AzureServiceBusNamespace, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusNamespace))
                             .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusTopic) ?? Constants.GraceEventStreamTopic)
                             .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, ResolveSetting(configuration, EnvironmentVariables.AzureServiceBusSubscription) ?? "grace-server");
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.WebhookRetryTopic, ResolveSetting(configuration, EnvironmentVariables.WebhookRetryTopic), null);
+                        AddOptionalEnvironment(graceServer, EnvironmentVariables.WebhookRetrySubscription, ResolveSetting(configuration, EnvironmentVariables.WebhookRetrySubscription), null);
                     }
                     Console.WriteLine("Grace.Server DebugLocal environment configured:");
                     var fixedPorts = HostPort(cosmosGatewayHostPort) is not null;
@@ -926,8 +928,6 @@ public partial class Program
                     .WithEnvironment(EnvironmentVariables.OrleansServiceId, configuration[getConfigKey(EnvironmentVariables.OrleansServiceId)] ?? "grace-prod")
                     .WithEnvironment(EnvironmentVariables.GracePubSubSystem, pubSubSystem)
                     .WithEnvironment(EnvironmentVariables.AzureServiceBusTopic, serviceBusTopicName)
-                    .WithEnvironment(EnvironmentVariables.WebhookRetryTopic, retryTopic)
-                    .WithEnvironment(EnvironmentVariables.WebhookRetrySubscription, retrySubscription)
                     .WithEnvironment(EnvironmentVariables.AzureServiceBusSubscription, configuration[getConfigKey(EnvironmentVariables.AzureServiceBusSubscription)] ?? "grace-server")
                     .WithEnvironment(EnvironmentVariables.GraceLogDirectory, publishLogDirectory)
                     .WithEnvironment(EnvironmentVariables.GraceAuthOidcAuthority, configuration[EnvironmentVariables.GraceAuthOidcAuthority])

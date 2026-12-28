@@ -41,7 +41,16 @@ only the webhook retry rule. Preserve every existing rule in the proposed policy
 1. Verify that `expireWebhookRetries` deletes only block Blobs under `zipfiles/webhook-retries/` after seven days.
    Regular ZIPs use `Grace-ZipFiles/`.
 1. After an authorized deployment, read back the account policy. Compare it with the export and the reviewed change.
-   Confirm that every unrelated rule is unchanged before enabling oversized retries.
+   Confirm that every unrelated rule is unchanged before enabling Service Bus retries.
+
+The templates can provision the retry Topic and Subscription without enabling them on Grace Server. Leave both
+[webhook retry settings](../src/docs/ENVIRONMENT.md#azure-service-bus-for-local-aspire) unset until you verify the
+seven-day lifecycle rule. Enable them together in a separate, authorized configuration change.
+
+The partitioned broker check is still outstanding. In an authorized test namespace, receive a scheduled retry on the
+Topic's own Subscription. Using one client and the received partition key, schedule a replacement and complete the
+original in one transaction. Verify that commit delivers only the replacement at its due time. Repeat with rollback
+and verify that only the original returns. Check lock renewal during a slow attempt and recovery after restart.
 
 ## Build and deploy Grace Server
 

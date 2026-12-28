@@ -334,7 +334,29 @@ type WebhookDispatchUnitTests() =
             Assert.Throws<InvalidOperationException>(fun () -> retryRoute "events" topic subscription |> ignore)
             |> ignore
 
-    /// Both inline bytes and an oversized payload reference retain the scheduled time and transaction partition.
+    /// Startup constructs the retry connection before hosted services begin receiving Grace events.
+    [<Test>]
+    member _.RetryTopicIsOptInAndRejectsPartialConfigurationAtConstruction() =
+        task {
+            let configuration = ConfigurationBuilder().AddInMemoryCollection().Build() :> IConfiguration
+            let topic = "grace:azure_service_bus:webhook_retry_topic"
+            let subscription = "grace:azure_service_bus:webhook_retry_subscription"
+            use disabled = new RetryTopicConnection(configuration)
+            Assert.That(disabled.Retries.IsNone, Is.True)
+
+            for topicName, subscriptionName in [ "retries", ""; "", "grace-server" ] do
+                configuration[topic] <- topicName
+                configuration[subscription] <- subscriptionName
+                Assert.Throws<InvalidOperationException>(fun () -> new RetryTopicConnection(configuration) |> ignore)
+                |> ignore
+
+            configuration[topic] <- "gracewebhookretries"
+            configuration[subscription] <- "grace-server"
+            use enabled = new RetryTopicConnection(configuration)
+            Assert.That(enabled.Retries.IsSome, Is.True)
+        }
+
+    /// Both inline bytes and an oversized payload reference retain the received partition without a transfer hop.
     [<Test>]
     member _.WebhookReplacementStaysOnTheReceivedPartition() =
         let due = Instant.FromUtc(2026, 12, 27, 12, 0)
@@ -346,7 +368,7 @@ type WebhookDispatchUnitTests() =
             let replacement = retryTopicMessage (Some initial.PartitionKey) due body
             Assert.That(replacement.Body.ToArray(), Is.EqualTo(body))
             Assert.That(replacement.PartitionKey, Is.EqualTo(initial.PartitionKey))
-            Assert.That(replacement.TransactionPartitionKey, Is.EqualTo(initial.PartitionKey))
+            Assert.That(replacement.TransactionPartitionKey, Is.Null)
             Assert.That(replacement.ScheduledEnqueueTime, Is.EqualTo(due.ToDateTimeOffset()))
 
     /// A failed rule read must reach the event consumer, which retries the event. An empty list would drop its webhooks.
