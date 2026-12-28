@@ -42,8 +42,7 @@ module LibraryCommandTests =
         Assert.That(
             output.Diagnostic,
             Is.EqualTo(
-                if outcome = "ambiguous"
-                   || outcome = "acceptedButObstructed" then
+                if outcome = "ambiguous" || outcome = "acceptedButObstructed" then
                     Some "detail"
                 else
                     None
@@ -82,20 +81,23 @@ module LibraryCommandTests =
     let private parse verb options =
         let parsed =
             GraceCommand.fullRootCommand.Value.Parse(
-                Array.concat [ [|
-                                   "library"
-                                   verb
-                                   "shared/docs"
-                                   "--owner-id"
-                                   string ownerId
-                                   "--organization-id"
-                                   string organizationId
-                                   "--repository-id"
-                                   string repositoryId
-                                   "--correlation-id"
-                                   correlationId
-                               |]
-                               options ]
+                Array.concat
+                    [
+                        [|
+                            "library"
+                            verb
+                            "shared/docs"
+                            "--owner-id"
+                            string ownerId
+                            "--organization-id"
+                            string organizationId
+                            "--repository-id"
+                            string repositoryId
+                            "--correlation-id"
+                            correlationId
+                        |]
+                        options
+                    ]
             )
 
         Assert.That(parsed.Errors.Count, Is.Zero)
@@ -139,20 +141,14 @@ module LibraryCommandTests =
             let suppliedVersion, suppliedId, generatedId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
 
             let options =
-                Array.concat [ (if explicitVersion then
-                                    [|
-                                        "--expected-version"
-                                        string suppliedVersion
-                                    |]
-                                else
-                                    [||])
-                               (if explicitId then
-                                    [|
-                                        "--operation-id"
-                                        string suppliedId
-                                    |]
-                                else
-                                    [||]) ]
+                Array.concat
+                    [
+                        (if explicitVersion then
+                             [| "--expected-version"; string suppliedVersion |]
+                         else
+                             [||])
+                        (if explicitId then [| "--operation-id"; string suppliedId |] else [||])
+                    ]
 
             let parsed = parse verb options
             let mutable lookups, generated, additions, removals = 0, 0, 0, 0
@@ -380,9 +376,12 @@ module LibraryCommandTests =
                 [| "shared/docs" |]
 
         let arguments =
-            Array.concat [ [| "library"; verb |]
-                           (if verb = "get" then paths else [||])
-                           [| "--output"; format |] ]
+            Array.concat
+                [
+                    [| "library"; verb |]
+                    (if verb = "get" then paths else [||])
+                    [| "--output"; format |]
+                ]
 
         let parsed = GraceCommand.fullRootCommand.Value.Parse arguments
         Assert.That(parsed.Errors.Count, Is.Zero)
@@ -394,26 +393,11 @@ module LibraryCommandTests =
     /// The path lines must not break the single JSON document that scripts read.
     [<Test>]
     let ``catalog read keeps one JSON document`` () =
-        let parsed =
-            GraceCommand.fullRootCommand.Value.Parse(
-                [|
-                    "library"
-                    "list"
-                    "--output"
-                    "Json"
-                |]
-            )
+        let parsed = GraceCommand.fullRootCommand.Value.Parse([| "library"; "list"; "--output"; "Json" |])
 
         let exitCode, output = capture (fun () -> LibraryCommand.renderCatalog parsed (Ok(GraceReturnValue.Create (catalog ()) correlationId)))
         use json = JsonDocument.Parse output
 
-        Assert.That(
-            json
-                .RootElement
-                .GetProperty("ReturnValue")
-                .GetProperty("Libraries")
-                .GetArrayLength(),
-            Is.EqualTo(1)
-        )
+        Assert.That(json.RootElement.GetProperty("ReturnValue").GetProperty("Libraries").GetArrayLength(), Is.EqualTo(1))
 
         Assert.That(exitCode, Is.Zero)
