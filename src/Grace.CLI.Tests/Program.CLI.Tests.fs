@@ -419,23 +419,26 @@ module HelpDoesNotReadConfigTests =
             elif File.Exists(path) then
                 File.Delete(path)
 
-    /// Captures stdout and stderr produced by the action.
+    /// Captures plain stdout and stderr even when GitHub Actions enables ANSI colors.
     let private captureStdoutAndStderr (action: unit -> unit) =
         use standardOutWriter = new StringWriter()
         use standardErrorWriter = new StringWriter()
         let originalOut = Console.Out
         let originalError = Console.Error
+        let originalConsole = AnsiConsole.Console
 
         try
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
-            setAnsiConsoleOutput standardOutWriter
+            let settings = AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput(standardOutWriter))
+            settings.Enrichment <- ProfileEnrichment(UseDefaultEnrichers = false)
+            AnsiConsole.Console <- AnsiConsole.Create(settings)
             action ()
             standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
             Console.SetOut(originalOut)
             Console.SetError(originalError)
-            setAnsiConsoleOutput originalOut
+            AnsiConsole.Console <- originalConsole
 
     /// Captures output produced by the action.
     let private captureOutput (action: unit -> unit) =
@@ -3449,6 +3452,156 @@ module HelpDoesNotReadConfigTests =
 
             explicitOutput
             |> should contain $"--correlation-id: {explicitCorrelationId}")
+
+    /// Checks the entire output so an extra diagnostic before the error also fails the test.
+    let private assertCreateRefusal format message (action: unit -> int) =
+        let stdout, stderr = captureStdoutAndStderr (fun () -> action () |> should equal -1)
+        stderr |> should equal String.Empty
+
+        match format with
+        | "Json" ->
+            use document = parseJsonOutput stdout
+            let error = document.RootElement
+
+            error.GetProperty("Error").GetString()
+            |> should equal message
+
+            error.GetProperty("CorrelationId").GetString()
+            |> should equal "server-correlation"
+
+            let properties = error.GetProperty("Properties")
+
+            properties
+                .GetProperty("ServerProperty")
+                .GetString()
+            |> should equal "server value"
+
+            properties.GetProperty("StatusCode").GetString()
+            |> should equal "BadRequest"
+        | _ -> stdout.Trim() |> should equal message
+
+    /// Runs the Repository action and SDK with an in-memory POST, including the diagnostic printed on success.
+    [<TestCase("Normal", false)>]
+    [<TestCase("Json", false)>]
+    [<TestCase("Normal", true)>]
+    let ``repository create prints its diagnostic only on success`` (format: string, succeeds: bool) =
+        let repositoryId = "33333333-3333-3333-3333-333333333333"
+
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "repository"
+                    "create"
+                    "--owner-id"
+                    "11111111-1111-1111-1111-111111111111"
+                    "--organization-id"
+                    "22222222-2222-2222-2222-222222222222"
+                    "--repository-id"
+                    repositoryId
+                    "--repository-name"
+                    "sample-repo"
+                    "--do-not-switch"
+                    "--output"
+                    format
+                |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+        let message = "The repository name is already in use."
+
+        let status, body =
+            if succeeds then
+                HttpStatusCode.OK, serialize (GraceReturnValue.Create "ok" "server-correlation")
+            else
+                let error =
+                    (GraceError.Create message "server-correlation")
+                        .enhance ("ServerProperty", "server value")
+
+                HttpStatusCode.BadRequest, serialize error
+
+        use response = new HttpResponseMessage(status, Content = new StringContent(body))
+        let mutable calls = 0
+
+        /// Returns the SDK result without sending a request.
+        let post (_, route) =
+            calls <- calls + 1
+            Grace.SDK.Common.readPostResponse<string> "client-correlation" route NodaTime.Duration.Zero response
+
+        let command = Grace.CLI.Command.Repository.Create(fun parameters -> Grace.SDK.Repository.CreateWith(parameters, post))
+
+        /// Invokes only the create action with explicit IDs and no configuration update.
+        let invoke () =
+            command
+                .InvokeAsync(parseResult, CancellationToken.None)
+                .GetAwaiter()
+                .GetResult()
+
+        if succeeds then
+            let stdout = captureOutput (fun () -> invoke () |> should equal 0)
+
+            stdout
+            |> should contain $"Creating repository: RepositoryId: {repositoryId}; RepositoryName: sample-repo."
+        else
+            assertCreateRefusal format message invoke
+
+        calls |> should equal 1
+
+    /// Reads a synthetic refusal without invoking authentication.
+    let private readTokenError response =
+        Grace.SDK.PersonalAccessToken.readPostError<string> "client-correlation" "authenticate/token/create" NodaTime.Duration.Zero response
+
+    /// Passes a refused token creation from the SDK to the CLI renderer.
+    [<TestCase("Normal")>]
+    [<TestCase("Json")>]
+    let ``token create reports a refusal once in the requested format`` (format: string) =
+        task {
+            let parseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "authenticate"
+                        "token"
+                        "create"
+                        "--name"
+                        "already-used"
+                        "--output"
+                        format
+                    |]
+                )
+
+            parseResult.Errors.Count |> should equal 0
+            let message = "Token name already exists."
+
+            let error =
+                (GraceError.Create message "server-correlation")
+                    .enhance ("ServerProperty", "server value")
+
+            use response = new HttpResponseMessage(HttpStatusCode.BadRequest, Content = new StringContent(serialize error))
+
+            let! result = readTokenError response
+            assertCreateRefusal format message (fun () -> Common.renderOutput parseResult result)
+        }
+
+    /// A token endpoint can return plain text on a 400. A 404 must still hide even a structured response body.
+    [<Test>]
+    let ``token errors keep plain text for 400 and hide the body for 404`` () =
+        task {
+            use badRequest = new HttpResponseMessage(HttpStatusCode.BadRequest, Content = new StringContent("Invalid request."))
+            let body = serialize (GraceError.Create "Unexpected body" "server-correlation")
+            use notFound = new HttpResponseMessage(HttpStatusCode.NotFound, Content = new StringContent(body))
+
+            match! readTokenError badRequest with
+            | Error error -> error.Error |> should equal "Invalid request."
+            | Ok _ -> Assert.Fail("Expected a refused request.")
+
+            match! readTokenError notFound with
+            | Error error ->
+                error.Error
+                |> should equal "Server endpoint authenticate/token/create not found."
+
+                error.CorrelationId
+                |> should equal "client-correlation"
+            | Ok _ -> Assert.Fail("Expected a missing endpoint.")
+        }
 
     /// Verifies that verbose create output describes deferred hierarchy identities instead of the empty parser sentinel.
     [<Test>]

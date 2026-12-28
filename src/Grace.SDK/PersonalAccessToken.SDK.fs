@@ -17,6 +17,23 @@ open System.Threading.Tasks
 /// SDK wrappers for personal access token creation, listing, and revocation.
 module PersonalAccessToken =
 
+    /// Keep token endpoint 404 bodies private and read other failures with the shared error parser.
+    let internal readPostError<'U> correlationId route (elapsed: NodaTime.Duration) (response: HttpResponseMessage) : Task<GraceResult<'U>> =
+        task {
+            if response.StatusCode = HttpStatusCode.NotFound then
+                return
+                    Error(GraceError.Create $"Server endpoint {route} not found." correlationId)
+                    |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+            else
+                let! graceError = ResponseErrors.fromResponse correlationId route response
+
+                return
+                    Error graceError
+                    |> enhance "ServerResponseTime" $"{elapsed.TotalMilliseconds:F3} ms"
+                    |> enhance "StatusCode" $"{response.StatusCode}"
+                    |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+        }
+
     /// Posts token requests to the effective Grace Server and attaches SDK auth and lifecycle handling.
     let private postTokenRequest<'T, 'U when 'T :> CommonParameters> (parameters: 'T, route: string) =
         task {
@@ -39,26 +56,8 @@ module PersonalAccessToken =
                         Ok graceReturnValue
                         |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
                         |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                else if response.StatusCode = HttpStatusCode.NotFound then
-                    return
-                        Error(GraceError.Create $"Server endpoint {route} not found." parameters.CorrelationId)
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                elif response.StatusCode = HttpStatusCode.BadRequest then
-                    let! errorMessage = response.Content.ReadAsStringAsync()
-
-                    return
-                        Error(GraceError.Create $"{errorMessage}" parameters.CorrelationId)
-                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                        |> enhance "StatusCode" $"{response.StatusCode}"
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
                 else
-                    let! graceError = ResponseErrors.fromResponse parameters.CorrelationId route response
-
-                    return
-                        Error graceError
-                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                        |> enhance "StatusCode" $"{response.StatusCode}"
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+                    return! readPostError<'U> parameters.CorrelationId route (endTime - startTime) response
             with
             | ex ->
                 let exceptionResponse = Utilities.ExceptionResponse.Create ex
