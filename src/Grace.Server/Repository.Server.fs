@@ -820,11 +820,10 @@ module Repository =
                     let! parameters = context |> parse<RepositoryParameters>
                     let actorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
 
-                    // ValidateIds resolved a request without an ID by its name. Its name cache can outlive the repository,
-                    // so read the record only if it was created with that name, as a cold lookup requires.
+                    // A cached name can outlive the repository. Check the resolved record's current and created names.
                     let readRepository () =
                         if String.IsNullOrEmpty(parameters.RepositoryId) then
-                            actorProxy.GetIfCreatedAs parameters.RepositoryName correlationId
+                            actorProxy.GetIfNamed parameters.RepositoryName correlationId
                         else
                             actorProxy.Get correlationId
 

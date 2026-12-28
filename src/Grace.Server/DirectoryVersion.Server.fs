@@ -35,7 +35,6 @@ open System.Text
 open System.Text.Json
 open System.Security.Claims
 open System.Threading.Tasks
-open Giraffe.ViewEngine.HtmlElements
 open System.IO
 open Grace.Shared.Parameters.Repository
 open Grace.Types.Usage

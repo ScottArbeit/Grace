@@ -161,7 +161,7 @@ module ActorProxy =
     module OwnerName =
         /// Creates an ActorProxy for an OwnerName actor with the correlationId.
         let CreateActorProxy (ownerName: OwnerName) (correlationId: string) =
-            orleansClient.CreateActorProxyWithCorrelationId<IOwnerNameActor>(ownerName, correlationId)
+            orleansClient.CreateActorProxyWithCorrelationId<IOwnerNameActor>(normalizeNameForKey ownerName, correlationId)
 
     /// Groups Orleans actor helpers for personal access token keys, proxies, state, or workflow transitions.
     module PersonalAccessToken =
