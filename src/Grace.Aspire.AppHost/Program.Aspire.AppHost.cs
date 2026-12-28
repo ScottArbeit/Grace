@@ -3,7 +3,6 @@ extern alias Shared;
 using Aspire.Hosting;
 using Aspire.Hosting.ApplicationModel;
 using Aspire.Hosting.Azure;
-using Aspire.Hosting.Redis;
 using Grace.Shared;
 using static Grace.Shared.Utilities;
 using Microsoft.Extensions.Configuration;
@@ -436,7 +435,6 @@ public partial class Program
             var redis = builder.AddContainer("redis", "redis", "latest")
                 .WithContainerName(redisContainerName)
                 //.WithLifetime(ContainerLifetime.Session)
-                .WithEnvironment("ACCEPT_EULA", "Y")
                 .WithEndpoint(targetPort: 6379, port: HostPort(6379), name: "tcp", scheme: "tcp");
             var redisEndpoint = redis.GetEndpoint("tcp");
             if (isTestRun)
