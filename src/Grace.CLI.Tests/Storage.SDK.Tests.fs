@@ -19,6 +19,53 @@ open System.Threading
 [<Parallelizable(ParallelScope.All)>]
 type StorageSdkTests() =
 
+    /// A deserialized FileVersion must not select a SHA-only name or insert malformed text into a path.
+    [<Test>]
+    member _.CacheNameRejectsInvalidRecordedBlake3() =
+        let file = FileVersion(RelativePath = "a.bin", Sha256Hash = String.replicate 64 "a")
+
+        for hash in
+            [
+                null
+                ""
+                String.replicate 64 "G"
+                "../other"
+            ] do
+            file.Blake3Hash <- hash
+
+            Assert.Throws<ArgumentException>(fun () -> Storage.getLocalObjectCacheFileName file |> ignore)
+            |> ignore
+
+    /// Refuse a missing digest before dispatching a whole file to another downloader.
+    [<Test>]
+    member _.ManifestDownloadRejectsMissingBlake3BeforeFallback() =
+        task {
+            let request: ManifestDownload.ManifestDownloadRequest =
+                {
+                    OwnerId = ""
+                    OwnerName = ""
+                    OrganizationId = ""
+                    OrganizationName = ""
+                    RepositoryId = ""
+                    RepositoryName = ""
+                    ReferenceId = Guid.Empty
+                    FileVersion = FileVersion(RelativePath = "a.bin", Sha256Hash = String.replicate 64 "a")
+                    OutputStream = None
+                    CorrelationId = "missing-blake3"
+                    ExpectedChunkingSuiteId = RabinChunking.SuiteName
+                }
+
+            let client: ManifestDownload.ManifestDownloadClient =
+                {
+                    GetContentBlockDownloadUri = fun _ -> failwith "Unexpected URI request."
+                    DownloadContentBlock = fun _ _ -> failwith "Unexpected block request."
+                }
+
+            match! ManifestDownload.downloadFileWithClient client request with
+            | Ok _ -> Assert.Fail "Missing BLAKE3 reached the whole-file fallback."
+            | Error error -> Assert.That(error.Error, Does.Contain "BLAKE3")
+        }
+
     /// Verifies that content block placement from uri uses configured account for custom blob endpoint.
     [<Test>]
     member _.ContentBlockPlacementFromUriUsesConfiguredAccountForCustomBlobEndpoint() =

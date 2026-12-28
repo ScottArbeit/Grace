@@ -199,6 +199,7 @@ module EndpointAuthorizationManifest =
                 (AnyOf [ Authorized(RepositoryAdmin, Repository)
                          Authorized(RepositoryWrite, Repository) ])
             endpoint "POST" "/validation-set/get" Authenticated
+            endpoint "POST" "/validation-set/list" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/validation-set/update" Authenticated
             endpoint "POST" "/validation-set/delete" Authenticated
             endpoint

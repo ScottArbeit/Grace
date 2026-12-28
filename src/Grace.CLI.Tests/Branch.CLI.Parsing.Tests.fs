@@ -568,7 +568,7 @@ module BranchCommandParsingTests =
             LocalFileVersion.CreateWithHashes
                 (RelativePath "src/conflict.txt")
                 sharedSha256
-                (Blake3Hash "first-blake3")
+                (Blake3Hash(String.replicate 64 "a"))
                 false
                 12L
                 (NodaTime.Instant.FromUtc(2026, 6, 22, 12, 0))
@@ -579,7 +579,7 @@ module BranchCommandParsingTests =
             LocalFileVersion.CreateWithHashes
                 (RelativePath "src/conflict.txt")
                 sharedSha256
-                (Blake3Hash "second-blake3")
+                (Blake3Hash(String.replicate 64 "b"))
                 false
                 12L
                 (NodaTime.Instant.FromUtc(2026, 6, 22, 12, 1))
@@ -590,7 +590,7 @@ module BranchCommandParsingTests =
             LocalFileVersion.CreateWithHashes
                 (RelativePath "src/conflict.txt")
                 sharedSha256
-                (Blake3Hash "first-blake3")
+                (Blake3Hash(String.replicate 64 "a"))
                 false
                 12L
                 (NodaTime.Instant.FromUtc(2026, 6, 22, 12, 2))

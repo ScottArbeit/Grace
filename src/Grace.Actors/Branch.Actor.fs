@@ -32,7 +32,6 @@ open System.Runtime.Serialization
 open System.Text
 open System.Threading.Tasks
 open System.Text.Json
-open System.Net.Http.Json
 open FSharpPlus.Data.MultiMap
 open System.Threading
 

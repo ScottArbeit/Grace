@@ -35,6 +35,25 @@ type PromotionSetDirectoryHashTests() =
             true
             lastWriteTimeUtc
 
+    /// A file at an assembled directory path must stop every create, including earlier unrelated entries.
+    [<TestCase("SRC", false)>]
+    [<TestCase("src/B.fs", true)>]
+    member _.PromotionAssembledSiblings(second: string, allowed: bool) =
+        let files = [| "Src/A.fs"; second |]
+        let mutable created = false
+
+        let result =
+            PromotionSet.createForCheckedTree "siblings" [| Constants.RootDirectoryPath; "Src" |] files (fun () ->
+                created <- true
+                System.Threading.Tasks.Task.FromResult(None))
+            |> fun work -> work.GetAwaiter().GetResult()
+
+        Assert.That(created, Is.EqualTo(allowed))
+
+        match result with
+        | Some error -> Assert.That(error.Error, Does.Contain("colliding"))
+        | None -> Assert.That(allowed, Is.True)
+
     /// Verifies that promotion Hash Child Directory Preserves Computed Size And Both Hashes In Parent Preimage.
     [<Test>]
     member _.PromotionHashChildDirectoryPreservesComputedSizeAndBothHashesInParentPreimage() =
@@ -91,11 +110,11 @@ type PromotionSetDirectoryHashTests() =
     [<Test>]
     member _.PromotionFileEquivalenceIncludesBlake3WhenBothFilesHaveIt() =
         let sameSha256 = Sha256Hash "same-sha256"
-        let first = FileVersion.CreateWithHashes (RelativePath "src/conflict.txt") sameSha256 (Blake3Hash "first-blake3") String.Empty false 12L
+        let first = FileVersion.CreateWithHashes (RelativePath "src/conflict.txt") sameSha256 (Blake3Hash(String.replicate 64 "a")) String.Empty false 12L
 
-        let second = FileVersion.CreateWithHashes (RelativePath "src/conflict.txt") sameSha256 (Blake3Hash "second-blake3") String.Empty false 12L
+        let second = FileVersion.CreateWithHashes (RelativePath "src/conflict.txt") sameSha256 (Blake3Hash(String.replicate 64 "b")) String.Empty false 12L
 
-        let matching = FileVersion.CreateWithHashes (RelativePath "src/conflict.txt") sameSha256 (Blake3Hash "first-blake3") String.Empty false 12L
+        let matching = FileVersion.CreateWithHashes (RelativePath "src/conflict.txt") sameSha256 (Blake3Hash(String.replicate 64 "a")) String.Empty false 12L
 
         Assert.That(PromotionSet.fileVersionEquivalent (Some first) (Some second), Is.False)
         Assert.That(PromotionSet.fileVersionEquivalent (Some first) (Some matching), Is.True)
