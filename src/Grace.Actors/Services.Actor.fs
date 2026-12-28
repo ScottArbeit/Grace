@@ -266,13 +266,6 @@ module Services =
         | 1 -> UniqueMatch boundedMatches[0]
         | _ -> AmbiguousMatches boundedMatches
 
-    /// Attempts to load unique version hash prefix match data and returns None when it is unavailable.
-    let internal tryGetUniqueVersionHashPrefixMatch<'T> (resolution: VersionHashPrefixResolution<'T>) =
-        match resolution with
-        | UniqueMatch value -> Some value
-        | NoMatches
-        | AmbiguousMatches _ -> None
-
     /// Coordinates hash matches prefix logic for the Services workflow.
     let private hashMatchesPrefix (hashPrefix: string) (candidateHash: string) =
         not (String.IsNullOrWhiteSpace candidateHash)
@@ -3212,99 +3205,6 @@ module Services =
                     settled :> IReadOnlyDictionary<ReferenceType, ReferenceDto>,
                     referenceTypes
                     |> Array.filter (fun referenceType -> not (settled.ContainsKey referenceType))
-        }
-
-    /// Gets a list of references that match a provided SHA-256 hash.
-    let getReferencesBySha256Hash (repositoryId: RepositoryId) (branchId: BranchId) (sha256Hash: Sha256Hash) (maxCount: int) =
-        task {
-            match actorStateStorageProvider with
-            | Unknown -> return Array.empty<ReferenceDto>
-            | AzureCosmosDb ->
-                let indexMetrics = stringBuilderPool.Get()
-                let requestCharge = stringBuilderPool.Get()
-
-                try
-                    let readPage (iterator: FeedIterator<ReferenceEventValue>) =
-                        task {
-                            let! results = iterator.ReadNextAsync()
-
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
-
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
-
-                            return results
-                        }
-
-                    let topQuery =
-                        QueryDefinition(
-                            """
-                            SELECT TOP @maxCount c.State
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND STARTSWITH(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            ORDER BY c.State[0].Metadata.Timestamp DESC
-                            """
-                        )
-                            .WithParameter("@maxCount", maxCount)
-                            .WithParameter("@sha256Hash", sha256Hash)
-                            .WithParameter("@branchId", branchId)
-                            .WithParameter("@grainType", StateName.Reference)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let boundaryQuery (boundarySecond: string) =
-                        QueryDefinition(
-                            """
-                            SELECT c.State
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true)
-                                AND STARTSWITH(c.State[0].Event.created.Sha256Hash, @sha256Hash, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                                AND STARTSWITH(c.State[0].Metadata.Timestamp, @boundarySecond, false)
-                            """
-                        )
-                            .WithParameter("@sha256Hash", sha256Hash)
-                            .WithParameter("@branchId", branchId)
-                            .WithParameter("@grainType", StateName.Reference)
-                            .WithParameter("@partitionKey", repositoryId)
-                            .WithParameter("@boundarySecond", boundarySecond)
-
-                    let! references =
-                        selectNewestReferencesAsync maxCount isNotDeletedReference (openReferenceQuery repositoryId readPage topQuery) (fun boundarySecond ->
-                            openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
-
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
-                            .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
-                            .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
-                        |> ignore
-
-                    return references
-                finally
-                    stringBuilderPool.Return(indexMetrics)
-                    stringBuilderPool.Return(requestCharge)
-            | MongoDB -> return Array.empty<ReferenceDto>
-        }
-
-    /// Resolves a reference by its SHA-256 hash.
-    let getReferenceResolutionBySha256Hash (repositoryId: RepositoryId) (branchId: BranchId) (sha256Hash: Sha256Hash) =
-        task {
-            let! references = getReferencesBySha256Hash repositoryId branchId sha256Hash maxVersionHashPrefixResolutionMatches
-            return resolveScopedVersionHashPrefix sha256Hash (fun (referenceDto: ReferenceDto) -> referenceDto.Sha256Hash) references
-        }
-
-    /// Gets a reference by its SHA-256 hash.
-    let getReferenceBySha256Hash (repositoryId: RepositoryId) (branchId: BranchId) (sha256Hash: Sha256Hash) =
-        task {
-            let! resolution = getReferenceResolutionBySha256Hash repositoryId branchId sha256Hash
-            return tryGetUniqueVersionHashPrefixMatch resolution
         }
 
     /// Gets a list of references for a given branch.

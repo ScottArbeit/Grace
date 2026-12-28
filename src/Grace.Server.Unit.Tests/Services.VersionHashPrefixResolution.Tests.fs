@@ -145,26 +145,6 @@ type ServicesVersionHashPrefixResolutionTests() =
             )
         | _ -> Assert.Fail($"Expected ambiguous matches, got {resolution}.")
 
-    /// Verifies that option Compatibility Wrapper Only Returns Unique Matches.
-    [<Test>]
-    member _.OptionCompatibilityWrapperOnlyReturnsUniqueMatches() =
-        let first = candidate 1 (Guid.NewGuid()) uniqueSha256 "first-blake3"
-        let second = candidate 2 (Guid.NewGuid()) ambiguousSha256 "second-blake3"
-
-        let uniqueResult = Services.tryGetUniqueVersionHashPrefixMatch (Services.UniqueMatch first)
-
-        let zeroResult = Services.tryGetUniqueVersionHashPrefixMatch Services.NoMatches
-
-        let ambiguousResult =
-            Services.tryGetUniqueVersionHashPrefixMatch (
-                Services.AmbiguousMatches [| first
-                                             second |]
-            )
-
-        Assert.That(uniqueResult, Is.EqualTo(Some first))
-        Assert.That(zeroResult, Is.EqualTo(None))
-        Assert.That(ambiguousResult, Is.EqualTo(None))
-
     /// Verifies that reference Scope Treats Multiple References To One Root As Ambiguous References.
     [<Test>]
     member _.ReferenceScopeTreatsMultipleReferencesToOneRootAsAmbiguousReferences() =

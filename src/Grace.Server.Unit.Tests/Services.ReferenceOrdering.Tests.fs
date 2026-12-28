@@ -248,7 +248,6 @@ type ServicesReferenceOrderingTests() =
             |> Array.map (fun query -> query.FunctionName),
             Is.EquivalentTo(
                 [|
-                    "getReferencesBySha256Hash"
                     "getReferences"
                     "getReferencesByType"
                     "getLatestReferenceByReferenceTypes"
@@ -528,7 +527,6 @@ type ServicesReferenceOrderingTests() =
             |> Array.map (fun query -> query.FunctionName),
             Is.EquivalentTo(
                 [|
-                    "getReferencesBySha256Hash"
                     "getReferences"
                     "getReferencesByType"
                 |]
