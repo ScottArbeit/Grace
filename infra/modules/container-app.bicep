@@ -61,6 +61,12 @@ param serviceBusEventTopic string
 @description('Grace Server event stream subscription name.')
 param serviceBusEventSubscription string
 
+@description('Dedicated webhook retry topic name.')
+param serviceBusRetryTopic string
+
+@description('Shared Grace Server webhook retry subscription name.')
+param serviceBusRetrySubscription string
+
 @description('Microsoft Entra Azure SQL connection string.')
 param sqlConnectionString string
 
@@ -131,6 +137,8 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'grace__azure_service_bus__namespace', value: serviceBusNamespace }
             { name: 'grace__azure_service_bus__topic', value: serviceBusEventTopic }
             { name: 'grace__azure_service_bus__subscription', value: serviceBusEventSubscription }
+            { name: 'grace__azure_service_bus__webhook_retry_topic', value: serviceBusRetryTopic }
+            { name: 'grace__azure_service_bus__webhook_retry_subscription', value: serviceBusRetrySubscription }
             { name: 'grace__operations__sql__connectionstring', value: sqlConnectionString }
             { name: 'grace__redis__authentication_mode', value: 'MicrosoftEntra' }
             { name: 'grace__redis__host', value: redisHost }

@@ -178,7 +178,9 @@ The lab profile creates these top-level billable resources in one disposable res
   server. Leave scalar containers intact. Grace rejects them at startup and does not migrate their data.
   The lab also creates the five `grace-library-*` containers with the partition-key paths the Aspire AppHost uses,
   because Grace Server does not create them.
-- Service Bus Standard namespace with a partitioned Grace event topic and subscription
+- Service Bus Standard namespace with separate partitioned Topics for Grace events and webhook retries.
+  Keep `grace-server` as the only Subscription on `gracewebhookretries`. All servers share that Subscription
+  and its dead-letter queue. Adding another matching Subscription would copy every retry to it.
 - Azure SQL Database General Purpose serverless database with Microsoft Entra-only administration
 - Public TLS-only Azure Container Instances group running `redis:7.4-alpine`
 

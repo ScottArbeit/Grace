@@ -324,6 +324,31 @@ type WebhookDispatchUnitTests() =
     [<SetUp>]
     member _.SetUp() = WebhookDispatchTestHelpers.clear ()
 
+    /// A partial route or a shared event topic could lose deliveries or expose retry bodies to event consumers.
+    [<Test>]
+    member _.WebhookRetrySubscriptionIsSeparateFromGraceEvents() =
+        Assert.That((retryRoute "events" "" "").IsNone, Is.True)
+        Assert.That(retryRoute "events" "retries" "grace-server", Is.EqualTo(Some("retries", "grace-server")))
+
+        for topic, subscription in [ "retries", ""; "", "grace-server"; "EVENTS", "other"; "events/subscriptions/other", "server" ] do
+            Assert.Throws<InvalidOperationException>(fun () -> retryRoute "events" topic subscription |> ignore)
+            |> ignore
+
+    /// Both inline bytes and an oversized payload reference retain the scheduled time and transaction partition.
+    [<Test>]
+    member _.WebhookReplacementStaysOnTheReceivedPartition() =
+        let due = Instant.FromUtc(2026, 12, 27, 12, 0)
+        let initial = retryTopicMessage None due [| 1uy |]
+        Assert.That(initial.PartitionKey, Is.Not.Null.And.Not.Empty)
+        Assert.That(initial.ScheduledEnqueueTime, Is.EqualTo(due.ToDateTimeOffset()))
+
+        for body in [ [| 2uy |]; Encoding.UTF8.GetBytes("GraceWebhookBlob1:reference") ] do
+            let replacement = retryTopicMessage (Some initial.PartitionKey) due body
+            Assert.That(replacement.Body.ToArray(), Is.EqualTo(body))
+            Assert.That(replacement.PartitionKey, Is.EqualTo(initial.PartitionKey))
+            Assert.That(replacement.TransactionPartitionKey, Is.EqualTo(initial.PartitionKey))
+            Assert.That(replacement.ScheduledEnqueueTime, Is.EqualTo(due.ToDateTimeOffset()))
+
     /// A failed rule read must reach the event consumer, which retries the event. An empty list would drop its webhooks.
     [<Test>]
     member _.``a failed rule read is an error and only webhook events read rules``() =
@@ -1163,7 +1188,7 @@ type WebhookDispatchUnitTests() =
                     Receive =
                         fun _ ->
                             task {
-                                /// Apply both changes together, as the queue transaction does.
+                                /// Apply the topic send and subscription completion together.
                                 let settle replacement (token: CancellationToken) =
                                     token.ThrowIfCancellationRequested()
                                     pending.Dequeue() |> ignore

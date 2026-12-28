@@ -2617,8 +2617,8 @@ module Notification =
                     let! _ =
                         WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility
                             (serviceProvider
-                                .GetRequiredService<WebhookDispatch.RetryQueueConnection>()
-                                .Queue)
+                                .GetRequiredService<WebhookDispatch.RetryTopicConnection>()
+                                .Retries)
                             log
                             configuration
                             hostEnvironment

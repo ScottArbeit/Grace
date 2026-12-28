@@ -200,6 +200,8 @@ module graceServer 'modules/container-app.bicep' = {
     redisPort: redis.outputs.port
     serviceBusEventSubscription: serviceBus.outputs.eventSubscriptionName
     serviceBusEventTopic: serviceBus.outputs.eventTopicName
+    serviceBusRetryTopic: serviceBus.outputs.retryTopicName
+    serviceBusRetrySubscription: serviceBus.outputs.retrySubscriptionName
     serviceBusNamespace: '${serviceBus.outputs.namespaceName}.servicebus.windows.net'
     sqlConnectionString: '${sql.outputs.connectionPrefix}Authentication=Active Directory Managed Identity;User Id=${identity.outputs.clientId};'
     storageAccountName: storage.outputs.accountName
@@ -215,6 +217,8 @@ output cosmosContainerName string = cosmos.outputs.containerName
 output serviceBusNamespace string = serviceBus.outputs.namespaceName
 output serviceBusEventTopic string = serviceBus.outputs.eventTopicName
 output serviceBusEventSubscription string = serviceBus.outputs.eventSubscriptionName
+output serviceBusRetryTopic string = serviceBus.outputs.retryTopicName
+output serviceBusRetrySubscription string = serviceBus.outputs.retrySubscriptionName
 output sqlConnectionString string = sql.outputs.entraConnectionString
 output redisHostName string = redis.outputs.hostName
 output redisPort int = redis.outputs.port

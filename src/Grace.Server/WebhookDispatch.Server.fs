@@ -444,12 +444,12 @@ module WebhookDispatch =
         use reader = new IO.StreamReader(decoder, Encoding.UTF8)
         deserialize<WaitingRetry> (reader.ReadToEnd())
 
-    /// The authenticated queue carries mutable attempt state. The immutable original stays in Blob storage.
+    /// The retry topic carries mutable attempt state. The immutable original stays in Blob storage.
     type RetryReference = { Delivery: WebhookDelivery; Scope: WebhookScope; Length: int; Digest: string; ExpiresAt: Instant }
 
     let private referenceMarker = Encoding.ASCII.GetBytes("GraceWebhookBlob1:")
 
-    /// A queue message cannot select an account, container, arbitrary path or URL.
+    /// A retry message cannot select an account, container, arbitrary path or URL.
     let private blobName (reference: RetryReference) =
         $"webhook-retries/{reference.Scope.RepositoryId:N}/{reference.Delivery.WebhookDeliveryId:N}/{reference.Digest}"
 
@@ -524,7 +524,7 @@ module WebhookDispatch =
             }
             :> Task
 
-        /// Only a missing object is terminal. A missing container or service failure leaves the queue lock unsettled.
+        /// Only a missing object is terminal. The retry processor handles temporary download failures.
         let read name (token: CancellationToken) =
             task {
                 try
@@ -557,13 +557,51 @@ module WebhookDispatch =
 
         { Write = write; Read = read; Delete = delete }
 
-    /// Use the configured Service Bus namespace only when an existing retry queue is named.
-    type RetryQueueConnection(configuration: IConfiguration) =
-        let name = configuration["grace:webhooks:retryProcessor:queueName"]
+    /// A retry topic has one subscription shared by all servers. Never publish retries to the Grace event stream.
+    let internal retryRoute (eventTopic: string) (topic: string) (subscription: string) =
+        if String.IsNullOrWhiteSpace topic && String.IsNullOrWhiteSpace subscription then
+            None
+        elif String.IsNullOrWhiteSpace topic
+             || String.IsNullOrWhiteSpace subscription
+             || topic.Contains('/')
+             || subscription.Contains('/')
+             || topic.Trim().Equals(eventTopic, StringComparison.OrdinalIgnoreCase) then
+            invalidOp "Webhook retries require a dedicated Service Bus topic and subscription."
+        else
+            Some(topic.Trim(), subscription.Trim())
+
+    /// Keep transactional replacements on the partition that owns the subscription lock.
+    let internal retryTopicMessage (receivedKey: string option) (due: Instant) (body: byte array) =
+        let message = ServiceBusMessage(BinaryData(body), ScheduledEnqueueTime = due.ToDateTimeOffset())
+
+        match receivedKey with
+        | None -> message.PartitionKey <- Guid.NewGuid().ToString("N")
+        | Some key ->
+            message.PartitionKey <- key
+            message.TransactionPartitionKey <- key
+
+        message
+
+    /// Publish only to the dedicated topic and consume its single shared subscription.
+    type RetryTopicConnection(configuration: IConfiguration) =
+        let route =
+            lazy
+                let eventTopic =
+                    ApplicationContext.pubSubSettings.AzureServiceBus
+                    |> Option.map (fun settings -> settings.TopicName)
+                    |> Option.defaultValue Grace.Shared.Constants.GraceEventStreamTopic
+
+                retryRoute
+                    eventTopic
+                    configuration[getConfigKey Grace.Shared.Constants.EnvironmentVariables.WebhookRetryTopic]
+                    configuration[getConfigKey Grace.Shared.Constants.EnvironmentVariables.WebhookRetrySubscription]
+
         let blobs = retryBlobs configuration
 
-        let client =
+        /// Only the subscription client uses cross-entity transactions. Its first operation must be a receive.
+        let createClient transactional =
             lazy
+                let options = ServiceBusClientOptions(EnableCrossEntityTransactions = transactional)
                 match ApplicationContext.pubSubSettings.AzureServiceBus with
                 | Some settings when settings.UseManagedIdentity ->
                     let endpoint =
@@ -573,30 +611,37 @@ module WebhookDispatch =
                         else
                             settings.FullyQualifiedNamespace
 
-                    new ServiceBusClient(endpoint, Azure.Identity.DefaultAzureCredential())
-                | Some settings -> new ServiceBusClient(settings.ConnectionString)
+                    new ServiceBusClient(endpoint, Azure.Identity.DefaultAzureCredential(), options)
+                | Some settings -> new ServiceBusClient(settings.ConnectionString, options)
                 | None -> invalidOp "Missing Service Bus settings for webhook retries."
 
-        let sender = lazy (client.Value.CreateSender name)
-        let receiver = lazy (client.Value.CreateReceiver name)
+        let publisher = createClient false
+        let subscriber = createClient true
+        let sender = lazy (publisher.Value.CreateSender(fst (Option.get route.Value)))
+        let replacementSender = lazy (subscriber.Value.CreateSender(fst (Option.get route.Value)))
+
+        let receiver =
+            lazy
+                let topic, subscription = Option.get route.Value
+                subscriber.Value.CreateReceiver(topic, subscription)
 
         /// Let the SDK account for AMQP headers before sending a scheduled message.
-        let schedule (body: byte array) (due: Instant) (token: CancellationToken) =
+        let schedule (destination: Lazy<ServiceBusSender>) receivedKey (body: byte array) (due: Instant) (token: CancellationToken) =
             task {
-                let message = ServiceBusMessage(BinaryData(body), ScheduledEnqueueTime = due.ToDateTimeOffset())
-                use! batch = sender.Value.CreateMessageBatchAsync(token)
+                let message = retryTopicMessage receivedKey due body
+                use! batch = destination.Value.CreateMessageBatchAsync(token)
 
                 if not (batch.TryAddMessage message) then
                     if (readReference body).IsSome then
                         invalidOp "Webhook reference exceeds the Service Bus message limit."
 
                     let! compact = offloadRetry blobs body token
-                    let pointer = ServiceBusMessage(BinaryData(compact), ScheduledEnqueueTime = due.ToDateTimeOffset())
+                    let pointer = retryTopicMessage receivedKey due compact
 
                     if not (batch.TryAddMessage pointer) then
                         invalidOp "Webhook reference exceeds the Service Bus message limit."
 
-                do! sender.Value.SendMessagesAsync(batch, token)
+                do! destination.Value.SendMessagesAsync(batch, token)
             }
             :> Task
 
@@ -608,7 +653,7 @@ module WebhookDispatch =
                 if isNull message then
                     return None
                 else
-                    /// A rejected completion must roll back the scheduled send on the same client and queue.
+                    /// A rejected subscription completion must roll back the scheduled topic send.
                     let settle replacement (settlementToken: CancellationToken) =
                         task {
                             match replacement with
@@ -621,7 +666,7 @@ module WebhookDispatch =
                                         System.Transactions.TransactionScopeAsyncFlowOption.Enabled
                                     )
 
-                                do! schedule body due settlementToken
+                                do! schedule replacementSender (Some message.PartitionKey) body due settlementToken
                                 do! receiver.Value.CompleteMessageAsync(message, settlementToken)
                                 transaction.Complete()
                         }
@@ -639,14 +684,16 @@ module WebhookDispatch =
             }
 
         /// Unconfigured servers keep their existing local retry loop.
-        member _.Queue =
-            if String.IsNullOrWhiteSpace name then
-                None
-            else
-                Some { Blobs = blobs; Schedule = schedule; Receive = receive }
+        member _.Retries =
+            route.Value
+            |> Option.map (fun _ -> { Blobs = blobs; Schedule = schedule sender None; Receive = receive })
 
         interface IAsyncDisposable with
-            member _.DisposeAsync() = if client.IsValueCreated then client.Value.DisposeAsync() else ValueTask()
+            member _.DisposeAsync() =
+                [| publisher; subscriber |]
+                |> Array.choose (fun client -> if client.IsValueCreated then Some(client.Value.DisposeAsync().AsTask()) else None)
+                |> Task.WhenAll
+                |> ValueTask
 
     /// Broker messages can contain caller data. Keep only the SDK reason or the exception type.
     let rec internal queueFailureReason (error: exn) =
@@ -655,7 +702,7 @@ module WebhookDispatch =
         | cause when not (isNull cause.InnerException) -> queueFailureReason cause.InnerException
         | cause -> cause.GetType().Name
 
-    /// Queue failures must reach the event subscriber so it can retry the event.
+    /// Publication failures must reach the event subscriber so it can retry the event.
     exception RetryScheduleFailed of WebhookDeliveryId * WebhookRuleId * string
 
     /// Exclude previous error text from the message. Only waiting deliveries need another send.
@@ -899,7 +946,7 @@ module WebhookDispatch =
                 return SourceSuppressed
             elif WebhookStore.tryClaimDeliveryByRuleAndDedupe delivery
                  |> not then
-                // Only failed enqueues leave a waiting row when this server uses the queue.
+                // Only failed publishes leave a waiting row when this server uses the retry topic.
                 match queue, WebhookStore.tryGetDeliveryByRuleAndDedupe rule.WebhookRuleId dedupeKey with
                 | Some broker, Some waiting when waiting.Status = WebhookDeliveryStatus.RetryScheduled ->
                     match WebhookStore.tryClaimScheduledRetry waiting.WebhookDeliveryId Instant.MaxValue with
@@ -1500,7 +1547,7 @@ type WebhookRetryHostedService
         configuration: IConfiguration,
         hostEnvironment: IHostEnvironment,
         transport: WebhookDispatch.IOutboundWebhookTransport,
-        connection: WebhookDispatch.RetryQueueConnection
+        connection: WebhookDispatch.RetryTopicConnection
     ) =
     inherit BackgroundService()
 
@@ -1515,7 +1562,7 @@ type WebhookRetryHostedService
     /// Internal entry point used by tests to execute one webhook dispatch pass with supplied dependencies.
     member internal _.DrainOnceAsync(cancellationToken: CancellationToken) =
         let drain =
-            match connection.Queue with
+            match connection.Retries with
             | Some queue -> WebhookDispatch.drainQueueOnceAsync queue
             | None -> WebhookDispatch.drainScheduledRetriesOnceAsync
 

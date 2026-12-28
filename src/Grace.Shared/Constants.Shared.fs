@@ -463,6 +463,14 @@ module Constants =
         [<Literal>]
         let AzureServiceBusSubscription = "grace__azure_service_bus__subscription"
 
+        /// Dedicated Service Bus topic for scheduled webhook retries.
+        [<Literal>]
+        let WebhookRetryTopic = "grace__azure_service_bus__webhook_retry_topic"
+
+        /// Shared Grace Server subscription on the retry topic.
+        [<Literal>]
+        let WebhookRetrySubscription = "grace__azure_service_bus__webhook_retry_subscription"
+
         /// AWS SQS queue URL placeholder for future support.
         [<Literal>]
         let AwsSqsQueueUrl = "grace__aws_sqs__queue_url"
