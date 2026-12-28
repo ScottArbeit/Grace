@@ -772,7 +772,9 @@ module Repository =
                                                                             let! sdvResult = DirectoryVersion.SaveDirectoryVersions saveParameters
 
                                                                             match sdvResult with
-                                                                            | Ok result -> succeeded.Enqueue(result)
+                                                                            | Ok result ->
+                                                                                retainSavedReferences directoryVersionGroup saveParameters.DirectoryVersions
+                                                                                succeeded.Enqueue(result)
                                                                             | Error error -> errors.Enqueue(error)
 
                                                                             t6.Increment(
@@ -871,6 +873,7 @@ module Repository =
                                                                 invalidOp "Repository initialization received a mismatched event boundary."
 
                                                             t2.StartTask()
+                                                            do! upsertObjectCache graceStatus.Index.Values
                                                             do! writeGraceStatusFileWithRemoteReferenceBoundary graceStatus boundary CancellationToken.None
                                                             t2.Value <- 100.0
                                                             return graceStatus

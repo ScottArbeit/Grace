@@ -757,7 +757,7 @@ module Branch =
     /// Builds local status from a whole-tree server response, and returns it only when it is one complete tree with matching hashes.
     let internal validatedSelectedTreeStatus (currentStatus: GraceStatus) (directoryVersionDtos: IEnumerable<DirectoryVersionDto>) =
         directoryVersionDtos
-        |> Seq.map (fun dto -> dto.DirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
+        |> Seq.map (fun dto -> confirmedLocalDirectoryVersion dto.DirectoryVersion DateTime.UtcNow)
         |> selectedReferenceTargetStatus currentStatus
         |> Result.bind (fun selectedStatus ->
             Grace.CLI.LocalStateDb.validateCompleteStatusTree selectedStatus
@@ -1642,7 +1642,7 @@ module Branch =
         | SaveStopped error -> error
         | ex -> GraceError.Create $"{ExceptionResponse.Create ex}" correlationId
 
-    /// Uploads a save's new DirectoryVersions, reading the previous tree through `readSavedTree`. A previous root the
+    /// Uploads a save's new DirectoryVersions, using `readSavedTree` when local references are incomplete. A previous root the
     /// server no longer has is read as the typed missing answer, so the save proceeds from local status and its own
     /// answer names what to rebuild.
     let internal uploadSaveDirectoryVersionsWith
@@ -1654,17 +1654,9 @@ module Branch =
         (uploadedFileVersions: FileVersion array)
         =
         task {
-            let! savedDirectoryVersionsResult = readSavedTree previousGraceStatus.RootDirectoryId
+            let! savedTreeResult = resolveSaveInputs recoveryOperations previousGraceStatus readSavedTree newDirectoryVersions uploadedFileVersions
 
-            let! savedTreeResult =
-                resolveSavedTreeFileVersions
-                    recoveryOperations
-                    previousGraceStatus.RootDirectoryId
-                    savedDirectoryVersionsResult
-                    newDirectoryVersions
-                    uploadedFileVersions
-
-            let savedDirectoryVersions, uploadedFileVersions =
+            let savedDirectoryVersions, uploadedFileVersions, serverDirectories =
                 match savedTreeResult with
                 | Ok resolved -> resolved
                 | Error error -> raise (SaveStopped(saveStoppedError "Error retrieving saved directory versions" error))
@@ -1681,13 +1673,13 @@ module Branch =
                     (syncGraceStatusRootDirectoryHash newGraceStatus)
                     newDirectoryVersions
                     directoryVersionsToSave
-                    savedDirectoryVersions
+                    serverDirectories
                 with
             | Ok outcome -> return { outcome with GraceStatus = syncGraceStatusRootDirectoryHash outcome.GraceStatus }
             | Error error -> return raise (SaveStopped(saveStoppedError "Error uploading directory versions" error))
         }
 
-    /// Uploads a save's new DirectoryVersions, reading the previous tree from Grace Server.
+    /// Uploads a save's new DirectoryVersions, reading the previous tree from Grace Server only when needed.
     let private uploadSaveDirectoryVersions
         (recoveryOperations: MissingDirectoryVersionRecoveryOperations)
         (previousGraceStatus: GraceStatus)
@@ -4597,7 +4589,7 @@ module Branch =
                                 saveParameters.CorrelationId <- getCorrelationId parseResult
 
                                 let! savedDirectoryVersionsResult =
-                                    getSavedDirectoryVersionsForRootDirectory previousGraceStatus.RootDirectoryId (getCorrelationId parseResult)
+                                    getSavedDirectoryVersionsForSave previousGraceStatus newDirectoryVersions uploadedFileVersions (getCorrelationId parseResult)
 
                                 let savedDirectoryVersions =
                                     match savedDirectoryVersionsResult with
@@ -4612,6 +4604,7 @@ module Branch =
 
                                 match! DirectoryVersion.SaveDirectoryVersions saveParameters with
                                 | Ok returnValue ->
+                                    retainSavedReferences newDirectoryVersions saveParameters.DirectoryVersions
                                     t |> setProgressTaskValue showOutput 100.0
 
                                     return Ok(showOutput, parseResult, parameters, currentBranch, $"Save created prior to branch switch.")
@@ -5148,7 +5141,7 @@ module Branch =
                                         else
                                             let selectedDirectories =
                                                 directoryDtos
-                                                |> Seq.map (fun directory -> directory.DirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow)
+                                                |> Seq.map (fun directory -> confirmedLocalDirectoryVersion directory.DirectoryVersion DateTime.UtcNow)
                                                 |> Seq.toArray
 
                                             let targetStatus =
@@ -6009,7 +6002,7 @@ module Branch =
 
                                     directoryVersionDtos
                                     |> Seq.map (fun dv -> dv.DirectoryVersion)
-                                    |> Seq.map (fun dv -> dv.ToLocalDirectoryVersion(dv.CreatedAt.ToDateTimeUtc()))
+                                    |> Seq.map (fun dv -> confirmedLocalDirectoryVersion dv (dv.CreatedAt.ToDateTimeUtc()))
                                     |> Seq.map (fun dv -> dv.Files)
                                     |> Seq.concat
                                     |> Seq.iter (fun file ->

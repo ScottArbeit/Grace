@@ -466,6 +466,31 @@ module LocalStateDbTests =
                 Assert.That(storedStatus.RootDirectoryBlake3Hash, Is.EqualTo(rootBlake3))
             })
 
+    /// Both local snapshots keep the confirmed reference, including after an incremental status write.
+    [<Test>]
+    let ``saved file metadata survives status and object cache writes`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let id = Guid.NewGuid()
+                let file = createFileVersion "a" "sha" false 1L (getCurrentInstant ()) DateTime.UtcNow
+                let root = createDirectoryVersion configuration id Constants.RootDirectoryPath "root" Array.empty [| file |] 1L DateTime.UtcNow
+                let saved = Grace.CLI.Services.confirmedLocalDirectoryVersion root.ToDirectoryVersion DateTime.UtcNow
+                let status = { createTestStatus id root.Sha256Hash 123L with Index = GraceIndex(); RootDirectoryBlake3Hash = root.Blake3Hash }
+                status.Index[id] <- saved
+                do! LocalStateDb.replaceStatusSnapshot path status
+                let! first = LocalStateDb.readStatusSnapshot path
+                Grace.CLI.Services.trySavedContentReference id first.Index[id].Files[0] |> should equal (Some FileContentReference.WholeFileContent)
+                do! LocalStateDb.applyStatusIncremental path status [ saved ] Seq.empty
+                do! LocalStateDb.upsertObjectCache path [ saved ]
+                let! second = LocalStateDb.readStatusSnapshot path
+                use connection = openRawConnection path
+                use command = connection.CreateCommand()
+                command.CommandText <- "SELECT saved_content_reference FROM object_cache_directory_files WHERE relative_path = 'a';"
+                Assert.That(command.ExecuteScalar(), Is.EqualTo(second.Index[id].Files[0].SavedContentReference.Value))
+            })
+
+
     /// Missing-cursor recovery inserts a boundary only while the complete materialized status root remains current.
     [<Test; Category("CurrentBranchCursorReplay")>]
     let ``missing remote reference boundary is established by exact local root CAS`` () =
