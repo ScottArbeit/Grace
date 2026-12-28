@@ -18,30 +18,11 @@ module Selectors =
     let private secondId = Guid.NewGuid()
     let private newestTag = [| "tag"; "--tag"; "v2" |]
 
-    let private twoHashes =
-        [|
-            "sha"
-            "--sha256-hash-1"
-            firstHash
-            "--sha256-hash-2"
-            secondHash
-        |]
+    let private twoHashes = [| "sha"; "--sha256-hash-1"; firstHash; "--sha256-hash-2"; secondHash |]
 
-    let private twoBlake3Hashes =
-        [|
-            "blake3"
-            "--blake3-hash-1"
-            firstHash
-            "--blake3-hash-2"
-            secondHash
-        |]
+    let private twoBlake3Hashes = [| "blake3"; "--blake3-hash-1"; firstHash; "--blake3-hash-2"; secondHash |]
 
-    let private oneId =
-        [|
-            "directoryid"
-            "--directory-version-id-1"
-            string firstId
-        |]
+    let private oneId = [| "directoryid"; "--directory-version-id-1"; string firstId |]
 
     let private twoIds =
         [|
@@ -52,21 +33,38 @@ module Selectors =
             string secondId
         |]
 
+    let mutable private pageStore: FileDiffPages.Store option = None
+
     /// Dispatches only the action compiled into this test assembly. No Grace entry point is loaded.
     let private runWithOutput json reject (arguments: string array) =
         jsonOutput <- json
         requests.Clear()
         tagRequests.Clear()
+        fileReads.Clear()
+        fileRoutes.Clear()
+        downloads.Clear()
         workingTreeAccesses <- 0
         rejectDiff <- reject
-        let parsed = Diff.Build.Parse arguments
+        rejectCursor <- reject && Array.contains "--cursor" arguments
+
+        let parsed =
+            match pageStore with
+            | Some store -> (LocalFileDiff.buildWith store id).Parse arguments[1..]
+            | None when arguments[0] = "file" ->
+                let store = { FileDiffPages.defaults with ApplicationData = fun () -> Path.Combine(Path.GetTempPath(), "selector-" + string fileRepo) }
+                (LocalFileDiff.buildWith store id).Parse arguments[1..]
+            | None -> Diff.Build.Parse arguments
+
         Assert.That(parsed.Errors, Is.Empty)
         let action = parsed.CommandResult.Command.Action :?> AsynchronousCommandLineAction
         Assert.That(action.GetType().Assembly, Is.EqualTo(typeof<Request>.Assembly))
         let saved = AnsiConsole.Console
+        let previous = Console.Out
         use output = new StringWriter()
 
         try
+            Console.SetOut output
+
             AnsiConsole.Console <-
                 AnsiConsole.Create(
                     AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput output, Enrichment = ProfileEnrichment(UseDefaultEnrichers = false))
@@ -75,15 +73,462 @@ module Selectors =
             // The stand-in writes JSON through Spectre. Keep it from wrapping inside an error string.
             AnsiConsole.Profile.Width <- 4096
 
-            let code =
-                action
-                    .InvokeAsync(parsed, CancellationToken.None)
-                    .GetAwaiter()
-                    .GetResult()
+            let code = action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult()
 
             code, output.ToString()
         finally
+            Console.SetOut previous
             AnsiConsole.Console <- saved
+
+    /// Exercise the linked file action against verified and corrupt synthetic cache entries.
+    [<Test>]
+    let ``file pins both requests and preserves old deletion positions without repairing the cache`` () =
+        let args =
+            [|
+                "file"
+                "--path"
+                "a.txt"
+                "--from-reference-id"
+                string v2.ReferenceId
+                "--to-reference-id"
+                string v1.ReferenceId
+                "--from-branch-name"
+                "MaIn"
+            |]
+
+        cachePath <- Path.Combine(Path.GetTempPath(), Path.GetRandomFileName())
+        let cache = new FileStream(cachePath, FileMode.CreateNew, FileAccess.Write)
+
+        use cleanup =
+            { new IDisposable with
+                member _.Dispose() =
+                    cache.Dispose()
+                    File.Delete(cachePath)
+            }
+
+        cache.Write(fileBytes[v2.ReferenceId])
+        cache.Dispose()
+        let code, output = runWithOutput false false args
+        Assert.That(code, Is.Zero, output)
+        Assert.That(output, Does.Contain("Deleted 2: old"))
+        Assert.That(output, Does.Contain(string fileBranch))
+        Assert.That(fileReads |> Seq.toList, Is.EqualTo([ v2.ReferenceId; v1.ReferenceId; v2.ReferenceId; v1.ReferenceId ]))
+        Assert.That(fileRoutes[0], Is.EqualTo(("", "MaIn")))
+        Assert.That(fileRoutes[1], Is.EqualTo((string fileBranch, "")))
+        Assert.That(downloads |> Seq.toList, Is.EqualTo([ v1.ReferenceId ]))
+        Assert.That(workingTreeAccesses, Is.Zero)
+        Assert.That(requests, Is.Empty)
+        let jsonCode, json = runWithOutput true false args
+        Assert.That(jsonCode, Is.Zero, json)
+        Assert.That(json, Does.Contain("FromBranchId"))
+        Assert.That(json, Does.Contain("DiffPlex"))
+        let denied, message = runWithOutput true true args
+        Assert.That(denied, Is.Not.Zero)
+        Assert.That(message, Does.Not.Contain("old"))
+        Assert.That(File.ReadAllBytes(cache.Name), Is.EqualTo(fileBytes[v2.ReferenceId]))
+
+    /// Different bytes must never disappear behind a text comparison.
+    [<Test>]
+    let ``file distinguishes BOM whitespace and invalid text and realigns a shifted suffix`` () =
+        let args =
+            [|
+                "file"
+                "--path"
+                "a.txt"
+                "--from-reference-id"
+                string v2.ReferenceId
+                "--to-reference-id"
+                string v1.ReferenceId
+            |]
+
+        let original = fileBytes[v2.ReferenceId]
+        cachePath <- Path.Combine(Path.GetTempPath(), Path.GetRandomFileName())
+
+        try
+            for text in [ "\uFEFFsame\nnew"; "  same\r\nnew" ] do
+                fileBytes[v2.ReferenceId] <- System.Text.Encoding.UTF8.GetBytes(text)
+                let code, output = runWithOutput false false args
+                Assert.That(code, Is.Zero, output)
+                Assert.That(output, Does.Contain("Bytes differ"))
+                Assert.That(output, Does.Not.Contain("No differences"))
+
+            fileBytes[v2.ReferenceId] <- [| 0xffuy |]
+            let failed, error = runWithOutput true false args
+            Assert.That(failed, Is.Not.Zero)
+            Assert.That(error, Does.Contain("decode"))
+            fileBytes[v2.ReferenceId] <- System.Text.Encoding.UTF8.GetBytes(String('x', 5000) + "\nsame\nnew")
+            let shifted, text = runWithOutput false false args
+            Assert.That(shifted, Is.Zero, text)
+            Assert.That(text, Does.Contain("= old 2 new 1+0 [LF] same"))
+            Assert.That(text, Does.Contain("= old 3 new 2+0 [] new"))
+            Assert.That(downloads.Count, Is.EqualTo(2))
+        finally
+            fileBytes[v2.ReferenceId] <- original
+
+    /// Run both sides through the linked command with isolated bytes.
+    let private compareText before after =
+        let savedOld, savedNew = fileBytes[v2.ReferenceId], fileBytes[v1.ReferenceId]
+        let bytes (s: string) = System.Text.Encoding.UTF8.GetBytes s
+
+        try
+            fileBytes[v2.ReferenceId] <- bytes before
+            fileBytes[v1.ReferenceId] <- bytes after
+            cachePath <- Path.Combine(Path.GetTempPath(), Path.GetRandomFileName())
+
+            let code, output =
+                runWithOutput
+                    false
+                    false
+                    [|
+                        "file"
+                        "--path"
+                        "a.txt"
+                        "--from-reference-id"
+                        string v2.ReferenceId
+                        "--to-reference-id"
+                        string v1.ReferenceId
+                    |]
+
+            Assert.That(code, Is.Zero)
+            output
+        finally
+            fileBytes[v2.ReferenceId] <- savedOld
+            fileBytes[v1.ReferenceId] <- savedNew
+
+    [<Test>]
+    let ``inline spacing and deletions preserve both positions across repeated context and gaps`` () =
+        let text = compareText "a\nremove\nb\nc\nx = 1\nd\ne\nf\ng\nh\nlast" "a\nb\nc\nx  = 1\nd\ne\nf\ng\nh"
+
+        for expected in
+            [
+                "Deleted 2: remove"
+                "Unchanged old 3 new 2: b"
+                "Deleted 5: x = 1"
+                "Inserted 4: x  = 1"
+                "Unchanged old 10 new 9: h"
+                "Deleted 11: last"
+            ] do
+            Assert.That(text, Does.Contain(expected))
+
+    [<Test>]
+    let ``seventeen inserted lines preserve the entire shifted suffix including a long Unicode line`` () =
+        let lines = Array.init 50000 (fun i -> $"line {i + 1}")
+        lines[123] <- String('x', 4095) + "😀" + String('y', 90000)
+        let inserted = Array.init 17 (fun i -> $"extra {i}")
+        let before = String.concat "\r\n" lines
+        let after = String.concat "\r\n" (Array.concat [ lines[..9]; inserted; lines[10..] ])
+        let text = compareText before after
+        let rows = text.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+
+        let count (marker: string) =
+            rows
+            |> Array.filter (fun row -> row.StartsWith(marker, StringComparison.Ordinal))
+            |> Array.length
+
+        Assert.That(count "- ", Is.Zero)
+        Assert.That(count "+ ", Is.EqualTo(17))
+        Assert.That(text, Does.Contain("= old 124 new 141+4095 [] 😀"))
+        Assert.That(text, Does.Contain("= old 50000 new 50017+0 [] line 50000"))
+        Assert.That(downloads.Count, Is.EqualTo(2))
+
+    [<Test>]
+    let ``full tree compares through synthetic configuration in silent and verbose modes`` () =
+        try
+            fullTree <- true
+            quiet <- true
+            treeReads.Clear()
+            Assert.That(compareText "left" "right", Is.Empty)
+            Assert.That(treeReads.Count, Is.EqualTo(2))
+            quiet <- false
+            diagnostics <- true
+            let text = compareText "left" "right"
+            Assert.That(text, Does.Contain("FromBranchId"))
+            Assert.That(text, Does.Contain("ToBranchId"))
+        finally
+            fullTree <- false
+            quiet <- false
+            diagnostics <- false
+
+    /// A profile can be redirected. Grace's own storage components must never redirect writes.
+    [<Test>]
+    let ``linked application data is allowed but linked Grace storage is refused`` () =
+        let root = Directory.CreateTempSubdirectory("diff-link-")
+
+        try
+            let target = root.CreateSubdirectory("target")
+            let link = Path.Combine(root.FullName, "redirect")
+
+            try
+                Directory.CreateSymbolicLink(link, target.FullName) |> ignore
+            with :? UnauthorizedAccessException when OperatingSystem.IsWindows() ->
+                Assert.Ignore("Creating test symlinks requires Windows Developer Mode or symlink privileges.")
+
+            let parent = Path.Combine(link, "local")
+            let store = { FileDiffPages.defaults with ApplicationData = fun () -> parent }
+            FileDiffPages.prepare store
+            let grace = Path.Combine(parent, "Grace")
+            Directory.Move(grace, Path.Combine(parent, "original"))
+            Directory.CreateSymbolicLink(grace, Path.Combine(parent, "original")) |> ignore
+            let error = Assert.Throws<InvalidOperationException>(fun () -> FileDiffPages.prepare store)
+            Assert.That(error.Message, Does.Contain("linked"))
+            Assert.That(error.Message, Does.Not.Contain(root.FullName))
+        finally
+            root.Delete(true)
+
+    /// Cleanup failures must not make nonstored comparisons depend on a writable page store.
+    [<Test>]
+    let ``only cursors and large JSON require storage before downloading`` () =
+        let original = fileBytes[v2.ReferenceId]
+
+        let args =
+            [|
+                "file"
+                "--path"
+                "a.txt"
+                "--from-reference-id"
+                string v2.ReferenceId
+                "--to-reference-id"
+                string v1.ReferenceId
+            |]
+
+        try
+            pageStore <- Some { FileDiffPages.defaults with ApplicationData = fun () -> "" }
+
+            for json in [ true; false ] do
+                let status, output = runWithOutput json false args
+                Assert.That(status, Is.Zero, output)
+                Assert.That(output, Does.Contain("old"))
+
+            fileBytes[v2.ReferenceId] <- Array.create 280000 97uy
+            Assert.That(fst (runWithOutput false false args), Is.Zero)
+
+            for request in [ args; Array.append args [| "--cursor"; "absent" |] ] do
+                let unavailable, diagnostic = runWithOutput true false request
+                Assert.That(unavailable, Is.Not.Zero)
+                Assert.That(diagnostic, Does.Contain("storage"))
+                Assert.That(downloads, Is.Empty)
+        finally
+            fileBytes[v2.ReferenceId] <- original
+            pageStore <- None
+
+    [<Test>]
+    let ``temporary pages preserve order verify access and remove only owned results`` () =
+        let root = Directory.CreateTempSubdirectory("diff-test-")
+        let original = fileBytes[v2.ReferenceId]
+        let mutable now = DateTime.UtcNow
+        let store = { FileDiffPages.defaults with ApplicationData = (fun () -> root.FullName); Clock = fun () -> now }
+
+        let args =
+            [|
+                "file"
+                "--path"
+                "a.txt"
+                "--from-reference-id"
+                string v2.ReferenceId
+                "--to-reference-id"
+                string v1.ReferenceId
+            |]
+
+        let run cursor =
+            let parameters = if cursor = "" then args else Array.append args [| "--cursor"; cursor |]
+            runWithOutput true false parameters
+
+        let page cursor =
+            let code, json = run cursor
+            Assert.That(code, Is.Zero, json)
+            Assert.That(System.Text.Encoding.UTF8.GetByteCount json, Is.LessThan(524288))
+            use doc = System.Text.Json.JsonDocument.Parse(json)
+            doc.RootElement.GetProperty("ReturnValue").GetProperty("Page").Clone()
+
+        let storage = Path.Combine(root.FullName, "Grace", "Temporary", "file-diff-1625")
+        let owned () = Directory.GetFiles(storage, "*.gdiff") |> Array.length
+
+        try
+            pageStore <- Some store
+            FileDiffPages.prepare store
+            let unrelated = Path.Combine(storage, "unrelated.gdiff")
+            File.WriteAllText(unrelated, "keep")
+            let text = String('a', 4095) + "😀" + String('z', 280000)
+            fileBytes[v2.ReferenceId] <- System.Text.Encoding.UTF8.GetBytes text
+            cachePath <- Path.Combine(root.FullName, "absent")
+            let first = page ""
+            let cursor = first.GetProperty("NextCursor").GetString()
+            Assert.That(owned (), Is.EqualTo(2))
+            Assert.That(fst (run (cursor + "x")), Is.Not.Zero)
+            let changed = fileBytes[v2.ReferenceId]
+            fileBytes[v2.ReferenceId] <- original
+            Assert.That(fst (run cursor), Is.Not.Zero)
+            Assert.That(downloads, Is.Empty)
+            fileBytes[v2.ReferenceId] <- changed
+            let retry = Array.append args [| "--cursor"; cursor |]
+            let reversed = Array.copy retry
+            reversed[4] <- args[6]
+            reversed[6] <- args[4]
+            Assert.That(fst (runWithOutput true false reversed), Is.Not.Zero)
+            Assert.That(downloads, Is.Empty)
+            let denied, error = runWithOutput true true retry
+            Assert.That(owned (), Is.EqualTo(2))
+            Assert.That(downloads, Is.Empty)
+            Assert.That(fileReads.Count, Is.EqualTo(1))
+            Assert.That(denied, Is.Not.Zero)
+            Assert.That(error, Does.Not.Contain("zzzz"))
+            let other = System.Text.StringBuilder()
+            let restored = System.Text.StringBuilder()
+            let mutable current = first
+            let mutable finished = false
+
+            while not finished do
+                for row in current.GetProperty("Rows").EnumerateArray() do
+                    for side, buffer in [ "Old", restored; "New", other ] do
+                        let part = row.GetProperty(side)
+
+                        if part.ValueKind <> System.Text.Json.JsonValueKind.Null then
+                            buffer.Append(part.GetProperty("Text").GetString()).Append(part.GetProperty("Ending").GetString())
+                            |> ignore
+
+                            if side = "Old" then
+                                Assert.That(
+                                    part.GetProperty("Offset").GetInt64()
+                                    + int64 (part.GetProperty("Text").GetString().Length),
+                                    Is.EqualTo(int64 restored.Length)
+                                )
+
+                finished <- current.GetProperty("Complete").GetBoolean()
+
+                if not finished then
+                    current <- page (current.GetProperty("NextCursor").GetString())
+                    Assert.That(downloads, Is.Empty)
+                    Assert.That(fileReads.Count, Is.EqualTo(2))
+
+            Assert.That(restored.ToString(), Is.EqualTo(text))
+            Assert.That(other.ToString(), Is.EqualTo("same\nnew"))
+            Assert.That(owned (), Is.EqualTo(1))
+            Assert.That(fst (run cursor), Is.Not.Zero)
+            let expiry = (page "").GetProperty("NextCursor").GetString()
+            now <- now.AddMinutes(25.)
+            page expiry |> ignore
+            now <- now.AddMinutes(25.)
+            page expiry |> ignore
+            now <- now.AddMinutes(31.)
+            fileBytes[v2.ReferenceId] <- original
+            Assert.That(fst (runWithOutput false false args), Is.Zero)
+            Assert.That(owned (), Is.EqualTo(1))
+            fileBytes[v2.ReferenceId] <- changed
+            Assert.That(fst (run expiry), Is.Not.Zero)
+            Assert.That(owned (), Is.EqualTo(1))
+
+            for limited in [ { store with PerResult = 4096L }; { store with Aggregate = 4096L } ] do
+                pageStore <- Some limited
+                Assert.That(fst (run ""), Is.Not.Zero)
+                Assert.That(owned (), Is.EqualTo(1))
+
+            pageStore <- Some store
+
+            let common =
+                String('x', 4095)
+                + "😀"
+                + String('y', 90000)
+                + "\r\n"
+                + String.replicate 50000 "same\n"
+
+            let oldNew = fileBytes[v1.ReferenceId]
+
+            try
+                fileBytes[v2.ReferenceId] <- System.Text.Encoding.UTF8.GetBytes(common + "old\nlast")
+                fileBytes[v1.ReferenceId] <- System.Text.Encoding.UTF8.GetBytes("insert\n" + common + "new\nlast")
+                let result = page ""
+                Assert.That(result.GetProperty("Complete").GetBoolean(), Is.True)
+                let rows = result.GetProperty("Rows")
+                Assert.That(rows.GetArrayLength(), Is.EqualTo(4))
+                let range = rows[1].GetProperty("Unchanged")
+                Assert.That(range.GetProperty("OldStart").GetInt64(), Is.EqualTo(1L))
+                Assert.That(range.GetProperty("NewStart").GetInt64(), Is.EqualTo(2L))
+                Assert.That(range.GetProperty("Count").GetInt64(), Is.EqualTo(50001L))
+                Assert.That(rows[2].GetProperty("Old").GetProperty("Text").GetString(), Is.EqualTo("old"))
+                Assert.That(rows[2].GetProperty("New").GetProperty("Line").GetInt64(), Is.EqualTo(50003L))
+                Assert.That(rows[3].GetProperty("Unchanged").GetProperty("OldStart").GetInt64(), Is.EqualTo(50003L))
+                let prefix = String('\u0001', 80000)
+                fileBytes[v2.ReferenceId] <- System.Text.Encoding.UTF8.GetBytes(prefix + "A")
+                fileBytes[v1.ReferenceId] <- System.Text.Encoding.UTF8.GetBytes(prefix + "B")
+                let escaped = page ""
+                Assert.That(escaped.GetProperty("Complete").GetBoolean(), Is.False)
+                let escapedRows = escaped.GetProperty("Rows")
+                Assert.That(escapedRows[0].GetProperty("Old").GetProperty("Text").GetString(), Is.EqualTo(prefix.Substring(0, 4096)))
+            finally
+                fileBytes[v1.ReferenceId] <- oldNew
+
+            Assert.That(File.ReadAllText(unrelated), Is.EqualTo("keep"))
+        finally
+            fileBytes[v2.ReferenceId] <- original
+            pageStore <- None
+            root.Delete(true)
+
+    [<Test>]
+    let ``concurrent compute and output release the gate and reservations expire on crash`` () =
+        let root = Directory.CreateTempSubdirectory("diff-race-")
+        let mutable now = DateTime.UtcNow
+        let store = { FileDiffPages.defaults with ApplicationData = (fun () -> root.FullName); Clock = (fun () -> now); PerResult = 1024L; Aggregate = 2048L }
+        let key = Array.zeroCreate<byte> 32
+        let record = System.Text.Encoding.UTF8.GetBytes("[{}]")
+        let create () = FileDiffPages.create store key [ record; record ] CancellationToken.None
+
+        try
+            let mutable nested = ""
+
+            let slow =
+                seq {
+                    let contender = System.Threading.Tasks.Task.Run(fun () -> create ())
+                    Assert.That(contender.Wait(TimeSpan.FromSeconds 4.), Is.True)
+                    nested <- contender.Result
+                    // One active reservation and one stored result leave less than 900 bytes.
+                    Assert.Throws<InvalidOperationException>(fun () ->
+                        FileDiffPages.create store key [ Array.zeroCreate 900 ] CancellationToken.None
+                        |> ignore)
+                    |> ignore
+
+                    yield record
+                    yield record
+                }
+
+            let first = FileDiffPages.create store key slow CancellationToken.None
+            let read token = FileDiffPages.read store key token (fun _ -> 0)
+            Assert.That(FileDiffPages.read store key first (fun _ -> read nested), Is.Zero)
+
+            for _ in 1..57 do
+                now <- now.AddMinutes(25.)
+                Assert.That(read first, Is.Zero)
+
+            now <- now.AddMinutes(16.)
+
+            Assert.Throws<InvalidOperationException>(fun () -> read first |> ignore)
+            |> ignore
+
+            let interrupted =
+                seq {
+                    yield record
+                    failwith "interrupted"
+                }
+
+            Assert.Catch(fun () -> FileDiffPages.create store key interrupted CancellationToken.None |> ignore)
+            |> ignore
+
+            let completed = create ()
+            let storage = Path.Combine(root.FullName, "Grace", "Temporary", "file-diff-1625")
+            let file = Path.Combine(storage, completed.Split('.')[0] + ".gdiff")
+            let orphan = Path.ChangeExtension(file, "pending")
+            File.Move(file, orphan)
+            // A producer may die after writing its ownership marker, before the expiry or length.
+            do
+                use partial = File.OpenWrite orphan
+                partial.SetLength(int64 ("GraceFileDiff1625v2".Length + 16))
+
+            FileDiffPages.prepare store
+            Assert.That(File.Exists orphan, Is.False)
+            use busy = File.Open(Path.Combine(storage, ".lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+            let error = Assert.Throws<InvalidOperationException>(fun () -> FileDiffPages.prepare store)
+            Assert.That(error.Message, Does.Contain("busy"))
+        finally
+            root.Delete(true)
 
     /// Exercise the default human-readable output.
     let private run reject arguments = runWithOutput false reject arguments
@@ -125,22 +570,21 @@ module Selectors =
 
             Assert.That(
                 requests.ToArray(),
-                Is.EqualTo [| ReadSave
-                              UploadFiles
-                              UploadDirectories
-                              CreateSave rootId
-                              ById(recordedRootId, rootId) |],
+                Is.EqualTo
+                    [|
+                        ReadSave
+                        UploadFiles
+                        UploadDirectories
+                        CreateSave rootId
+                        ById(recordedRootId, rootId)
+                    |],
                 output
             )
 
             let again, unchanged = run false [| "save" |]
             Assert.That(again, Is.Zero, unchanged)
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| ReadSave
-                              ById(rootId, rootId) |]
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| ReadSave; ById(rootId, rootId) |])
 
             Assert.That(unchanged, Does.Contain "No differences found."))
 
@@ -151,11 +595,7 @@ module Selectors =
             let code, output = run false [| "save" |]
             Assert.That(code, Is.Zero, output)
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| ReadSave
-                              ById(recordedRootId, recordedRootId) |]
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| ReadSave; ById(recordedRootId, recordedRootId) |])
 
             Assert.That(output, Does.Contain "No differences found."))
 
@@ -175,13 +615,7 @@ module Selectors =
             let code, output = run false [| verb |]
             Assert.That(code, Is.Zero, output)
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| UploadFiles
-                              UploadDirectories
-                              CreateSave rootId
-                              ById(expected, rootId) |]
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId; ById(expected, rootId) |])
 
             Assert.That(output, Does.Contain "Change from-diff.txt"))
 
@@ -193,19 +627,16 @@ module Selectors =
     let ``diff save stops at the first failure`` (step: string, message: string) =
         withoutWatch true (fun () ->
             rejectLookup <- step = "lookup"
-            if step = "empty" then latestSave <- None
+
+            if step = "empty" then
+                latestSave <- None
+
             rejectSave <- step = "save"
             let code, output = runWithOutput true (step = "diff") [| "save" |]
             Assert.That(code, Is.EqualTo(-1), output)
             use document = System.Text.Json.JsonDocument.Parse output
 
-            Assert.That(
-                document
-                    .RootElement
-                    .GetProperty("Error")
-                    .GetString(),
-                Does.Contain message
-            )
+            Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain message)
 
             let expected =
                 [|
@@ -214,7 +645,8 @@ module Selectors =
                         UploadFiles
                         UploadDirectories
                         CreateSave rootId
-                    if step = "diff" then ById(recordedRootId, rootId)
+                    if step = "diff" then
+                        ById(recordedRootId, rootId)
                 |]
 
             Assert.That(requests.ToArray(), Is.EqualTo expected))
@@ -229,13 +661,7 @@ module Selectors =
         Assert.That(code, Is.Zero, output)
         use document = System.Text.Json.JsonDocument.Parse output
 
-        Assert.That(
-            document
-                .RootElement
-                .GetProperty("ReturnValue")
-                .GetRawText(),
-            Does.Contain "from-diff.txt"
-        )
+        Assert.That(document.RootElement.GetProperty("ReturnValue").GetRawText(), Does.Contain "from-diff.txt")
 
     /// A prefix cannot select a Tag or submit a comparison.
     [<Test>]
@@ -246,13 +672,7 @@ module Selectors =
         Assert.That(code, Is.EqualTo(-1), output)
         use document = System.Text.Json.JsonDocument.Parse output
 
-        Assert.That(
-            document
-                .RootElement
-                .GetProperty("Error")
-                .GetString(),
-            Does.Contain "No Tag named 'V'"
-        )
+        Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain "No Tag named 'V'")
 
     /// A success must send precisely one comparison and print the reply from that comparison.
     let private expectDiff arguments (expected: Request) =
@@ -282,14 +702,7 @@ module Selectors =
 
     /// Only an omitted second hash selects the current root.
     [<Test>]
-    let ``one SHA-256 hash compares with the current root`` () =
-        expectDiff
-            [|
-                "sha"
-                "--sha256-hash-1"
-                firstHash
-            |]
-            (BySha(firstHash, rootHash))
+    let ``one SHA-256 hash compares with the current root`` () = expectDiff [| "sha"; "--sha256-hash-1"; firstHash |] (BySha(firstHash, rootHash))
 
     /// The hashes must stay in the order the caller supplied.
     [<Test>]
@@ -337,14 +750,7 @@ module Selectors =
             let code, output = run false oneId
             Assert.That(code, Is.Zero, output)
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| UploadFiles
-                              UploadDirectories
-                              CreateSave rootId
-                              ById(firstId, rootId) |],
-                output
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId; ById(firstId, rootId) |], output)
 
             Assert.That(output, Does.Contain "Change from-diff.txt")
             Assert.That(statusRoot, Is.EqualTo rootId)
@@ -368,12 +774,7 @@ module Selectors =
             rejectSave <- true
             let code, output = run false oneId
 
-            Assert.That(
-                requests.ToArray(),
-                Is.EqualTo [| UploadFiles
-                              UploadDirectories
-                              CreateSave rootId |]
-            )
+            Assert.That(requests.ToArray(), Is.EqualTo [| UploadFiles; UploadDirectories; CreateSave rootId |])
 
             Assert.That(code, Is.Not.Zero, output)
             Assert.That(output, Does.Contain "Save refused")

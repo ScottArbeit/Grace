@@ -49,6 +49,8 @@
 		<Compile Include="Library\LibrarySynchronization.CLI.fs" />
 		<Compile Include="Library\LibraryWatch.CLI.fs" />
 		<Compile Include="Command\Library.CLI.fs" />
+		<Compile Include="Command\FileDiffPages.CLI.fs" />
+		<Compile Include="Command\LocalFileDiff.CLI.fs" />
 		<Compile Include="Command\Diff.CLI.fs" />
 		<Compile Include="Command\Branch.CLI.fs" />
 		<Compile Include="Command\DirectoryVersion.CLI.fs" />

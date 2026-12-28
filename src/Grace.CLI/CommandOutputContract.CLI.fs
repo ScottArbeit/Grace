@@ -73,15 +73,7 @@ module CommandOutputContract =
 
     /// Models command schema document values passed between the parser and command output contract handlers.
     type CommandSchemaDocument =
-        {
-            Status: string
-            Source: string
-            Envelope: string
-            ReturnValueContract: string
-            SuccessSchema: obj
-            ErrorSchema: obj
-            Notes: string list
-        }
+        { Status: string; Source: string; Envelope: string; ReturnValueContract: string; SuccessSchema: obj; ErrorSchema: obj; Notes: string list }
 
     /// Defines structured data exchanged by CLI helpers.
     type CommandExampleDocument = { Name: string; Description: string; Document: obj }
@@ -159,13 +151,7 @@ module CommandOutputContract =
 
     /// Describes the placeholder `ReturnValue` published for a command whose success output still needs migration.
     let private incompleteReturnValueSchema reason =
-        schemaObject
-            "Incomplete command output contract"
-            [
-                "Status", scalarSchema "string"
-                "Reason", scalarSchema "string"
-            ]
-            [| "Status"; "Reason" |]
+        schemaObject "Incomplete command output contract" [ "Status", scalarSchema "string"; "Reason", scalarSchema "string" ] [| "Status"; "Reason" |]
 
     /// Builds the placeholder example that explains why a migration-required command has no `ReturnValue` example.
     let private incompleteReturnValueExample reason = box {| Status = "metadata-incomplete"; Reason = reason |}
@@ -199,8 +185,10 @@ module CommandOutputContract =
             candidate.GetInterfaces()
             |> Array.append [| candidate |]
             |> Array.tryPick (fun implemented ->
-                if implemented.IsGenericType
-                   && implemented.GetGenericTypeDefinition() = typedefof<IEnumerable<_>> then
+                if
+                    implemented.IsGenericType
+                    && implemented.GetGenericTypeDefinition() = typedefof<IEnumerable<_>>
+                then
                     Some(implemented.GetGenericArguments()[0])
                 else
                     None)
@@ -214,9 +202,11 @@ module CommandOutputContract =
                 let definition = implemented.GetGenericTypeDefinition()
                 let arguments = implemented.GetGenericArguments()
 
-                if (definition = typedefof<IDictionary<_, _>>
-                    || definition = typedefof<IReadOnlyDictionary<_, _>>)
-                   && arguments[0] = typeof<string> then
+                if
+                    (definition = typedefof<IDictionary<_, _>>
+                     || definition = typedefof<IReadOnlyDictionary<_, _>>)
+                    && arguments[0] = typeof<string>
+                then
                     Some arguments[1]
                 else
                     None
@@ -257,9 +247,7 @@ module CommandOutputContract =
             schema["items"] <- nestedSchema (resultType.GetGenericArguments()[0])
             box schema
         elif FSharpType.IsTuple resultType then
-            let itemSchemas =
-                FSharpType.GetTupleElements resultType
-                |> Array.map nestedSchema
+            let itemSchemas = FSharpType.GetTupleElements resultType |> Array.map nestedSchema
 
             let schema = Dictionary<string, obj>(StringComparer.Ordinal)
             schema["type"] <- "array"
@@ -287,12 +275,11 @@ module CommandOutputContract =
             box schema
         elif FSharpType.IsUnion(resultType, reflectionFlags) then
             let cases = FSharpType.GetUnionCases(resultType, reflectionFlags)
-            let onlyCaseFields = if cases.Length = 1 then cases[ 0 ].GetFields() else [||]
+            let onlyCaseFields = if cases.Length = 1 then cases[0].GetFields() else [||]
 
             if cases.Length = 1 && onlyCaseFields.Length = 1 then
                 nestedSchema onlyCaseFields[0].PropertyType
-            elif cases
-                 |> Array.forall (fun caseInfo -> caseInfo.GetFields().Length = 0) then
+            elif cases |> Array.forall (fun caseInfo -> caseInfo.GetFields().Length = 0) then
                 let schema = Dictionary<string, obj>(StringComparer.Ordinal)
                 schema["type"] <- "string"
                 schema["enum"] <- cases |> Array.map unionCaseName
@@ -325,11 +312,7 @@ module CommandOutputContract =
                             let schema = Dictionary<string, obj>(StringComparer.Ordinal)
                             schema["type"] <- "object"
 
-                            schema["properties"] <- Dictionary<string, obj>(
-                                [
-                                    KeyValuePair(unionCaseName caseInfo, caseValueSchema)
-                                ]
-                            )
+                            schema["properties"] <- Dictionary<string, obj>([ KeyValuePair(unionCaseName caseInfo, caseValueSchema) ])
 
                             schema["required"] <- [| unionCaseName caseInfo |]
                             box schema)
@@ -352,15 +335,14 @@ module CommandOutputContract =
             | None, None ->
                 try
                     box (JsonSchemaExporter.GetJsonSchemaAsNode(schemaSerializerOptions, resultType, schemaExporterOptions))
-                with
-                | _ -> box true
+                with _ ->
+                    box true
 
     /// Constructs a deterministic value that the unchanged Grace serializer can turn into an example document.
     let rec private representativeValue (visiting: Type list) depth (resultType: Type) : obj =
         let nestedValue nextType = representativeValue (resultType :: visiting) (depth + 1) nextType
 
-        if depth >= 16
-           || visiting |> List.exists ((=) resultType) then
+        if depth >= 16 || visiting |> List.exists ((=) resultType) then
             null
         elif resultType = typeof<string> then
             box "example"
@@ -385,9 +367,7 @@ module CommandOutputContract =
 
             FSharpValue.MakeUnion(emptyCase, [||], reflectionFlags)
         elif FSharpType.IsTuple resultType then
-            let values =
-                FSharpType.GetTupleElements resultType
-                |> Array.map nestedValue
+            let values = FSharpType.GetTupleElements resultType |> Array.map nestedValue
 
             FSharpValue.MakeTuple(values, resultType)
         elif FSharpType.IsRecord(resultType, reflectionFlags) then
@@ -399,9 +379,7 @@ module CommandOutputContract =
         elif FSharpType.IsUnion(resultType, reflectionFlags) then
             let caseInfo = FSharpType.GetUnionCases(resultType, reflectionFlags)[0]
 
-            let values =
-                caseInfo.GetFields()
-                |> Array.map (fun field -> nestedValue field.PropertyType)
+            let values = caseInfo.GetFields() |> Array.map (fun field -> nestedValue field.PropertyType)
 
             FSharpValue.MakeUnion(caseInfo, values, reflectionFlags)
         elif resultType.IsEnum then
@@ -411,7 +389,7 @@ module CommandOutputContract =
         else
             match tryStringDictionaryValueType resultType, tryCollectionElementType resultType with
             | Some valueType, _ ->
-                let dictionaryType = typedefof<Dictionary<_, _>>.MakeGenericType (typeof<string>, valueType)
+                let dictionaryType = typedefof<Dictionary<_, _>>.MakeGenericType(typeof<string>, valueType)
                 Activator.CreateInstance(dictionaryType)
             | None, Some elementType ->
                 if resultType.IsInterface then
@@ -419,13 +397,13 @@ module CommandOutputContract =
                 else
                     try
                         Activator.CreateInstance(resultType)
-                    with
-                    | _ -> box (Array.CreateInstance(elementType, 0))
+                    with _ ->
+                        box (Array.CreateInstance(elementType, 0))
             | None, None ->
                 try
                     Activator.CreateInstance(resultType)
-                with
-                | _ -> null
+                with _ ->
+                    null
 
     /// Serializes a deterministic representative through the same options used by runtime JSON output.
     let private representativeExample resultType =
@@ -433,8 +411,8 @@ module CommandOutputContract =
             let value = representativeValue [] 0 resultType
             let json = JsonSerializer.Serialize(value, resultType, Grace.Shared.Constants.JsonSerializerOptions)
             box (JsonNode.Parse(json))
-        with
-        | _ -> null
+        with _ ->
+            null
 
     /// Formats a declared CLR/F# type as concise CLI contract metadata.
     let rec private contractTypeName (resultType: Type) =
@@ -470,10 +448,7 @@ module CommandOutputContract =
 
     /// Resolves private CLI-local result records without making their implementation types public.
     let private cliLocalResultType fullName =
-        match Assembly
-                  .GetExecutingAssembly()
-                  .GetType(fullName, false)
-            with
+        match Assembly.GetExecutingAssembly().GetType(fullName, false) with
         | null -> invalidOp $"CLI output result type '{fullName}' was not found."
         | resultType -> resultType
 
@@ -583,6 +558,7 @@ module CommandOutputContract =
             "config.write", typeof<unit>
             "connect", typeof<Grace.CLI.Common.LocalOutputDto.ConnectDto>
             "diff.blake3", typeof<Grace.Types.Diff.DiffDto>
+            "diff.file", typeof<Grace.CLI.Command.LocalFileDiff.Comparison>
             "directory-version.get-zip-file", typeof<Uri>
             "history.delete", typeof<Grace.CLI.Common.LocalOutputDto.HistoryDeleteDto>
             "history.off", typeof<Grace.CLI.Common.LocalOutputDto.HistoryRecordingDto>
@@ -767,12 +743,7 @@ module CommandOutputContract =
                 "CorrelationId", scalarSchema "string"
                 "Properties", propertyBagSchema
             ]
-            [|
-                "ReturnValue"
-                "EventTime"
-                "CorrelationId"
-                "Properties"
-            |]
+            [| "ReturnValue"; "EventTime"; "CorrelationId"; "Properties" |]
 
     let private errorEnvelopeSchema =
         schemaObject
@@ -784,13 +755,7 @@ module CommandOutputContract =
                 "CorrelationId", scalarSchema "string"
                 "Properties", anySchema "GraceError serializes Properties with the shared serializer policy."
             ]
-            [|
-                "Exception"
-                "Error"
-                "EventTime"
-                "CorrelationId"
-                "Properties"
-            |]
+            [| "Exception"; "Error"; "EventTime"; "CorrelationId"; "Properties" |]
 
     /// Builds the schema document section of the machine-readable command-output contract.
     let private schemaDocument (entry: CommandContractEntry) =
@@ -845,9 +810,7 @@ module CommandOutputContract =
                         Status = "metadata-incomplete"
                         CommandId = entry.Identity.CommandId
                         ReturnValueContract = entry.ReturnValueContract.Name
-                        Reason =
-                            entry.ReturnValueContract.Notes
-                            |> String.concat " "
+                        Reason = entry.ReturnValueContract.Notes |> String.concat " "
                         Properties = cliProperties entry.Identity.CommandId entry.ReturnValueContract.Provenance
                     |}
         }
@@ -905,16 +868,8 @@ module CommandOutputContract =
                 | Schema -> []
                 | Examples ->
                     match entry.ReturnValueContract.Status with
-                    | SchemaReady ->
-                        [
-                            successExample entry
-                            errorExample entry
-                        ]
-                    | MetadataIncomplete ->
-                        [
-                            incompleteMetadataExample entry
-                            errorExample entry
-                        ]
+                    | SchemaReady -> [ successExample entry; errorExample entry ]
+                    | MetadataIncomplete -> [ incompleteMetadataExample entry; errorExample entry ]
         }
 
     /// Builds the registry identity for a command from its group path and leaf name.
@@ -941,9 +896,7 @@ module CommandOutputContract =
             | _ ->
                 match schemaObject["type"] with
                 | null -> true
-                | :? JsonArray as types ->
-                    types
-                    |> Seq.exists (fun typeName -> typeName.GetValue<string>() = "object")
+                | :? JsonArray as types -> types |> Seq.exists (fun typeName -> typeName.GetValue<string>() = "object")
                 | typeName -> typeName.GetValue<string>() = "object"
         | _, (:? JsonValue as schemaValue) when schemaValue.GetValueKind() = JsonValueKind.False -> false
         | _ -> true
@@ -959,18 +912,12 @@ module CommandOutputContract =
     let discoverLeafCommands (rootCommand: Command) =
         /// Descends one command level, accumulating the group path until a leaf command is reached.
         let rec loop path (command: Command) =
-            let subcommands =
-                command.Subcommands
-                |> Seq.cast<Command>
-                |> Seq.toList
+            let subcommands = command.Subcommands |> Seq.cast<Command> |> Seq.toList
 
             if subcommands.IsEmpty then
-                [
-                    { GroupPath = path; CommandName = command.Name }
-                ]
+                [ { GroupPath = path; CommandName = command.Name } ]
             else
-                subcommands
-                |> List.collect (fun child -> loop (path @ [ command.Name ]) child)
+                subcommands |> List.collect (fun child -> loop (path @ [ command.Name ]) child)
 
         rootCommand.Subcommands
         |> Seq.cast<Command>
@@ -992,6 +939,4 @@ module CommandOutputContract =
         ]
 
     /// Looks up the output contract for one command identity, or `None` when the command has no registry entry.
-    let tryFind identity =
-        entries
-        |> List.tryFind (fun entry -> entry.Identity = identity)
+    let tryFind identity = entries |> List.tryFind (fun entry -> entry.Identity = identity)
