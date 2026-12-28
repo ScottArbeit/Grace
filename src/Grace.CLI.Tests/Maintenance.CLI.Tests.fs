@@ -833,14 +833,14 @@ module MaintenanceCliTests =
             Directory.CreateDirectory(Path.GetDirectoryName cached) |> ignore
             File.WriteAllText(cached, "damaged content")
             use reader = File.OpenRead cached
-            let mutable waits = 0
+            let waits = ResizeArray<int>()
             let mutable peer: FileStream = null
 
             /// Keep the peer's repaired file open so a blind second replacement would fail.
-            let wait () =
-                waits <- waits + 1
+            let wait delayMs =
+                waits.Add(delayMs)
 
-                if waits = 1 && scenario <> "hold" then
+                if waits.Count = 1 && scenario <> "hold" then
                     reader.Dispose()
 
                     if scenario = "peer" then
@@ -858,11 +858,11 @@ module MaintenanceCliTests =
                     if not (isNull peer) then peer.Dispose()
 
             if scenario = "hold" then
-                Assert.That(waits, Is.EqualTo 3)
+                Assert.That(waits.ToArray(), Is.EqualTo [| 50; 100; 200; 400 |])
                 Assert.That(result.IsNone, Is.True)
                 Assert.That(File.ReadAllText cached, Is.EqualTo "damaged content")
             else
-                Assert.That(waits, Is.EqualTo 1)
+                Assert.That(waits.ToArray(), Is.EqualTo [| 50 |])
                 Assert.That(result.Value.Sha256Hash, Is.EqualTo scanned.Sha256Hash)
                 Assert.That(result.Value.Blake3Hash, Is.EqualTo scanned.Blake3Hash)
                 Assert.That(File.ReadAllText cached, Is.EqualTo "tracked content")

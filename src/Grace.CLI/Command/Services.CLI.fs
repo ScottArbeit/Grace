@@ -5196,7 +5196,7 @@ module Services =
         Path.GetFullPath(Path.Combine(objectDirectory.FullName, $"{Path.GetRandomFileName()}.gracetmp"))
 
     /// Captures the working file once and waits between attempts if a Windows reader blocks cache repair.
-    let internal copyToObjectDirectoryWithRetryDelay (wait: unit -> Task) (filePath: FilePath) : Task<FileVersion option> =
+    let internal copyToObjectDirectoryWithRetryDelay (wait: int -> Task) (filePath: FilePath) : Task<FileVersion option> =
         task {
             try
                 if File.Exists(filePath) then
@@ -5276,7 +5276,7 @@ module Services =
                             | :? IOException when File.Exists(objectFilePath) -> false
 
                     let mutable ready = movedIntoPlace
-                    let mutable retries = 3
+                    let mutable delayMs = 50
 
                     while not ready do
                         try
@@ -5290,11 +5290,11 @@ module Services =
 
                             ready <- true
                         with
-                        | ex when retries > 0
+                        | ex when delayMs <= 400
                                   && OperatingSystem.IsWindows()
                                   && (ex.HResult = 0x80070020 || ex.HResult = 0x80070005) ->
-                            retries <- retries - 1
-                            do! wait ()
+                            do! wait delayMs
+                            delayMs <- delayMs * 2
 
                     return Some(createFileVersion (FileInfo objectFilePath))
                 //return result
@@ -5314,7 +5314,7 @@ module Services =
         }
 
     /// Copies a file to the Object Directory and includes its SHA-256 hash in the object file name.
-    let copyToObjectDirectory (filePath: FilePath) = copyToObjectDirectoryWithRetryDelay (fun () -> Task.Delay(25)) filePath
+    let copyToObjectDirectory (filePath: FilePath) = copyToObjectDirectoryWithRetryDelay Task.Delay filePath
 
     /// Coordinates copy updated files to object cache core behavior for this CLI command path.
     let private copyUpdatedFilesToObjectCacheCore (progressTask: ProgressTask option) (differences: List<FileSystemDifference>) =
