@@ -14,8 +14,8 @@ module Program =
     let main argv =
         match argv with
         | [| command; kind; scenario |] when command = PhysicalDeletionActorChild.Command -> PhysicalDeletionActorChild.run kind scenario
-        | [| command; route; maxCount; evaluation; hashPrefix |] when command = BranchReferenceListHandlerChild.Command ->
-            BranchReferenceListHandlerChild.run route (int maxCount) evaluation hashPrefix
+        | [| command; route; maxCount; evaluation; selector |] when command = BranchReferenceListHandlerChild.Command ->
+            BranchReferenceListHandlerChild.run route (int maxCount) evaluation selector
         | [| command; scenario |] when command = OrganizationRecordedOwnerChild.Command -> OrganizationRecordedOwnerChild.run scenario
         | [| command; scenario |] when command = ValidationSetActorChild.Command -> ValidationSetActorChild.run scenario
         | [| command; scenario |] when command = Grace.Server.Tests.LibraryActorTests.FolderRestoreCommand ->

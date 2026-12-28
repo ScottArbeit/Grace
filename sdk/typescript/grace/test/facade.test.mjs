@@ -203,9 +203,9 @@ test("Tier 2 upload requests a server-issued URI and uploads local bytes without
 
 /**
  * Uploads one temporary file through a fake Grace and fake storage. When replacement is given, the fake Grace rewrites
- * the file while it answers getUploadUri. Returns the FileVersion Grace received, the bytes storage received, and the result.
+ * the file while it answers getUploadUri. Storage returns the supplied response or a successful upload by default.
  */
-async function uploadThroughFakes({ content, replacement }) {
+async function uploadThroughFakes({ content, replacement, storageResponse }) {
   const temp = await mkdtemp(join(tmpdir(), "grace-upload-integrity-"));
   const sourcePath = join(temp, "sample.txt");
   await writeFile(sourcePath, content);
@@ -226,7 +226,7 @@ async function uploadThroughFakes({ content, replacement }) {
 
       assert.equal(url.toString(), "https://storage.example.test/upload?sig=hidden");
       uploadedBytes = Buffer.from(await init.body.arrayBuffer());
-      return new Response(undefined, { status: 201 });
+      return storageResponse ?? new Response(undefined, { status: 201 });
     },
   });
 
@@ -241,6 +241,22 @@ async function uploadThroughFakes({ content, replacement }) {
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
+}
+
+for (const [contentType, body, expected] of [
+  ["Application/JsOn ; charset=UTF-8", '{"Error":"MiXeD"}', { Error: "MiXeD" }],
+  ['text/plain; note="Application/JSON"', "Keep MiXeD", "Keep MiXeD"],
+  ["application/json-seq", '{"Error":"MiXeD"}', '{"Error":"MiXeD"}'],
+]) {
+  test(`Tier 2 transfer errors use the media type in ${contentType}`, async () => {
+    const storageResponse = new Response(body, { status: 400, headers: { "Content-Type": contentType } });
+    await assert.rejects(uploadThroughFakes({ content: "sample", storageResponse }), (error) => {
+      assert.ok(error instanceof GraceError, String(error));
+      assert.equal(error.status, 400);
+      assert.deepEqual(error.body, expected);
+      return true;
+    });
+  });
 }
 
 test("Tier 2 upload sends and returns the whole file's BLAKE3 hash", async () => {

@@ -253,7 +253,7 @@ type ServicesReferenceOrderingTests() =
                     "getReferencesByType"
                     "getLatestReferenceByReferenceTypes"
                     "getLatestReferenceOfEachTypeInOneQuery"
-                    "getLatestReferenceByType"
+                    "readLatestReference"
                     // #638 moved getLatestPromotion's query here; getLatestPromotion supplies its authority predicate.
                     "getLatestPromotionByPredicate"
                     "findLatestPromotion"

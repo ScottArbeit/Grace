@@ -206,13 +206,9 @@ type ActorMessageSerializationTests() =
               "FSharpOption<ReviewNotes>"
               "IReadOnlyList<ApprovalRequestEvent>"
               "IReadOnlyList<ContentBlockMetadataEvent>"
-              "IReadOnlyList<ManifestContributionWorkflowEvent>"
               "IReadOnlyList<PolicyAcknowledgement>"
               "IReadOnlyList<PolicySnapshot>"
-              "List<FileVersion>"
-              "ObjectStorageProvider"
               "PromotionQueue"
-              "ReferenceType"
               "ReminderState"
               "ReminderTypes" ]
 
