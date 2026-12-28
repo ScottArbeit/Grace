@@ -3495,9 +3495,9 @@ type BranchServer() =
         }
 
     /// An invalid create input should name the field and leave the requested Branch absent.
-    [<TestCase("Unknown", "RepositoryOwned", "The Branch visibility is invalid.")>]
-    [<TestCase("Public", "Unknown", "The Branch ownership is invalid.")>]
-    [<TestCase("Unknown", "Unknown", "The Branch visibility is invalid.")>]
+    [<TestCase("Unknown", "RepositoryOwned", "The Branch visibility is invalid.", TestName = "CreateNamesInvalidBranchVisibility")>]
+    [<TestCase("Public", "Unknown", "The Branch ownership is invalid.", TestName = "CreateNamesInvalidBranchOwnership")>]
+    [<TestCase("Unknown", "Unknown", "The Branch visibility is invalid.", TestName = "CreateNamesVisibilityFirstWhenBothInputsAreInvalid")>]
     member _.CreateNamesInvalidBranchInput(visibility: string, ownership: string, expected: string) =
         task {
             let repositoryId = repositoryIds[0]
