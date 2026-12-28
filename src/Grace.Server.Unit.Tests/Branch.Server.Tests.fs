@@ -7527,7 +7527,12 @@ type BranchDeleteReferenceCascadeTests() =
                         branchCreated siblingId "sibling" featureBranchId
                     ]
 
-            let children = [ childBranchId, refusing; siblingId, sibling ]
+            let children =
+                [
+                    childBranchId, refusing
+                    siblingId, sibling
+                ]
+
             let ordered = if refusalFirst then children else List.rev children
             let command = BranchCommand.DeleteLogical(force, "delete", true, Some mainBranchId)
 
@@ -7553,7 +7558,11 @@ type BranchDeleteReferenceCascadeTests() =
                 Assert.That(sibling.Writes, Is.Zero)
             else
                 Assert.That(sibling.Writes, Is.EqualTo(1))
-                let moved = BranchDeleteCascadeStorage.storedEvents sibling |> List.last
+
+                let moved =
+                    BranchDeleteCascadeStorage.storedEvents sibling
+                    |> List.last
+
                 Assert.That(moved.Event, Is.EqualTo(BranchEventType.ParentBranchUpdated mainBranchId))
         }
 
