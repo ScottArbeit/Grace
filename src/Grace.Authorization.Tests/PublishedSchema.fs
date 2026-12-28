@@ -188,15 +188,15 @@ module PublishedSchema =
     /// Lists every way an answer differs from what the description says about its operation and status. A status the
     /// description leaves out isn't reported (Issue #2053).
     let answerDifferences (document: JsonNode) (method_: string) (path: string) (status: int) (mediaType: string) (body: string) =
-        match document["paths"].[path] with
+        match document["paths"][path] with
         | null -> [ "the description has no such path" ]
         | operations ->
             match operations.Item(method_.ToLowerInvariant()) with
             // The server refuses another method with a 405, which no operation describes.
             | null -> []
-            | operation when isNull (operation["responses"].[string status]) -> []
+            | operation when isNull (operation["responses"][string status]) -> []
             | operation ->
-                let response = operation["responses"].[string status]
+                let response = operation["responses"][string status]
                 let content = (resolve document response).Item("content")
 
                 match content[mediaType] with

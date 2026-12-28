@@ -101,7 +101,7 @@ module PublishedApi =
                 request["required"] <- JsonValue.Create true
                 setSchema $"The request of {location}" request (schemas.Request requestType)
 
-            match box (route.Metadata.GetMetadata<ResponseBody>()), operation["responses"].["200"] with
+            match box (route.Metadata.GetMetadata<ResponseBody>()), operation["responses"]["200"] with
             | null, _ -> refusals.Add $"{location} doesn't declare its 200 body. Add returns to its route."
             | _, null -> refusals.Add $"{location} doesn't describe its 200 answer."
             | declared, answer -> setSchema $"The 200 answer of {location}" (answer.AsObject()) (schemas.Reference (declared :?> ResponseBody).Type)
@@ -133,7 +133,7 @@ module PublishedApi =
                         .Metadata
                         .GetMetadata<HttpMethodMetadata>()
                         .HttpMethods do
-                    match document["paths"].[path] with
+                    match document["paths"][path] with
                     | null -> refusals.Add $"{method_} {path} isn't in the description."
                     | operations when isNull operations[method_.ToLowerInvariant()] -> refusals.Add $"{method_} {path} isn't in the description."
                     | _ -> ()

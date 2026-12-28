@@ -271,13 +271,11 @@ type PublishedApiTests() =
                     for parent in
                         [
                             operation.Value["requestBody"]
-                            operation.Value["responses"].["200"]
+                            operation.Value["responses"]["200"]
                         ] do
                         if not (isNull parent) then
-                            parent["content"].["application/json"]
-                                .AsObject()
-                                .Remove "schema"
-                            |> ignore
+                            let body = parent["content"]["application/json"]
+                            body.AsObject().Remove "schema" |> ignore
 
         match PublishedApi.describe routes.Value prose with
         | Error refusals -> Assert.Fail(String.Join(Environment.NewLine, refusals))
