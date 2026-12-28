@@ -402,7 +402,6 @@ try {
 #        Write-Host "Skipped (temporarily disabled pending full repo formatting)."
     } elseif (-not $SkipFormat) {
         Write-Section "Format"
-        #Invoke-External "dotnet tool restore" { dotnet tool restore }
 
         $formatTargets = Get-FormatTargets
         if (-not $formatTargets -or $formatTargets.Length -eq 0) {
@@ -416,10 +415,10 @@ try {
 
             Push-Location "src"
             try {
-                & dotnet tool run fantomas --check @relativeTargets
+                & pwsh -NoProfile -File "$PSScriptRoot/fantomas.ps1" Check @relativeTargets
                 if ($LASTEXITCODE -ne 0) {
-                    if ($LASTEXITCODE -eq 1) {
-                        throw "Formatting drift detected. Run 'dotnet tool run fantomas --recurse .' from ./src to apply formatting."
+                    if ($LASTEXITCODE -eq 99) {
+                        throw "Formatting drift detected. Run 'pwsh ../scripts/fantomas.ps1 Format <files>' from ./src."
                     }
 
                     throw "Fantomas failed with exit code $LASTEXITCODE."

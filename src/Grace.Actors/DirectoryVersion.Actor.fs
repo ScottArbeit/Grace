@@ -804,9 +804,6 @@ module DirectoryVersion =
         | Some graceError -> Error graceError
         | None -> Ok(manifests.Values |> Seq.toList)
 
-    /// Coordinates content block metadata actor key for save boundary logic for the DirectoryVersion actor.
-    let contentBlockMetadataActorKeyForSaveBoundary storagePoolId contentBlockAddress = $"{storagePoolId}|{contentBlockAddress}"
-
     let validateManifestReferencesForSaveBoundaryWithResolver
         (getScopedRangePresence: StoragePoolId
                                      -> RepositoryId
