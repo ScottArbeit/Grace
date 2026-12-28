@@ -852,8 +852,6 @@ module DoctorCliTests =
         File.WriteAllText(unchangedPath, "same content")
         File.SetLastWriteTimeUtc(unchangedPath, indexedWriteTime.AddMinutes(10.0))
 
-        dbPath
-
     /// Builds open raw connection test data used to exercise CLI doctor behavior.
     let private openRawConnection (dbPath: string) =
         let connection = new SqliteConnection($"Data Source={dbPath}")
@@ -2359,7 +2357,7 @@ module DoctorCliTests =
     let ``doctor default working-tree scan is skipped without traversing changed files`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                let dbPath = seedWorkingTreeSnapshot root
+                seedWorkingTreeSnapshot root
                 let beforeRoot = snapshotFiles root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
@@ -2393,7 +2391,7 @@ module DoctorCliTests =
     let ``doctor full working-tree scan reports drift warning without mutation`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
                 let beforeRoot = snapshotFiles root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
@@ -2436,7 +2434,7 @@ module DoctorCliTests =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
                 File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "ignored.txt")
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
                 File.WriteAllText(Path.Combine(root, "ignored.txt"), "ignored content")
                 File.WriteAllText(Path.Combine(root, Constants.GraceConfigDirectory, "grace-local.db-wal.extra"), "sidecar-ish content")
                 let beforeRoot = snapshotFiles root
@@ -2478,7 +2476,7 @@ module DoctorCliTests =
             withIsolatedHome root (fun _ ->
                 File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), String.Join(Environment.NewLine, [| "bin/"; "obj/"; "home/cache/" |]))
 
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 let ignoredPaths =
                     [|
@@ -2533,7 +2531,7 @@ module DoctorCliTests =
             withIsolatedHome root (fun _ ->
                 File.WriteAllText(Path.Combine(root, Constants.GraceIgnoreFileName), "build")
 
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 let buildOutput = Path.Combine(root, "build", "generated.txt")
 
@@ -2580,7 +2578,7 @@ module DoctorCliTests =
     let ``doctor strict exact working-tree scan fails when read-only scan execution fails`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 withWorkingTreeScanner
                     (fun _ _ -> Task.FromResult(Error "simulated read-only scan failure"))
@@ -2619,7 +2617,7 @@ module DoctorCliTests =
     let ``doctor working-tree category selector runs scan`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
@@ -2649,7 +2647,7 @@ module DoctorCliTests =
     let ``doctor working-tree default quiet modes emit no successful diagnostic output`` output =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
                 let indexedWriteTime = DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc)
                 File.WriteAllText(Path.Combine(root, "changed.txt"), "old content")
                 File.SetLastWriteTimeUtc(Path.Combine(root, "changed.txt"), indexedWriteTime)
@@ -2674,7 +2672,7 @@ module DoctorCliTests =
     let ``doctor working-tree verbose select emits clean scalar without progress text`` () =
         withTempDir (fun root ->
             withIsolatedHome root (fun _ ->
-                seedWorkingTreeSnapshot root |> ignore
+                seedWorkingTreeSnapshot root
 
                 /// Verifies that the CLI doctor scenario exits with the expected process status.
                 let exitCode, standardOut, standardError =
