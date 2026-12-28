@@ -3141,7 +3141,10 @@ module internal BranchSaveRestartScenario =
             request.Content <- createJsonContent parameters
             use! response = Client.SendAsync(request)
             let! body = RestartDurabilityHelpers.requireOkAsync response
-            return (deserialize<GraceReturnValue<'T>> body).ReturnValue
+
+            return
+                (deserialize<GraceReturnValue<'T>> body)
+                    .ReturnValue
         }
 
     /// Retains the ordered history before changing SaveEnabled on a new child Branch.
