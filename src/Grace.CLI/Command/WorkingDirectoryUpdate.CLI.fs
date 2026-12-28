@@ -1396,9 +1396,7 @@ module internal WorkingDirectoryUpdate =
             task {
                 let target = WorkingDirectoryUpdateContracts.Request.target request
                 let operation = WorkingDirectoryUpdateContracts.Request.operation request
-                let preparedContent = WorkingDirectoryUpdateContracts.Request.preparedContent request
                 let attemptToken = WorkingDirectoryUpdateContracts.AttemptToken.create ()
-                let mutable mutationStarted = false
                 let mutable verifiedRoot = false
                 let mutable verifiedBytesChanged = false
                 let mutable committed = false
@@ -1620,7 +1618,6 @@ module internal WorkingDirectoryUpdate =
                         else
                             WorkingDirectoryUpdateContracts.Outcome.Unchanged receipt
                 | ex when verifiedRoot -> return WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete(failure ex.Message)
-                | ex when mutationStarted -> return WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete(failure ex.Message)
                 | ex -> return WorkingDirectoryUpdateContracts.Outcome.Rejected(failure ex.Message)
             }
 
@@ -2121,7 +2118,6 @@ module internal WorkingDirectoryUpdate =
         task {
             let target = WorkingDirectoryUpdateContracts.Request.target request
             let operation = WorkingDirectoryUpdateContracts.Request.operation request
-            let preparedContent = WorkingDirectoryUpdateContracts.Request.preparedContent request
             let attemptToken = WorkingDirectoryUpdateContracts.AttemptToken.create ()
             let mutable verifiedRoot = false
 
