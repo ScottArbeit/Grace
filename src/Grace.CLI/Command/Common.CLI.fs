@@ -602,63 +602,6 @@ module Common =
             else
                 Ok(parseResult)
 
-        let ``Either OrganizationId or OrganizationName must be provided`` (parseResult: ParseResult) =
-            // Get the command that was invoked.
-            let command = parseResult.CommandResult.Command
-            // Only perform this validation if the command has an OrganizationId option.
-            if command.Options.Any(fun option -> option.Name = OptionName.OrganizationId) then
-                let organizationId = getValueByName<Guid> parseResult OptionName.OrganizationId
-                let organizationName = getValueByName<string> parseResult OptionName.OrganizationName
-
-                if
-                    organizationId = Guid.Empty
-                    && String.IsNullOrWhiteSpace(organizationName)
-                then
-                    Error(
-                        GraceError.Create (getErrorMessage OrganizationError.EitherOrganizationIdOrOrganizationNameRequired) (parseResult |> getCorrelationId)
-                    )
-                else
-                    Ok(parseResult)
-            else
-                Ok(parseResult)
-
-
-        let ``Either RepositoryId or RepositoryName must be provided`` (parseResult: ParseResult) =
-            // Get the command that was invoked.
-            let command = parseResult.CommandResult.Command
-            // Only perform this validation if the command has a RepositoryId option.
-            if command.Options.Any(fun option -> option.Name = OptionName.RepositoryId) then
-                let repositoryId = getValueByName<Guid> parseResult OptionName.RepositoryId
-                let repositoryName = getValueByName<string> parseResult OptionName.RepositoryName
-
-                if
-                    repositoryId = Guid.Empty
-                    && String.IsNullOrWhiteSpace(repositoryName)
-                then
-                    Error(GraceError.Create (getErrorMessage RepositoryError.EitherRepositoryIdOrRepositoryNameRequired) (parseResult |> getCorrelationId))
-                else
-                    Ok(parseResult)
-            else
-                Ok(parseResult)
-
-        let ``Either BranchId or BranchName must be provided`` (parseResult: ParseResult) =
-            // Get the command that was invoked.
-            let command = parseResult.CommandResult.Command
-            // Only perform this validation if the command has a BranchId option.
-            if command.Options.Any(fun option -> option.Name = OptionName.BranchId) then
-                let branchId = getValueByName<Guid> parseResult OptionName.BranchId
-                let branchName = getValueByName<string> parseResult OptionName.BranchName
-
-                if
-                    branchId = Guid.Empty
-                    && String.IsNullOrWhiteSpace(branchName)
-                then
-                    Error(GraceError.Create (getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired) (parseResult |> getCorrelationId))
-                else
-                    Ok(parseResult)
-            else
-                Ok(parseResult)
-
         /// Centralizes shared CLI common validations behavior used across command modules.
         let CommonValidations (parseResult: ParseResult) =
             parseResult
@@ -667,11 +610,6 @@ module Common =
             >>= ``RepositoryName must be a valid Grace name``
             >>= ``BranchName must be a valid Grace name``
             >>= ``NewName must be a valid Grace name``
-
-    //>>= ``Either OwnerId or OwnerName must be provided``
-    //>>= ``Either OrganizationId or OrganizationName must be provided``
-    //>>= ``Either RepositoryId or RepositoryName must be provided``
-    //>>= ``Either BranchId or BranchName must be provided``
 
     /// Checks if the output format from the command line is a specific format.
     let isOutputFormat (outputFormat: OutputFormat) (parseResult: ParseResult) =
