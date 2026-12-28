@@ -61,6 +61,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/admin/artifact-size/diagnose" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/library-content-size/diagnose" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/manifest-contribution/repair" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/usage/scopes/list" (Authorized(SystemAdmin, System))
             endpoint "POST" "/approval/policy/create" (Authorized(ApprovalPolicyManage, Repository))
             endpoint "POST" "/approval/policy/list" (Authorized(ApprovalPolicyManage, Repository))
             endpoint "POST" "/approval/policy/show" (Authorized(ApprovalPolicyManage, Repository))

@@ -25,7 +25,8 @@
         { "method": "POST", "path": "/admin/library-content-size/diagnose" },
         { "method": "POST", "path": "/admin/manifest-contribution/diagnose" },
         { "method": "POST", "path": "/admin/manifest-contribution/compare" },
-        { "method": "POST", "path": "/admin/manifest-contribution/repair" }
+        { "method": "POST", "path": "/admin/manifest-contribution/repair" },
+        { "method": "POST", "path": "/admin/usage/scopes/list" }
       ]
     },
     {

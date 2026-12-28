@@ -1432,10 +1432,11 @@ type OpenApiRouteCoverageTests() =
         Assert.That(openApiPaths.Contains "/metrics", Is.False, "GET /metrics is an operational surface, not a public OpenAPI path.")
         assertRouteSecurity "GET" "/metrics" (Authorized(Operation.SystemAdmin, ResourceKind.System))
 
-    /// Verifies manifest contribution repair and comparison remain internal SystemAdmin operations rather than generated client contracts.
+    /// Verifies manifest contribution repair and comparison and the usage scope listing remain internal SystemAdmin operations rather than generated client contracts.
     [<TestCase("/admin/manifest-contribution/repair")>]
     [<TestCase("/admin/manifest-contribution/compare")>]
-    member _.InternalManifestContributionRouteRequiresSystemAdminAndStaysOutOfOpenApi(path: string) =
+    [<TestCase("/admin/usage/scopes/list")>]
+    member _.InternalOperatorRouteRequiresSystemAdminAndStaysOutOfOpenApi(path: string) =
         let route = route "POST" path
 
         let classifiedRoutes =
