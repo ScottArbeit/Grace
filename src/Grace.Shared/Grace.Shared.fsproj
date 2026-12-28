@@ -30,7 +30,6 @@
         <Compile Include="RabinChunking.Shared.fs" />
         <Compile Include="BuildInfo.Shared.fs" />
         <Compile Include="Authorization.Shared.fs" />
-        <Compile Include="Converters\BranchDtoConverter.Shared.fs" />
         <Compile Include="Services.Shared.fs" />
         <Compile Include="ManifestEligibility.Shared.fs" />
         <Compile Include="Diff.Shared.fs" />
@@ -51,7 +50,6 @@
         <Compile Include="Parameters\Visibility.Parameters.fs" />
         <Compile Include="Parameters\Library.Parameters.fs" />
         <Compile Include="Parameters\Branch.Parameters.fs" />
-        <Compile Include="Parameters\Reference.Parameters.fs" />
         <Compile Include="Parameters\Directory.Parameters.fs" />
         <Compile Include="Parameters\Diff.Parameters.fs" />
         <Compile Include="Parameters\Storage.Parameters.fs" />
@@ -70,7 +68,6 @@
         <Compile Include="Validation\Errors.Validation.fs" />
         <Compile Include="Validation\Common.Validation.fs" />
         <Compile Include="Validation\Utilities.Validation.fs" />
-        <Compile Include="Validation\Connect.Validation.fs" />
         <Compile Include="Validation\Repository.Validation.fs" />
         <Compile Include="Validation\Branch.Validation.fs" />
         <Compile Include="Validation\LibraryNameIdentityTable.Validation.fs" />
