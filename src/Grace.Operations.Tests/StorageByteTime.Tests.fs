@@ -51,7 +51,11 @@ type StorageByteTimeTests() =
         Assert.That(calculateDay day true before, Is.EqualTo(byteSeconds 0L))
         Assert.That(calculateDay nextDay true before, Is.EqualTo(byteSeconds 0L))
 
-        let after = [ fromZero [ change 1L 40L day 23 59 55 ] ]
+        let after =
+            [
+                fromZero [ change 1L 40L day 23 59 55 ]
+            ]
+
         Assert.That(calculateDay day true after, Is.EqualTo(byteSeconds 200L))
         Assert.That(calculateDay nextDay true after, Is.EqualTo(byteSeconds 3_456_000L))
 

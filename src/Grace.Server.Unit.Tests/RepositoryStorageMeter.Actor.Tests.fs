@@ -498,7 +498,7 @@ type RepositoryStorageMeterTests() =
 
                 let changes: ByteTime.StorageChange list =
                     [
-                        for KeyValue((_, _, revision), (delta, instant)) in ledger ->
+                        for KeyValue ((_, _, revision), (delta, instant)) in ledger ->
                             {
                                 Revision = revision
                                 LogicalBytesDelta = delta
