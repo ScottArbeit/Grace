@@ -4325,13 +4325,6 @@ module Branch =
                                                             targetStatus.RootDirectoryBlake3Hash
                                                         |> Result.defaultWith invalidOp
 
-                                                    let operation =
-                                                        WorkingDirectoryUpdateContracts.Operation.branchSwitchWithSelection
-                                                            configuration.BranchId
-                                                            selection
-                                                            target
-                                                        |> Result.defaultWith invalidOp
-
                                                     let resolvedTargetGraph =
                                                         WorkingDirectoryUpdateContracts.ResolvedTargetGraph.create
                                                             acceptedPhase
@@ -4340,14 +4333,6 @@ module Branch =
                                                             targetStatus
                                                             targetDirectories
                                                             manifest
-                                                        |> Result.defaultWith invalidOp
-
-                                                    let request =
-                                                        WorkingDirectoryUpdateContracts.Request.create
-                                                            target
-                                                            operation
-                                                            preparedContent
-                                                            (getCorrelationId parseResult)
                                                         |> Result.defaultWith invalidOp
 
                                                     let! libraries =
