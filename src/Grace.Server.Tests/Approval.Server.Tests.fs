@@ -326,10 +326,63 @@ type ApprovalApiIntegrationTests() =
             Assert.That(disabled.Status, Is.EqualTo(ApprovalPolicyStatus.Disabled))
             Assert.That(disabled.UpdatedAt.IsSome, Is.True)
 
+            let edit = ApprovalTestHelpers.updatePolicyParameters repositoryId branchId (string created.ApprovalPolicyId)
+            let! editedResponse = adminClient.PostAsync("/approval/policy/update", createJsonContent edit)
+            Assert.That(editedResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+            let! edited = ApprovalTestHelpers.readEnvelopeAsync<ApprovalPolicy> editedResponse
+            Assert.That(edited.Name, Is.EqualTo(edit.Name))
+            Assert.That(edited.Status, Is.EqualTo(ApprovalPolicyStatus.Disabled))
+
             let! deleteResponse = adminClient.PostAsync("/approval/policy/delete", createJsonContent showParameters)
             Assert.That(deleteResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK))
             let! deleted = ApprovalTestHelpers.readEnvelopeAsync<ApprovalPolicy> deleteResponse
             Assert.That(deleted.Status, Is.EqualTo(ApprovalPolicyStatus.Deleted))
+
+            // A stale edit or repeated Delete must leave every field, including UpdatedAt, unchanged.
+            for id, expected in
+                [
+                    string created.ApprovalPolicyId, HttpStatusCode.NotFound
+                    string (Guid.NewGuid()), HttpStatusCode.NotFound
+                    "invalid", HttpStatusCode.BadRequest
+                ] do
+                for action in
+                    [
+                        "enable"
+                        "disable"
+                        "update"
+                        "delete"
+                    ] do
+                    let request = ApprovalTestHelpers.updatePolicyParameters repositoryId branchId id
+                    use! response = adminClient.PostAsync($"/approval/policy/{action}", createJsonContent request)
+                    Assert.That(response.StatusCode, Is.EqualTo(expected), $"{action} {id}")
+
+            let! after = adminClient.PostAsync("/approval/policy/show", createJsonContent showParameters)
+            Assert.That(after.StatusCode, Is.EqualTo(HttpStatusCode.OK))
+            let! shown = ApprovalTestHelpers.readEnvelopeAsync<ApprovalPolicy> after
+            Assert.That(shown, Is.EqualTo(deleted))
+
+            for includeDeleted in [ false; true ] do
+                let query = ApprovalTestHelpers.listPolicyParameters repositoryId branchId
+                query.IncludeDeleted <- includeDeleted
+                let! response = adminClient.PostAsync("/approval/policy/list", createJsonContent query)
+                let! items = ApprovalTestHelpers.readEnvelopeAsync<ApprovalPolicy array> response
+
+                let matches =
+                    items
+                    |> Array.filter (fun item -> item.ApprovalPolicyId = created.ApprovalPolicyId)
+
+                Assert.That(matches, Is.EqualTo(if includeDeleted then [| deleted |] else [||]))
+
+            let! evaluation =
+                adminClient.PostAsync("/approval/policy/evaluate", createJsonContent (ApprovalTestHelpers.createPolicyParameters repositoryId branchId))
+
+            let! active = ApprovalTestHelpers.readEnvelopeAsync<ApprovalPolicy array> evaluation
+
+            Assert.That(
+                active
+                |> Array.exists (fun item -> item.ApprovalPolicyId = created.ApprovalPolicyId),
+                Is.False
+            )
         }
 
     /// Verifies every Grace.SDK ApprovalPolicy method reads the running server's GraceReturnValue envelopes.

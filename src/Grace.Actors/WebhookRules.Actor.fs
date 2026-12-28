@@ -15,8 +15,7 @@ module WebhookRules =
     /// Every webhook rule of one Repository, including disabled and deleted rules.
     type WebhookRulesState = { Rules: WebhookRule list }
 
-    /// Applies a command to the saved rules. Returns the rule as it should be saved, or None when there is no rule with
-    /// that ID, and the rules to save, or None when nothing changes.
+    /// Update and SetStatus return no rule and no write for missing or deleted IDs.
     let internal applyCommand (rules: WebhookRule list) command =
         /// Replaces the saved rule in place, so every other rule keeps its position and value.
         let change webhookRuleId update =
@@ -24,6 +23,7 @@ module WebhookRules =
                   |> List.tryFind (fun rule -> rule.WebhookRuleId = webhookRuleId)
                 with
             | None -> None, None
+            | Some saved when saved.Status = WebhookRuleStatus.Deleted -> None, None
             | Some saved ->
                 let updated: WebhookRule = update saved
 
@@ -40,8 +40,7 @@ module WebhookRules =
             | Some saved -> Some saved, None
             | None -> Some rule, Some(rules @ [ rule ])
         | WebhookRuleCommand.Update rule ->
-            // The caller built this from a rule it read earlier. Keeping the saved Status stops it undoing a Disable or
-            // Delete that was saved in between.
+            // Keep any Enable or Disable saved since the caller read the rule.
             change rule.WebhookRuleId (fun saved ->
                 { rule with Status = saved.Status; Scope = saved.Scope; CreatedBy = saved.CreatedBy; CreatedAt = saved.CreatedAt })
         | WebhookRuleCommand.SetStatus (webhookRuleId, status, updatedAt) ->

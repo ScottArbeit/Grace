@@ -372,8 +372,8 @@ module WebhookRule =
             |> Services.result200Ok (GraceReturnValue.Create rule (Services.getCorrelationId context))
         | None -> Services.result404NotFound context
 
-    /// Implements rule from context for the server request pipeline.
-    let private ruleFromContext<'T when 'T :> WebhookRuleParameters> (context: HttpContext) =
+    /// Read the request for permission resolution and rewind it for the handler.
+    let private ruleParameters<'T when 'T :> WebhookRuleParameters> (context: HttpContext) =
         task {
             context.Request.EnableBuffering()
             let! parameters = context.BindJsonAsync<'T>()
@@ -381,13 +381,28 @@ module WebhookRule =
             context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
             |> ignore
 
-            return! findSavedRule context parameters
+            return parameters
+        }
+
+    /// Distinguish a malformed ID from a missing rule without filtering deleted rules before authorization.
+    let resolveRuleMutation<'T when 'T :> WebhookRuleParameters> (context: HttpContext) =
+        task {
+            let! parameters = ruleParameters<'T> context
+
+            match tryParseGuid parameters.WebhookRuleId with
+            | None -> return Error(Some(error context "Webhook rule was not found."))
+            | Some _ ->
+                match! findSavedRule context parameters with
+                | Error message -> return Error(Some(error context message))
+                | Ok None -> return Error None
+                | Ok (Some rule) -> return Ok(Operation.WebhookManage, resourceFromWebhookScope rule.Scope)
         }
 
     /// Resolves resolve stored rule for manage data from request or repository state.
     let resolveStoredRuleForManage<'T when 'T :> WebhookRuleParameters> (context: HttpContext) =
         task {
-            let! rule = ruleFromContext<'T> context
+            let! parameters = ruleParameters<'T> context
+            let! rule = findSavedRule context parameters
 
             return
                 match rule with
@@ -469,6 +484,7 @@ module WebhookRule =
                         context
                         |> Services.result400BadRequest (error context message)
                 | Ok None -> return! Services.result404NotFound context
+                | Ok (Some existing) when existing.Status = WebhookRuleStatus.Deleted -> return! Services.result404NotFound context
                 | Ok (Some existing) ->
                     let requestedScope = scopeFromRuleParameters parameters
 

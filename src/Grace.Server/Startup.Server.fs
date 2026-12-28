@@ -679,19 +679,19 @@ module Application =
 
         /// Handles the Grace Server require approval policy update request.
         let requireApprovalPolicyUpdate: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionResolved ApprovalPolicy.resolveStoredPolicyForManage<Approval.UpdateApprovalPolicyParameters>
+            AuthorizationMiddleware.requiresStoredMutationPermission ApprovalPolicy.resolvePolicyMutation<Approval.UpdateApprovalPolicyParameters>
 
         /// Handles the Grace Server require approval policy enable request.
         let requireApprovalPolicyEnable: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionResolved ApprovalPolicy.resolveStoredPolicyForManage<Approval.EnableApprovalPolicyParameters>
+            AuthorizationMiddleware.requiresStoredMutationPermission ApprovalPolicy.resolvePolicyMutation<Approval.EnableApprovalPolicyParameters>
 
         /// Handles the Grace Server require approval policy disable request.
         let requireApprovalPolicyDisable: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionResolved ApprovalPolicy.resolveStoredPolicyForManage<Approval.DisableApprovalPolicyParameters>
+            AuthorizationMiddleware.requiresStoredMutationPermission ApprovalPolicy.resolvePolicyMutation<Approval.DisableApprovalPolicyParameters>
 
         /// Handles the Grace Server require approval policy delete request.
         let requireApprovalPolicyDelete: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionResolved ApprovalPolicy.resolveStoredPolicyForManage<Approval.DeleteApprovalPolicyParameters>
+            AuthorizationMiddleware.requiresStoredMutationPermission ApprovalPolicy.resolvePolicyMutation<Approval.DeleteApprovalPolicyParameters>
 
         /// Handles the Grace Server require approval request read request.
         let requireApprovalRequestRead: HttpHandler =
@@ -722,19 +722,19 @@ module Application =
 
         /// Handles the Grace Server require webhook rule update request.
         let requireWebhookRuleUpdate: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.UpdateWebhookRuleParameters>
+            AuthorizationMiddleware.requiresStoredMutationPermission WebhookRule.resolveRuleMutation<Webhook.UpdateWebhookRuleParameters>
 
         /// Handles the Grace Server require webhook rule enable request.
         let requireWebhookRuleEnable: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.EnableWebhookRuleParameters>
+            AuthorizationMiddleware.requiresStoredMutationPermission WebhookRule.resolveRuleMutation<Webhook.EnableWebhookRuleParameters>
 
         /// Handles the Grace Server require webhook rule disable request.
         let requireWebhookRuleDisable: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.DisableWebhookRuleParameters>
+            AuthorizationMiddleware.requiresStoredMutationPermission WebhookRule.resolveRuleMutation<Webhook.DisableWebhookRuleParameters>
 
         /// Handles the Grace Server require webhook rule delete request.
         let requireWebhookRuleDelete: HttpHandler =
-            AuthorizationMiddleware.requiresPermissionResolved WebhookRule.resolveStoredRuleForManage<Webhook.DeleteWebhookRuleParameters>
+            AuthorizationMiddleware.requiresStoredMutationPermission WebhookRule.resolveRuleMutation<Webhook.DeleteWebhookRuleParameters>
 
         /// Handles the Grace Server require webhook rule test request.
         let requireWebhookRuleTest: HttpHandler =

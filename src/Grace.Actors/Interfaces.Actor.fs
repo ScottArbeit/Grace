@@ -602,9 +602,8 @@ module Interfaces =
         /// caller can't mistake a failed read for a Repository with no rules.
         abstract member GetAll: correlationId: CorrelationId -> Task<WebhookRule array>
 
-        /// Saves one change and returns the rule as saved, or None when the Repository has no rule with that ID. Raises
-        /// when the change may not have been saved. The last write wins: an Update or SetStatus that a caller sends again
-        /// is applied again, even over a later change.
+        /// Returns the saved rule. Update and SetStatus return None without writing for missing or deleted IDs.
+        /// A repeated change can overwrite a later edit to a live rule. Raises when the write outcome is uncertain.
         abstract member Handle: command: WebhookRuleCommand -> correlationId: CorrelationId -> Task<WebhookRule option>
 
     /// Defines the operations for the approval request scope index actor.

@@ -91,6 +91,19 @@ module ApprovalStore =
         | true, policy -> Some policy
         | _ -> None
 
+    /// Apply the change to the latest live policy. If another writer won, check for deletion again.
+    let rec tryChangePolicy approvalPolicyId change =
+        match tryGetPolicy approvalPolicyId with
+        | None -> None
+        | Some saved when saved.Status = ApprovalPolicyStatus.Deleted -> None
+        | Some saved ->
+            let updated = change saved
+
+            if policies.TryUpdate(approvalPolicyId, updated, saved) then
+                Some updated
+            else
+                tryChangePolicy approvalPolicyId change
+
     /// Lists list policies data for the server response.
     let listPolicies scope includeDeleted =
         policies.Values
@@ -505,18 +518,29 @@ module ApprovalPolicy =
             context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
             |> ignore
 
-            return
-                tryParseGuid parameters.ApprovalPolicyId
-                |> Option.bind ApprovalStore.tryGetPolicy
+            return tryParseGuid parameters.ApprovalPolicyId
+        }
+
+    /// Resolve the stored scope even for deleted policies. Only a well-formed missing ID has no scope.
+    let resolvePolicyMutation<'T when 'T :> ApprovalPolicyParameters> (context: HttpContext) =
+        task {
+            let! policyId = policyIdFromContext<'T> context
+
+            match policyId with
+            | None -> return Error(Some(error context "Approval policy was not found."))
+            | Some id ->
+                match ApprovalStore.tryGetPolicy id with
+                | None -> return Error None
+                | Some policy -> return Ok(Operation.ApprovalPolicyManage, resourceFromApprovalScope policy.Scope)
         }
 
     /// Resolves resolve stored policy for manage data from request or repository state.
     let resolveStoredPolicyForManage<'T when 'T :> ApprovalPolicyParameters> (context: HttpContext) =
         task {
-            let! policy = policyIdFromContext<'T> context
+            let! policyId = policyIdFromContext<'T> context
 
             return
-                match policy with
+                match Option.bind ApprovalStore.tryGetPolicy policyId with
                 | Some approvalPolicy -> Ok(Operation.ApprovalPolicyManage, resourceFromApprovalScope approvalPolicy.Scope)
                 | None -> Error(error context "Approval policy was not found.")
         }
@@ -569,6 +593,12 @@ module ApprovalPolicy =
                 | None -> return! Services.result404NotFound context
             }
 
+    /// Report a missing policy or a deletion that won the race with this change.
+    let private returnChange context policy =
+        match policy with
+        | None -> Services.result404NotFound context
+        | Some saved -> Services.result200Ok (GraceReturnValue.Create saved (Services.getCorrelationId context)) context
+
     /// Handles the Grace Server update request.
     let Update: HttpHandler =
         fun _ context ->
@@ -579,6 +609,7 @@ module ApprovalPolicy =
                       |> Option.bind ApprovalStore.tryGetPolicy
                     with
                 | None -> return! Services.result404NotFound context
+                | Some existing when existing.Status = ApprovalPolicyStatus.Deleted -> return! Services.result404NotFound context
                 | Some existing ->
                     let requestedScope = scopeFromPolicyParameters parameters
 
@@ -594,17 +625,18 @@ module ApprovalPolicy =
                                 |> Services.result400BadRequest (error context message)
                         | Ok policy ->
                             return!
-                                context
-                                |> Services.result200Ok (
-                                    GraceReturnValue.Create
-                                        (ApprovalStore.upsertPolicy
-                                            { policy with
-                                                CreatedBy = existing.CreatedBy
-                                                CreatedAt = existing.CreatedAt
-                                                UpdatedAt = Some(getCurrentInstant ())
-                                            })
-                                        (Services.getCorrelationId context)
-                                )
+                                ApprovalStore.tryChangePolicy existing.ApprovalPolicyId (fun saved ->
+                                    let version = saved.Version + 1
+
+                                    { policy with
+                                        Version = version
+                                        Scope = { saved.Scope with ApprovalPolicyVersion = Some version }
+                                        Status = saved.Status
+                                        CreatedBy = saved.CreatedBy
+                                        CreatedAt = saved.CreatedAt
+                                        UpdatedAt = Some(getCurrentInstant ())
+                                    })
+                                |> returnChange context
             }
 
     /// Handles the Grace Server set status request.
@@ -613,18 +645,12 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<ApprovalPolicyParameters> context
 
-                match tryParseGuid parameters.ApprovalPolicyId
-                      |> Option.bind ApprovalStore.tryGetPolicy
-                    with
-                | None -> return! Services.result404NotFound context
-                | Some policy ->
+                match tryParseGuid parameters.ApprovalPolicyId with
+                | None -> return! Services.result400BadRequest (error context "Approval policy was not found.") context
+                | Some id ->
                     return!
-                        context
-                        |> Services.result200Ok (
-                            GraceReturnValue.Create
-                                (ApprovalStore.upsertPolicy { policy with Status = status; UpdatedAt = Some(getCurrentInstant ()) })
-                                (Services.getCorrelationId context)
-                        )
+                        ApprovalStore.tryChangePolicy id (fun saved -> { saved with Status = status; UpdatedAt = Some(getCurrentInstant ()) })
+                        |> returnChange context
             }
 
     /// Handles the Grace Server enable request.
