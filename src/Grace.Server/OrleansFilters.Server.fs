@@ -31,15 +31,11 @@ module Orleans =
 
     /// Provides partition keys for grains based on their type and context when Orleans is used with Cosmos DB.
     type GracePartitionKeyProvider() =
-        let log = loggerFactory.CreateLogger("OrleansFilters.Server")
-
         interface Cosmos.IPartitionKeyProvider with
             /// Chooses the Orleans request-context partition key used by grain-call filters.
             member _.GetPartitionKey(grainType: string, grainId: GrainId) =
                 ValueTask<string>(
                     task {
-                        //logToConsole $"****GracePartitionKeyProvider: grainType: {grainType}; grainId: {grainId}."
-
                         /// Orleans carries the caller's RequestContext to the silo that activates the grain, so any silo can read this.
                         let repositoryId () = $"{getRepositoryId ()}"
                         /// Implements first grain key segment for the server request pipeline.
@@ -99,13 +95,6 @@ module Orleans =
                                         $"In {typeof<GracePartitionKeyProvider>.Name}.GetPartitionKey: No partition key assigned for grain type: {grainType}."
                                     )
                                 )
-
-                                String.Empty
-
-                        let correlationid = getCorrelationId ()
-
-                        //logToConsole
-                        //    $"****GracePartitionKeyProvider: correlationId: {correlationid}; grainType: {grainType}; grainId: {grainId}; partitionKey: {partitionKey}."
 
                         return partitionKey
                     }
