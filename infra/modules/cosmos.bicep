@@ -207,7 +207,6 @@ resource graceServerAccess 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignm
   }
 }
 
-output accountName string = account.name
 output endpoint string = account.properties.documentEndpoint
 output databaseName string = database.name
 output containerName string = container.name

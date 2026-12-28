@@ -207,17 +207,7 @@ module graceServer 'modules/container-app.bicep' = {
   }
 }
 
-output profile string = 'production-shaped-${environmentName}'
-output storageAccountName string = storage.outputs.accountName
-output cosmosEndpoint string = cosmos.outputs.endpoint
-output cosmosDatabaseName string = cosmos.outputs.databaseName
-output cosmosContainerName string = cosmos.outputs.containerName
-output serviceBusNamespace string = serviceBus.outputs.namespaceName
-output serviceBusEventTopic string = serviceBus.outputs.eventTopicName
-output serviceBusEventSubscription string = serviceBus.outputs.eventSubscriptionName
 output sqlConnectionString string = sql.outputs.entraConnectionString
-output redisHostName string = redis.outputs.hostName
-output redisPort int = redis.outputs.port
 output containerRegistryLoginServer string = registry.outputs.loginServer
 output graceServerFqdn string = graceServer.outputs.fqdn
 output graceServerRevisionName string = graceServer.outputs.latestRevisionName
