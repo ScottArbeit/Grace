@@ -440,7 +440,7 @@ module Diff =
                                                 t1.StartTask()
                                                 let! differences = scanForDifferences previousGraceStatus
                                                 stopOnFileErrors fileErrors
-                                                let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+                                                let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
                                                 stopOnFileErrors fileErrors
                                                 t1.Value <- 100.0
 
@@ -836,7 +836,7 @@ module Diff =
                                             t1.StartTask()
                                             let! differences = scanForDifferences previousGraceStatus
                                             stopOnFileErrors fileErrors
-                                            let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+                                            let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
                                             stopOnFileErrors fileErrors
                                             t1.Value <- 100.0
 
