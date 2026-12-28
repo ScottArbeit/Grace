@@ -424,8 +424,17 @@ module AuthTests =
             Console.SetError(originalError)
             AnsiConsole.Console <- originalConsole
 
-    /// Captures an explicit output mode without a selector.
-    let private captureAuthOutput mode render = captureAuthOutputWithArgs [| "--output"; mode |] render
+    /// Removes Spectre styling only from human-readable stdout, leaving stderr and machine output untouched.
+    let private captureAuthOutput mode render =
+        let result, stdout, stderr = captureAuthOutputWithArgs [| "--output"; mode |] render
+
+        let text =
+            match mode with
+            | "Normal"
+            | "Verbose" -> System.Text.RegularExpressions.Regex.Replace(stdout, @"\x1b\[[0-9;]*m", String.Empty)
+            | _ -> stdout
+
+        result, text, stderr
 
     /// Exercises --select both with the default output mode and with explicit verbose output.
     let private captureSelection verbose field render =
@@ -476,18 +485,32 @@ module AuthTests =
         for complete in [ None; Some completeUrl ] do
             let device = deviceResponse complete
             let stdout, stderr = captureLoginOutput mode (fun parsed -> Auth.writeDevicePrompt parsed device)
-            (stdout + stderr) |> should not' (contain device.DeviceCode)
+
+            (stdout + stderr)
+            |> should not' (contain device.DeviceCode)
 
             match mode, complete with
-            | ("Normal" | "Verbose"), Some url ->
-                stdout |> should contain $"Complete sign-in: {url}"
+            | ("Normal"
+              | "Verbose"),
+              Some url ->
+                stdout
+                |> should contain $"Complete sign-in: {url}"
+
                 stdout |> should not' (contain device.UserCode)
-            | ("Normal" | "Verbose"), None ->
-                stdout |> should contain $"Open: {device.VerificationUri}"
-                stdout |> should contain $"Code: {device.UserCode}"
+            | ("Normal"
+              | "Verbose"),
+              None ->
+                stdout
+                |> should contain $"Open: {device.VerificationUri}"
+
+                stdout
+                |> should contain $"Code: {device.UserCode}"
             | _ ->
-                stderr |> should contain (defaultArg complete device.VerificationUri)
-                stderr |> should contain $"Code: {device.UserCode}"
+                stderr
+                |> should contain (defaultArg complete device.VerificationUri)
+
+                stderr
+                |> should contain $"Code: {device.UserCode}"
 
     /// Checks the manual browser instructions without opening a browser or listening for a callback.
     [<TestCase("Json")>]
@@ -500,8 +523,12 @@ module AuthTests =
         let reason = "No browser [test]"
         let stdout, stderr = captureLoginOutput mode (fun parsed -> Auth.writeBrowserPrompt parsed url reason)
         let prompt = if mode = "Normal" || mode = "Verbose" then stdout else stderr
-        prompt |> should contain $"Open this URL in your browser to continue: {url}"
-        prompt |> should contain $"Automatic launch failed: {reason}"
+
+        prompt
+        |> should contain $"Open this URL in your browser to continue: {url}"
+
+        prompt
+        |> should contain $"Automatic launch failed: {reason}"
 
     /// Login returns a string, so a field selection must emit just the JSON error after either prompt.
     [<TestCase(false)>]
@@ -524,11 +551,17 @@ module AuthTests =
             exitCode |> should equal -1
             use document = parseJsonOutput stdout
 
-            document.RootElement.GetProperty("Error").GetString()
+            document
+                .RootElement
+                .GetProperty("Error")
+                .GetString()
             |> should contain "--select path 'Subject'"
 
-            (stdout + stderr) |> should not' (contain "test-user")
-            (stdout + stderr) |> should not' (contain device.DeviceCode)
+            (stdout + stderr)
+            |> should not' (contain "test-user")
+
+            (stdout + stderr)
+            |> should not' (contain device.DeviceCode)
 
             if useDevice then
                 stderr |> should contain device.VerificationUri
@@ -549,14 +582,19 @@ module AuthTests =
             exitCode |> should equal 0
             stderr |> should equal String.Empty
             use document = parseJsonOutput stdout
-            document.RootElement.GetBoolean() |> should equal expected
+
+            document.RootElement.GetBoolean()
+            |> should equal expected
 
         let exitCode, stdout, stderr = select "Missing"
         exitCode |> should equal -1
         stderr |> should equal String.Empty
         use document = parseJsonOutput stdout
 
-        document.RootElement.GetProperty("Error").GetString()
+        document
+            .RootElement
+            .GetProperty("Error")
+            .GetString()
         |> should contain "--select path 'Missing'"
 
     /// Checks the JSON envelope for each outcome of the local token check, including explicit false values.
@@ -580,7 +618,9 @@ module AuthTests =
             assertBooleanProperty value "Valid" valid
 
             match error with
-            | Some message -> value.GetProperty("Error").GetString() |> should equal message
+            | Some message ->
+                value.GetProperty("Error").GetString()
+                |> should equal message
             | None -> isMissingOrNull value "Error" |> should equal true
 
     /// Invalid tokens still produce a successful status report in the other output modes.
@@ -597,8 +637,12 @@ module AuthTests =
         if mode = "Normal" || mode = "Verbose" then
             stdout |> should contain "GRACE_TOKEN:"
             stdout |> should contain "GRACE_TOKEN valid:"
-            stdout |> should contain $"GRACE_TOKEN error: {reason}"
-            stdout |> should contain "Local token storage is disabled."
+
+            stdout
+            |> should contain $"GRACE_TOKEN error: {reason}"
+
+            stdout
+            |> should contain "Local token storage is disabled."
         else
             stdout |> should equal String.Empty
 
@@ -606,10 +650,17 @@ module AuthTests =
     [<Test>]
     let ``token status schema describes the three status fields`` () =
         let identity = CommandOutputContract.commandIdentity [ "authenticate"; "token" ] "status"
-        let entry = CommandOutputContract.tryFind identity |> Option.get
+
+        let entry =
+            CommandOutputContract.tryFind identity
+            |> Option.get
+
         use schema = JsonDocument.Parse(Grace.Shared.Utilities.serialize entry.ReturnValueContract.Schema)
 
-        schema.RootElement.GetProperty("properties").EnumerateObject()
+        schema
+            .RootElement
+            .GetProperty("properties")
+            .EnumerateObject()
         |> Seq.map (fun field -> field.Name)
         |> Set.ofSeq
         |> should equal (set [ "Present"; "Valid"; "Error" ])
