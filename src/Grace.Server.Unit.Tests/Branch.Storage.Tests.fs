@@ -404,7 +404,7 @@ type BranchStorageTests() =
     [<TestCase(false, TestName = "ChildCreateRejectsNullParentReferenceFieldBeforeEffects")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.InvalidBranchCommandHasNoEffects(deleting: bool) =
-        let repository = Guid.NewGuid()
+        let repository = Guid.Parse "33333333-3333-4333-8333-333333333333"
         let parent = Guid.NewGuid()
         let referenceId = Guid.NewGuid()
 
@@ -488,6 +488,9 @@ type BranchStorageTests() =
                 let sender = RecordingServiceBusSender(0)
                 let mutable sends = 0
 
+                let previous = RequestContext.Get(nameof RepositoryId)
+                RequestContext.Set(nameof RepositoryId, repository)
+
                 sender.Refuse <-
                     fun _ ->
                         sends <- sends + 1
@@ -496,11 +499,11 @@ type BranchStorageTests() =
                 let restore = ServiceBusPublishers.redirect sender
 
                 try
-                    let! result =
-                        (grain :> Grace.Actors.Interfaces.IBranchActor)
-                            .Handle
-                            command
-                            (EventMetadata.New "invalid" "user:test")
+                    let! result, uncertain =
+                        (grain :> BranchRelationships.IStep)
+                            .Apply(repository, state.Etag, command, EventMetadata.New "invalid" "user:test", None)
+
+                    Assert.That(uncertain, Is.False)
 
                     match result with
                     | Ok _ -> Assert.Fail("Branch accepted an unreadable event.")
@@ -529,6 +532,13 @@ type BranchStorageTests() =
                     Assert.That(sender.Accepted, Is.Empty)
                 finally
                     restore ()
+
+                    if isNull previous then
+                        RequestContext.Remove(nameof RepositoryId)
+                        |> ignore
+                    else
+                        RequestContext.Set(nameof RepositoryId, previous)
+
                     Grace.Shared.Utilities.memoryCache.RemoveBranchNameEntry(repository, "child")
             })
 

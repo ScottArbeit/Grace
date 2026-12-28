@@ -5255,67 +5255,6 @@ module Services =
                     .ToArray()
         }
 
-    /// Gets a list of child BranchDtos for a given parent branch.
-    let getChildBranches (repositoryId: RepositoryId) (parentBranchId: BranchId) (maxCount: int) includeDeleted correlationId =
-        task {
-            let childBranchIds = List<BranchId>()
-
-            match actorStateStorageProvider with
-            | Unknown -> ()
-            | AzureCosmosDb ->
-                let mutable requestCharge = 0.0
-
-                try
-                    let queryDefinition =
-                        QueryDefinition(
-                            $"""
-                            SELECT TOP @maxCount c.State[0].Event.created.branchId
-                            FROM c
-                            WHERE STRINGEQUALS(c.State[0].Event.created.parentBranchId, @parentBranchId, true)
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                                {includeDeletedEntitiesClause includeDeleted}
-                            """
-                        )
-                            .WithParameter("@maxCount", maxCount)
-                            .WithParameter("@parentBranchId", $"{parentBranchId}")
-                            .WithParameter("@grainType", StateName.Branch)
-                            .WithParameter("@partitionKey", repositoryId)
-
-                    let iterator = cosmosContainer.GetItemQueryIterator<BranchIdValue>(queryDefinition, requestOptions = queryRequestOptions)
-
-                    while iterator.HasMoreResults do
-                        addTiming TimingFlag.BeforeStorageQuery "getChildBranches" correlationId
-                        let! results = iterator.ReadNextAsync()
-                        addTiming TimingFlag.AfterStorageQuery "getChildBranches" correlationId
-                        requestCharge <- requestCharge + results.RequestCharge
-
-                        results.Resource
-                        |> Seq.iter (fun branchIdValue -> childBranchIds.Add(branchIdValue.branchId))
-
-                    if (Activity.Current <> null) then
-                        Activity
-                            .Current
-                            .SetTag("childBranches.Count", $"{childBranchIds.Count}")
-                            .SetTag("totalRequestCharge", $"{requestCharge}")
-                        |> ignore
-                with
-                | ex ->
-                    log.LogError(
-                        ex,
-                        "{CurrentInstant}: Error in getChildBranches. CorrelationId: {correlationId}.",
-                        getCurrentInstantExtended (),
-                        correlationId
-                    )
-            | MongoDB -> ()
-
-            let! childBranches = getPublicBranchDtos repositoryId childBranchIds correlationId
-
-            return
-                childBranches
-                    .OrderBy(fun branchDto -> branchDto.BranchName)
-                    .ToArray()
-        }
 
     /// The Orleans document id includes a prefix. The third key contains the grain GUID, then '+' and the parent's ID when the
     /// grain has one.

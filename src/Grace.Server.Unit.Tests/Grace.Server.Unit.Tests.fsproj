@@ -126,6 +126,7 @@
     <Compile Include="WebhookDispatch.Server.Tests.fs" />
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
+    <Compile Include="Branch.Relationship.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
@@ -136,6 +137,7 @@
     <Compile Include="Branch.PromotionMode.Routes.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
+    <Compile Include="Branch.Relationship.Silo.Tests.fs" />
     <Compile Include="DirectoryVersion.IncompleteTree.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
     <Compile Include="PromotionSet.RecomputeTrees.Tests.fs" />

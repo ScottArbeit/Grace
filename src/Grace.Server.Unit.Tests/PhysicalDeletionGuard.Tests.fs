@@ -1278,8 +1278,12 @@ module PhysicalDeletionActorChild =
             memoryCache.CreateBranchNameEntry(other, renamed, sibling)
             do! (proxy other renamed).SetBranchId sibling "other"
 
+            // Exercise the name release and clear inside the versioned Branch turn.
+            RequestContext.Set(nameof RepositoryId, repo)
+            let worker = box branch :?> Grace.Actors.BranchRelationships.IStep
+
             if scenario.StartsWith("command", StringComparison.Ordinal) then
-                let! result = (box branch :?> IBranchActor).Handle Branch.BranchCommand.DeletePhysical (metadata "erase")
+                let! result, _ = worker.Apply(repo, null, Branch.BranchCommand.DeletePhysical, metadata "erase", None)
 
                 match result with
                 | Error _ when state.LoseClearReply -> ()
@@ -1303,9 +1307,7 @@ module PhysicalDeletionActorChild =
                     }
 
                 try
-                    let! result =
-                        (box branch :?> IGraceReminderWithGuidKey)
-                            .ReceiveReminderAsync notice
+                    let! result, _ = worker.ClearDeleted(repo, null, notice)
 
                     match result with
                     | Error error -> failwith error.Error
