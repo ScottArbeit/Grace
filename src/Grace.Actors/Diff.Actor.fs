@@ -71,26 +71,19 @@ module Diff =
                 // Find the entries that changed
                 if
                     newerLookupCache.ContainsKey((fileSystemEntryType, relativePath))
-                    && versionIdentity
-                       <> newerLookupCache.Item((fileSystemEntryType, relativePath))
+                    && versionIdentity <> newerLookupCache.Item((fileSystemEntryType, relativePath))
                 then
                     differences.Add(FileSystemDifference.Create Change fileSystemEntryType relativePath)
 
                 // Find the entries that were deleted
-                elif
-                    not
-                    <| newerLookupCache.ContainsKey((fileSystemEntryType, relativePath))
-                then
+                elif not <| newerLookupCache.ContainsKey((fileSystemEntryType, relativePath)) then
                     differences.Add(FileSystemDifference.Create Delete fileSystemEntryType relativePath)
 
             // Find the entries that were added
             for kvp in newerLookupCache do
                 let ((fileSystemEntryType, relativePath), _) = kvp.Deconstruct()
 
-                if
-                    not
-                    <| olderLookupCache.ContainsKey((fileSystemEntryType, relativePath))
-                then
+                if not <| olderLookupCache.ContainsKey((fileSystemEntryType, relativePath)) then
                     differences.Add(FileSystemDifference.Create Add fileSystemEntryType relativePath)
 
             return differences
@@ -159,13 +152,14 @@ module Diff =
 
                 for dto in directories do
                     let directory = dto.DirectoryVersion
-                    if directory.RepositoryId <> repositoryId then belongsToRepository <- false
+
+                    if directory.RepositoryId <> repositoryId then
+                        belongsToRepository <- false
 
                     if directory.DirectoryVersionId = directoryId then
                         createdAt <- Some directory.CreatedAt
 
-                    graceIndex.TryAdd(directory.RelativePath, directory)
-                    |> ignore
+                    graceIndex.TryAdd(directory.RelativePath, directory) |> ignore
 
                 match belongsToRepository, createdAt with
                 | true, Some timestamp ->
@@ -210,7 +204,10 @@ module Diff =
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
-            if state.RecordExists then diffDto <- state.State
+
+            if state.RecordExists then
+                diffDto <- state.State
+
             Task.CompletedTask
 
         interface IDiffActor with
@@ -248,7 +245,7 @@ module Diff =
                                 (GraceError.Create
                                     $"{actorName} does not process reminder type {getDiscriminatedUnionCaseName reminderType} with state {getDiscriminatedUnionCaseName state}."
                                     this.correlationId)
-                                    .enhance ("IsRetryable", "false")
+                                    .enhance("IsRetryable", "false")
                             )
                 }
 
@@ -263,8 +260,7 @@ module Diff =
                     try
                         if repositoryId = RepositoryId.Empty then
                             return None
-                        elif diffDto.DirectoryVersionId1
-                             <> DiffDto.Default.DirectoryVersionId1 then
+                        elif diffDto.DirectoryVersionId1 <> DiffDto.Default.DirectoryVersionId1 then
                             if diffDto.RepositoryId = repositoryId then
                                 return Some(Ok "DiffActor.Compute: already populated.")
                             else
@@ -276,7 +272,7 @@ module Diff =
                             let! second = this.buildGraceIndex directoryVersionId2 repositoryId correlationId
 
                             match first, second with
-                            | Some (graceIndex1, createdAt1), Some (graceIndex2, createdAt2) ->
+                            | Some(graceIndex1, createdAt1), Some(graceIndex2, createdAt2) ->
                                 let repositoryActorProxy = Repository.CreateActorProxy repositoryId correlationId
                                 let! repositoryDto = repositoryActorProxy.Get correlationId
 
@@ -329,7 +325,7 @@ module Diff =
                                                                     task {
                                                                         if isBinary then
                                                                             // A line diff of a binary file is slow, huge, and never shown. Large ones have no whole-file blob to read.
-                                                                            return List<DiffPiece []>(), List<DiffPiece []>(), List<DiffPiece []>()
+                                                                            return List<DiffPiece[]>(), List<DiffPiece[]>(), List<DiffPiece[]>()
                                                                         else
                                                                             use! fileStream1 = getFileStream fileVersion1
                                                                             use! fileStream2 = getFileStream fileVersion2
@@ -393,8 +389,7 @@ module Diff =
 
                                     try
                                         do! state.WriteStateAsync()
-                                    with
-                                    | ex ->
+                                    with ex ->
                                         // The upload may have committed without a reply. Reload on the next activation.
                                         this.DeactivateActorOnIdle()
                                         System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
@@ -402,8 +397,7 @@ module Diff =
                                     diffDto <- computed
                                     return Some(Ok "DiffActor.Compute: populated.")
                             | _ -> return None
-                    with
-                    | ex ->
+                    with ex ->
                         // Storage exceptions can include signed URLs. Report only the exception type and parsed IDs.
                         let failure = $"Exception in DiffActor.Compute(): {ex.GetType().Name}"
                         let activity = Activity.Current
@@ -413,13 +407,11 @@ module Diff =
                             |> ignore
 
                         match inputIds with
-                        | Some (id1, id2) ->
+                        | Some(id1, id2) ->
                             logToConsole $"{failure}; directoryVersionId1: {id1}; directoryVersionId2: {id2}"
 
                             if not (isNull activity) then
-                                activity
-                                    .SetTag("directoryVersionId1", string id1)
-                                    .SetTag("directoryVersionId2", string id2)
+                                activity.SetTag("directoryVersionId1", string id1).SetTag("directoryVersionId2", string id2)
                                 |> ignore
                         | None -> logToConsole failure
 
@@ -431,7 +423,5 @@ module Diff =
                 task {
                     let! result = (this :> IDiffActor).Compute repositoryId correlationId
 
-                    return
-                        result
-                        |> Option.map (Result.map (fun _ -> diffDto))
+                    return result |> Option.map (Result.map (fun _ -> diffDto))
                 }
