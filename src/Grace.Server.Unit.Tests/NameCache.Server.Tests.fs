@@ -2,14 +2,121 @@ namespace Grace.Server.Tests
 
 open Grace.Actors
 open Grace.Actors.Extensions.MemoryCache
+open Grace.Actors.Interfaces
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open NUnit.Framework
+open Orleans
+open Orleans.Runtime
+open Orleans.Storage
 open System
 open System.IO
 open System.Text
 open System.Text.RegularExpressions
 open System.Threading.Tasks
+
+/// Case variants use the same OwnerName grain and the same cached ID, without retrying other spellings.
+[<NonParallelizable>]
+type OwnerNameLookupTests() =
+
+    /// A second spelling should hit the entry populated by the first lookup.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.OwnerSpellingsShareOneGrainRead() =
+        let ownerId = Guid.NewGuid()
+        let mixed = $"MixedCase-{Guid.NewGuid():N}"
+        let reads = ResizeArray<string>()
+
+        let factory =
+            ActorTestHarness.grainFactory (fun kind key ->
+                if kind
+                   <> typeof<Grace.Actors.Interfaces.IOwnerNameActor> then
+                    failwith $"Unexpected grain {kind.Name}."
+
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IOwnerNameActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetOwnerId" ->
+                        reads.Add(unbox<string> key)
+                        box (Task.FromResult(Some ownerId))
+                    | name -> failwith $"Unexpected OwnerName call {name}.")
+                |> box)
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                try
+                    let! first = Services.resolveOwnerId String.Empty mixed "mixed"
+                    let! second = Services.resolveOwnerId String.Empty (mixed.ToUpperInvariant()) "upper"
+                    Assert.That(first, Is.EqualTo(Some(string ownerId)))
+                    Assert.That(second, Is.EqualTo(first))
+                    Assert.That(reads, Is.EqualTo [ mixed.ToLowerInvariant() ])
+                    Assert.That(memoryCache.GetOwnerIdEntry ownerId, Is.EqualTo(Some Grace.Shared.Constants.MemoryCache.Exists))
+                    memoryCache.RemoveOwnerNameEntry(mixed.ToLowerInvariant())
+                    Assert.That(memoryCache.GetOwnerNameEntry mixed, Is.EqualTo(None: OwnerId option))
+                finally
+                    memoryCache.RemoveOwnerNameEntry mixed
+                    memoryCache.RemoveOwnerNameEntry(mixed.ToUpperInvariant())
+                    memoryCache.RemoveOwnerIdEntry ownerId
+            }
+            :> Task)
+
+    /// Only the current holder can recase its name. Save the requested spelling and clear the shared key once.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.OwnerCaseOnlyRenameKeepsRequestedSpelling() =
+        let ownerId = Guid.NewGuid()
+        let original = $"Original-{Guid.NewGuid():N}"
+        let requested = original.ToUpperInvariant()
+        let clears = ResizeArray<string>()
+
+        let factory =
+            ActorTestHarness.grainFactory (fun kind key ->
+                if kind <> typeof<IOwnerNameActor>
+                   || unbox<string> key <> original.ToLowerInvariant() then
+                    failwith $"Unexpected name lookup {kind.Name} {key}."
+
+                ActorTestHarness.dispatchProxy<IOwnerNameActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetOwnerId" -> box (Task.FromResult(Some ownerId))
+                    | "ClearOwnerId" ->
+                        clears.Add(unbox<string> key)
+                        box Task.CompletedTask
+                    | name -> failwith $"Unexpected OwnerName call {name}.")
+                |> box)
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let previous = Grace.Actors.Context.pubSubSettings
+                Grace.Actors.Context.setPubSubSettings GracePubSubSettings.Empty
+
+                try
+                    let! onCreate = Services.ownerNameExists None requested "create"
+                    let! otherOwner = Services.ownerNameExists (Some(Guid.NewGuid())) requested "other"
+                    let! sameOwner = Services.ownerNameExists (Some ownerId) requested "same"
+                    Assert.That(onCreate, Is.True)
+                    Assert.That(otherOwner, Is.True)
+                    Assert.That(sameOwner, Is.False)
+
+                    let created: Grace.Types.Owner.OwnerEvent =
+                        { Event = Grace.Types.Owner.OwnerEventType.Created(ownerId, original); Metadata = EventMetadata.New "created" "test" }
+
+                    let state = Grace.Server.Unit.Tests.PhysicalDeletionTestState([ created ], false)
+                    let actor = Grace.Actors.Owner.OwnerActor(state)
+                    let grainId = GrainId.Create(GrainType.Create("owner"), GrainIdKeyExtensions.CreateGuidKey ownerId)
+                    ActorTestHarness.attachGrain actor grainId factory ignore
+                    do! actor.OnActivateAsync Threading.CancellationToken.None
+                    let! result = (actor :> IOwnerActor).Handle (Grace.Types.Owner.OwnerCommand.SetName requested) (EventMetadata.New "rename" "test")
+                    Assert.That(Result.isOk result, Is.True, $"%A{result}")
+                    Assert.That(clears, Is.EqualTo [ original.ToLowerInvariant() ])
+                    let! current = (actor :> IOwnerActor).Get "read"
+                    Assert.That(current.OwnerName, Is.EqualTo requested)
+                    let _, stored, _ = Services.ownerNames (state.DurableEvents.ToArray())
+                    Assert.That(stored, Is.EqualTo requested)
+                finally
+                    Grace.Actors.Context.setPubSubSettings previous
+                    memoryCache.RemoveOwnerNameEntry original
+                    memoryCache.RemoveOwnerIdEntry ownerId
+            }
+            :> Task)
 
 /// Covers the server's in-memory organization- and repository-name entries (#1176): a name is cached within its owner
 /// (and organization), under one key for every spelling storage treats as the same name, and create, rename and delete
@@ -284,6 +391,313 @@ type NameCacheScopeTests() =
         Assert.That(createdOrganizationName organizationEvents, Is.EqualTo(Some "Before"))
         Assert.That(createdRepositoryName repositoryEvents, Is.EqualTo(Some "Before"))
         Assert.That(createdOrganizationName [], Is.EqualTo(None: string option))
+
+/// Exercises cold lookups with the event histories a query can return, including empty continuation pages.
+[<Parallelizable(ParallelScope.All)>]
+type StoredNameTests() =
+
+    let metadata = EventMetadata.New "stored-name" "test"
+
+    /// Supplies a finite sequence of pages without a storage connection.
+    let resolve name (pages: seq<Guid * string * string option> list) =
+        let remaining = System.Collections.Generic.Queue<seq<Guid * string * string option>>(pages)
+        Services.findNameHolder name (fun () -> remaining.Count > 0) (fun () -> Task.FromResult(remaining.Dequeue()))
+
+    /// An Owner has no created-name fallback, even after several renames.
+    [<Test>]
+    member _.``only the last saved Owner name resolves``() =
+        task {
+            let ownerId = Guid.NewGuid()
+
+            let history: Grace.Types.Owner.OwnerEvent array =
+                [|
+                    { Event = Grace.Types.Owner.OwnerEventType.Created(ownerId, "First"); Metadata = metadata }
+                    { Event = Grace.Types.Owner.OwnerEventType.NameSet "Second"; Metadata = metadata }
+                    { Event = Grace.Types.Owner.OwnerEventType.NameSet "Third"; Metadata = metadata }
+                |]
+
+            let page = Seq.singleton (Services.ownerNames history)
+            let! created = resolve "First" [ page ]
+            let! previous = resolve "Second" [ page ]
+            let! current = resolve "THIRD" [ page ]
+            Assert.That(created, Is.EqualTo(None: OwnerId option))
+            Assert.That(previous, Is.EqualTo(None: OwnerId option))
+            Assert.That(current, Is.EqualTo(Some ownerId))
+        }
+
+    /// A later page can supersede a created-name match. An intermediate name never qualifies.
+    [<TestCase("Organization")>]
+    [<TestCase("Repository")>]
+    member _.``the current holder wins even after a fallback and an empty page``(kind: string) =
+        task {
+            let ownerId, organizationId = Guid.NewGuid(), Guid.NewGuid()
+            let firstId, secondId = Guid.NewGuid(), Guid.NewGuid()
+
+            /// Models two records in one scope that were renamed in succession.
+            let candidate id created current =
+                if kind = "Organization" then
+                    Services.organizationNames [| { Event = Grace.Types.Organization.OrganizationEventType.Created(id, created, ownerId); Metadata = metadata }
+                                                  { Event = Grace.Types.Organization.OrganizationEventType.NameSet "Middle"; Metadata = metadata }
+                                                  { Event = Grace.Types.Organization.OrganizationEventType.NameSet current; Metadata = metadata } |]
+                else
+                    Services.repositoryNames [| {
+                                                    Event =
+                                                        Grace.Types.Repository.RepositoryEventType.Created(
+                                                            created,
+                                                            id,
+                                                            ownerId,
+                                                            organizationId,
+                                                            ObjectStorageProvider.AzureBlobStorage
+                                                        )
+                                                    Metadata = metadata
+                                                }
+                                                { Event = Grace.Types.Repository.RepositoryEventType.NameSet "Middle"; Metadata = metadata }
+                                                { Event = Grace.Types.Repository.RepositoryEventType.NameSet current; Metadata = metadata } |]
+
+            let first = Seq.singleton (candidate firstId "Alpha" "Beta")
+            let second = Seq.singleton (candidate secondId "Gamma" "ALPHA")
+            let! fallback = resolve "alpha" [ first; Seq.empty ]
+            let! holder = resolve "alpha" [ first; Seq.empty; second ]
+            let! earlierHolder = resolve "alpha" [ second; first ]
+            let! previous = resolve "Middle" [ first; second ]
+            Assert.That(fallback, Is.EqualTo(Some firstId))
+            Assert.That(holder, Is.EqualTo(Some secondId))
+            Assert.That(earlierHolder, Is.EqualTo(Some secondId))
+            Assert.That(previous, Is.EqualTo(None: Guid option))
+        }
+
+    /// On a rejected write the next lookup must read the saved name, without seeing the proposed name in either cache.
+    [<Test>]
+    member _.``a failed Owner rename leaves the saved name resolvable``() =
+        task {
+            let ownerId = Guid.NewGuid()
+            let oldName, newName = $"Old-{Guid.NewGuid():N}", $"New-{Guid.NewGuid():N}"
+
+            let history: Grace.Types.Owner.OwnerEvent array =
+                [|
+                    { Event = Grace.Types.Owner.OwnerEventType.Created(ownerId, oldName); Metadata = metadata }
+                |]
+
+            let cleared = ResizeArray<string>()
+            memoryCache.CreateOwnerNameEntry oldName ownerId
+            Assert.That(memoryCache.GetOwnerNameEntry(oldName.ToUpperInvariant()), Is.EqualTo(Some ownerId))
+
+            /// Records the name grain clears before the failed save.
+            let clear name =
+                cleared.Add name
+                Task.CompletedTask
+
+            /// Refuses the write after checking that neither name can still answer from the cache.
+            let failWrite () =
+                Assert.That(cleared, Is.EquivalentTo [ oldName; newName ])
+                Assert.That(memoryCache.GetOwnerNameEntry oldName, Is.EqualTo(None: OwnerId option))
+                Assert.That(memoryCache.GetOwnerNameEntry newName, Is.EqualTo(None: OwnerId option))
+                Task.FromException(InvalidOperationException("Save failed"))
+
+            try
+                do! Grace.Actors.Owner.saveOwnerEvent oldName (Grace.Types.Owner.OwnerEventType.NameSet newName) clear failWrite
+                Assert.Fail("The failed save must reach the caller.")
+            with
+            | :? InvalidOperationException as ex -> Assert.That(ex.Message, Is.EqualTo "Save failed")
+
+            let page = Seq.singleton (Services.ownerNames history)
+            let! oldId = resolve oldName [ page ]
+            let! newId = resolve newName [ page ]
+            Assert.That(oldId, Is.EqualTo(Some ownerId))
+            Assert.That(newId, Is.EqualTo(None: OwnerId option))
+            Assert.That(memoryCache.GetOwnerNameEntry newName, Is.EqualTo(None: OwnerId option))
+        }
+
+/// Send SetName through each real actor and reject the write before the new name reaches storage.
+[<NonParallelizable>]
+type FailedRenameTests() =
+
+    /// Route the in-memory write through the same storage wrapper that retires failed activations in Grace.
+    let wrapWrite (stateName: string) grainId (onRetire: unit -> unit) (state: IPersistentState<'T>) =
+        let context =
+            ActorTestHarness.dispatchProxy<IGrainContext> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "Deactivate" ->
+                    onRetire ()
+                    null
+                | name -> failwith $"Unexpected context call {name}.")
+
+        let accessor =
+            ActorTestHarness.dispatchProxy<IGrainContextAccessor> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "get_GrainContext" -> box context
+                | name -> failwith $"Unexpected accessor call {name}.")
+
+        let inner =
+            ActorTestHarness.dispatchProxy<IGrainStorage> (fun methodInfo _ ->
+                match methodInfo.Name with
+                | "WriteStateAsync" -> box (state.WriteStateAsync())
+                | name -> failwith $"Unexpected storage call {name}.")
+
+        let storage = RetireOnFailedSave.RetireOnFailedSaveStorage(inner, accessor, Seq.empty) :> IGrainStorage
+
+        ActorTestHarness.dispatchProxy<IPersistentState<'T>> (fun methodInfo arguments ->
+            match methodInfo.Name with
+            | "WriteStateAsync" -> box (storage.WriteStateAsync(stateName, grainId, GrainState<'T>(state.State)))
+            | _ -> methodInfo.Invoke(state, arguments))
+
+    /// Check the attempted write, then resolve both names from a fresh read of the committed history.
+    let checkFailedRename
+        stateName
+        (id: Guid)
+        (history: 'Event list)
+        (names: 'Event array -> Guid * string * string option)
+        (keyPrefix: string)
+        (create: IPersistentState<ResizeArray<'Event>> -> IGrainFactory -> Grain)
+        (rename: Grain -> EventMetadata -> Task<GraceResult<string>>)
+        =
+        let clears = ResizeArray<string>()
+
+        let factory =
+            ActorTestHarness.grainFactory (fun kind key ->
+                if kind = typeof<IOwnerNameActor> then
+                    ActorTestHarness.clearingNameGrain<IOwnerNameActor> key "ClearOwnerId" clears.Add
+                elif kind = typeof<IOrganizationNameActor> then
+                    ActorTestHarness.clearingNameGrain<IOrganizationNameActor> key "ClearOrganizationId" clears.Add
+                elif kind = typeof<IRepositoryNameActor> then
+                    ActorTestHarness.clearingNameGrain<IRepositoryNameActor> key "ClearRepositoryId" clears.Add
+                else
+                    failwith $"Unexpected grain {kind.Name}.")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let store =
+                    StoredGrainDocument<ResizeArray<'Event>>(
+                        (fun events -> box (events.ToArray())),
+                        (fun saved -> ResizeArray<'Event>(unbox<'Event array> saved)),
+                        (fun () -> ResizeArray<'Event>())
+                    )
+
+                store.Document <- Some(box (List.toArray history))
+                let attempts = ResizeArray<string>()
+                let mutable clearedBeforeWrite = []
+
+                store.BeforeCommit <-
+                    fun events ->
+                        let _, attemptedName, _ = names (events.ToArray())
+                        attempts.Add attemptedName
+                        clearedBeforeWrite <- List.ofSeq clears
+                        raise (InvalidOperationException("Simulated rename write failure."))
+
+                let grainId = GrainId.Create(GrainType.Create("failed-rename"), GrainIdKeyExtensions.CreateGuidKey id)
+                let mutable retired = false
+                let state = wrapWrite stateName grainId (fun () -> retired <- true) (store.Activate())
+                let actor = create state factory
+                ActorTestHarness.attachGrain actor grainId factory ignore
+                do! actor.OnActivateAsync Threading.CancellationToken.None
+                let! result = rename actor (EventMetadata.New "attempt" "test")
+
+                Assert.That(attempts, Is.EqualTo [ "Proposed" ], "The failure must come from saving the rename.")
+                Assert.That(Result.isError result, Is.True)
+                Assert.That(retired, Is.True, "The failed activation must not serve its uncommitted event.")
+                Assert.That(store.Writes, Is.EqualTo 0)
+
+                Assert.That(
+                    clearedBeforeWrite,
+                    Is.EquivalentTo [ $"{keyPrefix}current"
+                                      $"{keyPrefix}proposed" ]
+                )
+
+                let saved = store.Activate().State.ToArray()
+
+                /// Send the stored row through the cold lookup, including its created-name fallback rules.
+                let lookup name =
+                    let mutable pending = true
+
+                    Services.findNameHolder
+                        name
+                        (fun () -> pending)
+                        (fun () ->
+                            pending <- false
+                            Task.FromResult(Seq.singleton (names saved)))
+
+                let! current = lookup "CURRENT"
+                let! proposed = lookup "Proposed"
+                Assert.That(current, Is.EqualTo(Some id))
+                Assert.That(proposed, Is.EqualTo(None: Guid option))
+            }
+            :> Task)
+
+    /// The last saved Owner name survives a second rename that fails.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.OwnerRenameWriteFails() =
+        let ownerId = Guid.NewGuid()
+
+        let history: Grace.Types.Owner.OwnerEvent list =
+            [
+                { Event = Grace.Types.Owner.OwnerEventType.Created(ownerId, "Original"); Metadata = EventMetadata.New "create" "test" }
+                { Event = Grace.Types.Owner.OwnerEventType.NameSet "Current"; Metadata = EventMetadata.New "rename" "test" }
+            ]
+
+        checkFailedRename
+            Grace.Actors.Constants.StateName.Owner
+            ownerId
+            history
+            Services.ownerNames
+            String.Empty
+            (fun state _ -> Grace.Actors.Owner.OwnerActor(state))
+            (fun actor metadata -> (box actor :?> IOwnerActor).Handle (Grace.Types.Owner.OwnerCommand.SetName "Proposed") metadata)
+
+    /// The Organization's previous rename must still resolve within its Owner.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.OrganizationRenameWriteFails() =
+        let ownerId, organizationId = Guid.NewGuid(), Guid.NewGuid()
+
+        let history: Grace.Types.Organization.OrganizationEvent list =
+            [
+                {
+                    Event = Grace.Types.Organization.OrganizationEventType.Created(organizationId, "Original", ownerId)
+                    Metadata = EventMetadata.New "create" "test"
+                }
+                { Event = Grace.Types.Organization.OrganizationEventType.NameSet "Current"; Metadata = EventMetadata.New "rename" "test" }
+            ]
+
+        checkFailedRename
+            Grace.Actors.Constants.StateName.Organization
+            organizationId
+            history
+            Services.organizationNames
+            $"{ownerId}|"
+            (fun state _ -> Grace.Actors.Organization.OrganizationActor(state))
+            (fun actor metadata -> (box actor :?> IOrganizationActor).Handle (Grace.Types.Organization.OrganizationCommand.SetName "Proposed") metadata)
+
+    /// The Repository's previous rename must still resolve within its Organization.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RepositoryRenameWriteFails() =
+        let ownerId, organizationId, repositoryId = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+        let history: Grace.Types.Repository.RepositoryEvent list =
+            [
+                {
+                    Event =
+                        Grace.Types.Repository.RepositoryEventType.Created(
+                            "Original",
+                            repositoryId,
+                            ownerId,
+                            organizationId,
+                            ObjectStorageProvider.AzureBlobStorage
+                        )
+                    Metadata = EventMetadata.New "create" "test"
+                }
+                { Event = Grace.Types.Repository.RepositoryEventType.NameSet "Current"; Metadata = EventMetadata.New "rename" "test" }
+            ]
+
+        checkFailedRename
+            Grace.Actors.Constants.StateName.Repository
+            repositoryId
+            history
+            Services.repositoryNames
+            $"{ownerId}|{organizationId}|"
+            (fun state factory -> Grace.Actors.Repository.RepositoryActor(state, factory))
+            (fun actor metadata -> (box actor :?> IRepositoryActor).Handle (Grace.Types.Repository.RepositoryCommand.SetName "Proposed") metadata)
 
 /// Covers the order of a physical deletion's name release and its serialization with by-name lookups (#1176). Each
 /// test uses its own NameGate and controls every step with tasks it completes, so the order never depends on timing.
@@ -957,7 +1371,7 @@ type NameLifecycleWiringTests() =
                 "OrganizationName.CreateActorProxy ownerId organizationName correlationId"
 
                 "the clear gets another argument",
-                replaceOnce "ClearOrganizationId correlationId" "ClearOrganizationId String.Empty",
+                replaceOnce "organizationNameActor.ClearOrganizationId correlationId" "organizationNameActor.ClearOrganizationId String.Empty",
                 "ClearOrganizationId correlationId"
 
                 "the key's owner is not the organization's",
