@@ -2961,6 +2961,44 @@ module Services =
 
         topLevelDeletedDirectories
 
+    /// Remove exact old spellings before comparing the remaining and added entries as a single snapshot.
+    let internal tryFindSavePathCollision (status: GraceStatus) (differences: List<FileSystemDifference>) =
+        let deleted = HashSet<FileSystemEntryType * RelativePath>()
+
+        for difference in differences do
+            if difference.DifferenceType = Delete then
+                deleted.Add((difference.FileSystemEntryType, difference.RelativePath))
+                |> ignore
+
+        /// A directory deletion can cover descendants that have no separate observation.
+        let rec removedDirectory (path: RelativePath) =
+            if deleted.Contains((FileSystemEntryType.Directory, path)) then
+                true
+            else
+                let separator = path.LastIndexOf('/')
+
+                separator > 0
+                && removedDirectory (path.Substring(0, separator))
+
+        let paths =
+            seq {
+                for directory in status.Index.Values do
+                    if
+                        deleted.Count = 0
+                        || not (removedDirectory directory.RelativePath)
+                    then
+                        yield directory.RelativePath
+
+                        for file in directory.Files do
+                            if not (deleted.Contains((FileSystemEntryType.File, file.RelativePath))) then
+                                yield file.RelativePath
+
+                for difference in differences do
+                    if difference.DifferenceType = Add then yield difference.RelativePath
+            }
+
+        tryFindRepositoryPathCollision paths
+
     /// Tries to map find surviving directory version and returns a GraceError instead of throwing on unsupported input.
     let private tryFindSurvivingDirectoryVersion
         (changedDirectoryVersions: ConcurrentDictionary<RelativePath, LocalDirectoryVersion>)
@@ -5094,7 +5132,11 @@ module Services =
                                             )
                             }
 
-                        if differences.Count = 0 then
+                        let collision = tryFindSavePathCollision previousGraceStatus differences
+
+                        if collision.IsSome then
+                            return Error(GraceError.Create collision.Value correlationId)
+                        elif differences.Count = 0 then
                             match
                                 tryFindReferenceForRoot
                                     previousGraceStatus.RootDirectoryId
@@ -5366,8 +5408,12 @@ module Services =
                     | None -> return false
         }
 
-    /// Copies new and updated files found in a list of FileSystemDifferences to the object directory.
-    let copyUpdatedFilesToObjectCache (t: ProgressTask) (differences: List<FileSystemDifference>) = copyUpdatedFilesToObjectCacheCore (Some t) differences
+    /// Check the complete scan before Branch or Diff writes any changed files to the object cache.
+    let copyUpdatedFilesToObjectCache (t: ProgressTask) previousGraceStatus (differences: List<FileSystemDifference>) =
+        tryFindSavePathCollision previousGraceStatus differences
+        |> Option.iter invalidOp
+
+        copyUpdatedFilesToObjectCacheCore (Some t) differences
 
     /// Coordinates copy updated files to object cache without progress behavior for this CLI command path.
     let copyUpdatedFilesToObjectCacheWithoutProgress (differences: List<FileSystemDifference>) = copyUpdatedFilesToObjectCacheCore None differences

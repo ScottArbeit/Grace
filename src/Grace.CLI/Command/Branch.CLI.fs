@@ -333,9 +333,6 @@ module Branch =
                 Arity = ArgumentArity.ZeroOrOne
             )
 
-        let includeDeleted =
-            new Option<bool>(OptionName.IncludeDeleted, [| "-d" |], Required = false, Description = "Include deleted branches in the result. [default: false]")
-
         let showEvents =
             new Option<bool>(OptionName.ShowEvents, [| "-e" |], Required = false, Description = "Include actor events in the result. [default: false]")
 
@@ -1808,7 +1805,8 @@ module Branch =
                                         localDifferences <- differences
                                         //logToAnsiConsole Colors.Verbose $"differences: {serialize differences}"
                                         stopOnFileErrors ()
-                                        let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+
+                                        let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
                                         stopOnFileErrors ()
                                         //logToAnsiConsole Colors.Verbose $"newFileVersions: {serialize newFileVersions}"
                                         t1.Value <- 100.0
@@ -3029,7 +3027,6 @@ module Branch =
                 try
                     if parseResult |> verbose then printParseResult parseResult
 
-                    let includeDeleted = parseResult.GetValue(Options.includeDeleted)
                     let showEvents = parseResult.GetValue(Options.showEvents)
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -3047,7 +3044,6 @@ module Branch =
                                 RepositoryName = graceIds.RepositoryName,
                                 BranchId = graceIds.BranchIdString,
                                 BranchName = graceIds.BranchName,
-                                IncludeDeleted = includeDeleted,
                                 CorrelationId = graceIds.CorrelationId
                             )
 
@@ -3083,7 +3079,6 @@ module Branch =
                                         RepositoryName = graceIds.RepositoryName,
                                         BranchId = graceIds.BranchIdString,
                                         BranchName = graceIds.BranchName,
-                                        IncludeDeleted = includeDeleted,
                                         CorrelationId = graceIds.CorrelationId
                                     )
 
@@ -3467,6 +3462,23 @@ module Branch =
                     let graceError = GraceError.Create $"{ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)
                     return renderOutput parseResult (GraceResult.Error graceError)
             }
+
+    /// Return a normal switch failure before starting the Save when the final paths collide.
+    let internal prepareSwitchSave (correlationId: CorrelationId) build (status: GraceStatus) (differences: List<FileSystemDifference>) =
+        match tryFindSavePathCollision status differences with
+        | Some message -> Error(GraceError.Create message correlationId)
+        | None -> Ok(build status differences)
+
+    /// Render failures from either the current Branch read or the remaining switch steps.
+    let internal reportSwitchError (parseResult: ParseResult) (error: GraceError) =
+        if parseResult |> json then
+            writeJsonErrorStdout error
+        elif parseResult |> verbose then
+            AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
+        else
+            AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
+
+        -1
 
     /// Executes the switch parameters command by binding ParseResult values to the SDK request and CLI output contract.
     type SwitchParameters() =
@@ -4507,20 +4519,28 @@ module Branch =
                         =
                         task {
                             t |> startProgressTask showOutput
-                            let mutable newDirectoryVersions = List<LocalDirectoryVersion>()
 
-                            if currentBranch.SaveEnabled then
-                                let! (updatedGraceStatus, newVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                            let preparation =
+                                if currentBranch.SaveEnabled then
+                                    prepareSwitchSave (getCorrelationId parseResult) getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
+                                else
+                                    Ok(returnTask (newGraceStatus, List<LocalDirectoryVersion>()))
+
+                            match preparation with
+                            | Error error -> return Error error
+                            | Ok work ->
+                                let! (updatedGraceStatus, newVersions) = work
                                 newGraceStatus <- updatedGraceStatus
-                                newDirectoryVersions <- newVersions
-                                savedDirectoryVersions <- newVersions
-                                savedDifferences <- differences
 
-                            rootDirectoryId <- newGraceStatus.RootDirectoryId
-                            rootDirectorySha256Hash <- newGraceStatus.RootDirectorySha256Hash
-                            directoryIdsInNewGraceStatus <- newGraceStatus.Index.Keys.ToHashSet()
-                            t |> setProgressTaskValue showOutput 100.0
-                            return Ok(showOutput, parseResult, parameters, currentBranch, differences, newDirectoryVersions)
+                                if currentBranch.SaveEnabled then
+                                    savedDirectoryVersions <- newVersions
+                                    savedDifferences <- differences
+
+                                rootDirectoryId <- newGraceStatus.RootDirectoryId
+                                rootDirectorySha256Hash <- newGraceStatus.RootDirectorySha256Hash
+                                directoryIdsInNewGraceStatus <- newGraceStatus.Index.Keys.ToHashSet()
+                                t |> setProgressTaskValue showOutput 100.0
+                                return Ok(showOutput, parseResult, parameters, currentBranch, differences, newVersions)
                         }
 
                     // 4. Upload changed files to object storage.
@@ -5467,15 +5487,6 @@ module Branch =
                                     return Error(GraceError.Create $"{error}" (parseResult |> getCorrelationId))
                         }
 
-                    /// Render failures from either the current Branch read or the remaining switch steps.
-                    let reportSwitchError (error: GraceError) =
-                        if parseResult |> verbose then
-                            AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.ToString())}[/]")
-                        else
-                            AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(error.Error)}[/]")
-
-                        -1
-
                     /// Continues with the Branch already read under the workflow lease.
                     let continueSwitch (progressTasks: ProgressTask array) state =
                         task {
@@ -5493,7 +5504,7 @@ module Branch =
 
                             match result with
                             | Ok _ -> return 0
-                            | Error error -> return reportSwitchError error
+                            | Error error -> return reportSwitchError parseResult error
                         }
 
                     /// Use the second current Branch read to choose the workflow before any local changes.
@@ -5505,7 +5516,7 @@ module Branch =
                                 >>=! getCurrentBranch progressTasks[0]
 
                             match current with
-                            | Error error -> return reportSwitchError error
+                            | Error error -> return reportSwitchError parseResult error
                             | Ok ((_, _, _, currentBranch) as state) ->
                                 return!
                                     runSwitchAfterBranchRead
@@ -7048,7 +7059,6 @@ module Branch =
 
         let getCommand =
             new Command("get", Description = "Gets details for the branch.")
-            |> addOption Options.includeDeleted
             |> addOption Options.showEvents
             |> addCommonOptions
 

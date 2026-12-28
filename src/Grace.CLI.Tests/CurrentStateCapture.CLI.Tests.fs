@@ -1713,6 +1713,135 @@ module CurrentStateCaptureCliTests =
             createdSave |> should equal true
         | Error error -> Assert.Fail($"Expected implicit Save success, got: {error.Error}")
 
+    /// A switch may prepare a rename in either order, but may not start building a colliding tree.
+    [<TestCase("collision")>]
+    [<TestCase("addFirst")>]
+    [<TestCase("deleteFirst")>]
+    let SwitchSaveSiblings (scenario: string) =
+        let status = graceStatus rootDirectoryId rootSha
+
+        status
+            .Index[ rootDirectoryId ]
+            .Files.Add(fileVersion "Foo.fs" "old")
+
+        let add = FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File "foo.fs"
+        let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "Foo.fs"
+
+        let changes =
+            match scenario with
+            | "addFirst" -> [ add; remove ]
+            | "deleteFirst" -> [ remove; add ]
+            | _ -> [ add ]
+
+        let mutable built = false
+        let build _ _ = built <- true
+        let command = System.CommandLine.Command("switch")
+        command.Options.Add(Common.Options.output)
+        let parsed = command.Parse([| "--output"; "Json" |])
+
+        let result =
+            try
+                Grace.CLI.Command.Branch.prepareSwitchSave correlationId build status (List<FileSystemDifference>(changes))
+            with
+            | :? InvalidOperationException as ex ->
+                Assert.Fail($"Switch preflight threw instead of returning GraceError: {ex.Message}")
+                reraise ()
+
+        if scenario = "collision" then
+            Assert.That(built, Is.False)
+            use output = new StringWriter()
+            let original = Console.Out
+
+            try
+                Console.SetOut(output)
+
+                match result with
+                | Ok _ -> Assert.Fail("Allowed a colliding switch Save.")
+                | Error error ->
+                    let exitCode = Grace.CLI.Command.Branch.reportSwitchError parsed error
+                    Assert.That(exitCode, Is.EqualTo(-1))
+            finally
+                Console.SetOut(original)
+
+            use document = System.Text.Json.JsonDocument.Parse(output.ToString())
+            let root = document.RootElement
+            Assert.That(root.GetProperty("CorrelationId").GetString(), Is.EqualTo(correlationId))
+            Assert.That(root.GetProperty("Error").GetString(), Does.Contain("colliding").And.Contain("foo.fs"))
+            Assert.That(output.ToString(), Does.Not.Contain("Stack trace"))
+        else
+            Assert.That(Result.isOk result, Is.True)
+            Assert.That(built, Is.True)
+
+    /// All update-index output modes must validate the newly scanned status before replacing local state.
+    [<TestCase("foo.fs", false)>]
+    [<TestCase("Other.fs", true)>]
+    let UpdateIndexSiblings (second: string, allowed: bool) =
+        let status = graceStatus rootDirectoryId rootSha
+        let files = status.Index[rootDirectoryId].Files
+        files.Add(fileVersion "Foo.fs" "first")
+        files.Add(fileVersion second "second")
+        let mutable written = false
+        let write () = Grace.CLI.Command.Maintenance.writeUpdatedIndexStatus (fun _ -> written <- true) status
+
+        try
+            write ()
+        with
+        | :? InvalidOperationException as ex when not allowed -> Assert.That(ex.Message, Does.Contain("colliding"))
+
+        Assert.That(written, Is.EqualTo(allowed))
+
+    /// Exercise the last point before cache writes, including a repair and both rename orders.
+    [<TestCase("collision", false)>]
+    [<TestCase("directory", false)>]
+    [<TestCase("repair", true)>]
+    [<TestCase("addFirst", true)>]
+    [<TestCase("deleteFirst", true)>]
+    let SiblingPreflight (scenario: string, allowed: bool) =
+        let status = graceStatus rootDirectoryId rootSha
+        let files = status.Index[rootDirectoryId].Files
+        files.Add(fileVersion "Foo.fs" "existing")
+        if scenario = "repair" then files.Add(fileVersion "foo.fs" "other")
+
+        let kind =
+            if scenario = "directory" then
+                FileSystemEntryType.Directory
+            else
+                FileSystemEntryType.File
+
+        let add = FileSystemDifference.Create DifferenceType.Add kind "foo.fs"
+        let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "Foo.fs"
+
+        let changes =
+            match scenario with
+            | "repair" -> [ remove ]
+            | "addFirst" -> [ add; remove ]
+            | "deleteFirst" -> [ remove; add ]
+            | _ -> [ add ]
+
+        let mutable cached = false
+
+        let operations =
+            { defaultOperations (branch true ReferenceDto.Default) with
+                ReadGraceStatus = fun () -> Task.FromResult(status)
+                ScanForDifferences = fun _ -> Task.FromResult(List<FileSystemDifference>(changes))
+                CopyUpdatedFilesToObjectCache =
+                    fun _ ->
+                        cached <- true
+                        Task.FromResult(Seq.empty<LocalFileVersion>)
+                UploadFileVersions = fun _ -> Task.FromResult(Error(GraceError.Create "Reached upload" correlationId))
+            }
+
+        let result =
+            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
+                .Result
+
+        Assert.That(cached, Is.EqualTo(allowed), "Unexpected cache write decision")
+
+        match result with
+        | Error error when allowed -> Assert.That(error.Error, Is.EqualTo("Reached upload"))
+        | Error error -> Assert.That(error.Error, Does.Contain("colliding"))
+        | Ok _ -> Assert.Fail("Unexpected Save.")
+
     /// Verifies that local changes auto create save with annotate message.
     [<Test>]
     let ``local changes auto-create save with annotate message`` () =
