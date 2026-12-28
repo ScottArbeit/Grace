@@ -449,7 +449,8 @@ module OwnedTemporaryDirectoriesTests =
         kept outside
 
     /// Run one failing body through NUnit's action command and inspect its result after teardown.
-    [<TestCase(false); TestCase(true)>]
+    [<TestCase(false, TestName = "cleanup preserves the original error when deletion succeeds")>]
+    [<TestCase(true, TestName = "cleanup reports the original error before the deletion error")>]
     let ``cleanup after failure keeps the original error even when deletion fails`` blockDelete =
         if blockDelete && not (OperatingSystem.IsWindows()) then
             Assert.Ignore("Linux deletes open files.")
