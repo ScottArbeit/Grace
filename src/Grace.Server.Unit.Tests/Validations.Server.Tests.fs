@@ -1114,7 +1114,7 @@ type DiffOwnershipTests() =
     let organizationId = Guid.NewGuid()
 
     /// Reuse the stored Diff across activations and let the test control reminder acknowledgement.
-    let runScenario configureRoot cached foreignId incompleteId (create: Grace.Types.Reminder.ReminderDto -> Task) verify =
+    let runScenarioWithCacheDays cacheDays configureRoot cached foreignId incompleteId (create: Grace.Types.Reminder.ReminderDto -> Task) verify =
         let document = StoredGrainDocument<Grace.Types.Diff.DiffDto>(box, unbox, (fun () -> Grace.Types.Diff.DiffDto.Default))
 
         document.Document <-
@@ -1132,6 +1132,7 @@ type DiffOwnershipTests() =
                                 OwnerId = ownerId
                                 OrganizationId = organizationId
                                 RepositoryId = repositoryId
+                                DiffCacheDays = cacheDays
                                 ObjectStorageProvider = ObjectStorageProvider.Unknown
                             }
 
@@ -1177,6 +1178,9 @@ type DiffOwnershipTests() =
         ActorTestHarness.withActorContext factory (fun () ->
             let work: Task<unit> = verify document activate
             work :> Task)
+
+    /// Use the Repository default unless the scenario checks a specific retention period.
+    let runScenario = runScenarioWithCacheDays Grace.Types.Repository.RepositoryDto.Default.DiffCacheDays
 
     /// Refuse every write in the ownership and input validation cases.
     let runWithRoots configureRoot cached foreignId incompleteId (expectedWrites: int) verify =
@@ -1251,6 +1255,28 @@ type DiffOwnershipTests() =
             task {
                 let! result = actor.Compute repositoryId correlationId
                 Assert.That(result |> Option.exists Result.isError, Is.True)
+            })
+
+    /// Zero days schedules immediate cleanup and fractional days preserve the full delay.
+    [<TestCase(0.0f, 0); TestCase(1.5f, 36); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.CleanupReminderUsesRepositoryDiffCacheDays(cacheDays: single, expectedHours: int) =
+        let reminders = ResizeArray<Grace.Types.Reminder.ReminderDto>()
+
+        /// Capture the scheduled time without delivering the reminder.
+        let create reminder =
+            reminders.Add reminder
+            Task.CompletedTask
+
+        runScenarioWithCacheDays cacheDays ignore None Guid.Empty Guid.Empty create (fun _ activate ->
+            task {
+                let! actor = activate ignore
+                let started = getCurrentInstant ()
+                let! result = actor.Compute repositoryId correlationId
+                Assert.That(result |> Option.exists Result.isOk, Is.True)
+                Assert.That(reminders.Count, Is.EqualTo(1))
+                let reminder = reminders[0]
+                let delay = NodaTime.Duration.FromHours(float expectedHours)
+                Assert.That(reminder.ReminderTime, Is.InRange(started.Plus(delay), reminder.CreatedAt.Plus(delay)))
             })
 
     /// A refused reminder leaves neither a saved nor a published Diff. The retry can expire normally.
