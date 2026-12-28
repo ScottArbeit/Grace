@@ -108,26 +108,6 @@ module LibraryRecords =
                 | _ -> return rethrow original
         }
 
-    /// Clears one record and accepts a missing recovery read as confirmation after an ambiguous response.
-    let clear<'T> (services: IServiceProvider) storageName grainType recordKey etag value =
-        task {
-            let storage = services.GetRequiredKeyedService<IGrainStorage>(storageName)
-            let state = GrainState<'T>(value, etag)
-
-            try
-                do! storage.ClearStateAsync(grainType, GrainId.Create(grainType, recordKey), state)
-            with
-            | ex ->
-                let original = ExceptionDispatchInfo.Capture(ex)
-
-                try
-                    match! read<'T> services storageName grainType recordKey with
-                    | None -> return ()
-                    | Some _ -> return rethrow original
-                with
-                | _ -> return rethrow original
-        }
-
     /// Creates an immutable record or returns its existing value for deterministic replay comparison.
     let create<'T> (services: IServiceProvider) storageName grainType recordKey (value: 'T) : Task<Choice<'T, 'T>> =
         task {
