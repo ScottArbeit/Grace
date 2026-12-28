@@ -109,18 +109,25 @@ module WatchTests =
 
         if not (proc.Start()) then failwith "Failed to start grace process."
 
-        let standardOut = proc.StandardOutput.ReadToEnd()
-        let standardError = proc.StandardError.ReadToEnd()
+        // Drain both pipes while the child runs. A blocked stream must not postpone the deadline.
+        let standardOut = proc.StandardOutput.ReadToEndAsync()
+        let standardError = proc.StandardError.ReadToEndAsync()
+        let finished = Task.WhenAll(standardOut, standardError, proc.WaitForExitAsync())
 
-        if not (proc.WaitForExit(30000)) then
+        if not (finished.Wait(30000)) then
             try
-                proc.Kill(true)
+                if not proc.HasExited then proc.Kill()
             with
-            | _ -> ()
+            | ex ->
+                let exited = proc.WaitForExit(5000)
+                raise (TimeoutException($"Timed out waiting for grace process to exit. Kill failed. Child exited: {exited}.", ex))
+
+            if not (proc.WaitForExit(5000)) then
+                Assert.Fail("Timed out waiting for grace process to exit. The child did not stop after Kill.")
 
             Assert.Fail("Timed out waiting for grace process to exit.")
 
-        proc.ExitCode, standardOut, standardError
+        proc.ExitCode, standardOut.Result, standardError.Result
 
     /// Runs the supplied action with env applied.
     let private withEnv (name: string) (value: string option) (action: unit -> unit) =

@@ -142,8 +142,6 @@ module ApprovalRequest =
 
         let log = loggerFactory.CreateLogger("ApprovalRequest.Actor")
         let mutable request = Grace.Types.Webhooks.ApprovalRequest.Default
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -177,7 +175,6 @@ module ApprovalRequest =
         /// Runs ApprovalRequest command decisions, applies emitted events, and persists the result.
         member private this.ProcessCommand (command: ApprovalRequestCommand) (metadata: EventMetadata) =
             task {
-                this.correlationId <- metadata.CorrelationId
                 RequestContext.Set(CurrentCommandProperty, commandName command)
 
                 let currentRequest =
@@ -213,16 +210,12 @@ module ApprovalRequest =
         interface IApprovalRequestActor with
             /// Reports whether this ApprovalRequest actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
                 (request.ApprovalRequestId
                  <> ApprovalRequestId.Empty)
                 |> returnTask
 
             /// Returns the current ApprovalRequest actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
                 if request.ApprovalRequestId = ApprovalRequestId.Empty then
                     None
                 else
@@ -231,8 +224,6 @@ module ApprovalRequest =
 
             /// Serializes the current ApprovalRequest actor state snapshot as JSON.
             member this.GetJson correlationId =
-                this.correlationId <- correlationId
-
                 if request.ApprovalRequestId = ApprovalRequestId.Empty then
                     None
                 else
@@ -241,15 +232,11 @@ module ApprovalRequest =
 
             /// Returns the persisted ApprovalRequest event stream for replay or audit.
             member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
                 (state.State :> IReadOnlyList<ApprovalRequestEvent>)
                 |> returnTask
 
             /// Serializes the approval-request event history and current state as JSON.
             member this.GetHistoryJson correlationId =
-                this.correlationId <- correlationId
-
                 state.State
                 |> Seq.filter (fun event -> isNull (box event) |> not)
                 |> Seq.filter (fun event -> isNull (box event.Event) |> not)

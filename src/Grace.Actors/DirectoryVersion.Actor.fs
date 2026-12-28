@@ -25,13 +25,11 @@ open Grace.Types.DirectoryVersion
 open Grace.Types.Common
 open Grace.Types.ContentBlockMetadata
 open Microsoft.Extensions.Logging
-open Microsoft.Extensions.ObjectPool
 open NodaTime
 open Orleans
 open Orleans.Concurrency
 open Orleans.Runtime
 open System
-open System.Buffers
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
@@ -41,10 +39,8 @@ open System.Linq
 open System.Security.Cryptography
 open System.Text
 open System.Threading.Tasks
-open System.Reflection.Metadata
 open MessagePack
 open System.Threading
-open Azure.Storage
 
 /// Handles state writes and the error returned by the DirectoryVersion actor.
 module internal DirectoryVersionWrite =
@@ -1291,7 +1287,6 @@ module DirectoryVersion =
         let log = loggerFactory.CreateLogger("DirectoryVersion.Actor")
 
         let mutable directoryVersionDto = DirectoryVersionDto.Default
-        let mutable currentCommand = String.Empty
 
         /// What this activation knows about storage after its last state write. A failed write leaves it `Unknown`
         /// until a later turn resolves it.
@@ -1302,9 +1297,6 @@ module DirectoryVersion =
 
         /// Gets the name of the blob file that holds the .zip file for the directory version.
         let getZipFileBlobName (directoryVersionId: DirectoryVersionId) = $"{GraceZipFilesFolderName}/{directoryVersionId}.zip"
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
@@ -1505,13 +1497,10 @@ module DirectoryVersion =
             /// Receives a Grace reminder.
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
-                    this.correlationId <- reminder.CorrelationId
                     do! this.EnsureStateResolvedAsync()
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.DeleteCachedState, ReminderState.DirectoryVersionDeleteCachedState reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         // Reclaim can clear the DTO before delivery. Use the same identities that routed the reminder.
                         let repositoryId = reminder.RepositoryId
                         let directoryVersionId = this.GetPrimaryKey()
@@ -1554,8 +1543,6 @@ module DirectoryVersion =
 
                         return Ok()
                     | ReminderTypes.DeleteZipFile, ReminderState.DirectoryVersionDeleteZipFile reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         // Reclaim can clear the DTO before delivery. Use the same identities that routed the reminder.
                         let repositoryId = reminder.RepositoryId
                         let directoryVersionId = this.GetPrimaryKey()
@@ -1604,8 +1591,6 @@ module DirectoryVersion =
                                     .enhance ("IsRetryable", "true")
                             )
                     | ReminderTypes.PhysicalDeletion, ReminderState.DirectoryVersionPhysicalDeletion reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         let metadata = EventMetadata.New reminderState.CorrelationId "DirectoryVersionPhysicalDeletionReminder"
 
                         if directoryVersionDto.DirectoryVersion.CreatedAt = DirectoryVersion.Default.CreatedAt then
@@ -1667,7 +1652,7 @@ module DirectoryVersion =
                             Error(
                                 (GraceError.Create
                                     $"{actorName} does not process reminder type {getDiscriminatedUnionCaseName reminderType} with state {getDiscriminatedUnionCaseName state}."
-                                    this.correlationId)
+                                    reminder.CorrelationId)
                                     .enhance ("IsRetryable", "false")
                             )
                 }
@@ -1741,8 +1726,6 @@ module DirectoryVersion =
         interface IDirectoryVersionActor with
             /// Reports whether this DirectoryVersion actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     do! this.EnsureStateResolvedAsync()
 
@@ -1753,15 +1736,11 @@ module DirectoryVersion =
 
             /// Removes or invalidates delete data from the DirectoryVersion actor state.
             member this.Delete correlationId =
-                this.correlationId <- correlationId
-
                 GraceResult.Error(GraceError.Create "Not implemented" correlationId)
                 |> returnTask
 
             /// Returns the current DirectoryVersion actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     do! this.EnsureStateResolvedAsync()
                     return directoryVersionDto
@@ -1770,8 +1749,6 @@ module DirectoryVersion =
             /// Reports whether accounting may still write edges out of this DirectoryVersion. One grain turn answers for
             /// existence, Repository and DeletedAt together, because a DirectoryVersion cleared by reclaim has no DeletedAt.
             member this.AcceptsOutgoingEdges repositoryId correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     do! this.EnsureStateResolvedAsync()
 
@@ -1786,8 +1763,6 @@ module DirectoryVersion =
             /// doesn't exist isn't a failed read: the list leaves it out, and its parent still names it. Callers that need
             /// the whole tree check that with `validateRecursiveDirectoryVersionsComplete`.
             member this.GetRecursiveDirectoryVersions (forceRegenerate: bool) correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     try
                         let directoryVersion = directoryVersionDto.DirectoryVersion
@@ -2383,8 +2358,6 @@ module DirectoryVersion =
 
                 task {
                     try
-                        this.correlationId <- metadata.CorrelationId
-                        currentCommand <- getDiscriminatedUnionCaseName command
                         do! this.EnsureStateResolvedAsync()
 
                         let normalizedCommand =
@@ -2405,8 +2378,6 @@ module DirectoryVersion =
             /// Calculates recursive byte size from this directory version and its children. It raises, and stores no size, unless
             /// it reads the whole tree.
             member this.GetRecursiveSize correlationId =
-                this.correlationId <- correlationId
-
                 task {
                     if directoryVersionDto.RecursiveSize = Constants.InitialDirectorySize then
                         let! directoryVersions =
@@ -2432,7 +2403,6 @@ module DirectoryVersion =
 
             /// Creates a readable URI for the zip artifact associated with this directory version.
             member this.GetZipFileUri(correlationId: CorrelationId) : Task<UriWithSharedAccessSignature> =
-                this.correlationId <- correlationId
                 let directoryVersion = directoryVersionDto.DirectoryVersion
 
                 /// Ensure all child archives exist before composing the parent.
