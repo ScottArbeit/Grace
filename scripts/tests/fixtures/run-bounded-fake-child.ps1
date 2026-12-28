@@ -4,14 +4,14 @@ A synthetic child process for run-bounded.Tests.ps1. It prints fake data only.
 
 .DESCRIPTION
 Each mode imitates one way a validation child behaves: interleaved output on both streams, a startup failure, an
-unhandled exception, a hang, a hang that ignores Ctrl+C, a forced exit, grandchildren, fake secret-shaped values in
+unhandled exception, a hang that ignores Ctrl+C, a forced exit, grandchildren, fake secret-shaped values in
 allowed lines and in held-back lines, and floods of output. Every process creates one empty <guid>.started file in
 -StateDirectory, so the test can wait until all of them have started. The files are never used to find or stop a
 process; the test stops processes only through the job object it put them in.
 #>
 param(
     [Parameter(Mandatory)]
-    [ValidateSet("interleaved", "startup-failure", "throw", "hang", "hang-ignore-interrupt", "kill-self", "spawn", "spawn-hang", "secrets", "flood",
+    [ValidateSet("interleaved", "startup-failure", "throw", "hang-ignore-interrupt", "kill-self", "spawn", "spawn-hang", "secrets", "flood",
         "more-secrets", "flood-forever", "huge-line", "spawn-locked", "locked-hang")]
     [string]$Mode,
 
@@ -80,10 +80,6 @@ switch ($Mode) {
     "throw" {
         Write-FakeOut "noise: about to fail"
         throw [InvalidOperationException]::new("Fake unhandled failure in the child.")
-    }
-    "hang" {
-        Write-FakeOut "Now listening on: http://127.0.0.1:5998"
-        while ($true) { Start-Sleep -Milliseconds 200 }
     }
     "hang-ignore-interrupt" {
         Write-FakeOut "Now listening on: http://127.0.0.1:5997"
