@@ -1719,45 +1719,6 @@ type PhysicalDeletionAspireTests() =
                             .Duration() < TimeSpan.FromSeconds 1.0))
                 $"days={logicalDeleteDays}; reminders (created, due)={String.Join(',', reminderTimes)}"
 
-            // What the reminder's Reference-history query reads on this path: the production query text, run once.
-            use cosmos = AspireTestHost.createCosmosClient state
-            let container = cosmos.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-
-            let historyQuery =
-                QueryDefinition(
-                    "SELECT c.State FROM c WHERE STRINGEQUALS(c.State[0].Event.created.BranchId, @branchId, true) AND c.PartitionKey2 = @grainType AND c.PartitionKey = @partitionKey"
-                )
-                    .WithParameter("@branchId", feature.BranchId)
-                    .WithParameter("@grainType", StateName.Reference)
-                    .WithParameter("@partitionKey", Guid.Parse repositoryId)
-
-            use iterator = container.GetItemQueryStreamIterator(historyQuery)
-            let mutable documents = 0
-            let mutable bytes = 0L
-            let mutable charge = 0.0
-
-            while iterator.HasMoreResults do
-                use! page = iterator.ReadNextAsync()
-                use reader = new IO.StreamReader(page.Content)
-                let! body = reader.ReadToEndAsync()
-                use parsed = JsonDocument.Parse body
-
-                documents <-
-                    documents
-                    + parsed
-                        .RootElement
-                        .GetProperty("_count")
-                        .GetInt32()
-
-                bytes <-
-                    bytes
-                    + int64 (Text.Encoding.UTF8.GetByteCount body)
-
-                charge <- charge + page.Headers.RequestCharge
-
-            progress
-                $"normal reminder query reads {documents} Reference records ({referenceIds.Length} on the Branch), {bytes} bytes, {charge:F2} RU on the emulator."
-
             let! answer = remindAsync state reminderId
             let! counts = this.StoredEventCountsAsync state StateName.Branch "branchId" feature.BranchId
             let! sent = peekCorrelatedAsync state state.ServiceBusTestSubscription false deleteCorrelationId
