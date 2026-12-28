@@ -533,6 +533,10 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
             }
             |> ValueTask
 
+/// Each modeled file contains its own path, so the four files have distinct, stable digests.
+module private PublicationFiles =
+    let digest (path: string) = Grace.Shared.ContentAddress.computeBlake3Hex (Text.Encoding.UTF8.GetBytes path)
+
 /// The state and test doubles one test runs against, with the real Branch and applied PromotionSet in the silo.
 type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: Instant, threeSteps: bool) =
     let repositoryId = Guid.NewGuid()
@@ -612,7 +616,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     "b.txt"
                     "c.txt"
                 |][0..index] do
-                directory.Files.Add(FileVersion(RelativePath = path, Sha256Hash = $"sha-{path}", Blake3Hash = $"blake-{path}"))
+                directory.Files.Add(FileVersion(RelativePath = path, Sha256Hash = $"sha-{path}", Blake3Hash = PublicationFiles.digest path))
 
             { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directory })
 
@@ -1723,7 +1727,7 @@ type BranchMarkForRecomputeSiloTests() =
                     actual,
                     Is.EqualTo(
                         paths
-                        |> Array.map (fun p -> p, $"sha-{p}", $"blake-{p}")
+                        |> Array.map (fun p -> p, $"sha-{p}", PublicationFiles.digest p)
                     ),
                     $"{label} exact files"
                 )
@@ -2220,7 +2224,7 @@ type BranchMarkForRecomputeSiloTests() =
                         files,
                         Is.EqualTo(
                             [| "a.txt"; "b.txt"; "keep.txt" |]
-                            |> Array.map (fun path -> path, "sha-" + path, "blake-" + path)
+                            |> Array.map (fun path -> path, "sha-" + path, PublicationFiles.digest path)
                         )
                     )
 

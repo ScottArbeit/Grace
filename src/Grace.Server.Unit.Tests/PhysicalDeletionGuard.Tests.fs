@@ -1115,6 +1115,16 @@ module PhysicalDeletionActorChild =
                 && factory.Reminders.Stored.Count = remindersBefore
         }
 
+    /// Read the original activation directly because Orleans would route the next call to a new activation.
+    let private formerNameReadsAsync (actor: Grain) =
+        task {
+            let repositoryActor = box actor :?> IRepositoryActor
+            let! byCreatedName = repositoryActor.GetIfNamed "deletion-test" "read-created-name"
+            let! byCurrentName = repositoryActor.GetIfNamed "deletion-renamed" "read-current-name"
+            let missing = Repository.RepositoryDto.Default
+            return $"createdNameMissing={byCreatedName = missing} currentNameMissing={byCurrentName = missing}"
+        }
+
     /// Erases a repository through its reminder, then uses its ID and names again on the same activation and on a new one.
     let private retiredIdAsync () =
         task {
@@ -1124,6 +1134,7 @@ module PhysicalDeletionActorChild =
             let before = Grace.Shared.Utilities.getCurrentInstant ()
             let! answeredOk = deliverStoredAsync actor reminder
             let after = Grace.Shared.Utilities.getCurrentInstant ()
+            let! nameReads = formerNameReadsAsync actor
             let oneWrite = state.WriteCount = writesBefore + 1
             let stored = List.ofSeq state.DurableEvents
             let cutoff = (List.last stored).Metadata.Timestamp
@@ -1154,16 +1165,18 @@ module PhysicalDeletionActorChild =
                    |> List.forall (fun repositoryEvent -> repositoryEvent.Metadata.Principal = String.Empty)
 
             let namesFree =
+                let history = Array.ofList stored
+                let _, currentName, _ = Services.repositoryNames history
+
+                let events =
+                    history
+                    |> Seq.map (fun repositoryEvent -> repositoryEvent.Event)
+
                 factory.ClearedRepositoryNames.Count = 2
                 && [ "deletion-test"; "deletion-renamed" ]
                    |> List.forall (fun name ->
-                       not (Services.repositoryNameIsHeld None name [ Array.ofList stored ])
-                       && not (
-                           Grace.Actors.Repository.createdWithName
-                               (stored
-                                |> Seq.map (fun repositoryEvent -> repositoryEvent.Event))
-                               name
-                       ))
+                       not (Services.repositoryNameIsHeld None name [ history ])
+                       && not (Grace.Actors.Repository.matchesName events currentName name))
 
             let! refusedNow = refusesEverythingAsync state actor created factory
             let! reloadedState, reloaded = reloadRepositoryAsync state repositoryId
@@ -1175,7 +1188,7 @@ module PhysicalDeletionActorChild =
             return
                 $"answeredOk={answeredOk} erased={onlySmallRecordKept state} oneWrite={oneWrite} deactivated={deactivations.Requests > 0} idsKept={idsKept} "
                 + $"cutoffIsDelivery={before <= cutoff && cutoff <= after} nothingElseKept={nothingElseKept} namesFree={namesFree} "
-                + $"refusedNow={refusedNow} refusedAfterReload={refusedAfterReload} getFindsNothing={(dto = Repository.RepositoryDto.Default)} "
+                + $"{nameReads} refusedNow={refusedNow} refusedAfterReload={refusedAfterReload} getFindsNothing={(dto = Repository.RepositoryDto.Default)} "
                 + $"expiryNotHeld={held.IsNone} redeliveredOk={redeliveredOk} redeliveryWroteNothing={reloadedState.WriteCount = 0
                                                                                                       && reloadedState.ClearCount = 0}"
         }
@@ -1224,16 +1237,17 @@ module PhysicalDeletionActorChild =
                 + $"erased={onlySmallRecordKept reloadedState}"
         }
 
-    /// Erases a repository through the DeletePhysical command, then uses its ID again on a new activation.
+    /// Checks both names on the original activation after DeletePhysical, then tries the ID on a new activation.
     let private retiredIdByCommandAsync () =
         task {
             let! state, actor, _, created, reminder, factory = deletedAndDueAsync ()
             let writesBefore = state.WriteCount
             let! accepted = handleCommandAsync actor Repository.RepositoryCommand.DeletePhysical "erase"
+            let! nameReads = formerNameReadsAsync actor
             let oneWrite = state.WriteCount = writesBefore + 1
             let! reloadedState, reloaded = reloadRepositoryAsync state reminder.RepositoryId
             let! refused = refusesEverythingAsync reloadedState reloaded created factory
-            return $"accepted={accepted} erased={onlySmallRecordKept state} oneWrite={oneWrite} refused={refused}"
+            return $"accepted={accepted} erased={onlySmallRecordKept state} oneWrite={oneWrite} {nameReads} refused={refused}"
         }
 
     /// Checks names through the real uniqueness query while an organization holds a small record and a logically deleted

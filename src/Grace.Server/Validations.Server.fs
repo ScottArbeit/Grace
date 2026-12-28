@@ -57,11 +57,11 @@ module Validations =
             }
             |> ValidationResult
 
-        /// Implements owner name does not exist for the server request pipeline.
-        let ownerNameDoesNotExist<'T> (ownerName: string) correlationId (error: 'T) =
+        /// Reject a current holder other than the Owner being renamed.
+        let ownerNameDoesNotExist<'T> excludedOwnerId (ownerName: string) correlationId (error: 'T) =
             task {
-                let! ownerNameExists = ownerNameExists ownerName false correlationId
-                if ownerNameExists then return Error error else return Ok()
+                let! taken = ownerNameExists excludedOwnerId ownerName correlationId
+                if taken then return Error error else return Ok()
             }
             |> ValidationResult
 

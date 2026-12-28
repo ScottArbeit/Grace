@@ -35,7 +35,6 @@ open Grace.Types.Visibility
 open Grace.Types.Usage
 open Grace.Shared.Utilities
 open Microsoft.Azure.Cosmos
-open Microsoft.Azure.Cosmos.Linq
 open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.Logging
 open NodaTime
@@ -47,19 +46,10 @@ open System.Diagnostics
 open System.IO
 open System.Linq
 open System.Net
-open System.Net.Http
-open System.Net.Http.Json
-open System.Net.Security
 open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 open System.Threading
-open System
-open Microsoft.Extensions.DependencyInjection
-open System.Runtime.Serialization
-open System.Reflection
-open Microsoft.Azure.Amqp
-open Azure.Core.Amqp
 
 /// Checks a save or Reference create runs on the DirectoryVersions it read, on the server. A DirectoryVersion is missing
 /// when its actor holds no state, or condemned when DeletedAt is set; either way a new save must not reference it.
@@ -104,10 +94,6 @@ module MissingDirectoryVersionChecks =
 module Services =
     /// Wraps server grace index records exchanged by actor queries or projections.
     type ServerGraceIndex = Dictionary<RelativePath, DirectoryVersion>
-    /// Wraps organization id record records exchanged by actor queries or projections.
-    type OrganizationIdRecord = { organizationId: string }
-    /// Wraps repository id record records exchanged by actor queries or projections.
-    type RepositoryIdRecord = { repositoryId: string }
     /// Wraps branch id record records exchanged by actor queries or projections.
     type BranchIdRecord = { branchId: string }
 
@@ -1165,80 +1151,114 @@ module Services =
             return! getUriWithWriteSharedAccessSignature repositoryDto blobName correlationId
         }
 
-    /// Checks whether an owner name exists in the system.
-    let ownerNameExists (ownerName: string) cacheResultIfNotFound (correlationId: CorrelationId) =
+    /// Only the current Owner name resolves. Owners never fall back to their created names.
+    let internal ownerNames (events: OwnerEvent array) =
+        let owner =
+            events
+            |> Array.fold (fun dto event -> OwnerDto.UpdateDto event dto) OwnerDto.Default
+
+        owner.OwnerId, owner.OwnerName, (None: string option)
+
+    /// Keep the created Organization name separate so it cannot displace a current holder.
+    let internal organizationNames (events: OrganizationEvent array) =
+        let organization =
+            events
+            |> Array.fold (fun dto event -> OrganizationDto.UpdateDto event dto) OrganizationDto.Default
+
+        organization.OrganizationId, organization.OrganizationName, createdOrganizationName events
+
+    /// Only the created and last saved Repository names can resolve.
+    let internal repositoryNames (events: RepositoryEvent array) =
+        let repository =
+            events
+            |> Array.fold (fun dto event -> RepositoryDto.UpdateDto event dto) RepositoryDto.Default
+
+        repository.RepositoryId, repository.RepositoryName, createdRepositoryName events
+
+    /// Empty pages and created-name matches can precede the current holder. Only return a fallback after the last page.
+    let internal findNameHolder (name: string) hasMore (readPage: unit -> Task<seq<Guid * string * string option>>) =
         task {
-            let ownerNameActorProxy = OwnerName.CreateActorProxy ownerName correlationId
+            /// Use the same comparison for current and created names.
+            let matches (candidate: string) = String.Equals(candidate, name, StringComparison.OrdinalIgnoreCase)
 
-            match! ownerNameActorProxy.GetOwnerId correlationId with
-            | Some ownerId -> return true
-            | None ->
-                // Check if the owner name exists in the database.
-                // If it does, we need to add it to the memoryCache, and store the ownerId in the OwnerNameActor.
-                // If it does not, we need to add it to the memoryCache with a false value.
-                // We have to call into Actor storage to get the OwnerId.
-                match actorStateStorageProvider with
-                | Unknown -> return false
-                | AzureCosmosDb ->
-                    let owners = List<OwnerDto>()
+            let mutable current = None
+            let mutable fallback = None
 
-                    let queryDefinition =
-                        QueryDefinition(
-                            """
-                            SELECT c.State
-                            FROM c
-                            WHERE (STRINGEQUALS(c.State[0].Event.created.ownerName, @ownerName, true)
-                                OR STRINGEQUALS(c.State[0].Event.setName.ownerName, @ownerName, true))
-                                AND c.PartitionKey2 = @grainType
-                                AND c.PartitionKey = @partitionKey
-                            """
-                        )
-                            .WithParameter("@ownerName", ownerName)
-                            .WithParameter("@grainType", StateName.Owner)
-                            .WithParameter("@partitionKey", StateName.Owner)
+            while current.IsNone && hasMore () do
+                let! page = readPage ()
 
-                    let iterator =
-                        DefaultRetryPolicy.Execute (fun () ->
-                            cosmosContainer.GetItemQueryIterator<OwnerEventValue>(queryDefinition, requestOptions = queryRequestOptions))
+                for id, currentName, createdName in page do
+                    if current.IsNone && matches currentName then
+                        current <- Some id
+                    elif fallback.IsNone
+                         && Option.exists matches createdName then
+                        fallback <- Some id
 
-                    while iterator.HasMoreResults do
-                        let! result = iterator.ReadNextAsync()
-                        let ownersThatMatchName = result.Resource
+            return current |> Option.orElse fallback
+        }
 
-                        ownersThatMatchName
-                        |> Seq.iter (fun eventsForOneOwner ->
-                            let ownerDto =
-                                eventsForOneOwner.State
-                                |> Seq.fold (fun ownerDto ownerEvent -> ownerDto |> OwnerDto.UpdateDto ownerEvent) OwnerDto.Default
+    /// Consume one query iterator, folding only the candidate histories returned by each page.
+    let private storedNameHolder name (iterator: FeedIterator<'T>) names =
+        findNameHolder
+            name
+            (fun () -> iterator.HasMoreResults)
+            (fun () ->
+                task {
+                    let! page = iterator.ReadNextAsync()
+                    return page.Resource |> Seq.map names
+                })
 
-                            owners.Add(ownerDto))
+    /// Read the Owner name grain or rebuild it from saved events under the same key used by a rename.
+    let private lookupOwnerIdByName (ownerName: string) (correlationId: CorrelationId) =
+        lookupUnderNameGate nameLookupGate [ ownerNameKey ownerName ] (fun () ->
+            task {
+                let actor = OwnerName.CreateActorProxy ownerName correlationId
+                let! cached = actor.GetOwnerId correlationId
 
-                    let ownerWithName =
-                        owners.FirstOrDefault(
-                            (fun owner -> String.Equals(owner.OwnerName, ownerName, StringComparison.InvariantCultureIgnoreCase)),
-                            OwnerDto.Default
-                        )
+                let! holder =
+                    task {
+                        match cached, actorStateStorageProvider with
+                        | Some _, _ -> return cached
+                        | None, AzureCosmosDb ->
+                            let queryDefinition =
+                                QueryDefinition(
+                                    """
+                                    SELECT c.State
+                                    FROM c
+                                    WHERE (STRINGEQUALS(c.State[0].Event.created.ownerName, @ownerName, true)
+                                        OR EXISTS (SELECT VALUE e FROM e IN c.State WHERE STRINGEQUALS(e.Event.nameSet, @ownerName, true)))
+                                        AND c.PartitionKey2 = @grainType
+                                        AND c.PartitionKey = @partitionKey
+                                    """
+                                )
+                                    .WithParameter("@ownerName", ownerName)
+                                    .WithParameter("@grainType", StateName.Owner)
+                                    .WithParameter("@partitionKey", StateName.Owner)
 
-                    if String.IsNullOrEmpty(ownerWithName.OwnerName) then
-                        logToConsole $"Did not find ownerId using OwnerName {ownerName}. cacheResultIfNotFound: {cacheResultIfNotFound}."
-                        // We didn't find the OwnerId, so add this OwnerName to the MemoryCache and indicate that we have already checked.
-                        //use newCacheEntry =
-                        //    memoryCache.CreateEntry(
-                        //        $"OwN:{ownerName}",
-                        //        Value = MemoryCache.EntityDoesNotExist,
-                        //        AbsoluteExpirationRelativeToNow = MemoryCache.DefaultExpirationTime
-                        //    )
-                        return false
-                    else
-                        // Add this OwnerName and OwnerId to the MemoryCache.
-                        memoryCache.CreateOwnerNameEntry ownerName ownerWithName.OwnerId
-                        memoryCache.CreateOwnerIdEntry ownerWithName.OwnerId MemoryCache.Exists
+                            use iterator =
+                                DefaultRetryPolicy.Execute (fun () ->
+                                    cosmosContainer.GetItemQueryIterator<OwnerEventValue>(queryDefinition, requestOptions = queryRequestOptions))
 
-                        // Set the OwnerId in the OwnerName actor.
-                        do! ownerNameActorProxy.SetOwnerId ownerWithName.OwnerId correlationId
-                        return true
-                | MongoDB -> return false
+                            return! storedNameHolder ownerName iterator (fun row -> ownerNames row.State)
+                        | None, _ -> return None
+                    }
 
+                match holder with
+                | Some ownerId ->
+                    if cached.IsNone then do! actor.SetOwnerId ownerId correlationId
+
+                    memoryCache.CreateOwnerNameEntry ownerName ownerId
+                    memoryCache.CreateOwnerIdEntry ownerId MemoryCache.Exists
+                | None -> ()
+
+                return holder
+            })
+
+    /// An Owner may change the case of its own name. Creation excludes no Owner.
+    let ownerNameExists (excludedOwnerId: OwnerId option) ownerName correlationId =
+        task {
+            let! holder = lookupOwnerIdByName ownerName correlationId
+            return holder.IsSome && holder <> excludedOwnerId
         }
 
     /// Checks whether an organization has been deleted by querying the actor, and updates the MemoryCache with the result.
@@ -1302,28 +1322,8 @@ module Services =
                     memoryCache.CreateOwnerIdEntry ownerGuid MemoryCache.Exists
                     return Some $"{ownerGuid}"
                 | None ->
-                    // Check if we have an active OwnerName actor with a cached result.
-                    let ownerNameActorProxy = OwnerName.CreateActorProxy ownerName correlationId
-
-                    match! ownerNameActorProxy.GetOwnerId correlationId with
-                    | Some ownerId ->
-                        // Add this OwnerName and OwnerId to the MemoryCache.
-                        memoryCache.CreateOwnerNameEntry ownerName ownerId
-                        memoryCache.CreateOwnerIdEntry ownerGuid MemoryCache.Exists
-
-                        return Some $"{ownerId}"
-                    | None ->
-                        let! nameExists = ownerNameExists ownerName true correlationId
-
-                        if nameExists then
-                            // We have already checked and the owner exists.
-                            match memoryCache.GetOwnerNameEntry ownerName with
-                            | Some ownerGuid -> return Some $"{ownerGuid}"
-                            | None -> // This should never happen, because we just populated the cache in ownerNameExists.
-                                return None
-                        else
-                            // The owner name does not exist.
-                            return None
+                    let! holder = lookupOwnerIdByName ownerName correlationId
+                    return holder |> Option.map string
         }
 
     /// Checks whether an organization is deleted by querying the actor, and updates the MemoryCache with the result.
@@ -1404,9 +1404,10 @@ module Services =
                     let queryDefinition =
                         QueryDefinition(
                             """
-                                SELECT c.State[0].Event.created.organizationId AS OrganizationId
+                                SELECT c.State
                                 FROM c
-                                WHERE STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
+                                WHERE (STRINGEQUALS(c.State[0].Event.created.organizationName, @organizationName, true)
+                                    OR EXISTS (SELECT VALUE e FROM e IN c.State WHERE STRINGEQUALS(e.Event.nameSet, @organizationName, true)))
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     AND c.PartitionKey2 = @grainType
                                     AND c.PartitionKey = @partitionKey
@@ -1417,26 +1418,16 @@ module Services =
                             .WithParameter("@grainType", StateName.Organization)
                             .WithParameter("@partitionKey", StateName.Organization)
 
-                    use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationIdRecord>(queryDefinition))
+                    use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<OrganizationEventValue>(queryDefinition))
+                    let! holder = storedNameHolder organizationName iterator (fun row -> organizationNames row.State)
 
-                    let! row = firstStoredRow iterator
-
-                    match row with
+                    match holder with
                     | None -> return None
-                    | Some value ->
-                        let organizationId = value.organizationId
-
-                        if String.IsNullOrEmpty(organizationId) then
-                            // We didn't find the OrganizationId. The miss isn't cached; see resolveOrganizationId.
-                            return None
-                        else
-                            // Add this OrganizationName and OrganizationId to the MemoryCache.
-                            let organizationGuid = Guid.Parse(organizationId)
-                            memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid
-                            memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
-
-                            do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId
-                            return Some organizationId
+                    | Some organizationGuid ->
+                        memoryCache.CreateOrganizationNameEntry ownerId organizationName organizationGuid
+                        memoryCache.CreateOrganizationIdEntry organizationGuid MemoryCache.Exists
+                        do! organizationNameActorProxy.SetOrganizationId organizationGuid correlationId
+                        return Some $"{organizationGuid}"
                 | MongoDB -> return None
         }
 
@@ -1570,9 +1561,10 @@ module Services =
                     let queryDefinition =
                         QueryDefinition(
                             """
-                                SELECT c.State[0].Event.created.repositoryId AS RepositoryId
+                                SELECT c.State
                                 FROM c
-                                WHERE STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
+                                WHERE (STRINGEQUALS(c.State[0].Event.created.repositoryName, @repositoryName, true)
+                                    OR EXISTS (SELECT VALUE e FROM e IN c.State WHERE STRINGEQUALS(e.Event.nameSet, @repositoryName, true)))
                                     AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
                                     AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
                                     AND c.PartitionKey2 = @grainType
@@ -1583,28 +1575,12 @@ module Services =
                             .WithParameter("@ownerId", ownerId)
                             .WithParameter("@grainType", StateName.Repository)
 
-                    let iterator = cosmosContainer.GetItemQueryIterator<RepositoryIdRecord>(queryDefinition)
-                    let mutable repositoryIdString = String.Empty
+                    use iterator = cosmosContainer.GetItemQueryIterator<RepositoryEventValue>(queryDefinition)
+                    let! holder = storedNameHolder repositoryName iterator (fun row -> repositoryNames row.State)
 
-                    // The query searches every partition, and Cosmos can answer it with empty pages before the
-                    // page that holds the match, so read until a match or the last page.
-                    while String.IsNullOrEmpty(repositoryIdString)
-                          && iterator.HasMoreResults do
-                        let! currentResultSet = iterator.ReadNextAsync()
-
-                        repositoryIdString <-
-                            currentResultSet
-                                .FirstOrDefault(
-                                    { repositoryId = String.Empty }
-                                )
-                                .repositoryId
-
-                    if String.IsNullOrEmpty(repositoryIdString) then
-                        // We didn't find the RepositoryId. The miss isn't cached; see resolveRepositoryId.
-                        return None
-                    else
-                        // Add this RepositoryName and RepositoryId to the MemoryCache.
-                        let repositoryId = Guid.Parse(repositoryIdString)
+                    match holder with
+                    | None -> return None
+                    | Some repositoryId ->
                         memoryCache.CreateRepositoryNameEntry ownerId organizationId repositoryName repositoryId
                         memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryId MemoryCache.Exists
 
@@ -1657,22 +1633,6 @@ module Services =
                                     | Some repositoryGuid -> return Some repositoryGuid
                                     | None -> return! lookupRepositoryIdByName ownerId organizationId repositoryName correlationId
                                 })
-        }
-
-    /// Checks whether a branch has been deleted by querying the actor, and updates the MemoryCache with the result.
-    let branchIsDeleted (branchId: string) repositoryId correlationId =
-        task {
-            let branchGuid = Guid.Parse(branchId)
-            let branchActorProxy = Branch.CreateActorProxy branchGuid repositoryId correlationId
-
-            let! isDeleted = branchActorProxy.IsDeleted correlationId
-
-            if isDeleted then
-                memoryCache.CreateDeletedBranchIdEntry branchGuid MemoryCache.DoesNotExist
-                return Some branchId
-            else
-                memoryCache.CreateDeletedBranchIdEntry branchGuid MemoryCache.Exists
-                return None
         }
 
     /// Checks whether a branch exists by querying the actor, and updates the MemoryCache with the result.
