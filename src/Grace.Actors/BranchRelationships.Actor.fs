@@ -582,7 +582,7 @@ module internal BranchRelationships =
         let workerFor (id: Guid) = orleansClient.GetGrain<IStep>(id)
 
         interface ICoordinator with
-            /// Stop on the first failure. A retry recomputes membership from storage.
+            /// Finish independent sibling moves after a definite refusal. A retry recomputes membership from storage.
             member this.Change(id, command, metadata, permissions) =
                 task {
                     let repository = this.GetPrimaryKey()
@@ -621,9 +621,15 @@ module internal BranchRelationships =
 
                         let! steps = plan read (fun key -> store.Children(repository, key)) id command
                         let mutable result = None
+                        let mutable continueMoves = false
 
                         for row, change in steps do
-                            if result.IsNone then
+                            let siblingMove =
+                                match change with
+                                | BranchCommand.UpdateParentBranch _ -> row.Id <> id
+                                | _ -> false
+
+                            if result.IsNone || (continueMoves && siblingMove) then
                                 let worker = workerFor row.Id
                                 let original = row.Id = id
                                 let details = if original then metadata else EventMetadata.New correlation GraceSystemUser
@@ -659,7 +665,10 @@ module internal BranchRelationships =
                                     )
 
                                     if uncertain then do! recover ()
-                                    result <- Some(Error safe)
+
+                                    // Keep the first failure and skip the parent. Forced deletes and uncertain writes stop here.
+                                    continueMoves <- siblingMove && not uncertain
+                                    if result.IsNone then result <- Some(Error safe)
                                 | Error _ when uncertain ->
                                     do! recover ()
                                     result <- Some(Error(retry correlation))
