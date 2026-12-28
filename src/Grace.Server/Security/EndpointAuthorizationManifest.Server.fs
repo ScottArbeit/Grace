@@ -338,7 +338,6 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/review/candidate/required-actions" Authenticated
             endpoint "POST" "/review/candidate/resolve" Authenticated
             endpoint "POST" "/review/candidate/retry" Authenticated
-            endpoint "POST" "/review/deepen" Authenticated
             endpoint "POST" "/review/notes" Authenticated
             endpoint "POST" "/review/report/get" Authenticated
             endpoint "POST" "/review/resolve" Authenticated

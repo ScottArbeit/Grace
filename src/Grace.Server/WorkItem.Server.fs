@@ -46,8 +46,6 @@ module WorkItem =
 
     let log = ApplicationContext.loggerFactory.CreateLogger("WorkItem.Server")
 
-    let activitySource = new ActivitySource("WorkItem")
-
     /// Loads a PromotionSet only when the current caller may observe its private workflow state.
     let private tryGetObservablePromotionSet (context: HttpContext) repositoryId correlationId promotionSetId =
         task {
@@ -100,14 +98,22 @@ module WorkItem =
         | Ok _ -> Ok() |> returnValueTask
         | Error error -> Error error |> returnValueTask
 
-    /// Resolves resolve work item id data from request or repository state.
+    /// Resolves a WorkItem GUID or number to the ID of a WorkItem that exists in this Repository.
     let private resolveWorkItemId (repositoryId: RepositoryId) (workItemIdentifier: string) (correlationId: CorrelationId) =
         task {
             match tryParseWorkItemIdentifier workItemIdentifier with
             | Error error -> return Error(GraceError.Create (WorkItemError.getErrorMessage error) correlationId)
             | Ok identifier ->
                 match identifier with
-                | Id workItemId -> return Ok workItemId
+                | Id workItemId ->
+                    let! exists =
+                        (WorkItem.CreateActorProxy workItemId repositoryId correlationId)
+                            .Exists correlationId
+
+                    if exists then
+                        return Ok workItemId
+                    else
+                        return Error(GraceError.Create (WorkItemError.getErrorMessage WorkItemError.WorkItemDoesNotExist) correlationId)
                 | Number workItemNumber ->
                     let workItemNumberActorProxy = WorkItemNumber.CreateActorProxy repositoryId correlationId
                     let! cachedWorkItemId = workItemNumberActorProxy.GetWorkItemId workItemNumber correlationId
@@ -205,7 +211,6 @@ module WorkItem =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -323,78 +328,7 @@ module WorkItem =
     let processCommand<'T when 'T :> WorkItemParameters> (context: HttpContext) (validations: Validations<'T>) (command: 'T -> ValueTask<WorkItemCommand>) =
         processCommandWithMetadata context validations command Task.FromResult
 
-    /// Coordinates process query processing for Grace Server.
-    let processQuery<'T, 'U when 'T :> WorkItemParameters>
-        (context: HttpContext)
-        (parameters: 'T)
-        (validations: Validations<'T>)
-        (query: QueryResult<IWorkItemActor, 'U>)
-        =
-        task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
-            let graceIds = getGraceIds context
-            let correlationId = getCorrelationId context
-            let parameterDictionary = getParametersAsDictionary parameters
-
-            try
-                let validationResults = validations parameters
-                let! validationsPassed = validationResults |> allPass
-
-                if validationsPassed then
-                    match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                    | Error graceError ->
-                        graceError
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
-                        |> ignore
-
-                        return! context |> result400BadRequest graceError
-                    | Ok workItemId ->
-                        let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                        let! queryResult = query context 0 actorProxy
-
-                        let graceReturnValue =
-                            (GraceReturnValue.Create queryResult correlationId)
-                                .enhance(parameterDictionary)
-                                .enhance(nameof OwnerId, graceIds.OwnerId)
-                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof WorkItemId, workItemId)
-                                .enhance ("Path", context.Request.Path.Value)
-
-                        return! context |> result200Ok graceReturnValue
-                else
-                    let! error = validationResults |> getFirstError
-                    let errorMessage = WorkItemError.getErrorMessage error
-
-                    let graceError =
-                        (GraceError.Create errorMessage correlationId)
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
-
-                    return! context |> result400BadRequest graceError
-            with
-            | ex ->
-                let graceError =
-                    (GraceError.CreateWithException ex String.Empty correlationId)
-                        .enhance(parameterDictionary)
-                        .enhance(nameof OwnerId, graceIds.OwnerId)
-                        .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                        .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
-
-                return!
-                    context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
-        }
-
-    /// Converts non-empty update parameters into the ordered work-item actor commands for a PATCH request.
+    /// Converts non-empty update parameters into the ordered field commands that UpdateFields saves together.
     let internal buildUpdateCommands (parameters: UpdateWorkItemParameters) =
         [
             if not <| String.IsNullOrEmpty(parameters.Title) then
@@ -1059,7 +993,6 @@ module WorkItem =
     let AddSummary: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("AddSummary", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
@@ -1236,7 +1169,6 @@ module WorkItem =
     let Create: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("Create", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<CreateWorkItemParameters>
@@ -1845,18 +1777,18 @@ module WorkItem =
                                             disposeDescriptionClearPreAppendTestGate testGate
             }
 
-    /// Implements fetch linked reviewer attachments for the server request pipeline.
+    /// Read each linked Artifact in the WorkItem's Repository.
+    let private readLinkedArtifactMetadata (repositoryId: RepositoryId) (correlationId: CorrelationId) (artifactId: ArtifactId) =
+        let artifactActorProxy = Artifact.CreateActorProxy artifactId repositoryId correlationId
+        artifactActorProxy.Get correlationId
+
+    /// Collect reviewer attachments in creation order, breaking ties by ArtifactId.
     let private fetchLinkedReviewerAttachments (repositoryId: RepositoryId) (correlationId: CorrelationId) (workItemDto: WorkItemDto) =
         task {
             let attachments = ResizeArray<WorkItemAttachment>()
-            let artifactIds = workItemDto.ArtifactIds |> List.toArray
-            let mutable index = 0
 
-            while index < artifactIds.Length do
-                let artifactId = artifactIds[index]
-                let artifactActorProxy = Artifact.CreateActorProxy artifactId repositoryId correlationId
-                let! artifactMetadata = artifactActorProxy.Get correlationId
-
+            /// Keep only supported, undeleted reviewer attachments belonging to this WorkItem.
+            let addAttachment artifactId (artifactMetadata: ArtifactMetadata option) =
                 match artifactMetadata with
                 | Some metadata when
                     metadata.IsDeleted
@@ -1869,7 +1801,7 @@ module WorkItem =
                     | None -> ()
                 | None -> ()
 
-                index <- index + 1
+            do! iterLinkedArtifactMetadata (readLinkedArtifactMetadata repositoryId correlationId) workItemDto.ArtifactIds addAttachment
 
             return
                 attachments
@@ -1975,7 +1907,6 @@ module WorkItem =
     let GetLinks: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("GetLinks", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<GetWorkItemLinksParameters>
@@ -2001,15 +1932,12 @@ module WorkItem =
                         do! cacheWorkItemNumber graceIds.RepositoryId workItemDto.WorkItemNumber workItemDto.WorkItemId correlationId
 
                         let artifactMetadataById = Dictionary<ArtifactId, ArtifactMetadata option>()
-                        let artifactIds = workItemDto.ArtifactIds |> List.toArray
-                        let mutable i = 0
 
-                        while i < artifactIds.Length do
-                            let artifactId = artifactIds[i]
-                            let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
-                            let! artifactMetadata = artifactActorProxy.Get correlationId
-                            artifactMetadataById[artifactId] <- artifactMetadata
-                            i <- i + 1
+                        do!
+                            iterLinkedArtifactMetadata
+                                (readLinkedArtifactMetadata graceIds.RepositoryId correlationId)
+                                workItemDto.ArtifactIds
+                                (fun artifactId artifactMetadata -> artifactMetadataById[artifactId] <- artifactMetadata)
 
                         let visiblePromotionSetIds = ResizeArray<PromotionSetId>()
 
@@ -2045,7 +1973,6 @@ module WorkItem =
     let ListAttachments: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("ListAttachments", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
@@ -2131,7 +2058,6 @@ module WorkItem =
     let ShowAttachment: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("ShowAttachment", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<ShowWorkItemAttachmentParameters>
@@ -2226,7 +2152,6 @@ module WorkItem =
     let DownloadAttachment: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("DownloadAttachment", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
@@ -2401,20 +2326,9 @@ module WorkItem =
 
                             return! context |> result400BadRequest graceError
                         else
-                            let commandsArray = commands |> List.toArray
-                            let mutable result: GraceResult<string> option = None
-                            let mutable i = 0
-
-                            while i < commandsArray.Length do
-                                match result with
-                                | Some (Error _) -> i <- commandsArray.Length
-                                | _ ->
-                                    let! handleResult = actorProxy.Handle commandsArray[i] metadata
-                                    result <- Some handleResult
-                                    i <- i + 1
-
-                            match result with
-                            | Some (Ok graceReturnValue) ->
+                            // One actor command saves every field in one write, so the update is all or nothing.
+                            match! actorProxy.Handle (WorkItemCommand.UpdateFields commands) metadata with
+                            | Ok graceReturnValue ->
                                 graceReturnValue
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -2426,7 +2340,7 @@ module WorkItem =
                                 |> ignore
 
                                 return! context |> result200Ok graceReturnValue
-                            | Some (Error graceError) ->
+                            | Error graceError ->
                                 graceError
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -2438,10 +2352,6 @@ module WorkItem =
                                 |> ignore
 
                                 return! context |> result400BadRequest graceError
-                            | None ->
-                                return!
-                                    context
-                                    |> result400BadRequest (GraceError.Create "No updates were applied." correlationId)
                 else
                     let! error = validationResults |> getFirstError
                     let errorMessage = WorkItemError.getErrorMessage error
@@ -2547,7 +2457,7 @@ module WorkItem =
                             ValueTask<Result<unit, WorkItemError>>(
                                 task {
                                     match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                                    // validateLinkArtifactParameters reports a malformed identifier first, so callers see this only for an unused number.
+                                    // validateLinkArtifactParameters reports a malformed identifier first, so callers see this only for a missing WorkItem.
                                     | Error _ -> return Error WorkItemError.WorkItemDoesNotExist
                                     | Ok workItemId ->
                                         let artifactId = Guid.Parse parameters.ArtifactId
@@ -2652,10 +2562,7 @@ module WorkItem =
                             |> result400BadRequest (attachmentUnavailableError correlationId)
                     | Some artifactId ->
                         match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                        | Error _ ->
-                            return!
-                                context
-                                |> result400BadRequest (attachmentUnavailableError correlationId)
+                        | Error error -> return! context |> result400BadRequest error
                         | Ok workItemId ->
                             let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                             let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
@@ -2724,6 +2631,8 @@ module WorkItem =
                                             context
                                             |> result200Ok (GraceReturnValue.Create response correlationId)
                                     | _ ->
+                                        do! logRequestFailure context "/work/attachments/delete" "Attachment deletion state was not persisted"
+
                                         return!
                                             context
                                             |> result500ServerError (GraceError.Create "Attachment deletion state was not persisted." correlationId)
@@ -2748,10 +2657,7 @@ module WorkItem =
                         |> result400BadRequest (attachmentUnavailableError correlationId)
                 | Some artifactId ->
                     match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                    | Error _ ->
-                        return!
-                            context
-                            |> result400BadRequest (attachmentUnavailableError correlationId)
+                    | Error error -> return! context |> result400BadRequest error
                     | Ok workItemId ->
                         let workItemActorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
                         let artifactActorProxy = Artifact.CreateActorProxy artifactId graceIds.RepositoryId correlationId
@@ -2828,17 +2734,12 @@ module WorkItem =
     let RemoveArtifactTypeLinks: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("RemoveArtifactTypeLinks", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
                 let! parameters =
                     context
                     |> parse<RemoveArtifactTypeLinksParameters>
-
-                parameters.OwnerId <- graceIds.OwnerIdString
-                parameters.OrganizationId <- graceIds.OrganizationIdString
-                parameters.RepositoryId <- graceIds.RepositoryIdString
 
                 let validationResults = validateRemoveArtifactTypeLinksParameters parameters
                 let! validationsPassed = validationResults |> allPass
@@ -2868,10 +2769,7 @@ module WorkItem =
                                 let! artifactMetadata = artifactActorProxy.Get correlationId
 
                                 match artifactMetadata with
-                                | Some metadata when
-                                    metadata.ArtifactType = artifactType
-                                    && Grace.Actors.Artifact.isOwnedReviewerAttachment metadata
-                                    ->
+                                | Some metadata when Grace.Actors.Artifact.tryGetOwnedReviewerAttachmentType metadata = Some artifactType ->
                                     ownedAttachmentFound <- true
                                 | Some metadata when metadata.ArtifactType = artifactType -> removableArtifactIds.Add(artifactId)
                                 | _ -> ()

@@ -8,13 +8,6 @@
         "fantomas"
       ],
       "rollForward": false
-    },
-    "azure.mcp": {
-      "version": "3.0.3",
-      "commands": [
-        "azmcp"
-      ],
-      "rollForward": false
     }
   }
 }

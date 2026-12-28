@@ -1286,12 +1286,104 @@ module ConnectTests =
                     expected.GraceStatusFile <- Path.Combine(expected.GraceDirectory, Constants.GraceLocalStateDbFileName)
                     expected.GraceObjectCacheFile <- expected.GraceStatusFile
 
-                    Assert.That(File.ReadAllText(getGraceConfigPath root), Is.EqualTo(serialize expected))
+                    let savedText = File.ReadAllText(getGraceConfigPath root)
+
+                    let savedVersion =
+                        (deserialize<GraceConfiguration> savedText)
+                            .ConfigurationVersionId
+
+                    // Every save creates a new ConfigurationVersionId, so only its change can be predicted.
+                    Assert.That(savedVersion, Is.Not.EqualTo Guid.Empty)
+                    Assert.That(savedVersion, Is.Not.EqualTo expected.ConfigurationVersionId)
+                    expected.ConfigurationVersionId <- savedVersion
+
+                    Assert.That(savedText, Is.EqualTo(serialize expected))
 
                     for file in server.View.Files do
                         let path = Path.Combine(root, file.RelativePath)
                         Assert.That(File.Exists path, Is.EqualTo retrieve)
                         if retrieve then Assert.That(File.ReadAllBytes path, Is.EqualTo server.Bytes)))
+
+    /// After Connect, a scan doesn't open the file Connect wrote, and still finds an edit made later that keeps the size. The test sets the write
+    /// times itself, because a time that falls on a 10 ms step makes the scan hash the file.
+    [<Test>]
+    let ``scan after Connect reads no unchanged file and finds a later edit`` () =
+        withConfiguredTempDir (fun configuration ->
+            task {
+                let path = Path.Combine(configuration.RootDirectory, "selected.txt")
+                let selected = Encoding.UTF8.GetBytes "selected"
+
+                let writtenAt =
+                    DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                        .AddTicks 1_234_567L
+
+                let! status, _, target, prepared = createConnectInput configuration "selected.txt" selected
+                let! previous = readFreshConnectStatus configuration
+
+                let setWriteTime point =
+                    if point = WorkingDirectoryUpdate.LocalApplication.BeforeTargetVerification then
+                        File.SetLastWriteTimeUtc(path, writtenAt)
+
+                let! outcome =
+                    WorkingDirectoryUpdate.Connect.run
+                        target
+                        previous
+                        status
+                        prepared
+                        "branch-event-v1:1201"
+                        false
+                        "scan"
+                        CancellationToken.None
+                        { WorkingDirectoryUpdate.Connect.none with ThrowAt = setWriteTime }
+
+                match outcome with
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | other -> Assert.Fail $"Connect returned {other}."
+
+                let scan () =
+                    task {
+                        let! saved = Services.readGraceStatusFile ()
+
+                        let scanInput: Services.WorkingTreeScanInput =
+                            {
+                                RootDirectory = configuration.RootDirectory
+                                GraceDirectory = configuration.GraceDirectory
+                                GraceStatusFile = configuration.GraceStatusFile
+                                DirectoryIgnoreEntries = Array.empty
+                                FileIgnoreEntries = Array.empty
+                                Libraries = Array.empty
+                            }
+
+                        match! Services.scanWorkingTreeForDifferencesReadOnly scanInput saved with
+                        | Ok differences ->
+                            return
+                                differences
+                                |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
+                                |> Seq.toArray
+                        | Error error -> return failwith $"The scan read a file: {error}"
+                    }
+
+                let locked = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+                try
+                    let! whileLocked = scan ()
+                    Assert.That(whileLocked, Is.Empty)
+                finally
+                    locked.Dispose()
+
+                File.WriteAllBytes(path, Array.rev selected)
+                File.SetLastWriteTimeUtc(path, writtenAt.AddSeconds 3.)
+                let! afterEdit = scan ()
+
+                Assert.That(
+                    afterEdit,
+                    Is.EqualTo<_ array>(
+                        [|
+                            DifferenceType.Change, RelativePath "selected.txt"
+                        |]
+                    )
+                )
+            })
 
     /// A filtered Connect that fails before its second selection check writes nothing, and the same command then succeeds.
     /// An untracked file that blocks the update is found after that check, so only the user's file is compared.
@@ -1477,6 +1569,13 @@ module ConnectTests =
                             [
                                 connect
                                 Array.append connect [| "--force" |]
+                                [|
+                                    "--output"
+                                    "Json"
+                                    "config"
+                                    "write"
+                                    "--overwrite"
+                                |]
                                 [| "--output"; "Json"; "status" |]
                                 [| "status" |]
                                 [|
@@ -1501,6 +1600,23 @@ module ConnectTests =
                             Assert.That(words, Does.Contain "interrupted", command)
                             Assert.That(words, Does.Contain "Connect in a new directory", command)
 
+                        // Naming the directory from outside it must give the same refusal as running inside it.
+                        let exitCode, output =
+                            runGrace
+                                parent
+                                temporary
+                                [|
+                                    "--output"
+                                    "Json"
+                                    "config"
+                                    "write"
+                                    "--overwrite"
+                                    "--directory"
+                                    interrupted
+                                |]
+
+                        Assert.That(exitCode, Is.Not.Zero, output)
+                        Assert.That(output, Does.Contain "Connect did not finish")
                         Assert.That(preserved (), Is.EqualTo before, "A command changed the interrupted directory.")
                         Assert.That(server.Requests.Count, Is.EqualTo requests, "A command contacted the server from the interrupted directory."))
 

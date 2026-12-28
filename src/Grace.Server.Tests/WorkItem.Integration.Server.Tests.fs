@@ -2857,11 +2857,17 @@ type WorkItemLinksAuthorizationIntegrationTests() =
             /// Copy real envelopes to fresh keys so the first actor activation reads the seeded history.
             let copyHistory (grain: string) (original: Guid) (newWorkItem: Guid) (template: Guid) (newArtifact: Guid) (stamp: string) =
                 task {
+                    let key =
+                        if grain = "WorkItem" then
+                            $"{original:N}+{Guid.Parse repositoryId}"
+                        else
+                            $"{original:N}"
+
                     let query =
                         QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @repo AND c.PartitionKey2 = @grain AND c.PartitionKey3 = @id")
                             .WithParameter("@repo", repositoryId)
                             .WithParameter("@grain", grain)
-                            .WithParameter("@id", $"{original:N}")
+                            .WithParameter("@id", key)
 
                     use iterator = container.GetItemQueryIterator<JsonElement>(query)
                     let! page = iterator.ReadNextAsync()

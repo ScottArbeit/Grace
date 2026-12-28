@@ -65,7 +65,15 @@ jobs:
               dotnet tool restore
               pushd src >/dev/null
               mapfile -t files <<< "${changed_fs}"
-              dotnet tool run fantomas --check "${files[@]}"
+              check_status=0
+              dotnet tool run fantomas --check "${files[@]}" || check_status=$?
+              if [ "${check_status}" -ne 0 ]; then
+                # Show the edits Fantomas wants in the checked files, then fail with the check's own exit code.
+                echo "Fantomas check failed. Formatting changes for the checked files:"
+                dotnet tool run fantomas "${files[@]}" || true
+                git --no-pager diff -- "${files[@]}" || true
+                exit "${check_status}"
+              fi
               popd >/dev/null
             else
               echo "No changed F# files in this PR."
@@ -75,6 +83,12 @@ jobs:
           fi
         env:
           GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      # If this fails, run src/OpenAPI/generate-openapi-projections.ps1 and then
+      # sdk/scripts/generate-sdk-clients.ps1 -Mode Generate, and commit what they change.
+      - name: Check that the OpenAPI bundle and projection match their source files
+        run: |
+          pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check Freshness
+          pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check Projections
       - name: Check OpenAPI generated SDK metadata proof
         run: pwsh -NoProfile -File ./src/OpenAPI/prove-openapi.ps1 -Check GeneratedSdkMetadata
       # The SDK checks below run on the pull request head commit rather than the merge commit; other events keep the

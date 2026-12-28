@@ -52,7 +52,7 @@ type ArtifactDeletionRetrySiloTests() =
 
                 let artifact = silo.GrainFactory.GetGrain<IArtifactActor>(artifactId)
                 let artifactGrainId = GrainExtensions.GetGrainId artifact
-                let workItemGrainId = GrainExtensions.GetGrainId(silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId))
+                let workItemGrainId = GrainExtensions.GetGrainId(silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId))
 
                 let summary =
                     { ArtifactMetadata.Default with
@@ -111,9 +111,10 @@ type ArtifactDeletionRetrySiloTests() =
                                     | "Get" -> box (Task.FromResult repository)
                                     | name -> failwith $"Unexpected Repository call {name}.")
                             )
+                        elif kind = typeof<IWorkItemActor> then
+                            box (silo.GrainFactory.GetGrain<IWorkItemActor>(unbox<Guid> key, string repositoryId))
                         elif [
                                  typeof<IArtifactActor>
-                                 typeof<IWorkItemActor>
                                  typeof<IReminderActor>
                              ]
                              |> List.contains kind then
@@ -222,7 +223,7 @@ type ArtifactDeletionRetrySiloTests() =
                         let! workItem =
                             silo
                                 .GrainFactory
-                                .GetGrain<IWorkItemActor>(workItemId)
+                                .GetGrain<IWorkItemActor>(workItemId, string repositoryId)
                                 .Get "check"
 
                         return workItem.ArtifactIds

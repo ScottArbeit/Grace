@@ -40,6 +40,9 @@ pub struct GetReferencesParameters {
     pub full_sha: Option<bool>,
     #[serde(rename = "MaxCount", skip_serializing_if = "Option::is_none")]
     pub max_count: Option<i32>,
+    /// Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.
+    #[serde(rename = "TagName", skip_serializing_if = "Option::is_none")]
+    pub tag_name: Option<String>,
 }
 
 impl GetReferencesParameters {
@@ -58,6 +61,7 @@ impl GetReferencesParameters {
             branch_name: None,
             full_sha: None,
             max_count: None,
+            tag_name: None,
         }
     }
 }

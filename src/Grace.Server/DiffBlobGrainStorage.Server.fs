@@ -41,7 +41,7 @@ module DiffBlobGrainStorage =
             null
 
 /// Represents diff blob grain storage used by Grace Server APIs and background services.
-type DiffBlobGrainStorage(storageName: string, blobServiceClient: BlobServiceClient, containerName: string) =
+type DiffBlobGrainStorage(blobServiceClient: BlobServiceClient, containerName: string) =
 
     /// Resolves the blob container that stores Orleans grain state diffs.
     let getContainer () = blobServiceClient.GetBlobContainerClient(containerName)
@@ -144,6 +144,3 @@ type DiffBlobGrainStorage(storageName: string, blobServiceClient: BlobServiceCli
                 resetState grainState
             }
             :> Task
-
-    /// Exposes the configured Orleans storage provider name for this grain storage implementation.
-    member _.StorageName = storageName

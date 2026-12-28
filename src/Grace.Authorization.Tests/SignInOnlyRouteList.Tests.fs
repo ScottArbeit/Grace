@@ -226,7 +226,6 @@ type SignInOnlyRouteListTests() =
                               "candidate/gate-rerun"
                               "checkpoint"
                               "resolve"
-                              "deepen"
                           ]
                       gaps
                           "/queue"
