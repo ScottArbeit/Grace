@@ -1,5 +1,6 @@
 namespace Grace.Shared
 
+open DiffPlex.DiffBuilder.Model
 open NodaTime
 open MessagePack
 open MessagePack.FSharp
@@ -15,6 +16,7 @@ open System.IO
 open System.Text.Encodings.Web
 open System.Text.Json
 open System.Text.Json.Serialization
+open System.Text.Json.Serialization.Metadata
 open System.Text.RegularExpressions
 open System.Collections.Generic
 open System.Threading.Tasks
@@ -41,8 +43,20 @@ module Constants =
             )
             .WithUnwrapOption(true)
 
+    /// Grace omits Unchanged on write. DiffPlex starts with Imaginary, so set the missing value
+    /// before the JSON reader applies any explicit Type, including Imaginary.
+    let private jsonTypeInfoResolver =
+        let resolver = DefaultJsonTypeInfoResolver()
+
+        resolver.Modifiers.Add (fun info ->
+            if info.Type = typeof<DiffPiece> then
+                info.CreateObject <- Func<obj>(fun () -> DiffPiece(Type = ChangeType.Unchanged)))
+
+        resolver
+
     /// The universal JSON serialization options for Grace.
     let public JsonSerializerOptions = JsonSerializerOptions()
+    JsonSerializerOptions.TypeInfoResolver <- jsonTypeInfoResolver
     JsonSerializerOptions.Converters.Add(JsonFSharpConverter(jsonFSharpOptions))
     JsonSerializerOptions.Converters.Add(JsonStringEnumConverter(JsonNamingPolicy.CamelCase))
     JsonSerializerOptions.AllowTrailingCommas <- true

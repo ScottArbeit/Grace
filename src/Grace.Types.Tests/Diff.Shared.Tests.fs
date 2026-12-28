@@ -6,6 +6,43 @@ open NUnit.Framework
 open System
 open System.IO
 open System.Text
+open System.Text.Json
+
+/// Checks the JSON Grace reads and writes for DiffPlex rows and their individual words.
+type DiffPieceJsonTests() =
+    /// An omitted Type means Unchanged, while an explicit imaginary row represents a gap in a pane.
+    [<Test>]
+    member _.ReadsOmittedAndExplicitTypesInRowsAndSubPieces() =
+        let json =
+            """[
+                {"Text":"context","Position":4,"SubPieces":[]},
+                {"Type":"imaginary","SubPieces":[]},
+                {"Type":"modified","Text":"old word","Position":5,"SubPieces":[
+                    {"Text":"old "},{"Type":"deleted","Text":"word"},{"Type":"imaginary"}
+                ]}
+            ]"""
+
+        let rows = Utilities.deserialize<DiffPiece []> json
+        Assert.That(rows[0].Type, Is.EqualTo(ChangeType.Unchanged))
+        Assert.That(rows[0].Text, Is.EqualTo("context"))
+        Assert.That(rows[0].Position.Value, Is.EqualTo(4))
+        Assert.That(rows[1].Type, Is.EqualTo(ChangeType.Imaginary))
+        Assert.That(rows[1].Text, Is.Null)
+        Assert.That(rows[1].Position.HasValue, Is.False)
+        Assert.That(rows[2].Type, Is.EqualTo(ChangeType.Modified))
+        let words = rows[2].SubPieces
+        Assert.That(words.Count, Is.EqualTo(3))
+        Assert.That(words[0].Type, Is.EqualTo(ChangeType.Unchanged))
+        Assert.That(words[0].Text, Is.EqualTo("old "))
+        Assert.That(words[1].Type, Is.EqualTo(ChangeType.Deleted))
+        Assert.That(words[2].Type, Is.EqualTo(ChangeType.Imaginary))
+
+        use written = JsonDocument.Parse(JsonSerializer.Serialize(rows, Constants.JsonSerializerOptions))
+        let root = written.RootElement
+        Assert.That(fst (root[ 0 ].TryGetProperty("Type")), Is.False)
+        Assert.That(root[ 1 ].GetProperty("Type").GetString(), Is.EqualTo("imaginary"))
+        let writtenWords = root[ 2 ].GetProperty("SubPieces")
+        Assert.That(fst (writtenWords[ 0 ].TryGetProperty("Type")), Is.False)
 
 /// Checks the sections Grace builds for the inline diff and both side-by-side panes.
 type DiffContextTests() =
