@@ -203,6 +203,33 @@ type Owner() =
             Assert.That(stored.Description, Is.EqualTo(expectedDescription))
         }
 
+    /// An Owner can be read again after a delete and an undelete.
+    [<Test>]
+    member _.DeletedOwnerCanBeRestored() =
+        task {
+            let! createdOwnerId = createOwnerAsync ()
+
+            let deleteParameters =
+                Parameters.Owner.DeleteOwnerParameters(
+                    OwnerId = createdOwnerId,
+                    Force = true,
+                    DeleteReason = "retired",
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            let! deleted = Client.PostAsync("/owner/delete", createJsonContent deleteParameters)
+            let! deletedBody = deleted.Content.ReadAsStringAsync()
+            Assert.That(deleted.StatusCode, Is.EqualTo(HttpStatusCode.OK), deletedBody)
+
+            let undeleteParameters = Parameters.Owner.UndeleteOwnerParameters(OwnerId = createdOwnerId, CorrelationId = generateCorrelationId ())
+            let! restored = Client.PostAsync("/owner/undelete", createJsonContent undeleteParameters)
+            let! restoredBody = restored.Content.ReadAsStringAsync()
+            Assert.That(restored.StatusCode, Is.EqualTo(HttpStatusCode.OK), restoredBody)
+
+            let! stored = getOwnerAsync createdOwnerId
+            Assert.That(stored.DeletedAt.IsNone, Is.True)
+        }
+
     /// Verifies the set type to public scenario.
     [<Test>]
     member public this.SetTypeToPublic() =

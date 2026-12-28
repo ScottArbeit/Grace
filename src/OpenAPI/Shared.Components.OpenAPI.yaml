@@ -124,6 +124,8 @@ components:
     UserId:
       type: string
 
+    # Grace Server replaces OwnerType, SearchVisibility and GraceError with generated schemas (PublishedApi.Server.fs).
+    # They stay here only so the other files can refer to them.
     OwnerType:
       type: string
       enum: [public, private]

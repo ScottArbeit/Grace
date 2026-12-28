@@ -13,28 +13,26 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrepareDirectoryVersionZipParameters {
-    /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-    #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
-    pub correlation_id: Option<String>,
-    /// The entity on whose behalf the action is being performed.
-    #[serde(rename = "Principal", skip_serializing_if = "Option::is_none")]
-    pub principal: Option<String>,
     #[serde(rename = "RepositoryId")]
-    pub repository_id: uuid::Uuid,
+    pub repository_id: String,
     #[serde(rename = "DirectoryVersionId")]
-    pub directory_version_id: uuid::Uuid,
+    pub directory_version_id: String,
     #[serde(rename = "CachePublicKey")]
     pub cache_public_key: Box<models::P256PublicJwk>,
+    #[serde(rename = "CorrelationId", skip_serializing_if = "Option::is_none")]
+    pub correlation_id: Option<String>,
+    #[serde(rename = "Principal", skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
 }
 
 impl PrepareDirectoryVersionZipParameters {
-    pub fn new(repository_id: uuid::Uuid, directory_version_id: uuid::Uuid, cache_public_key: models::P256PublicJwk) -> PrepareDirectoryVersionZipParameters {
+    pub fn new(repository_id: String, directory_version_id: String, cache_public_key: models::P256PublicJwk) -> PrepareDirectoryVersionZipParameters {
         PrepareDirectoryVersionZipParameters {
-            correlation_id: None,
-            principal: None,
             repository_id,
             directory_version_id,
             cache_public_key: Box::new(cache_public_key),
+            correlation_id: None,
+            principal: None,
         }
     }
 }

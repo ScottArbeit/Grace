@@ -1,5 +1,6 @@
 namespace Grace.Shared.Parameters
 
+open Grace.Shared
 open Grace.Shared.Parameters.Common
 open Grace.Types.Common
 open System
@@ -31,13 +32,17 @@ module Owner =
     /// Parameters for the /owner/setType endpoint.
     type SetOwnerTypeParameters() =
         inherit OwnerParameters()
+
         /// The new type for the owner. Must be one of the OwnerType cases.
+        [<CasesOf(typeof<OwnerType>)>]
         member val public OwnerType: string = String.Empty with get, set
 
     /// Parameters for the /owner/setSearchVisibility endpoint.
     type SetOwnerSearchVisibilityParameters() =
         inherit OwnerParameters()
+
         /// The new search visibility for the owner. Must be one of the SearchVisibility cases.
+        [<CasesOf(typeof<SearchVisibility>)>]
         member val public SearchVisibility: string = String.Empty with get, set
 
     /// Parameters for the /owner/setDescription endpoint.

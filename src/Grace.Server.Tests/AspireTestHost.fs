@@ -2226,10 +2226,12 @@ module AspireTestHost =
                 new HttpClient(
                     new SharedServerUnreadyGuard(
                         (fun () -> sharedServerUnready),
-                        app
-                            .Services
-                            .GetRequiredService<IHttpMessageHandlerFactory>()
-                            .CreateHandler()
+                        new PublishedAnswerCheck(
+                            app
+                                .Services
+                                .GetRequiredService<IHttpMessageHandlerFactory>()
+                                .CreateHandler()
+                        )
                     ),
                     disposeHandler = false
                 )

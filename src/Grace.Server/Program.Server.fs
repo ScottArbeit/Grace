@@ -661,8 +661,7 @@ module Program =
         builder.Build()
 
     /// Starts the Grace Server host process.
-    [<EntryPoint>]
-    let main args =
+    let private startServer args =
         (task {
             try
                 logToConsole "----------------------------- Starting Grace Server ------------------------------"
@@ -723,3 +722,21 @@ module Program =
                 return -1
         })
             .Result
+
+    /// Starts Grace Server, or adds the request and 200 schemas of its routes to an OpenAPI document and exits.
+    [<EntryPoint>]
+    let main args =
+        match args with
+        | [| "--describe-api"; inputPath; outputPath |] ->
+            PublishedApi.offlineSettings
+            |> List.iter Environment.SetEnvironmentVariable
+
+            PublishedApi.describeFile
+                (Application
+                    .Startup(
+                        ConfigurationBuilder().Build()
+                    )
+                    .Endpoints)
+                inputPath
+                outputPath
+        | _ -> startServer args

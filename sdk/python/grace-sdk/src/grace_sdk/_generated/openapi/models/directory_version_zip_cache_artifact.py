@@ -18,10 +18,8 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List
-from typing_extensions import Annotated
-from uuid import UUID
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
@@ -30,20 +28,10 @@ class DirectoryVersionZipCacheArtifact(BaseModel):
     """
     DirectoryVersionZipCacheArtifact
     """ # noqa: E501
-    repository_id: UUID = Field(alias="RepositoryId")
-    directory_version_id: UUID = Field(alias="DirectoryVersionId")
-    blake3_hash: Annotated[str, Field(strict=True)] = Field(alias="Blake3Hash")
+    repository_id: StrictStr = Field(alias="RepositoryId")
+    directory_version_id: StrictStr = Field(alias="DirectoryVersionId")
+    blake3_hash: StrictStr = Field(alias="Blake3Hash")
     __properties: ClassVar[List[str]] = ["RepositoryId", "DirectoryVersionId", "Blake3Hash"]
-
-    @field_validator('blake3_hash')
-    def blake3_hash_validate_regular_expression(cls, value):
-        """Validates the regular expression"""
-        if not isinstance(value, str):
-            value = str(value)
-
-        if not re.match(r"^[0-9a-f]{64}$", value):
-            raise ValueError(r"must validate the regular expression /^[0-9a-f]{64}$/")
-        return value
 
     model_config = ConfigDict(
         validate_by_name=True,

@@ -18,7 +18,7 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List
 from grace_sdk._generated.openapi.models.p256_public_jwk import P256PublicJwk
 from typing import Optional, Set
@@ -35,27 +35,6 @@ class CacheArtifactGrantValidationKey(BaseModel):
     key_id: StrictStr = Field(alias="KeyId")
     public_jwk: P256PublicJwk = Field(alias="PublicJwk")
     __properties: ClassVar[List[str]] = ["Issuer", "Audience", "Algorithm", "KeyId", "PublicJwk"]
-
-    @field_validator('issuer')
-    def issuer_validate_enum(cls, value):
-        """Validates the enum"""
-        if value not in set(['Grace.Server.CacheArtifactGrant.v1']):
-            raise ValueError("must be one of enum values ('Grace.Server.CacheArtifactGrant.v1')")
-        return value
-
-    @field_validator('audience')
-    def audience_validate_enum(cls, value):
-        """Validates the enum"""
-        if value not in set(['Grace.Cache.Artifact.v1']):
-            raise ValueError("must be one of enum values ('Grace.Cache.Artifact.v1')")
-        return value
-
-    @field_validator('algorithm')
-    def algorithm_validate_enum(cls, value):
-        """Validates the enum"""
-        if value not in set(['ES256']):
-            raise ValueError("must be one of enum values ('ES256')")
-        return value
 
     model_config = ConfigDict(
         validate_by_name=True,

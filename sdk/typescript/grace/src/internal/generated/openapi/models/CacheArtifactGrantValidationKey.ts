@@ -29,22 +29,22 @@ import {
 export interface CacheArtifactGrantValidationKey {
     /**
      *
-     * @type {CacheArtifactGrantValidationKeyIssuerEnum}
+     * @type {string}
      * @memberof CacheArtifactGrantValidationKey
      */
-    Issuer: CacheArtifactGrantValidationKeyIssuerEnum;
+    Issuer: string;
     /**
      *
-     * @type {CacheArtifactGrantValidationKeyAudienceEnum}
+     * @type {string}
      * @memberof CacheArtifactGrantValidationKey
      */
-    Audience: CacheArtifactGrantValidationKeyAudienceEnum;
+    Audience: string;
     /**
      *
-     * @type {CacheArtifactGrantValidationKeyAlgorithmEnum}
+     * @type {string}
      * @memberof CacheArtifactGrantValidationKey
      */
-    Algorithm: CacheArtifactGrantValidationKeyAlgorithmEnum;
+    Algorithm: string;
     /**
      *
      * @type {string}
@@ -58,32 +58,6 @@ export interface CacheArtifactGrantValidationKey {
      */
     PublicJwk: P256PublicJwk;
 }
-
-
-/**
- * @export
- */
-export const CacheArtifactGrantValidationKeyIssuerEnum = {
-    GraceServerCacheArtifactGrantV1: 'Grace.Server.CacheArtifactGrant.v1'
-} as const;
-export type CacheArtifactGrantValidationKeyIssuerEnum = typeof CacheArtifactGrantValidationKeyIssuerEnum[keyof typeof CacheArtifactGrantValidationKeyIssuerEnum];
-
-/**
- * @export
- */
-export const CacheArtifactGrantValidationKeyAudienceEnum = {
-    GraceCacheArtifactV1: 'Grace.Cache.Artifact.v1'
-} as const;
-export type CacheArtifactGrantValidationKeyAudienceEnum = typeof CacheArtifactGrantValidationKeyAudienceEnum[keyof typeof CacheArtifactGrantValidationKeyAudienceEnum];
-
-/**
- * @export
- */
-export const CacheArtifactGrantValidationKeyAlgorithmEnum = {
-    Es256: 'ES256'
-} as const;
-export type CacheArtifactGrantValidationKeyAlgorithmEnum = typeof CacheArtifactGrantValidationKeyAlgorithmEnum[keyof typeof CacheArtifactGrantValidationKeyAlgorithmEnum];
-
 
 /**
  * Check if a given object implements the CacheArtifactGrantValidationKey interface.

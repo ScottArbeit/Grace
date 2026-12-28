@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct P256PublicJwk {
     #[serde(rename = "Kty")]
-    pub kty: Kty,
+    pub kty: String,
     #[serde(rename = "Crv")]
-    pub crv: Crv,
+    pub crv: String,
     #[serde(rename = "X")]
     pub x: String,
     #[serde(rename = "Y")]
@@ -24,36 +24,12 @@ pub struct P256PublicJwk {
 }
 
 impl P256PublicJwk {
-    pub fn new(kty: Kty, crv: Crv, x: String, y: String) -> P256PublicJwk {
+    pub fn new(kty: String, crv: String, x: String, y: String) -> P256PublicJwk {
         P256PublicJwk {
             kty,
             crv,
             x,
             y,
         }
-    }
-}
-///
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-pub enum Kty {
-    #[serde(rename = "EC")]
-    Ec,
-}
-
-impl Default for Kty {
-    fn default() -> Kty {
-        Self::Ec
-    }
-}
-///
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-pub enum Crv {
-    #[serde(rename = "P-256")]
-    P256,
-}
-
-impl Default for Crv {
-    fn default() -> Crv {
-        Self::P256
     }
 }

@@ -18,7 +18,7 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List
 from typing import Optional, Set
 from typing_extensions import Self
@@ -33,20 +33,6 @@ class P256PublicJwk(BaseModel):
     x: StrictStr = Field(alias="X")
     y: StrictStr = Field(alias="Y")
     __properties: ClassVar[List[str]] = ["Kty", "Crv", "X", "Y"]
-
-    @field_validator('kty')
-    def kty_validate_enum(cls, value):
-        """Validates the enum"""
-        if value not in set(['EC']):
-            raise ValueError("must be one of enum values ('EC')")
-        return value
-
-    @field_validator('crv')
-    def crv_validate_enum(cls, value):
-        """Validates the enum"""
-        if value not in set(['P-256']):
-            raise ValueError("must be one of enum values ('P-256')")
-        return value
 
     model_config = ConfigDict(
         validate_by_name=True,
