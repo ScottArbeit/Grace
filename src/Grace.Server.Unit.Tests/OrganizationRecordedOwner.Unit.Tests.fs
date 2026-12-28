@@ -4,6 +4,7 @@ open Giraffe
 open Grace.Actors.Interfaces
 open Grace.Server
 open Grace.Shared
+open Grace.Shared.Validation.Errors
 open Grace.Types
 open Grace.Types.Common
 open Microsoft.Extensions.DependencyInjection
@@ -226,7 +227,7 @@ type OrganizationRecordedOwnerHandoffTests() =
 
     /// Sends `parameters` to `route` on a request that names `ownerId`, with a synthetic Organization grain that records
     /// the owner each command's metadata carries ("<none>" when it carries none). Returns the status, body and owners.
-    let sendAsync (route: HttpHandler) (organizationId: Guid) (isDeleted: bool) (parameters: obj) =
+    let sendAsync (container: RecordingCosmosContainer) (route: HttpHandler) (organizationId: Guid) (isDeleted: bool) (parameters: obj) =
         task {
             let sentOwners = Collections.Generic.List<string>()
 
@@ -291,8 +292,17 @@ type OrganizationRecordedOwnerHandoffTests() =
                 do!
                     Grace.Server.Tests.ActorTestHarness.withActorContext factory (fun () ->
                         task {
-                            let! _ = route (fun context -> Task.FromResult(Some context)) context
-                            ()
+                            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+                            let previousContainer = Grace.Actors.Context.cosmosContainer
+
+                            try
+                                Grace.Actors.Context.setCosmosContainer container
+                                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                                let! _ = route (fun context -> Task.FromResult(Some context)) context
+                                ()
+                            finally
+                                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                                Grace.Actors.Context.setCosmosContainer previousContainer
                         }
                         :> Task)
             finally
@@ -319,7 +329,31 @@ type OrganizationRecordedOwnerHandoffTests() =
                 ]
 
             for name, route, isDeleted, parameters in routes do
-                let! status, body, sentOwners = sendAsync route (Guid.NewGuid()) isDeleted parameters
+                let container = RecordingCosmosContainer(fun _ -> [ Ok [||] ])
+                let! status, body, sentOwners = sendAsync container route (Guid.NewGuid()) isDeleted parameters
                 Assert.That(status, Is.EqualTo 200, $"{name}: {body}")
                 Assert.That(sentOwners, Is.EqualTo [| string ownerId |], $"{name} passes the request's owner to the actor.")
+        }
+
+    /// Another Organization's current name prevents the route from sending a rename command.
+    [<Test; Category(Grace.Server.Tests.ActorTestHarness.InProcessGrains); Explicit(Grace.Server.Tests.ActorTestHarness.InProcessGrainsOnly)>]
+    member _.``setName refuses another Organization's renamed name regardless of case before sending a command``() =
+        task {
+            let holder = Grace.Actors.Services.OrganizationEventValue()
+
+            holder.State <-
+                [|
+                    { Event = Organization.OrganizationEventType.Created(Guid.NewGuid(), "Original", ownerId); Metadata = EventMetadata.New "created" "test" }
+                    { Event = Organization.OrganizationEventType.NameSet "Reserved"; Metadata = EventMetadata.New "renamed" "test" }
+                |]
+
+            let container = RecordingCosmosContainer(fun _ -> [ Ok [| box holder |] ])
+            let parameters = Parameters.Organization.SetOrganizationNameParameters()
+            parameters.NewName <- "RESERVED"
+            let! status, body, sentOwners = sendAsync container Grace.Server.Organization.SetName (Guid.NewGuid()) false parameters
+            Assert.That(status, Is.EqualTo 400, body)
+            let error = Utilities.deserialize<GraceError> body
+            Assert.That(error.Error, Is.EqualTo(OrganizationError.getErrorMessage OrganizationError.OrganizationNameAlreadyExists), body)
+            Assert.That(sentOwners, Is.Empty)
+            Assert.That(container.PagesRead, Is.EqualTo 1)
         }
