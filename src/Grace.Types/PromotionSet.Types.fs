@@ -378,7 +378,8 @@ module PromotionSet =
             | ModelResolutionFailed stepId -> $"Model resolution failed at step {stepId}."
             | ModelResolutionReturnedNoContent stepId -> $"Model resolution did not return content at step {stepId}."
             | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
-            | UnsupportedConflictEncoding -> "Model resolution requires valid UTF-8. Provide override content for this file."
+            | UnsupportedConflictEncoding ->
+                "Model resolution requires valid UTF-8. Provide override content for each conflicted file whose base or either Branch version contains invalid UTF-8."
 
     /// Represents promotion set event type.
     [<KnownType("GetKnownTypes")>]

@@ -1404,11 +1404,8 @@ module PromotionSet =
             task {
                 let failed = ModelResolutionFailed stepId
 
-                /// A binary version must never look like a deletion to the model.
-                let read (file: FileVersion option) =
-                    match file with
-                    | Some version when version.IsBinary -> Task.FromResult(Error BinaryConflictRequiresOverrideContent)
-                    | _ -> this.ReadTextFileVersion(repositoryDto, file, metadata.CorrelationId, readModelText, (fun _ _ -> failed))
+                /// Keep the existing treatment of binary versions. Only text goes through the strict decoder.
+                let read file = this.ReadTextFileVersion(repositoryDto, file, metadata.CorrelationId, readModelText, (fun _ _ -> failed))
 
                 let! baseTextResult = read conflictFile.BaseFile
 
