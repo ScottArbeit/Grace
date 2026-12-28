@@ -472,20 +472,25 @@ module History =
                             |> Error
                             |> renderOutput parseResult
                     | Ok since ->
-                        let readResult = HistoryStorage.readHistoryEntries ()
+                        match HistoryStorage.readHistoryEntries () with
+                        | Error error ->
+                            return
+                                GraceError.Create error (getCorrelationId parseResult)
+                                |> Error
+                                |> renderOutput parseResult
+                        | Ok readResult ->
+                            let filtered =
+                                filterEntries
+                                    readResult.Entries
+                                    limit
+                                    filterRepo
+                                    filterFailed
+                                    filterSuccess
+                                    since
+                                    (if String.IsNullOrWhiteSpace(containsText) then None else Some containsText)
+                                    (if String.IsNullOrWhiteSpace(sourceText) then None else Some sourceText)
 
-                        let filtered =
-                            filterEntries
-                                readResult.Entries
-                                limit
-                                filterRepo
-                                filterFailed
-                                filterSuccess
-                                since
-                                (if String.IsNullOrWhiteSpace(containsText) then None else Some containsText)
-                                (if String.IsNullOrWhiteSpace(sourceText) then None else Some sourceText)
-
-                        return outputEntries parseResult filtered showId readResult.CorruptCount
+                            return outputEntries parseResult filtered showId readResult.CorruptCount
             }
 
     /// Executes the history search command by binding ParseResult values to the SDK request and CLI output contract.
@@ -525,20 +530,25 @@ module History =
                             |> Error
                             |> renderOutput parseResult
                     | Ok since ->
-                        let readResult = HistoryStorage.readHistoryEntries ()
+                        match HistoryStorage.readHistoryEntries () with
+                        | Error error ->
+                            return
+                                GraceError.Create error (getCorrelationId parseResult)
+                                |> Error
+                                |> renderOutput parseResult
+                        | Ok readResult ->
+                            let filtered =
+                                filterEntries
+                                    readResult.Entries
+                                    limit
+                                    filterRepo
+                                    filterFailed
+                                    filterSuccess
+                                    since
+                                    (if String.IsNullOrWhiteSpace(searchText) then None else Some searchText)
+                                    (if String.IsNullOrWhiteSpace(sourceText) then None else Some sourceText)
 
-                        let filtered =
-                            filterEntries
-                                readResult.Entries
-                                limit
-                                filterRepo
-                                filterFailed
-                                filterSuccess
-                                since
-                                (if String.IsNullOrWhiteSpace(searchText) then None else Some searchText)
-                                (if String.IsNullOrWhiteSpace(sourceText) then None else Some sourceText)
-
-                        return outputEntries parseResult filtered showId readResult.CorruptCount
+                            return outputEntries parseResult filtered showId readResult.CorruptCount
             }
 
     /// Parses command input into typed values.
@@ -658,13 +668,12 @@ module History =
             warnOnCorruptConfig parseResult loadResult
             let historyConfig = loadResult.Configuration.History
 
-            let readResult = HistoryStorage.readHistoryEntries ()
+            /// Look up the requested entry only after the entire file was read.
+            let findEntry (readResult: HistoryStorage.ReadResult) =
+                let ordered =
+                    readResult.Entries
+                    |> List.sortByDescending (fun entry -> entry.timestampUtc)
 
-            let ordered =
-                readResult.Entries
-                |> List.sortByDescending (fun entry -> entry.timestampUtc)
-
-            let target =
                 if byId <> Guid.Empty then
                     ordered
                     |> List.tryFind (fun entry -> entry.id = byId)
@@ -674,11 +683,15 @@ module History =
                     Some ordered[number - 1]
 
             let exitCode =
-                match target with
-                | None ->
+                match HistoryStorage.readHistoryEntries () |> Result.map findEntry with
+                | Error error ->
+                    GraceError.Create error (getCorrelationId parseResult)
+                    |> Error
+                    |> renderOutput parseResult
+                | Ok None ->
                     AnsiConsole.MarkupLine("[red]History entry not found.[/]")
                     -1
-                | Some entry ->
+                | Ok (Some entry) ->
                     match parseReplacements replacementsInput with
                     | Error error ->
                         AnsiConsole.MarkupLine($"[red]{Markup.Escape(error)}[/]")

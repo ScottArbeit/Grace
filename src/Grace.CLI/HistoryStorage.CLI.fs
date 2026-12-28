@@ -364,49 +364,56 @@ module HistoryStorage =
             let fullyRedacted, regexRedactions = applyRegexRedactions redactedAfterOptions regexes
             fullyRedacted, (optionRedactions @ regexRedactions)
 
-    /// Reads history entries data needed by the CLI workflow.
-    let readHistoryEntries () =
-        ensureHistoryDirectory ()
-        let path = getHistoryFilePath ()
+    /// Retry the entire read so a partial result can never be used to rewrite history.
+    let private readHistoryFile (path: string) empty read =
+        /// Only an initially missing file counts as empty. A file lost during a read or retry is a failure.
+        let openFile index =
+            try
+                Some(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException when index = 0 -> None
 
-        if not <| File.Exists(path) then
-            { Entries = List.empty; CorruptCount = 0 }
-        else
-            let mutable attempts = 0
-            let mutable success = false
-            let mutable result = { Entries = List.empty; CorruptCount = 0 }
-
-            while attempts < lockBackoffMs.Length && not success do
-                try
-                    let entries = ResizeArray<HistoryEntry>()
-                    let mutable corrupt = 0
-
-                    use stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
+        /// Start each attempt with a fresh stream.
+        let rec attempt index =
+            try
+                match openFile index with
+                | None -> Ok empty
+                | Some file ->
+                    use stream = file
                     use reader = new StreamReader(stream, Encoding.UTF8)
-                    let mutable line = reader.ReadLine()
+                    Ok(read reader)
+            with
+            | :? IOException when index + 1 < lockBackoffMs.Length ->
+                Thread.Sleep(lockBackoffMs[index])
+                attempt (index + 1)
+            | :? IOException
+            | :? UnauthorizedAccessException -> Error "Failed to read local history."
 
-                    while not <| isNull line do
-                        if not <| String.IsNullOrWhiteSpace(line) then
-                            try
-                                let entry = JsonSerializer.Deserialize<HistoryEntry>(line, Constants.JsonSerializerOptions)
+        attempt 0
 
-                                if obj.ReferenceEquals(entry, null) then
-                                    corrupt <- corrupt + 1
-                                else
-                                    entries.Add(entry)
-                            with
-                            | _ -> corrupt <- corrupt + 1
+    /// Skip malformed lines while preserving file read errors for the caller.
+    let readHistoryEntries () =
+        readHistoryFile (getHistoryFilePath ()) { Entries = []; CorruptCount = 0 } (fun reader ->
+            let entries = ResizeArray<HistoryEntry>()
+            let mutable corrupt = 0
+            let mutable line = reader.ReadLine()
 
-                        line <- reader.ReadLine()
+            while not <| isNull line do
+                if not <| String.IsNullOrWhiteSpace(line) then
+                    try
+                        let entry = JsonSerializer.Deserialize<HistoryEntry>(line, Constants.JsonSerializerOptions)
 
-                    result <- { Entries = entries |> Seq.toList; CorruptCount = corrupt }
-                    success <- true
-                with
-                | :? IOException ->
-                    Thread.Sleep(lockBackoffMs[attempts])
-                    attempts <- attempts + 1
+                        if obj.ReferenceEquals(entry, null) then
+                            corrupt <- corrupt + 1
+                        else
+                            entries.Add(entry)
+                    with
+                    | _ -> corrupt <- corrupt + 1
 
-            result
+                line <- reader.ReadLine()
+
+            { Entries = entries |> Seq.toList; CorruptCount = corrupt })
 
     /// Replaces the history file with the given lines. The old file stays whole until the new one is flushed to disk.
     let private writeHistoryLines (lines: string seq) =
@@ -548,8 +555,7 @@ module HistoryStorage =
     /// Rewrites the history file, oldest entry first, with the newest entries that fit its limits. When the entries are over
     /// the entry or size limit, this keeps 90% of that limit, so the following commands don't each have to rewrite the file
     /// again. The newest entry can use the whole size limit.
-    let private pruneHistory (historyConfig: UserConfiguration.HistoryConfiguration) =
-        let entries = (readHistoryEntries ()).Entries
+    let private pruneHistory (historyConfig: UserConfiguration.HistoryConfiguration) (entries: HistoryEntry list) =
         let cutoff = tryGetRetentionCutoff historyConfig
 
         let lines =
@@ -589,8 +595,7 @@ module HistoryStorage =
             first <- first - 1
             bytes <- bytes + lineSize lines[first]
 
-        // The caller has just added an entry, so reading none means the file couldn't be read. Leave it alone.
-        if not entries.IsEmpty then writeHistoryLines lines[first..]
+        writeHistoryLines lines[first..]
 
     /// Adds one entry to the end of the history file, then prunes the file if it is over a limit. An entry too large for the
     /// size limit is not recorded.
@@ -617,7 +622,10 @@ module HistoryStorage =
                 writer.Flush()
                 stream.Flush(true)
 
-            if needsPruning historyConfig entry then pruneHistory historyConfig
+            if needsPruning historyConfig entry then
+                match readHistoryEntries () with
+                | Ok result when not result.Entries.IsEmpty -> pruneHistory historyConfig result.Entries
+                | _ -> ()
 
     /// Tries to map get top level command and returns a GraceError instead of throwing on unsupported input.
     let private tryGetTopLevelCommand (tokens: string array) =
@@ -753,7 +761,7 @@ module HistoryStorage =
     /// Appends an invocation to history when the user configuration allows it, reading the configuration now.
     let tryRecordInvocation (input: RecordInput) = tryRecordInvocationWith None input
 
-    /// Clears inherited history values so explicitly scoped access commands do not target child resources accidentally.
+    /// Clear history only after counting the entries successfully.
     let clearHistory () =
         /// Shapes local command-history on failure data for persistence or display.
         let onFailure () = Error "Grace history: failed to acquire history lock."
@@ -763,16 +771,22 @@ module HistoryStorage =
                 ensureHistoryDirectory ()
                 let path = getHistoryFilePath ()
 
-                let removedCount =
-                    if File.Exists(path) then
-                        File.ReadLines(path)
-                        |> Seq.filter (fun line -> not <| String.IsNullOrWhiteSpace(line))
-                        |> Seq.length
-                    else
-                        0
+                /// Count nonblank lines, including malformed entries, before clearing the file.
+                let countLines (reader: StreamReader) =
+                    let mutable count = 0
+                    let mutable line = reader.ReadLine()
 
-                File.WriteAllText(path, String.Empty)
-                Ok removedCount)
+                    while not <| isNull line do
+                        if not <| String.IsNullOrWhiteSpace(line) then count <- count + 1
+                        line <- reader.ReadLine()
+
+                    count
+
+                match readHistoryFile path 0 countLines with
+                | Error error -> Error error
+                | Ok removedCount ->
+                    File.WriteAllText(path, String.Empty)
+                    Ok removedCount)
             onFailure
 
     /// Evaluates is destructive against parsed options and command state.
