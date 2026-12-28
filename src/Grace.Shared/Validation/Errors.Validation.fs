@@ -195,16 +195,6 @@ module Errors =
             | Some error -> VersionHashError.getErrorMessage error
             | None -> String.Empty
 
-    /// Represents connect error.
-    type ConnectError =
-        | RepositoryDoesNotExist
-        | InvalidRepositoryId
-        | InvalidRepositoryName
-        | InvalidOwnerId
-        | InvalidOwnerName
-        | InvalidOrganizationId
-        | InvalidOrganizationName
-
     /// Represents diff error.
     type DiffError =
         | DirectoryDoesNotExist

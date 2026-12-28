@@ -6,7 +6,6 @@ open Grace.CLI.Services
 open Grace.CLI.Text
 open Grace.Shared
 open Grace.Shared.Client.Configuration
-open Grace.Shared.Converters
 open Grace.Shared.Resources.Text
 open Grace.Shared.Resources.Utilities
 open Grace.Types.Common

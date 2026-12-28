@@ -30,7 +30,6 @@
         <Compile Include="RabinChunking.Shared.fs" />
         <Compile Include="BuildInfo.Shared.fs" />
         <Compile Include="Authorization.Shared.fs" />
-        <Compile Include="Converters\BranchDtoConverter.Shared.fs" />
         <Compile Include="Services.Shared.fs" />
         <Compile Include="ManifestEligibility.Shared.fs" />
         <Compile Include="Diff.Shared.fs" />
@@ -52,7 +51,6 @@
         <Compile Include="Parameters\Visibility.Parameters.fs" />
         <Compile Include="Parameters\Library.Parameters.fs" />
         <Compile Include="Parameters\Branch.Parameters.fs" />
-        <Compile Include="Parameters\Reference.Parameters.fs" />
         <Compile Include="Parameters\Directory.Parameters.fs" />
         <Compile Include="Parameters\Diff.Parameters.fs" />
         <Compile Include="Parameters\Storage.Parameters.fs" />
@@ -71,7 +69,6 @@
         <Compile Include="Validation\Errors.Validation.fs" />
         <Compile Include="Validation\Common.Validation.fs" />
         <Compile Include="Validation\Utilities.Validation.fs" />
-        <Compile Include="Validation\Connect.Validation.fs" />
         <Compile Include="Validation\Repository.Validation.fs" />
         <Compile Include="Validation\Branch.Validation.fs" />
         <Compile Include="Validation\LibraryNameIdentityTable.Validation.fs" />
@@ -82,7 +79,6 @@
         <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
         <PackageReference Include="Blake3" Version="3.0.2" />
         <PackageReference Include="DiffPlex" Version="1.9.0" />
-        <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
         <PackageReference Include="FSharp.SystemTextJson" Version="1.4.36" />
         <PackageReference Include="FSharpPlus" Version="1.9.1" />
         <PackageReference Include="MessagePack" Version="3.1.12" />

@@ -370,8 +370,11 @@ module Repository =
 
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
-    type Create() =
+    type Create internal (create: CreateRepositoryParameters -> Task<GraceResult<string>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Uses the SDK for the registered command.
+        new() = Create(Grace.SDK.Repository.Create)
 
         /// Runs the asynchronous create action when System.CommandLine dispatches the parsed command.
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -389,30 +392,25 @@ module Repository =
                     match validateIncomingParameters with
                     | Ok _ ->
                         let parameters = buildCreateParameters graceIds
-
-                        let! result =
-                            if parseResult |> hasOutput then
-                                progress
-                                    .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-
-                                            let! result = Repository.Create(parameters)
-                                            t0.Increment(100.0)
-                                            return result
-                                        })
-                            else
-                                Repository.Create(parameters)
+                        let! result = create parameters
 
                         match result with
                         | Ok returnValue ->
+                            // Only a successful create should leave the completed progress row on the console.
+                            if parseResult |> hasOutput then
+                                AnsiConsole
+                                    .Progress(AutoRefresh = true, AutoClear = false, HideCompleted = false)
+                                    .Columns(progressColumns)
+                                    .Start(fun progressContext ->
+                                        let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
+                                        t0.Increment(100.0))
+
                             let doNotSwitch = parseResult.GetValue(Options.doNotSwitch)
 
                             match saveCreatedRepository doNotSwitch Current updateConfigurationForCommand parameters returnValue with
                             | Ok () -> ()
                             | Error message -> raise (ConfigurationWriteFailure(InvalidOperationException message))
-                        | Error error -> logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
+                        | Error _ -> ()
 
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
