@@ -90,6 +90,35 @@ type ConfigurationSharedTests() =
             Assert.That(failure.Message, Does.Contain("LineNumber: 0"))
             Assert.That(File.ReadAllText configurationPath, Is.EqualTo(contents)))
 
+    /// Verbose output asks for a color first. Falling back to that color must not hide a mistyped setting or cache defaults.
+    [<Test>]
+    member _.ChoosingColorsFirstStillReportsAMistypedSettingAndAllowsCorrection() =
+        withConfigurationFile """{"Prefetch":"main"}""" (fun path ->
+            let original = File.ReadAllBytes(path)
+            let configurationModule = loadConfigurationModule ()
+            Assert.That(importantColor configurationModule, Is.EqualTo(DefaultTheme.DisplayColorOptions[DisplayColor.Important]))
+            let failure = currentFailure configurationModule
+            Assert.That(failure, Is.TypeOf<InvalidOperationException>())
+            Assert.That(failure.Message, Does.Contain(path))
+            Assert.That(failure.Message, Does.Contain("$.Prefetch"))
+            Assert.That(File.ReadAllBytes(path), Is.EqualTo(original))
+
+            File.WriteAllText(path, """{"Prefetch":["main"]}""")
+
+            let corrected =
+                configurationModule
+                    .GetMethod("Current")
+                    .Invoke(null, Array.empty)
+
+            let prefetch =
+                corrected
+                    .GetType()
+                    .GetProperty("Prefetch")
+                    .GetValue(corrected)
+                :?> string array
+
+            Assert.That(prefetch, Is.EqualTo([| "main" |])))
+
     /// A file that another program holds open is reported the same way.
     [<Test>]
     member _.LockedFileNamesTheFileAndUsesDefaultColors() =

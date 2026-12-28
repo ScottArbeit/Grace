@@ -616,6 +616,9 @@ module Common =
             UploadedToObjectStorage: bool
             [<Key(7)>]
             LastWriteTimeUtc: DateTime
+            /// Bound to the saved DirectoryVersion and file identity. Absent for new or unconfirmed files.
+            [<Key(9); JsonIgnore>]
+            SavedContentReference: string option
         }
 
         /// Builds a content-addressed value carrying both BLAKE3 and SHA-256 hashes for compatibility checks.
@@ -641,6 +644,7 @@ module Common =
                 CreatedAt = createdAt
                 UploadedToObjectStorage = uploadedToObjectStorage
                 LastWriteTimeUtc = lastWriteTimeUtc
+                SavedContentReference = None
             }
 
         /// Converts a LocalFileVersion to a FileVersion. NOTE: at this point, we don't know the BlobUri.
@@ -874,6 +878,13 @@ module Common =
             directoryVersion.CreatedAt <- getCurrentInstant ()
             directoryVersion.LastWriteTimeUtc <- lastWriteTimeUtc
             directoryVersion
+
+        /// Keep the previous tree intact while the scan edits the new tree's mutable lists.
+        member this.CopyForUpdate() =
+            let copy = this.MemberwiseClone() :?> LocalDirectoryVersion
+            copy.Directories <- List<DirectoryVersionId>(this.Directories)
+            copy.Files <- List<LocalFileVersion>(this.Files)
+            copy
 
         /// Converts a LocalDirectoryVersion to a DirectoryVersion.
         [<IgnoreMember>]
@@ -1303,18 +1314,6 @@ module Common =
                 SideBySideOld = sideBySideOld
                 SideBySideNew = sideBySideNew
             }
-
-    /// Represents promotion type.
-    [<KnownType("GetKnownTypes"); GenerateSerializer>]
-    type PromotionType =
-        | SingleStep
-        | Complex
-
-        /// Returns known nested union types for serializers.
-        static member GetKnownTypes() = GetKnownTypes<PromotionType>()
-
-        /// Returns the display representation for this value.
-        override this.ToString() = getDiscriminatedUnionFullName this
 
     /// Defines how promotions are handled for a branch.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]

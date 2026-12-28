@@ -109,18 +109,25 @@ module WatchTests =
 
         if not (proc.Start()) then failwith "Failed to start grace process."
 
-        let standardOut = proc.StandardOutput.ReadToEnd()
-        let standardError = proc.StandardError.ReadToEnd()
+        // Drain both pipes while the child runs. A blocked stream must not postpone the deadline.
+        let standardOut = proc.StandardOutput.ReadToEndAsync()
+        let standardError = proc.StandardError.ReadToEndAsync()
+        let finished = Task.WhenAll(standardOut, standardError, proc.WaitForExitAsync())
 
-        if not (proc.WaitForExit(30000)) then
+        if not (finished.Wait(30000)) then
             try
-                proc.Kill(true)
+                if not proc.HasExited then proc.Kill()
             with
-            | _ -> ()
+            | ex ->
+                let exited = proc.WaitForExit(5000)
+                raise (TimeoutException($"Timed out waiting for grace process to exit. Kill failed. Child exited: {exited}.", ex))
+
+            if not (proc.WaitForExit(5000)) then
+                Assert.Fail("Timed out waiting for grace process to exit. The child did not stop after Kill.")
 
             Assert.Fail("Timed out waiting for grace process to exit.")
 
-        proc.ExitCode, standardOut, standardError
+        proc.ExitCode, standardOut.Result, standardError.Result
 
     /// Runs the supplied action with env applied.
     let private withEnv (name: string) (value: string option) (action: unit -> unit) =
@@ -1828,6 +1835,69 @@ module WatchTests =
             File.Exists(Services.IpcFileName())
             |> should equal false)
 
+    /// Both sides of a rename must respect Library ownership while ordinary callbacks are suppressed.
+    [<TestCase(true); TestCase(false); Category("WatchPathClassification")>]
+    let ``Library edits stay queued during an update or suspension while ordinary edits stay suppressed`` useMarker =
+        withTempRepo (fun root ->
+            use policy = Services.beginLibraryPolicy [| "Library" |]
+            activateWatchIgnoreSnapshot ()
+            Watch.setLocalObservationCandidateSchedulingForWatchTests true
+            let marker = Services.updateInProgressFileName ()
+
+            let library =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, "Library")
+                    )
+                    .FullName
+
+            let created = Path.Combine(library, "created.txt")
+            let changed = Path.Combine(library, "changed.txt")
+            let deleted = Path.Combine(library, "deleted.txt")
+            let movedIn = Path.Combine(library, "in.txt")
+            let movedOut = Path.Combine(library, "out.txt")
+            let ordinary = Path.Combine(root, "ordinary.txt")
+            let previousMode = Watch.currentGraceWatchRuntimeModeForWatchTests ()
+
+            try
+                if useMarker then
+                    Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(marker))
+                    |> ignore
+
+                    File.WriteAllText(marker, "update")
+                else
+                    Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.Suspended
+
+                Watch.OnCreated(createdEvent created)
+                Watch.OnChanged(changedEvent changed)
+                Watch.OnDeleted(deletedEvent deleted)
+                Watch.OnCreated(createdEvent ordinary)
+                Watch.OnChanged(changedEvent ordinary)
+                Watch.OnDeleted(deletedEvent ordinary)
+                Watch.OnRenamed(RenamedEventArgs(WatcherChangeTypes.Renamed, root, Path.GetRelativePath(root, movedIn), "ordinary.txt"))
+                Watch.OnRenamed(RenamedEventArgs(WatcherChangeTypes.Renamed, root, "ordinary.txt", Path.GetRelativePath(root, movedOut)))
+
+                Watch.libraryObservedPathsForWatchTests ()
+                |> Array.sort
+                |> should
+                    equal
+                    (Array.sort [| created
+                                   changed
+                                   deleted
+                                   movedIn
+                                   movedOut |])
+
+                Watch.localObservationCandidateSnapshotForWatchTests ()
+                |> should equal Array.empty<Watch.WatchObservationCandidate>
+
+                Watch.pendingWatchWorkEvidenceForWatchTests ()
+                |> should equal (false, false)
+            finally
+                Watch.setGraceWatchRuntimeModeForWatchTests previousMode
+                if useMarker && File.Exists(marker) then File.Delete(marker))
+
     /// After a catalog change, Watch keeps both the old and the new Library roots out of version control.
     [<Test; Category("WatchPathClassification")>]
     let ``catalog change widens Watch Library exclusion to old and new roots`` () =
@@ -1890,7 +1960,9 @@ module WatchTests =
             |> Array.sort
             |> should equal ([| added; ordinary |] |> Array.sort)
 
+            Watch.takeLibraryWake () |> ignore
             Watch.widenWatchLibraryExclusionForWatchTests [| "Added" |]
+            Watch.takeLibraryWake () |> should equal true
 
             (Watch.pendingWatchWorkSnapshotForTests ())
                 .FilesToProcess
@@ -1906,6 +1978,7 @@ module WatchTests =
             use policy = Services.beginLibraryPolicy [| "Library" |]
             activateWatchIgnoreSnapshot ()
             Watch.widenWatchLibraryExclusionForWatchTests [| "library" |]
+            Watch.takeLibraryWake () |> should equal false
 
             Watch.isGraceWatchResyncPendingForWatchTests ()
             |> should equal false)
@@ -1970,11 +2043,14 @@ module WatchTests =
         verifyRename "ignored.tmp" "eligible.txt" "eligible.txt" Watch.CreatedOrChanged
         verifyRename "eligible.txt" "ignored.tmp" "eligible.txt" Watch.Deleted
 
-    /// Verifies that explicit filesystem watcher failures remain visible while discarded observations become silent.
+    /// A watcher overflow can lose Library edits as well as version-controlled edits.
     [<Test; Category("WatchInternalAdmission"); Category("WatchSilentObservation")>]
     let ``filesystem watcher errors retain explicit resync diagnostics`` () =
         withTempRepo (fun _ ->
+            Watch.takeLibraryWake () |> ignore
             let output = captureAnsiConsoleOutput (fun () -> Watch.OnError(ErrorEventArgs(InternalBufferOverflowException("watch buffer overflow"))))
+            Watch.takeLibraryWake () |> should equal true
+            Watch.takeLibraryWake () |> should equal false
 
             output
             |> should contain "FileSystemWatcher threw an"
@@ -2489,7 +2565,7 @@ module WatchTests =
             pending.StatusUpdateTriggers
             |> should equal Array.empty<string>)
 
-    /// Verifies every filesystem callback shape inside an active marker window is terminal Grace-owned noise.
+    /// An active update marker suppresses ordinary version-controlled callbacks.
     [<Test>]
     let ``update marker suppresses create change delete and rename callback paths without local work`` () =
         withTempRepo (fun root ->

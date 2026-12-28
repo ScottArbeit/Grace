@@ -119,7 +119,7 @@ module Doctor =
             new Option<bool>(
                 OptionName.Full,
                 Required = false,
-                Description = "Include checks reserved for the full doctor profile.",
+                Description = "Also compare the working tree with the local snapshot. Include server checks unless --offline is set.",
                 Arity = ArgumentArity.Zero,
                 DefaultValueFactory = (fun _ -> false)
             )
@@ -128,7 +128,7 @@ module Doctor =
             new Option<bool>(
                 OptionName.Offline,
                 Required = false,
-                Description = "Limit the scaffolded report to checks that can run without network access.",
+                Description = "Run only checks that work without network access.",
                 Arity = ArgumentArity.Zero,
                 DefaultValueFactory = (fun _ -> false)
             )
@@ -137,7 +137,7 @@ module Doctor =
             new Option<bool>(
                 OptionName.ListChecks,
                 Required = false,
-                Description = "List the inert doctor check catalog without running diagnostics.",
+                Description = "List available checks without running them.",
                 Arity = ArgumentArity.Zero,
                 DefaultValueFactory = (fun _ -> false)
             )
@@ -146,7 +146,7 @@ module Doctor =
             new Option<string []>(
                 OptionName.Check,
                 Required = false,
-                Description = "Filter the scaffolded doctor report by check ID or category. Repeat or separate values with commas.",
+                Description = "Select checks by ID or category. Repeat --check or separate values with commas.",
                 Arity = ArgumentArity.OneOrMore
             )
 
@@ -354,23 +354,6 @@ module Doctor =
                     "Skipped by default; --full or an explicit working-tree.scan selection compares the working tree to a read-only local-state snapshot."
                 DefaultEnabled = true
                 SupportsOffline = true
-            }
-            {
-                Id = "identity.auth-session"
-                Category = "Identity"
-                Title = "Authentication session"
-                Description = "Reserved for a later authentication diagnostic. Scaffold only; no auth state is read in this slice."
-                DefaultEnabled = false
-                SupportsOffline = false
-            }
-            {
-                Id = "server.connectivity"
-                Category = "Server"
-                Title = "Grace server connectivity"
-                Description =
-                    "Reserved compatibility catalog entry. Use the specific server.healthz, server.lifecycle, or server.auth-principal checks for active probes."
-                DefaultEnabled = false
-                SupportsOffline = false
             }
             {
                 Id = ServerHealthzReachableCheckId
@@ -1425,6 +1408,18 @@ module Doctor =
             WorkingDirectoryUpdateContracts.Failure.reason failure
             |> invalidOp
 
+    /// Reports whether a running Watch for this repository and Branch must stop a local-state repair.
+    let internal watchBlocksRepair (operationalConfiguration: Grace.CLI.Services.OperationalConfigurationSnapshot) =
+        task {
+            let! inspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+
+            return
+                Grace.CLI.Services.watchBlocksLocalStateChange
+                    operationalConfiguration.RootDirectory
+                    (inspection.IsFresh
+                     && inspection.HasCurrentRepositoryIdentity)
+        }
+
     /// Applies Doctor's existing repair admission checks before attempting lease-held Reference completion.
     let private tryRepairPendingReferenceFinalization (cancellationToken: CancellationToken) =
         task {
@@ -1439,10 +1434,9 @@ module Doctor =
                 invalidOp "This filtered working directory is read-only. Doctor cannot repair local state."
 
             let operationalConfiguration = Grace.CLI.Services.captureOperationalConfigurationSnapshot "Doctor" current
-            let! watchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+            let! watchIsActive = watchBlocksRepair operationalConfiguration
 
-            if watchInspection.IsFresh
-               && watchInspection.HasCurrentRepositoryIdentity then
+            if watchIsActive then
                 invalidOp "Grace Doctor refused local-state repair because Grace Watch is active for this repository and branch."
 
             Grace.CLI.Services.requireOperationalConfigurationSnapshotCurrent "Doctor" current operationalConfiguration
@@ -1454,7 +1448,7 @@ module Doctor =
         let index = GraceIndex()
 
         for directoryVersionDto in directoryVersions do
-            let directoryVersion = directoryVersionDto.DirectoryVersion.ToLocalDirectoryVersion(DateTime.UtcNow)
+            let directoryVersion = Grace.CLI.Services.confirmedLocalDirectoryVersion directoryVersionDto.DirectoryVersion DateTime.UtcNow
 
             index.TryAdd(directoryVersion.DirectoryVersionId, directoryVersion)
             |> ignore
@@ -1505,10 +1499,9 @@ module Doctor =
             let current = Current()
             afterRepairCachedConfiguration ()
             let operationalConfiguration = Grace.CLI.Services.captureOperationalConfigurationSnapshot "Doctor" current
-            let! watchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+            let! watchIsActive = watchBlocksRepair operationalConfiguration
 
-            if watchInspection.IsFresh
-               && watchInspection.HasCurrentRepositoryIdentity then
+            if watchIsActive then
                 invalidOp "Grace Doctor refused local-state repair because Grace Watch is active for this repository and branch."
 
             let requireCurrentConfiguration () = Grace.CLI.Services.requireOperationalConfigurationSnapshotCurrent "Doctor" current operationalConfiguration
@@ -1655,10 +1648,9 @@ module Doctor =
 
             Grace.CLI.Services.recordVerifiedWriteTimes writeTimes exactStatus
 
-            let! finalWatchInspection = Grace.CLI.Services.inspectGraceWatchStatusForOperationalConfiguration operationalConfiguration
+            let! watchIsActive = watchBlocksRepair operationalConfiguration
 
-            if finalWatchInspection.IsFresh
-               && finalWatchInspection.HasCurrentRepositoryIdentity then
+            if watchIsActive then
                 invalidOp "Grace Watch started before local-state repair could commit."
 
             match repairBaseline with
@@ -1739,7 +1731,7 @@ module Doctor =
 
     let Build =
         let doctorCommand =
-            new Command("doctor", Description = "Inspect the local Grace environment with inert scaffolded diagnostics.")
+            new Command("doctor", Description = "Check your Grace configuration, authentication settings, local database, and object cache index.")
             |> addOption Options.full
             |> addOption Options.offline
             |> addOption Options.listChecks

@@ -473,11 +473,32 @@ module MaintenanceCliTests =
             rootElement.TryGetProperty("ReturnValue", &returnValue)
             |> should equal false)
 
+    /// Only fixed operation names may reach NUnit. Blob paths can include filenames and generated IDs.
+    let private loopbackOperation (route: string) =
+        match route.ToLowerInvariant() with
+        | "/libraries/catalog/get" -> "catalog.get"
+        | "/storage/getuploadmetadataforfiles" -> "getUploadMetadataForFiles"
+        | "/storage/startmanifestuploadsession" -> "startManifestUploadSession"
+        | "/storage/discovercontentblocks" -> "discoverContentBlocks"
+        | "/storage/registercontentblockupload" -> "registerContentBlockUpload"
+        | "/storage/getcontentblockuploaduri" -> "getContentBlockUploadUri"
+        | "/storage/confirmcontentblockupload" -> "confirmContentBlockUpload"
+        | "/storage/finalizemanifestupload" -> "finalizeManifestUpload"
+        | "/directory/getdirectoryversionsrecursive" -> "getDirectoryVersionsRecursive"
+        | "/directory/savedirectoryversions" -> "saveDirectoryVersions"
+        | "/branch/save" -> "branch.save"
+        | path when path.StartsWith("/blobs/", StringComparison.Ordinal) -> "blob"
+        | _ -> "other"
+
     /// Gives `action` a repository with three files, and a function that runs the real CLI there against a loopback stand-in for
     /// Grace Server and its object storage and returns the exit code, stdout, and stderr.
     /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
     /// Status 0 loses the connection partway through the answer.
-    let private withLoopbackServer (refuse: string -> (int * string) option) (action: string -> (string list -> int * string * string) -> unit) =
+    let private withLoopbackServer
+        (trace: string -> unit)
+        (refuse: string -> (int * string) option)
+        (action: string -> (string list -> int * string * string) -> unit)
+        =
         withTempRepo (fun root ->
             File.WriteAllText(Path.Combine(root, "second.txt"), "second content")
             File.WriteAllText(Path.Combine(root, "third.txt"), "third content")
@@ -498,18 +519,22 @@ module MaintenanceCliTests =
             use listener = new HttpListener()
             listener.Prefixes.Add(uri + "/")
             listener.Start()
+            trace "listener started"
             use stop = new CancellationTokenSource()
 
             let server =
                 task {
                     try
                         while not stop.IsCancellationRequested do
+                            trace "waiting for request"
                             let! context = listener.GetContextAsync().WaitAsync(stop.Token)
                             use response = context.Response
+                            let route = context.Request.Url.AbsolutePath
+                            trace $"accepted {loopbackOperation route}"
                             response.KeepAlive <- false
                             use content = new MemoryStream()
                             do! context.Request.InputStream.CopyToAsync(content)
-                            let route = context.Request.Url.AbsolutePath
+                            trace "request body read"
 
                             let body =
                                 match refuse route with
@@ -604,13 +629,15 @@ module MaintenanceCliTests =
                                 do! response.OutputStream.WriteAsync(Array.zeroCreate<byte> 1, 0, 1)
                                 do! response.OutputStream.FlushAsync()
                                 response.Abort()
+                                trace "response deliberately aborted"
                             else
                                 response.ContentType <- "application/json"
                                 let bytes = Encoding.UTF8.GetBytes(body)
                                 response.ContentLength64 <- int64 bytes.Length
                                 do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
+                                trace "response written"
                     with
-                    | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                    | :? OperationCanceledException when stop.IsCancellationRequested -> trace "listener wait cancelled"
                 }
 
             /// Runs one CLI command. A separate process gets its own console; the CLI's shared progress display keeps the first console it sees.
@@ -649,8 +676,28 @@ module MaintenanceCliTests =
             try
                 action root run
             finally
+                trace $"requesting cancellation, listener task {server.Status}"
                 stop.Cancel()
-                server.GetAwaiter().GetResult())
+
+                try
+                    server.GetAwaiter().GetResult()
+                finally
+                    trace $"listener task {server.Status}")
+
+    /// Keep the listener's ordered history in the test process and attach it only to a failed NUnit result.
+    let private withLoopbackHistory refuse action =
+        let elapsed = Stopwatch.StartNew()
+        let history = ConcurrentQueue<string>()
+
+        /// Record elapsed time for each listener event and command boundary.
+        let trace (event: string) = history.Enqueue($"+{elapsed.ElapsedMilliseconds} ms  {event}")
+
+        try
+            withLoopbackServer trace refuse (action trace)
+        with
+        | _ ->
+            TestContext.Out.WriteLine(String.Join(Environment.NewLine, history.ToArray()))
+            reraise ()
 
     /// Refuse an unsupported upload before writing the index, copying objects or asking storage for upload URLs.
     [<TestCase("Unknown", "repository")>]
@@ -732,7 +779,7 @@ module MaintenanceCliTests =
     let private runUpdateIndexAgainstLoopback outputMode refuse =
         let mutable result = -1, String.Empty
 
-        withLoopbackServer refuse (fun _ run ->
+        withLoopbackServer ignore refuse (fun _ run ->
             let exitCode, output, error =
                 run [ "--output"
                       outputMode
@@ -818,7 +865,7 @@ module MaintenanceCliTests =
             else
                 None
 
-        withLoopbackServer refuse (fun root run ->
+        withLoopbackServer ignore refuse (fun root run ->
             // Records all three files in local status, so the save finds one changed file.
             let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
             Assert.That(indexed, Is.Zero, indexOutput)
@@ -884,13 +931,16 @@ module MaintenanceCliTests =
             else
                 None
 
-        withLoopbackServer refuse (fun root run ->
+        withLoopbackHistory refuse (fun trace root run ->
+            trace "maintenance update-index"
             let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
             Assert.That(indexed, Is.Zero, indexOutput)
 
             let content = Array.zeroCreate<byte> (2 * 1024 * 1024)
             Random(1639).NextBytes(content)
             File.WriteAllBytes(Path.Combine(root, "second.txt"), content)
+
+            trace "branch save"
 
             let exitCode, output, error =
                 run [ "branch"

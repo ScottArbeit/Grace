@@ -24,7 +24,6 @@ module internal ManifestContributionGroupedRuntime =
             assetIndexOffsets.Clear()
             groupedState <- Some state
             groupedBootstrapUserId <- Some bootstrapUserId
-            state.Client.DefaultRequestHeaders.Add("x-grace-user-id", bootstrapUserId)
             return state
         }
 

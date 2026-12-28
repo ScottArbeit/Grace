@@ -1588,15 +1588,6 @@ module Notification =
             metadataAllowsPublicProjection metadata
             && shouldNotifyReferenceProjection currentReferenceProjection
 
-        /// Determines whether reference-derived validation side effects may run for the current source snapshot.
-        let internal shouldRecordDerivedReferenceProjection currentReferenceProjection =
-            EventingPublisher.currentSourceAllowsPublicProjection currentReferenceProjection
-
-        /// Determines whether reference-derived validation side effects may run for creation replay.
-        let internal shouldRecordDerivedReferenceCreatedProjection metadata currentReferenceProjection =
-            metadataAllowsPublicProjection metadata
-            && shouldRecordDerivedReferenceProjection currentReferenceProjection
-
         /// Reads a GUID metadata property used by projection source revalidation.
         let private tryGetMetadataGuid propertyName (metadata: EventMetadata) =
             match metadata.Properties.TryGetValue propertyName with
@@ -2306,9 +2297,6 @@ module Notification =
                         let currentReferenceProjection = referenceProjectionOf currentReferenceDto
                         let referenceAllowsPublicNotification = shouldNotifyReferenceCreatedProjection referenceEvent.Metadata currentReferenceProjection
 
-                        if shouldRecordDerivedReferenceCreatedProjection referenceEvent.Metadata currentReferenceProjection then
-                            do! DerivedComputation.handleReferenceEvent referenceEvent
-
                         /// Emits the same-branch notification after Reference replay and branch recomputation complete.
                         let emitCurrentBranchReference (branchDto: Branch.BranchDto) =
                             task {
@@ -2645,7 +2633,6 @@ module Notification =
         /// Represents grace event subscription service used by Grace Server APIs and background services.
         type GraceEventSubscriptionService(loggerFactory: ILoggerFactory) =
             let subscriptionLog = loggerFactory.CreateLogger("Notification.Server.Subscription")
-            let credential = lazy (DefaultAzureCredential())
             let mutable client: ServiceBusClient option = None
             let mutable processor: ServiceBusProcessor option = None
 

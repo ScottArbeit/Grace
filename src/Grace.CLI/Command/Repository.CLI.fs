@@ -298,10 +298,83 @@ module Repository =
             CorrelationId = graceIds.CorrelationId
         )
 
+    /// Validates the complete response before changing the shared configuration.
+    let internal saveCreatedRepository
+        doNotSwitch
+        readConfiguration
+        saveConfiguration
+        (request: CreateRepositoryParameters)
+        (returned: GraceReturnValue<string>)
+        =
+        if doNotSwitch then
+            Ok()
+        else
+            /// Reads both boxed values and JSON values returned by the SDK.
+            let property key =
+                match returned.Properties.TryGetValue(key) with
+                | true, value -> $"{value}"
+                | _ -> String.Empty
+
+            /// A supplied ID must identify the same object in the response.
+            let returnedId key (requested: string) =
+                match Guid.TryParse(property key) with
+                | true, id when
+                    id <> Guid.Empty
+                    && (String.IsNullOrEmpty requested
+                        || Guid.TryParse(requested) = (true, id))
+                    ->
+                    Ok id
+                | _ -> Error key
+
+            /// The server ignores a name supplied alongside an ID.
+            let parentName currentId currentName returnedId requestedId requestedName =
+                if currentId = returnedId then currentName
+                elif String.IsNullOrEmpty requestedId then requestedName
+                else String.Empty
+
+            /// Report the successful creation separately from the failed local switch.
+            let invalid key =
+                Error $"The Repository was created, but the server returned a missing or inconsistent {key}. Your local configuration wasn't changed."
+
+            let repositoryName = property (nameof RepositoryName)
+            let branchName = property (nameof BranchName)
+
+            match returnedId (nameof OwnerId) request.OwnerId,
+                  returnedId (nameof OrganizationId) request.OrganizationId,
+                  returnedId (nameof RepositoryId) request.RepositoryId,
+                  returnedId (nameof BranchId) String.Empty
+                with
+            | Error key, _, _, _
+            | _, Error key, _, _
+            | _, _, Error key, _
+            | _, _, _, Error key -> invalid key
+            | _ when String.IsNullOrWhiteSpace repositoryName -> invalid (nameof RepositoryName)
+            | _ when String.IsNullOrWhiteSpace branchName -> invalid (nameof BranchName)
+            | Ok ownerId, Ok organizationId, Ok repositoryId, Ok branchId ->
+                let configuration: GraceConfiguration = readConfiguration ()
+                configuration.OwnerName <- parentName configuration.OwnerId configuration.OwnerName ownerId request.OwnerId request.OwnerName
+                configuration.OwnerId <- ownerId
+
+                configuration.OrganizationName <-
+                    parentName configuration.OrganizationId configuration.OrganizationName organizationId request.OrganizationId request.OrganizationName
+
+                configuration.OrganizationId <- organizationId
+                configuration.RepositoryId <- repositoryId
+                configuration.RepositoryName <- repositoryName
+                configuration.BranchId <- branchId
+                configuration.BranchName <- branchName
+                configuration.DefaultBranchName <- "main"
+                configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+                saveConfiguration configuration
+                Ok()
+
     // Create subcommand.
     /// Executes the create command by binding ParseResult values to the SDK request and CLI output contract.
-    type Create() =
+    type Create internal (create: CreateRepositoryParameters -> Task<GraceResult<string>>) =
         inherit AsynchronousCommandLineAction()
+
+        /// Uses the SDK for the registered command.
+        new() = Create(Grace.SDK.Repository.Create)
 
         /// Runs the asynchronous create action when System.CommandLine dispatches the parsed command.
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
@@ -319,55 +392,27 @@ module Repository =
                     match validateIncomingParameters with
                     | Ok _ ->
                         let parameters = buildCreateParameters graceIds
+                        let! result = create parameters
 
-                        if parseResult |> hasOutput then
-                            let! result =
-                                progress
+                        match result with
+                        | Ok returnValue ->
+                            // Only a successful create should leave the completed progress row on the console.
+                            if parseResult |> hasOutput then
+                                AnsiConsole
+                                    .Progress(AutoRefresh = true, AutoClear = false, HideCompleted = false)
                                     .Columns(progressColumns)
-                                    .StartAsync(fun progressContext ->
-                                        task {
-                                            let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
+                                    .Start(fun progressContext ->
+                                        let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
+                                        t0.Increment(100.0))
 
-                                            let! result = Repository.Create(parameters)
-                                            t0.Increment(100.0)
-                                            return result
-                                        })
+                            let doNotSwitch = parseResult.GetValue(Options.doNotSwitch)
 
-                            match result with
-                            | Ok returnValue ->
-                                if not <| parseResult.GetValue(Options.doNotSwitch) then
-                                    let newConfig = Current()
-                                    newConfig.RepositoryId <- Guid.Parse($"{returnValue.Properties[nameof RepositoryId]}")
-                                    newConfig.RepositoryName <- $"{returnValue.Properties[nameof RepositoryName]}"
-                                    newConfig.BranchId <- Guid.Parse($"{returnValue.Properties[nameof BranchId]}")
-                                    newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
-                                    newConfig.DefaultBranchName <- "main"
-                                    newConfig.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
-                                    updateConfigurationForCommand newConfig
+                            match saveCreatedRepository doNotSwitch Current updateConfigurationForCommand parameters returnValue with
+                            | Ok () -> ()
+                            | Error message -> raise (ConfigurationWriteFailure(InvalidOperationException message))
+                        | Error _ -> ()
 
-                                return result |> renderOutput parseResult
-                            | Error error ->
-                                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                                return result |> renderOutput parseResult
-                        else
-                            let! result = Repository.Create(parameters)
-
-                            match result with
-                            | Ok returnValue ->
-                                if not <| parseResult.GetValue(Options.doNotSwitch) then
-                                    let newConfig = Current()
-                                    newConfig.RepositoryId <- Guid.Parse($"{returnValue.Properties[nameof RepositoryId]}")
-                                    newConfig.RepositoryName <- $"{returnValue.Properties[nameof RepositoryName]}"
-                                    newConfig.BranchId <- Guid.Parse($"{returnValue.Properties[nameof BranchId]}")
-                                    newConfig.BranchName <- $"{returnValue.Properties[nameof BranchName]}"
-                                    newConfig.DefaultBranchName <- "main"
-                                    newConfig.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
-                                    updateConfigurationForCommand newConfig
-
-                                return result |> renderOutput parseResult
-                            | Error error ->
-                                logToAnsiConsole Colors.Error (Markup.Escape($"{error}"))
-                                return result |> renderOutput parseResult
+                        return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
                 with
@@ -524,6 +569,9 @@ module Repository =
                                                     t1.StartTask()
 
                                                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
+
+                                                    tryFindSavePathCollision graceStatus (List<FileSystemDifference>())
+                                                    |> Option.iter invalidOp
 
                                                     t1.Value <- 100.0
 
@@ -732,7 +780,9 @@ module Repository =
                                                                             let! sdvResult = DirectoryVersion.SaveDirectoryVersions saveParameters
 
                                                                             match sdvResult with
-                                                                            | Ok result -> succeeded.Enqueue(result)
+                                                                            | Ok result ->
+                                                                                retainSavedReferences directoryVersionGroup saveParameters.DirectoryVersions
+                                                                                succeeded.Enqueue(result)
                                                                             | Error error -> errors.Enqueue(error)
 
                                                                             t6.Increment(
@@ -831,6 +881,7 @@ module Repository =
                                                                 invalidOp "Repository initialization received a mismatched event boundary."
 
                                                             t2.StartTask()
+                                                            do! upsertObjectCache graceStatus.Index.Values
                                                             do! writeGraceStatusFileWithRemoteReferenceBoundary graceStatus boundary CancellationToken.None
                                                             t2.Value <- 100.0
                                                             return graceStatus
@@ -1645,63 +1696,6 @@ module Repository =
                             parseResult
                             (GraceResult.Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId)))
             }
-
-    // Enable promotion type subcommands
-    /// Models enable promotion type command values passed between the parser and repository handlers.
-    type EnablePromotionTypeCommand = EnablePromotionTypeParameters -> Task<GraceResult<string>>
-
-    /// Executes the enable promotion parameters command by binding ParseResult values to the SDK request and CLI output contract.
-    type EnablePromotionParameters() =
-        /// Stores a parsed command value for handler execution.
-        member val public Enabled = false with get, set
-
-    /// Routes the enable promotion type command from parsed options through validation, the SDK call, and result rendering.
-    let private enablePromotionTypeHandler
-        (parseResult: ParseResult)
-        (parameters: EnablePromotionParameters)
-        (command: EnablePromotionTypeCommand)
-        (promotionType: PromotionType)
-        =
-        task {
-            try
-                if parseResult |> verbose then printParseResult parseResult
-
-                let validateIncomingParameters = CommonValidations parseResult
-
-                match validateIncomingParameters with
-                | Ok _ ->
-                    let graceIds = parseResult |> getNormalizedIdsAndNames
-
-                    let enablePromotionTypeParameters =
-                        EnablePromotionTypeParameters(
-                            OwnerId = graceIds.OwnerIdString,
-                            OwnerName = graceIds.OwnerName,
-                            OrganizationId = graceIds.OrganizationIdString,
-                            OrganizationName = graceIds.OrganizationName,
-                            RepositoryId = graceIds.RepositoryIdString,
-                            RepositoryName = graceIds.RepositoryName,
-                            CorrelationId = graceIds.CorrelationId,
-                            Enabled = parameters.Enabled
-                        )
-
-                    if parseResult |> hasOutput then
-                        return!
-                            progress
-                                .Columns(progressColumns)
-                                .StartAsync(fun progressContext ->
-                                    task {
-                                        let t0 = progressContext.AddTask($"[{Color.DodgerBlue1}]Sending command to the server.[/]")
-
-                                        let! result = command enablePromotionTypeParameters
-                                        t0.Increment(100.0)
-                                        return result
-                                    })
-                    else
-                        return! command enablePromotionTypeParameters
-                | Error error -> return Error error
-            with
-            | ex -> return Error(GraceError.Create $"{Utilities.ExceptionResponse.Create ex}" (parseResult |> getCorrelationId))
-        }
 
     // Set-DefaultServerApiVersion subcommand
     /// Repository.SetDefaultServerApiVersion subcommand definition
