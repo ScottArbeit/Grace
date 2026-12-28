@@ -4525,6 +4525,7 @@ module Branch =
                         =
                         task {
                             t |> startProgressTask showOutput
+
                             let preparation =
                                 if currentBranch.SaveEnabled then
                                     prepareSwitchSave (getCorrelationId parseResult) getNewGraceStatusAndDirectoryVersions previousGraceStatus differences

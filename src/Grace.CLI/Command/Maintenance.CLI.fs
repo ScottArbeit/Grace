@@ -336,7 +336,9 @@ module Maintenance =
 
     /// Replace local status with the complete update-index scan for every output mode.
     let internal writeUpdatedIndexStatus write (status: GraceStatus) =
-        tryFindSavePathCollision status (System.Collections.Generic.List<FileSystemDifference>()) |> Option.iter invalidOp
+        tryFindSavePathCollision status (System.Collections.Generic.List<FileSystemDifference>())
+        |> Option.iter invalidOp
+
         write status
 
     /// Routes the update index command from parsed options through validation, the SDK call, and result rendering.

@@ -41,12 +41,15 @@ type PromotionSetDirectoryHashTests() =
     member _.PromotionAssembledSiblings(second: string, allowed: bool) =
         let files = [| "Src/A.fs"; second |]
         let mutable created = false
+
         let result =
             PromotionSet.createForCheckedTree "siblings" [| Constants.RootDirectoryPath; "Src" |] files (fun () ->
                 created <- true
                 System.Threading.Tasks.Task.FromResult(None))
             |> fun work -> work.GetAwaiter().GetResult()
+
         Assert.That(created, Is.EqualTo(allowed))
+
         match result with
         | Some error -> Assert.That(error.Error, Does.Contain("colliding"))
         | None -> Assert.That(allowed, Is.True)

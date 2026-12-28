@@ -174,7 +174,9 @@ module PromotionSet =
 
     /// Check the entire assembled tree, including reused directories, before the first actor create.
     let internal createForCheckedTree correlationId directories files (create: unit -> Task<GraceError option>) =
-        match Seq.append directories files |> tryFindRepositoryPathCollision with
+        match Seq.append directories files
+              |> tryFindRepositoryPathCollision
+            with
         | Option.Some message -> Task.FromResult(Option.Some(GraceError.Create message correlationId))
         | Option.None -> create ()
 
@@ -1675,8 +1677,10 @@ module PromotionSet =
                         let mutable createIndex = 0
                         let mutable error = Option.None
 
-                        while createIndex < directoryVersionsToCreate.Count && error.IsNone do
+                        while createIndex < directoryVersionsToCreate.Count
+                              && error.IsNone do
                             let directoryVersion = directoryVersionsToCreate[createIndex]
+
                             let directoryVersionActorProxy =
                                 DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId promotionSetDto.RepositoryId this.correlationId
 
@@ -1694,7 +1698,12 @@ module PromotionSet =
                     }
 
                 let! materializationError =
-                    createForCheckedTree this.correlationId orderedDirectoryPaths (mergedFileValues |> Seq.map (fun file -> file.RelativePath)) createVersions
+                    createForCheckedTree
+                        this.correlationId
+                        orderedDirectoryPaths
+                        (mergedFileValues
+                         |> Seq.map (fun file -> file.RelativePath))
+                        createVersions
 
                 match materializationError with
                 | Option.Some graceError -> return Error graceError

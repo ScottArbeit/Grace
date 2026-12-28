@@ -1719,23 +1719,31 @@ module CurrentStateCaptureCliTests =
     [<TestCase("deleteFirst")>]
     let SwitchSaveSiblings (scenario: string) =
         let status = graceStatus rootDirectoryId rootSha
-        status.Index[rootDirectoryId].Files.Add(fileVersion "Foo.fs" "old")
+
+        status
+            .Index[ rootDirectoryId ]
+            .Files.Add(fileVersion "Foo.fs" "old")
+
         let add = FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File "foo.fs"
         let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "Foo.fs"
+
         let changes =
             match scenario with
             | "addFirst" -> [ add; remove ]
             | "deleteFirst" -> [ remove; add ]
             | _ -> [ add ]
+
         let mutable built = false
         let build _ _ = built <- true
         let command = System.CommandLine.Command("switch")
         command.Options.Add(Common.Options.output)
         let parsed = command.Parse([| "--output"; "Json" |])
+
         let result =
             try
                 Grace.CLI.Command.Branch.prepareSwitchSave correlationId build status (List<FileSystemDifference>(changes))
-            with :? InvalidOperationException as ex ->
+            with
+            | :? InvalidOperationException as ex ->
                 Assert.Fail($"Switch preflight threw instead of returning GraceError: {ex.Message}")
                 reraise ()
 
@@ -1746,6 +1754,7 @@ module CurrentStateCaptureCliTests =
 
             try
                 Console.SetOut(output)
+
                 match result with
                 | Ok _ -> Assert.Fail("Allowed a colliding switch Save.")
                 | Error error ->
@@ -1773,10 +1782,11 @@ module CurrentStateCaptureCliTests =
         files.Add(fileVersion second "second")
         let mutable written = false
         let write () = Grace.CLI.Command.Maintenance.writeUpdatedIndexStatus (fun _ -> written <- true) status
+
         try
             write ()
-        with :? InvalidOperationException as ex when not allowed ->
-            Assert.That(ex.Message, Does.Contain("colliding"))
+        with
+        | :? InvalidOperationException as ex when not allowed -> Assert.That(ex.Message, Does.Contain("colliding"))
 
         Assert.That(written, Is.EqualTo(allowed))
 
