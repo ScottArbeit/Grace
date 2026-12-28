@@ -28,7 +28,8 @@ module AzureEnvironment =
                     let key = segment.Substring(0, idx).Trim()
                     let data = segment.Substring(idx + 1).Trim()
 
-                    if key.Length > 0 && data.Length > 0 then dictionary[key] <- data
+                    if key.Length > 0 && data.Length > 0 then
+                        dictionary[key] <- data
 
             dictionary
 
@@ -54,17 +55,11 @@ module AzureEnvironment =
         | Some value when value.Equals("Local", StringComparison.OrdinalIgnoreCase) -> false
         | _ -> true
 
-    let useManagedIdentityForStorage =
-        useManagedIdentity
-        && storageConnectionStringValue.IsNone
+    let useManagedIdentityForStorage = useManagedIdentity && storageConnectionStringValue.IsNone
 
-    let useManagedIdentityForCosmos =
-        useManagedIdentity
-        && cosmosConnectionStringValue.IsNone
+    let useManagedIdentityForCosmos = useManagedIdentity && cosmosConnectionStringValue.IsNone
 
-    let useManagedIdentityForServiceBus =
-        useManagedIdentity
-        && serviceBusConnectionStringValue.IsNone
+    let useManagedIdentityForServiceBus = useManagedIdentity && serviceBusConnectionStringValue.IsNone
 
     /// Gets storage account name.
     let private getStorageAccountName () =
@@ -115,10 +110,7 @@ module AzureEnvironment =
     let tryGetCosmosEndpointUri () =
         tryGetEnv Constants.EnvironmentVariables.AzureCosmosDBEndpoint
         |> Option.map ensureUri
-        |> Option.orElse (
-            tryGetValue "AccountEndpoint" cosmosSegments
-            |> Option.map ensureUri
-        )
+        |> Option.orElse (tryGetValue "AccountEndpoint" cosmosSegments |> Option.map ensureUri)
 
     /// Normalizes service bus namespace.
     let private normalizeServiceBusNamespace (value: string) =
