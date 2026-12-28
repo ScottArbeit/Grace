@@ -16,13 +16,8 @@ open Grace.Shared.Validation.Errors
 open Grace.Shared.Validation.Repository
 open Grace.Shared.Validation.Utilities
 open Microsoft.AspNetCore.Http
-open Microsoft.AspNetCore.Mvc
-open Microsoft.Extensions.Logging
-open NodaTime
 open System
-open System.Globalization
 open System.Threading.Tasks
-open System.Text.Json
 
 /// Contains Grace Server diff behavior and supporting helpers.
 module Diff =

@@ -89,15 +89,6 @@ module internal WorkingDirectoryUpdateContracts =
     /// Holds the target and operation facts proven by a completed update attempt.
     type Receipt = private Receipt of Target * Operation * bytesChanged: bool
 
-    /// Names coarse reporting stages that cannot influence update ordering.
-    type Progress =
-        | Preparing
-        | Waiting
-        | Applying
-        | Verifying
-        | Committing
-        | Finalizing
-
     /// Holds one classified reason for a rejected or incomplete update.
     type Failure = private Failure of string
 
