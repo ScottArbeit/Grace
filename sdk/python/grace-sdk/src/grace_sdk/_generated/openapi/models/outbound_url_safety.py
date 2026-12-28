@@ -27,8 +27,8 @@ class OutboundUrlSafety(str, Enum):
     """
     allowed enum values
     """
-    PUBLICHTTPS = 'PublicHttps'
-    LOCALUNSAFEDEVONLY = 'LocalUnsafeDevOnly'
+    PUBLICHTTPS = 'publicHttps'
+    LOCALUNSAFEDEVONLY = 'localUnsafeDevOnly'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

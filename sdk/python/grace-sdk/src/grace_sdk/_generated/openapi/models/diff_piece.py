@@ -27,12 +27,12 @@ from pydantic_core import to_jsonable_python
 
 class DiffPiece(BaseModel):
     """
-    DiffPiece
+    One line, or part of a line, in a diff. Grace leaves out Type when the piece is unchanged, and leaves out Text when an imaginary piece only fills space opposite an inserted or deleted line.
     """ # noqa: E501
     position: Optional[StrictInt] = Field(default=None, alias="Position")
     sub_pieces: Optional[List[DiffPiece]] = Field(default=None, alias="SubPieces")
-    text: StrictStr = Field(alias="Text")
-    type: ChangeType = Field(alias="Type")
+    text: Optional[StrictStr] = Field(default=None, alias="Text")
+    type: Optional[ChangeType] = Field(default=None, alias="Type")
     __properties: ClassVar[List[str]] = ["Position", "SubPieces", "Text", "Type"]
 
     model_config = ConfigDict(

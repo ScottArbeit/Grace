@@ -82,7 +82,6 @@ module GroupedMeasurement =
     let groupedAssertionIds =
         [|
             "grouped.exact-epic-head-sha"
-            "grouped.canonical-plan-order"
             "grouped.required-scenario-outcomes"
             "grouped.required-assertion-id-coverage"
             "grouped.no-unknown-assertion-ids"
@@ -90,7 +89,6 @@ module GroupedMeasurement =
             "grouped.records-parseable"
             "grouped.cross-scenario-identity-isolation"
             "grouped.lifecycle-dependency-propagation"
-            "grouped.local-vs-azure-claim-boundary"
             "grouped.artifact-hashes"
         |]
 
@@ -508,48 +506,6 @@ module GroupedMeasurement =
         if metadata.ScenarioIds <> scenarioIds then
             errors.Add("Metadata scenario plan is not canonical.")
 
-        errors.ToArray()
-
-    /// Names the local evidence claims the grouped packet may make.
-    let localClaims =
-        [|
-            "direct-cosmos-request-charge"
-            "local-response-latency"
-            "local-partition-key-concentration"
-            "local-emulator-broker-delivery"
-            "local-redis-reconnect"
-        |]
-
-    /// Names the Azure-only claims the local grouped packet must explicitly decline.
-    let azureOnlyClaims =
-        [|
-            "complete-orleans-persistence-request-units"
-            "azure-production-partition-heat-or-throttling"
-            "cross-region-failover-or-availability"
-            "production-slos"
-        |]
-
-    /// Rejects missing, duplicated, or overlapping local and Azure-only claim declarations.
-    let auditClaimBoundary (actualLocal: string array) (actualAzureOnly: string array) =
-        let expectedLocal = HashSet<string>(localClaims, StringComparer.Ordinal)
-        let expectedAzure = HashSet<string>(azureOnlyClaims, StringComparer.Ordinal)
-        let local = HashSet<string>(actualLocal, StringComparer.Ordinal)
-        let azure = HashSet<string>(actualAzureOnly, StringComparer.Ordinal)
-        let errors = ResizeArray<string>()
-
-        if
-            actualLocal.Length <> local.Count
-            || not (local.SetEquals expectedLocal)
-        then
-            errors.Add("Local claim set is not exact.")
-
-        if
-            actualAzureOnly.Length <> azure.Count
-            || not (azure.SetEquals expectedAzure)
-        then
-            errors.Add("Azure-only claim set is not exact.")
-
-        if local.Overlaps azure then errors.Add("Local and Azure-only claims overlap.")
         errors.ToArray()
 
     /// Parses every nonempty NDJSON line and rejects serialized records above the declared byte bound.

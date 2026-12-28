@@ -169,8 +169,6 @@ module ReminderService =
         ///   3. deleting the reminder from storage when its handler answers Ok.
         let processReminders (cancellationToken: CancellationToken) =
             task {
-                let start = getCurrentInstant ()
-
                 try
                     log.LogTrace(
                         "{CurrentInstant}: Node: {HostName}; In ReminderService.ProcessReminders. Retrieving reminders.",

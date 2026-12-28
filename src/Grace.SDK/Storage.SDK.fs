@@ -189,6 +189,20 @@ module Storage =
             do! gzStream.CopyToAsync(fileWriter)
         }
 
+    /// Reads a completed local file and returns true when its content hash is the one in the FileVersion. That is the BLAKE3 hash when
+    /// the FileVersion has one. An older FileVersion may have only a SHA-256 hash.
+    let private hasExpectedContent (fileVersion: FileVersion) (path: string) =
+        task {
+            use stream = File.Open(path, fileStreamOptionsRead)
+
+            if String.IsNullOrWhiteSpace fileVersion.Blake3Hash then
+                let! sha256Hash = computeSha256ForFile stream fileVersion.RelativePath
+                return String.Equals(sha256Hash, fileVersion.Sha256Hash, StringComparison.OrdinalIgnoreCase)
+            else
+                let! blake3Hash = computeBlake3ForFile stream
+                return String.Equals(blake3Hash, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)
+        }
+
     /// Deletes a temporary file if it exists. One that can't be deleted is harmless, because its name is never used again.
     let private deleteTemporaryFile (path: string) =
         try
@@ -206,7 +220,7 @@ module Storage =
                     // Get the URI to use when downloading the file. This includes a SAS token.
                     let httpClient = ClientIdentity.getHttpClient correlationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getDownloadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getDownloadUri"
                     let jsonContent = createJsonContent getDownloadUriParameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 
@@ -221,7 +235,7 @@ module Storage =
                         |> ignore
 
                         // Every later command trusts a file that has its final name in the object cache. So the file gets that name only
-                        // when it is complete, even if this process is killed.
+                        // when it is complete and its content hash is right, even if this process is killed.
                         let downloadPath = getTemporarySiblingPath objectFilePath
                         let decompressedPath = getTemporarySiblingPath objectFilePath
 
@@ -231,17 +245,26 @@ module Storage =
                             let! azureResponse = blobClient.DownloadToAsync(downloadPath)
 
                             if not <| azureResponse.IsError then
-                                if fileVersion.IsBinary then
-                                    File.Move(downloadPath, objectFilePath, overwrite = true)
-                                else
+                                if not fileVersion.IsBinary then
                                     do! decompressFile downloadPath decompressedPath
-                                    File.Move(decompressedPath, objectFilePath, overwrite = true)
 
-                                return
-                                    GraceReturnValue.Create "Retrieved all files from object storage." correlationId
-                                    |> fun value ->
-                                        value.enhance downloadUriReturnValue.Properties
-                                        |> Ok
+                                let completedPath = if fileVersion.IsBinary then downloadPath else decompressedPath
+
+                                match! hasExpectedContent fileVersion completedPath with
+                                | true ->
+                                    File.Move(completedPath, objectFilePath, overwrite = true)
+
+                                    return
+                                        GraceReturnValue.Create "Retrieved all files from object storage." correlationId
+                                        |> fun value ->
+                                            value.enhance downloadUriReturnValue.Properties
+                                            |> Ok
+                                | false ->
+                                    let error = GraceError.Create $"The downloaded content of {fileVersion.RelativePath} does not match its hash." correlationId
+
+                                    return
+                                        error.enhance downloadUriReturnValue.Properties
+                                        |> Error
                             else
                                 let error = GraceError.Create (getErrorMessage StorageError.FailedCommunicatingWithObjectStorage) correlationId
 
@@ -275,7 +298,7 @@ module Storage =
                     | AzureBlobStorage ->
                         let httpClient = ClientIdentity.getHttpClient correlationId
                         do! Auth.addAuthorizationHeader httpClient
-                        let serviceUrl = $"{Current().ServerUri}/storage/getUploadMetadataForFiles"
+                        let serviceUrl = $"{resolveGraceServerUri ()}/storage/getUploadMetadataForFiles"
                         let jsonContent = createJsonContent parameters
                         let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 
@@ -331,7 +354,6 @@ module Storage =
                 metadata[nameof RepositoryId] <- $"{Current().RepositoryId}"
                 metadata[nameof Sha256Hash] <- fileVersion.Sha256Hash
                 metadata[nameof Blake3Hash] <- fileVersion.Blake3Hash
-                metadata["UncompressedSize"] <- $"{fileInfo.Length}"
 
                 match Current().ObjectStorageProvider with
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
@@ -394,9 +416,14 @@ module Storage =
                                     // If the file is not a binary file, gzip it, and stream the compressed file to Blob Storage.
                                     blobUploadOptions.HttpHeaders.ContentEncoding <- "gzip"
                                     use memoryStream = new MemoryStream(64 * 1024) // Setting initial capacity larger than most files will need.
-                                    use gzipStream = new GZipStream(stream = memoryStream, compressionLevel = CompressionLevel.SmallestSize, leaveOpen = false)
-                                    do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
-                                    do! gzipStream.FlushAsync()
+
+                                    // GZipStream writes the last block and the checksum only when it is disposed, so dispose it before uploading.
+                                    do!
+                                        task {
+                                            use gzipStream = new GZipStream(memoryStream, CompressionLevel.SmallestSize, leaveOpen = true)
+                                            do! fileStream.CopyToAsync(gzipStream, bufferSize = (64 * 1024))
+                                        }
+
                                     memoryStream.Position <- 0
 
                                     if memoryStream.Length > 1024L * 1024L then
@@ -558,7 +585,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getUploadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getUploadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readStringResponseWithLifecycle response parameters.CorrelationId (getErrorMessage StorageError.FailedToGetUploadUrls)
@@ -580,7 +607,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getDownloadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getDownloadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readDownloadUriResponse response parameters.CorrelationId
@@ -603,7 +630,7 @@ module Storage =
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     httpClient.Timeout <- httpClient.Timeout + timeToShareLink
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockUploadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getContentBlockUploadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readStringResponseWithLifecycle response parameters.CorrelationId (getErrorMessage StorageError.FailedToGetUploadUrls)
@@ -625,7 +652,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     let httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
                     do! Auth.addAuthorizationHeader httpClient
-                    let serviceUrl = $"{Current().ServerUri}/storage/getContentBlockDownloadUri"
+                    let serviceUrl = $"{resolveGraceServerUri ()}/storage/getContentBlockDownloadUri"
                     let jsonContent = createJsonContent parameters
                     let! response = httpClient.PostAsync(serviceUrl, jsonContent)
                     return! readDownloadUriResponse response parameters.CorrelationId
@@ -646,7 +673,7 @@ module Storage =
             try
                 let httpClient = ClientIdentity.getHttpClient correlationId
                 do! Auth.addAuthorizationHeader httpClient
-                let serviceUrl = $"{Current().ServerUri}/storage/discoverContentBlocks"
+                let serviceUrl = $"{resolveGraceServerUri ()}/storage/discoverContentBlocks"
                 let jsonContent = createJsonContent parameters
                 let! response = httpClient.PostAsync(serviceUrl, jsonContent)
 

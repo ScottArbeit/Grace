@@ -129,7 +129,7 @@ module Artifact =
                         |> ArtifactMetadata.UpdateDto artifactEvent
 
                     eventState.State.Add(artifactEvent)
-                    do! writeStateOrRetireActivation eventState (fun () -> this.DeactivateActorOnIdle())
+                    do! eventState.WriteStateAsync()
 
                     artifact <- updatedArtifact
 
@@ -303,10 +303,6 @@ module Artifact =
                                 this.DeactivateActorOnIdle()
                                 return Ok()
             }
-
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Artifact actor state.
-            member this.GetRepositoryId correlationId = artifact.RepositoryId |> returnTask
 
         interface IArtifactActor with
             /// Schedules an Artifact reminder through the shared durable reminder actor.

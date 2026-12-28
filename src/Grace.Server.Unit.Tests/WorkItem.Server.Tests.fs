@@ -104,7 +104,7 @@ type private InterleavingWorkItemActor(state: IPersistentState<List<WorkItemEven
     /// Persists one event through the real WorkItem projection transition.
     member _.Append(workItemEvent: WorkItemEvent) =
         task {
-            match! projection.PersistAndApply(state, workItemEvent) with
+            match! projection.PersistAndApply(state, [ workItemEvent ]) with
             | Persisted -> ()
             | outcome -> failwith $"Expected the interleaved append to persist, but got {outcome}."
         }
@@ -869,7 +869,7 @@ type WorkItemServerUnitTests() =
             let scriptedState = ScriptedWorkItemEventState(Seq.empty, [ FailBeforePersist ])
             let state = scriptedState :> IPersistentState<List<WorkItemEvent>>
 
-            match! persistWorkItemEventWithDurableRecovery state event with
+            match! persistWorkItemEventsWithDurableRecovery state [ event ] with
             | FailedRecovered (false, error) -> Assert.That(error.Message, Is.EqualTo("simulated WorkItem persistence failure"))
             | outcome -> Assert.Fail($"Expected a recovered failed write, but got {outcome}.")
 
@@ -878,7 +878,7 @@ type WorkItemServerUnitTests() =
             let reactivatedAfterFailure = scriptedState.CreateReactivatedState() :> IPersistentState<List<WorkItemEvent>>
             Assert.That(reactivatedAfterFailure.State, Is.Empty, "A failed event must not become durable for a later activation.")
 
-            match! persistWorkItemEventWithDurableRecovery state event with
+            match! persistWorkItemEventsWithDurableRecovery state [ event ] with
             | Persisted -> ()
             | outcome -> Assert.Fail($"The retry must persist exactly once, but got {outcome}.")
 
@@ -920,7 +920,7 @@ type WorkItemServerUnitTests() =
                     projection.Current
                     (tryFindWorkItemEventByCorrelationId state.State correlationId)
 
-            match! projection.PersistAndApply(state, candidate) with
+            match! projection.PersistAndApply(state, [ candidate ]) with
             | FailedRecovered (false, error) -> Assert.That(error.Message, Is.EqualTo("simulated WorkItem persistence failure after durable copy"))
             | outcome -> Assert.Fail($"Expected a missed commit on the stale read, got {outcome}.")
 
@@ -932,7 +932,7 @@ type WorkItemServerUnitTests() =
 
             let retry = { candidate with Metadata = { candidate.Metadata with Timestamp = Instant.FromUnixTimeSeconds 2L } }
 
-            match! projection.PersistAndApply(state, retry) with
+            match! projection.PersistAndApply(state, [ retry ]) with
             | FailedRecovered (true, error) -> Assert.That(error.Message, Is.EqualTo("simulated WorkItem version conflict"))
             | outcome -> Assert.Fail($"Expected confirmation after the version conflict, got {outcome}.")
 
@@ -971,7 +971,7 @@ type WorkItemServerUnitTests() =
             let projection = WorkItemProjection()
             projection.Rebuild state.State
 
-            match! projection.PersistAndApply(state, candidate) with
+            match! projection.PersistAndApply(state, [ candidate ]) with
             | FailedRecovered (true, error) -> Assert.That(error.Message, Is.EqualTo("simulated WorkItem persistence failure after durable copy"))
             | outcome -> Assert.Fail($"Expected a recovered durable candidate, but got {outcome}.")
 
@@ -991,7 +991,7 @@ type WorkItemServerUnitTests() =
 
             Assert.That(exactRetry, Is.EqualTo(WorkItem.ExactDescriptionReplay))
 
-            match! projection.PersistAndApply(state, unrelated) with
+            match! projection.PersistAndApply(state, [ unrelated ]) with
             | Persisted -> ()
             | outcome -> Assert.Fail($"The unrelated command must persist from rebuilt state, but got {outcome}.")
 
