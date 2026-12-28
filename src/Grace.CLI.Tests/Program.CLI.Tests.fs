@@ -890,6 +890,22 @@ module HelpDoesNotReadConfigTests =
 
             output |> should contain "[default: new NanoId]")
 
+    /// Checks that Repository help names both supported policies and omits the invalid policy name.
+    [<Test>]
+    let ``conflict resolution help names only supported policies`` () =
+        withTempDir (fun _ ->
+            let exitCode, output =
+                runWithCapturedOutput [| "repository"
+                                         "set-conflict-resolution-policy"
+                                         "-h" |]
+
+            exitCode |> should equal 0
+            output |> should contain "ConflictsAllowed"
+            output |> should contain "NoConflicts"
+
+            output
+            |> should not' (contain "ConflictsAllowedWithConfidence"))
+
     /// Verifies that create help rewrites empty guid defaults.
     [<Test>]
     let ``create help rewrites empty guid defaults`` () =
