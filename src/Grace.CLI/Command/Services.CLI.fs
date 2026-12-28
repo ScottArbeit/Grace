@@ -2154,18 +2154,24 @@ module Services =
                 return! wholeFileDownload parameters fileVersion correlationId
         }
 
-    /// A final cache name can still contain bytes left by an interrupted download from an older client.
-    let isFileInObjectCache (fileVersion: LocalFileVersion) =
+    /// Check size first. Watch and scanned files need both recorded hashes, which share one read of the cached bytes.
+    let private checkObjectCacheContent requireBothHashes (fileVersion: LocalFileVersion) =
         task {
-            let path = fileVersion.FullObjectPath
+            let cachedFile = FileInfo(fileVersion.FullObjectPath)
 
-            if not (File.Exists path) then
+            if not cachedFile.Exists
+               || cachedFile.Length <> fileVersion.Size then
                 return false
             else
-                use stream = File.Open(path, fileStreamOptionsRead)
+                use stream = cachedFile.Open(fileStreamOptionsRead)
 
-                if stream.Length <> fileVersion.Size then
-                    return false
+                if requireBothHashes then
+                    let! sha256Hash, blake3Hash = computeHashesForFile stream fileVersion.RelativePath
+
+                    return
+                        sha256Hash = fileVersion.Sha256Hash
+                        && (String.IsNullOrWhiteSpace fileVersion.Blake3Hash
+                            || blake3Hash = fileVersion.Blake3Hash)
                 elif String.IsNullOrWhiteSpace fileVersion.Blake3Hash then
                     let! hash = computeSha256ForFile stream fileVersion.RelativePath
                     return String.Equals(hash, fileVersion.Sha256Hash, StringComparison.OrdinalIgnoreCase)
@@ -2174,12 +2180,16 @@ module Services =
                     return String.Equals(hash, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)
         }
 
+    /// A final cache name can still contain bytes left by an interrupted download from an older client.
+    let isFileInObjectCache (fileVersion: LocalFileVersion) = checkObjectCacheContent false fileVersion
+
     /// Name the configured provider so the caller can diagnose a refused transfer.
     let internal unsupportedStorageMessage (provider: ObjectStorageProvider) = $"Grace cannot transfer files with object storage provider {provider}."
 
     /// Check the cache before requiring a provider. Leave a damaged file in place until a completed download replaces it.
     /// After the first failure no more downloads start. The running ones finish before this returns.
-    let internal downloadFilesFromObjectStorageWithClients
+    let internal downloadFilesFromObjectStorageCore
+        (requireBothHashes: bool)
         (manifestDownload: ManifestDownload.ManifestDownloadRequest -> Task<GraceResult<ManifestDownload.ManifestDownloadResult>>)
         (wholeFileDownload: GetDownloadUriParameters -> FileVersion -> string -> Task<GraceResult<string>>)
         (getDownloadUriParameters: GetDownloadUriParameters)
@@ -2195,6 +2205,7 @@ module Services =
                 |> Array.distinctBy (fun file -> file.LocalFileVersion.FullObjectPath)
 
             let errors = ConcurrentQueue<struct (RelativePath * GraceError)>()
+            let checkCache = if requireBothHashes then checkObjectCacheContent true else isFileInObjectCache
 
             /// Downloads one file and records its failure, unless another download has already failed.
             let downloadUnlessFailed (downloadFile: ObjectStorageDownloadFile) =
@@ -2203,12 +2214,19 @@ module Services =
                         let relativePath = downloadFile.LocalFileVersion.RelativePath
 
                         try
-                            let! cached = isFileInObjectCache downloadFile.LocalFileVersion
+                            // Watch needs both recorded hashes. Check a hit once, and check a replacement only after publication.
+                            let! cached = checkCache downloadFile.LocalFileVersion
 
                             if not cached && errors.IsEmpty then
                                 match provider with
                                 | AzureBlobStorage ->
                                     match! downloadFileToObjectCache manifestDownload wholeFileDownload getDownloadUriParameters downloadFile correlationId with
+                                    | Ok _ when requireBothHashes ->
+                                        let! valid = checkCache downloadFile.LocalFileVersion
+
+                                        if not valid then
+                                            let error = GraceError.Create $"Object-cache content is missing or corrupt for {relativePath}." correlationId
+                                            errors.Enqueue(struct (relativePath, error))
                                     | Ok _ -> ()
                                     | Error error -> errors.Enqueue(struct (relativePath, error))
                                 | _ -> errors.Enqueue(struct (relativePath, GraceError.Create (unsupportedStorageMessage provider) correlationId))
@@ -2240,6 +2258,10 @@ module Services =
                 finally
                     stringBuilderPool.Return(sb) |> ignore
         }
+
+    /// Ordinary downloads rely on the client's publication check for newly downloaded bytes.
+    let internal downloadFilesFromObjectStorageWithClients manifestDownload wholeFileDownload parameters files correlationId =
+        downloadFilesFromObjectStorageCore false manifestDownload wholeFileDownload parameters files correlationId
 
     /// Downloads files from object storage that aren't already present in the local object cache.
     let downloadFilesFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (files: IEnumerable<LocalFileVersion>) (correlationId: string) =
@@ -5603,36 +5625,20 @@ module Services =
             return newFileVersions
         }
 
-    /// Checks that the object cache holds a file with this version's size and hash. A file with the right name can still have the wrong bytes,
-    /// because an older client could be stopped partway through writing it.
-    let private objectCacheHasContent (fileVersion: LocalFileVersion) =
-        task {
-            try
-                let cachedFile = FileInfo(getLocalObjectCachePathForFileVersion fileVersion.ToFileVersion)
-
-                if not cachedFile.Exists
-                   || cachedFile.Length <> fileVersion.Size then
-                    return false
-                else
-                    use stream = cachedFile.Open(fileStreamOptionsRead)
-                    let! sha256Hash, blake3Hash = computeHashesForFile stream fileVersion.RelativePath
-
-                    return
-                        Sha256Hash $"{sha256Hash}" = fileVersion.Sha256Hash
-                        && (String.IsNullOrWhiteSpace fileVersion.Blake3Hash
-                            || Blake3Hash $"{blake3Hash}" = fileVersion.Blake3Hash)
-            with
-            // The caller then tries to copy the working file, which reports the path and the reason if this file still can't be opened.
-            | :? IOException
-            | :? UnauthorizedAccessException -> return false
-        }
-
     /// Makes one file's recorded bytes available in the local object cache. Uses the cached file when its content matches.
     /// Otherwise copies the working-tree file in, and only accepts it when its SHA-256 and BLAKE3 hashes match the recorded
     /// file, so the cache never holds other bytes under the recorded name.
     let ensureLocalFileContentInObjectCache (fileVersion: LocalFileVersion) =
         task {
-            let! hasContent = objectCacheHasContent fileVersion
+            let! hasContent =
+                task {
+                    try
+                        return! checkObjectCacheContent true fileVersion
+                    with
+                    // Try the working file if the cached copy can't be read.
+                    | :? IOException
+                    | :? UnauthorizedAccessException -> return false
+                }
 
             if hasContent then
                 return true

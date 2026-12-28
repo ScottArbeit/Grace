@@ -6526,50 +6526,6 @@ module Watch =
                   <> payload.Blake3Hash then
                 invalidOp $"Remote materialization root identity did not match accepted Reference payload for {payload.DirectoryId}."
 
-    /// Verifies every local object-cache file required by the exact file writes is already present and hash-valid.
-    let private verifyCurrentBranchMaterializationObjectCache (plan: CurrentBranchRemoteMaterializationPlan) =
-        task {
-            let invalidObjectCacheFiles = HashSet<string>(materializationStringComparer ())
-
-            for fileVersion in plan.FileWrites do
-                let objectCachePath = getLocalObjectCachePathForFileVersion fileVersion.ToFileVersion
-
-                if not (File.Exists objectCachePath) then
-                    invalidObjectCacheFiles.Add($"{fileVersion.RelativePath}")
-                    |> ignore
-                else
-                    try
-                        let actualSize = FileInfo(objectCachePath).Length
-                        use stream = File.Open(objectCachePath, fileStreamOptionsRead)
-                        let! sha256Hash = computeSha256ForFile stream fileVersion.RelativePath
-                        stream.Position <- 0L
-                        let! blake3Hash = computeBlake3ForFile stream
-
-                        if
-                            not
-                                (
-                                    currentBranchMaterializationFileIdentityMatchesForWatchTests
-                                        fileVersion.Size
-                                        fileVersion.Sha256Hash
-                                        fileVersion.Blake3Hash
-                                        actualSize
-                                        sha256Hash
-                                        (Blake3Hash $"{blake3Hash}")
-                                )
-                        then
-                            invalidObjectCacheFiles.Add($"{fileVersion.RelativePath}")
-                            |> ignore
-                    with
-                    | _ ->
-                        invalidObjectCacheFiles.Add($"{fileVersion.RelativePath}")
-                        |> ignore
-
-            if invalidObjectCacheFiles.Count > 0 then
-                let invalidPaths = invalidObjectCacheFiles |> String.concat ", "
-
-                invalidOp $"Remote materialization cannot start because object-cache content is missing or corrupt for: {invalidPaths}."
-        }
-
     /// Verifies remote binary flags against the accepted cache or retained working-tree bytes before clean status replacement.
     let private verifyCurrentBranchMaterializationBinaryClassifications (plan: CurrentBranchRemoteMaterializationPlan) =
         task {
@@ -6789,12 +6745,10 @@ module Watch =
                             CorrelationId = payload.CorrelationId
                         )
 
-                    match! downloadFilesFromObjectStorageWithClients manifestDownload wholeFileDownload parameters downloads payload.CorrelationId with
+                    match! downloadFilesFromObjectStorageCore true manifestDownload wholeFileDownload parameters downloads payload.CorrelationId with
                     | Error error -> invalidOp error
                     | Ok () -> cancellationToken.ThrowIfCancellationRequested()
 
-                // Watch independently verifies both hashes before preparing any working file.
-                do! verifyCurrentBranchMaterializationObjectCache plan
                 do! verifyCurrentBranchMaterializationBinaryClassifications plan
             with
             | ex ->

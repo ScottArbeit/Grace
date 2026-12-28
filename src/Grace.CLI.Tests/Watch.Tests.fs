@@ -25258,6 +25258,7 @@ module WatchTests =
     [<TestCase("missing")>]
     [<TestCase("corrupt")>]
     [<TestCase("manifest")>]
+    [<TestCase("corrupt-manifest")>]
     [<TestCase("complete")>]
     [<Category("CurrentBranchCursorReplay")>]
     let ``Watch prepares remote writes before applying the Reference`` (scenario: string) =
@@ -25279,7 +25280,8 @@ module WatchTests =
 
             let manifest = FileManifest.Create("test-manifest", "test-suite", file.Blake3Hash, file.Size, [])
 
-            if scenario = "manifest" then
+            if scenario = "manifest"
+               || scenario = "corrupt-manifest" then
                 file.ContentReference <- FileContentReference.FileManifest manifest
 
             let remote = remoteDirectoryVersion (Guid.NewGuid()) Constants.RootDirectoryPath [||] [| file |]
@@ -25317,7 +25319,14 @@ module WatchTests =
             let blocks (request: Grace.SDK.ManifestDownload.ManifestDownloadRequest) =
                 calls.Add request.ReferenceId
                 Assert.That(request.FileVersion.ContentReference.Manifest, Is.EqualTo(Some manifest))
-                let bytes = Text.Encoding.UTF8.GetBytes("incoming")
+
+                let content =
+                    if scenario = "corrupt-manifest" && calls.Count = 1 then
+                        "damaged!"
+                    else
+                        "incoming"
+
+                let bytes = Text.Encoding.UTF8.GetBytes(content)
                 request.OutputStream.Value.Write(bytes, 0, bytes.Length)
 
                 let result: Grace.SDK.ManifestDownload.ManifestDownloadResult =
@@ -25343,7 +25352,11 @@ module WatchTests =
                 |> Option.get
 
             let previousBoundary = boundary ()
-            let retry = scenario = "missing" || scenario = "corrupt"
+
+            let retry =
+                scenario = "missing"
+                || scenario = "corrupt"
+                || scenario = "corrupt-manifest"
 
             if retry then
                 let error = Assert.Throws<InvalidOperationException>(Action replay)
