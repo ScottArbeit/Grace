@@ -41,25 +41,15 @@ module WorkingDirectoryUpdateWatchTests =
             member _.OpenReadAsync(_, _) = Task.FromResult(new MemoryStream(bytes, writable = false) :> Stream)
             member _.Dispose() = ()
 
-    /// Creates one complete root status containing a single direct file.
-    let private status (configuration: GraceConfiguration) (rootId: DirectoryVersionId) (path: string) (bytes: byte array) =
+    /// Describes a file with the same bytes and timestamp as the working copy.
+    let private trackedFile (path: string) (bytes: byte array) modified =
         let sha256, blake3 = hashes bytes
+        LocalFileVersion.CreateWithHashes (RelativePath path) sha256 blake3 false (int64 bytes.Length) (Grace.Shared.Utilities.getCurrentInstant ()) true modified
 
-        let file =
-            LocalFileVersion.CreateWithHashes
-                (RelativePath path)
-                sha256
-                blake3
-                false
-                (int64 bytes.Length)
-                (Grace.Shared.Utilities.getCurrentInstant ())
-                true
-                DateTime.UtcNow
-
+    /// Creates a root status from its direct files.
+    let private rootStatus (configuration: GraceConfiguration) (rootId: DirectoryVersionId) (files: LocalFileVersion array) =
         let entries =
-            [|
-                Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
-            |]
+            files |> Array.map (fun file -> Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash)
 
         let root =
             LocalDirectoryVersion.CreateWithHashes
@@ -71,8 +61,8 @@ module WorkingDirectoryUpdateWatchTests =
                 (Services.computeSha256ForDirectoryEntries (RelativePath RootDirectoryPath) entries)
                 (Services.computeBlake3ForDirectory (RelativePath RootDirectoryPath) entries)
                 (List<DirectoryVersionId>())
-                (List<LocalFileVersion>([| file |]))
-                file.Size
+                (List<LocalFileVersion>(files))
+                (files |> Array.sumBy (fun file -> file.Size))
                 DateTime.UtcNow
 
         let index = GraceIndex()
@@ -85,6 +75,10 @@ module WorkingDirectoryUpdateWatchTests =
             RootDirectoryBlake3Hash = root.Blake3Hash
         },
         root
+
+    /// Creates one complete root status containing a single direct file.
+    let private status configuration rootId path bytes =
+        rootStatus configuration rootId [| trackedFile path bytes DateTime.UtcNow |]
 
     /// Builds exact prepared content for one single-file target status.
     let private preparedContent (path: string) bytes =
@@ -232,6 +226,104 @@ module WorkingDirectoryUpdateWatchTests =
                         .GetResult()
 
                 Assert.That(File.Exists(ipc), Is.False, "Rebase published a Watch status without a running Watch.")
+            finally
+                cleanWatchStatus ipc)
+
+    /// A Reference made after Rebase must include the next edit as well as both sides of the merge.
+    [<NonParallelizable>]
+    [<TestCase("save")>]
+    [<TestCase("checkpoint")>]
+    [<TestCase("commit")>]
+    let ``the first Reference after Rebase without Watch includes the next edit`` (commandType: string) =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+
+            /// Writes the expected bytes independently of the handler's scan.
+            let write (path: string) (text: string) =
+                let bytes = Encoding.UTF8.GetBytes(text)
+                let fullPath = Path.Combine(root, path)
+                File.WriteAllBytes(fullPath, bytes)
+                trackedFile path bytes (File.GetLastWriteTimeUtc(fullPath))
+
+            let files = [| write "child.txt" "local"; write "parent.txt" "promoted" |]
+            let merged, mergedRoot = rootStatus configuration (Guid.NewGuid()) files
+
+            try
+                let args =
+                    [|
+                        "branch"
+                        commandType
+                        "-m"
+                        "after rebase"
+                        "--owner-id"
+                        string configuration.OwnerId
+                        "--organization-id"
+                        string configuration.OrganizationId
+                        "--repository-id"
+                        string configuration.RepositoryId
+                        "--branch-id"
+                        string configuration.BranchId
+                        "--output"
+                        "Silent"
+                    |]
+                let parsed = GraceCommand.fullRootCommand.Value.Parse(GraceCommand.normalizeArguments args false)
+                Assert.That(parsed.Errors, Is.Empty)
+                Services.parseResult <- parsed
+                (Services.writeGraceStatusFile merged).GetAwaiter().GetResult()
+                Assert.That(File.Exists(ipc), Is.False)
+                Assert.That((Services.inspectGraceWatchStatus ()).Result.WatchIsRunning, Is.False)
+                (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None).GetAwaiter().GetResult()
+                Assert.That(File.Exists(ipc), Is.False)
+
+                let after = write "after.txt" "after rebase"
+                let saved = Dictionary<DirectoryVersionId, DirectoryVersion>()
+                let requests = ResizeArray<Grace.Shared.Parameters.Branch.CreateReferenceParameters>()
+
+                /// Records the DirectoryVersions sent for storage. A healthy save needs no recovery.
+                let operations: Services.MissingDirectoryVersionRecoveryOperations =
+                    {
+                        SaveDirectoryVersions = fun versions ->
+                            for version in versions do
+                                saved.Add(version.DirectoryVersionId, version)
+                            Task.FromResult(Ok ())
+                        EnsureLocalFileContent = fun _ -> failwith "Unexpected recovery"
+                        UploadFileVersions = fun _ -> failwith "Unexpected recovery"
+                        GetDirectoryVersion = fun _ -> failwith "Unexpected recovery"
+                        NewDirectoryVersionId = fun () -> failwith "Unexpected recovery"
+                    }
+
+                /// Returns the pre-edit tree if the handler needs saved file metadata.
+                let readTree (id: DirectoryVersionId) _ =
+                    Assert.That(id, Is.EqualTo(merged.RootDirectoryId))
+                    let tree = Services.applyUploadedFileVersionsToDirectoryVersions Array.empty [| mergedRoot |] |> Seq.toArray
+                    Task.FromResult(Ok tree)
+
+                /// Supplies the successful SDK reply without dispatching the command.
+                let reply value = Task.FromResult(Ok(GraceReturnValue.Create value "post-rebase"))
+
+                let result =
+                    Branch.createReferenceHandlerWith
+                        (fun _ _ -> Task.FromResult(Array.empty))
+                        (fun _ _ -> operations)
+                        (fun parameters -> reply parameters.FileVersions)
+                        readTree
+                        parsed
+                        "after rebase"
+                        (fun request -> requests.Add(request); reply "created")
+                        commandType
+                    |> fun work -> work.GetAwaiter().GetResult()
+
+                match result with
+                | Error error -> Assert.Fail(error.Error)
+                | Ok _ -> ()
+
+                let request = requests |> Seq.exactlyOne
+                let referenced = saved[request.DirectoryVersionId]
+                Assert.That(request.Sha256Hash, Is.EqualTo(referenced.Sha256Hash))
+                Assert.That(request.Blake3Hash, Is.EqualTo(referenced.Blake3Hash))
+                let actual = referenced.Files |> Seq.map (fun file -> file.RelativePath, file.Sha256Hash, file.Blake3Hash) |> Seq.toArray
+                let expected = Array.append files [| after |] |> Array.map (fun file -> file.RelativePath, file.Sha256Hash, file.Blake3Hash)
+                Assert.That(actual, Is.EquivalentTo(expected))
             finally
                 cleanWatchStatus ipc)
 
