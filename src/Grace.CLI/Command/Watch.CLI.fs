@@ -284,9 +284,6 @@ module Watch =
     /// Clears process-local self-reference evidence between focused Watch test lifetimes.
     let internal resetLocalCurrentBranchReferenceEchoLedgerForWatchTests () = localCurrentBranchReferenceEchoLedger.Clear()
 
-    /// Reports retained production-ledger entries for false-positive-resistant coordinator tests.
-    let internal localCurrentBranchReferenceEchoLedgerCountForWatchTests () = localCurrentBranchReferenceEchoLedger.Count
-
     /// Provides the fallback path comparison until the repository volume can be probed.
     let private defaultWatchPathComparison () =
         if OperatingSystem.IsWindows() then
@@ -320,6 +317,9 @@ module Watch =
     /// Coalesces advisory Library callbacks until the existing timer can classify their terminal echoes.
     let private libraryObservedPaths = ConcurrentDictionary<string, unit>(StringComparer.OrdinalIgnoreCase)
 
+    /// Reads queued Library callbacks without draining them during handler tests.
+    let internal libraryObservedPathsForWatchTests () = libraryObservedPaths.Keys |> Seq.toArray
+
     /// Requeues locked paths for the next attempt. Other failures keep the whole batch for the existing retry.
     let internal classifyLibraryObservations configuration (pending: ConcurrentDictionary<string, unit>) cancellationToken =
         task {
@@ -342,7 +342,7 @@ module Watch =
     /// Coalesces content-free Library hints without accepting their advertised cursor as local progress.
     let mutable private libraryWakePending = 0
 
-    /// Both content hints and reconnects request one pass on the next Watch tick.
+    /// Coalesce Library notifications, reconnects and filesystem watcher errors until the next tick.
     let private requestLibraryWake () =
         Interlocked.Exchange(&libraryWakePending, 1)
         |> ignore
@@ -804,9 +804,6 @@ module Watch =
     let private localStatusRevisionGate = new SemaphoreSlim(1, 1)
     let private watchStatusPublishLock = obj ()
     let mutable private lastPublishedHasPendingWatchWork: bool option = None
-
-    /// Coordinates file deleted behavior for this CLI command path.
-    let fileDeleted filePath = logToConsole $"In Delete: filePath: {filePath}"
 
     /// Evaluates is not directory against parsed options and command state.
     let isNotDirectory path = not <| Directory.Exists(path)
@@ -2691,16 +2688,6 @@ module Watch =
             true
         | _ -> false
 
-    /// Coordinates remove status update trigger behavior for this CLI command path.
-    let private removeStatusUpdateTrigger fullPath =
-        match repositoryRelativePath fullPath with
-        | Some relativePath ->
-            let mutable generation = 0L
-
-            statusUpdateTriggers.TryRemove(relativePath, &generation)
-            |> ignore
-        | _ -> ()
-
     /// Compares pending file work scopes, using stored repository and branch names only when their accepted identifiers were absent.
     let private pendingFileWorkMatchesScope (acceptedPendingFile: PendingFileWorkSnapshot) (candidatePendingFile: PendingFileWorkSnapshot) =
         let repositoryMatches =
@@ -3850,10 +3837,6 @@ module Watch =
         runWatchOwnedLocalStatusWrite (fun () ->
             Grace.CLI.LocalStateDb.applyStatusIncrementalWithRevision (Current().GraceStatusFile) graceStatus directoryVersions differences)
 
-    /// Replaces a Watch-owned status snapshot and remembers its committed local-status revision.
-    let private writeGraceStatusFileAndRecordRevision graceStatus =
-        runWatchOwnedLocalStatusWrite (fun () -> Grace.CLI.LocalStateDb.replaceStatusSnapshotWithRevision (Current().GraceStatusFile) graceStatus)
-
     /// Exposes deterministic local-status revision processing without starting the foreground timer.
     let internal processLocalStatusRevisionCheckForWatchTests readRevision revisionAdvanced revisionUntrusted =
         processLocalStatusRevisionCheck readRevision revisionAdvanced revisionUntrusted
@@ -4785,6 +4768,9 @@ module Watch =
             activeWatchIgnoreSnapshot <- Some { snapshot with Libraries = widenedLibraries }
             beginLibraryPolicy widenedLibraries |> ignore
 
+            // An edit under a new root may have arrived before Watch knew to queue it for Library sync.
+            requestLibraryWake ()
+
             requestGraceWatchExplicitResyncCore $"""the Library catalog added {String.Join(", ", added)}""" (fun pendingFile ->
                 pendingFileWorkMatchesCurrentScope pendingFile
                 && classifyRepositoryPathForWatch RepositoryPathKind.FilePath pendingFile.FullPath
@@ -5604,20 +5590,31 @@ module Watch =
 
             if status.CanUseIncrementalStatus then 0 else -1
 
-    /// Renders json result results only when the selected output mode includes human-readable console text.
-    let private renderJsonResult parseResult started completed message =
+    /// Keeps the server used for notifications available for the completion report.
+    let internal resolveWatchServer () =
+        let server =
+            (ServerAddress.resolveGraceServerUri ())
+                .TrimEnd('/')
+
+        server, Uri($"{server}/notifications")
+
+    /// Reports the server selected when Watch opened its connection.
+    let internal watchResult server started completed message : LocalOutputDto.WatchResultDto =
         let configuration = Current()
 
-        let dto: LocalOutputDto.WatchResultDto =
-            {
-                Started = started
-                Completed = completed
-                Message = message
-                RootDirectory = configuration.RootDirectory
-                ServerUri = configuration.ServerUri
-                RepositoryId = configuration.RepositoryId
-                BranchId = configuration.BranchId
-            }
+        {
+            Started = started
+            Completed = completed
+            Message = message
+            RootDirectory = configuration.RootDirectory
+            ServerUri = server
+            RepositoryId = configuration.RepositoryId
+            BranchId = configuration.BranchId
+        }
+
+    /// Writes the completed Watch result as JSON.
+    let private renderJsonResult parseResult server =
+        let dto = watchResult server true true "Watch completed because cancellation was requested or the timer stopped."
 
         Ok(GraceReturnValue.Create dto (getCorrelationId parseResult))
         |> renderOutput parseResult
@@ -5997,7 +5994,9 @@ module Watch =
                 directoryVersion.Files
                 |> Seq.map (fun fileVersion ->
                     let fileLastWriteTimeUtc = remoteMaterializationFileWriteTimeUtc currentFiles lastWriteTimeUtc fileVersion
-                    fileVersion.ToLocalFileVersion fileLastWriteTimeUtc)
+
+                    fileVersion.ToLocalFileVersion fileLastWriteTimeUtc
+                    |> withConfirmedReference directoryVersion.DirectoryVersionId fileVersion)
                 |> Seq.toList
                 |> List<LocalFileVersion>
 
@@ -8104,6 +8103,15 @@ module Watch =
     /// How many times one registration runs again because the hub connection changed under it.
     let private maxSignalRRegistrationRestarts = 3
 
+    /// Look up the parent by the identity of the watched Branch, even when the notification was delayed.
+    let private parentLookupParameters (current: Grace.Shared.Client.Configuration.GraceConfiguration) =
+        GetBranchParameters(
+            OwnerId = $"{current.OwnerId}",
+            OrganizationId = $"{current.OrganizationId}",
+            RepositoryId = $"{current.RepositoryId}",
+            BranchId = $"{current.BranchId}"
+        )
+
     /// Registers the SignalR repository and branch groups only while the local refresh still has authority for the
     /// active branch.
     let private registerCurrentSignalRParentBranchWithClients
@@ -8129,13 +8137,7 @@ module Watch =
 
                 let current = Current()
 
-                let branchGetParameters =
-                    GetBranchParameters(
-                        OwnerId = $"{current.OwnerId}",
-                        OrganizationId = $"{current.OrganizationId}",
-                        RepositoryId = $"{current.RepositoryId}",
-                        BranchId = $"{current.BranchId}"
-                    )
+                let branchGetParameters = parentLookupParameters current
 
                 /// Logs that a branch change replaced this registration's generation, and reports it.
                 let invalidated (message: string) =
@@ -8294,6 +8296,10 @@ module Watch =
             registerParentBranch
             cancellationToken
 
+    /// Ask the hub to authorize the parent returned by GetParentBranch.
+    let private registerParentOnConnection (connection: HubConnection) (branchId: BranchId) (parentId: BranchId) (cancellationToken: CancellationToken) =
+        connection.InvokeAsync("RegisterParentBranch", branchId, parentId, cancellationToken)
+
     /// Registers the current repository branch with its parent-branch SignalR group and refreshes local event trust.
     let private registerCurrentSignalRParentBranch (signalRConnection: HubConnection) cancellationToken =
         registerCurrentSignalRParentBranchWithClients
@@ -8303,9 +8309,59 @@ module Watch =
             (fun repositoryId cancellationToken -> signalRConnection.InvokeAsync("RegisterRepository", repositoryId, cancellationToken))
             (fun repositoryId branchId cancellationToken ->
                 signalRConnection.InvokeAsync("RegisterCurrentBranchSource", repositoryId, branchId, watchProcessId.ToString("N"), cancellationToken))
-            (fun branchId parentBranchId cancellationToken ->
-                signalRConnection.InvokeAsync("RegisterParentBranch", branchId, parentBranchId, cancellationToken))
+            (registerParentOnConnection signalRConnection)
             cancellationToken
+
+    /// Refresh only the parent on the existing connection. Keep same-Branch replay active even if the new parent is refused.
+    let internal handleParentBranchUpdated
+        (connectionId: unit -> string)
+        (getParentBranch: GetBranchParameters -> Task<Result<GraceReturnValue<Grace.Types.Branch.BranchDto>, GraceError>>)
+        (registerParentBranch: BranchId -> BranchId -> CancellationToken -> Task)
+        (cancellationToken: CancellationToken)
+        (repositoryId: RepositoryId)
+        (branchId: BranchId)
+        =
+        task {
+            let originalConnection = connectionId ()
+            do! signalRBranchSubscriptionRefreshSemaphore.WaitAsync(cancellationToken)
+
+            try
+                let current = Current()
+
+                match completedSignalRRegistrationWake () with
+                | Some registration when
+                    registration.BranchId = branchId
+                    && current.RepositoryId = repositoryId
+                    && not (String.IsNullOrEmpty originalConnection)
+                    && connectionId () = originalConnection
+                    && trySetSignalRBranchSubscription registration BranchId.Empty
+                    ->
+                    try
+                        // Neither parent is trusted during the lookup or while the hub decides the grant.
+                        match! getParentBranch (parentLookupParameters current) with
+                        | Ok response when
+                            connectionId () = originalConnection
+                            && signalRReplayWakeStillCurrent registration
+                            ->
+                            let parentId = response.ReturnValue.BranchId
+                            do! registerParentBranch branchId parentId cancellationToken
+
+                            if connectionId () = originalConnection then
+                                trySetSignalRBranchSubscription registration parentId
+                                |> ignore
+                        | Error error when
+                            error.Error
+                            <> BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist
+                            ->
+                            logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(error.ToString())}"
+                        | _ -> ()
+                    with
+                    | ex -> logToAnsiConsole Colors.Error $"Failed to refresh SignalR parent branch subscription: {Markup.Escape(ex.Message)}"
+                | _ -> ()
+            finally
+                signalRBranchSubscriptionRefreshSemaphore.Release()
+                |> ignore
+        }
 
     /// Admits one raw callback only after the shared classifier selects its complete side-effect boundary.
     let private admitRawLocalObservation fallbackKind fullPath seenAt =
@@ -8318,19 +8374,31 @@ module Watch =
         | Eligible when useImmediateLocalObservationProcessingForWatchTests () -> processLocalObservationImmediately fallbackKind fullPath
         | Eligible -> ()
 
-    /// Coordinates on created behavior for this CLI command path.
-    let OnCreated (args: FileSystemEventArgs) =
-        if not (canCaptureFilesystemObservation ()) then
-            ()
-        elif updateNotInProgress () then
-            admitRawLocalObservation CreatedOrChanged args.FullPath DateTime.UtcNow
+    /// Check Library ownership from the active snapshot without reading tracked delete evidence during an update.
+    let private tryQueueLibraryObservation fullPath =
+        match activeWatchIgnoreSnapshot with
+        | Some snapshot when not (Array.isEmpty snapshot.Libraries) ->
+            let input = repositoryPathClassifierInputForWatch snapshot
 
-    /// Coordinates on changed behavior for this CLI command path.
-    let OnChanged (args: FileSystemEventArgs) =
-        if not (canCaptureFilesystemObservation ()) then
-            ()
-        elif updateNotInProgress () then
-            admitRawLocalObservation Changed args.FullPath DateTime.UtcNow
+            if classifyRepositoryPath input RepositoryPathKind.RemovalReconciliationPath fullPath = Library then
+                libraryObservedPaths[fullPath] <- ()
+                true
+            else
+                false
+        | _ -> false
+
+    /// Library edits still need capture while Watch suspends version-controlled work.
+    let private observeFilesystemPath kind fullPath =
+        if not (tryQueueLibraryObservation fullPath)
+           && canCaptureFilesystemObservation ()
+           && updateNotInProgress () then
+            admitRawLocalObservation kind fullPath DateTime.UtcNow
+
+    /// Route a created path to Library sync or ordinary Watch processing.
+    let OnCreated (args: FileSystemEventArgs) = observeFilesystemPath CreatedOrChanged args.FullPath
+
+    /// Route a changed path to Library sync or ordinary Watch processing.
+    let OnChanged (args: FileSystemEventArgs) = observeFilesystemPath Changed args.FullPath
 
     /// Reads enqueue directory contents for upload data needed by the command workflow without changing remote state.
     let private enqueueDirectoryContentsForUpload directoryPath = tryEnqueueDirectoryContentsForUpload directoryPath
@@ -8364,24 +8432,26 @@ module Watch =
                         .Remove(pendingPair)
                     |> ignore
 
-    /// Coordinates on deleted behavior for this CLI command path.
-    let OnDeleted (args: FileSystemEventArgs) =
-        if not (canCaptureFilesystemObservation ()) then
-            ()
-        elif updateNotInProgress () then
-            admitRawLocalObservation Deleted args.FullPath DateTime.UtcNow
+    /// Route a deleted path even when the file no longer exists.
+    let OnDeleted (args: FileSystemEventArgs) = observeFilesystemPath Deleted args.FullPath
 
-    /// Coordinates on renamed behavior for this CLI command path.
+    /// A rename can cross a Library root. Keep one capture decision and timestamp for the ordinary paths.
     let OnRenamed (args: RenamedEventArgs) =
-        if not (canCaptureFilesystemObservation ()) then
-            ()
-        elif updateNotInProgress () then
-            let seenAt = DateTime.UtcNow
-            admitRawLocalObservation Deleted args.OldFullPath seenAt
-            admitRawLocalObservation CreatedOrChanged args.FullPath seenAt
+        let oldLibrary = tryQueueLibraryObservation args.OldFullPath
+        let newLibrary = tryQueueLibraryObservation args.FullPath
 
-    /// Coordinates on error behavior for this CLI command path.
+        if not (oldLibrary && newLibrary)
+           && canCaptureFilesystemObservation ()
+           && updateNotInProgress () then
+            let seenAt = DateTime.UtcNow
+            if not oldLibrary then admitRawLocalObservation Deleted args.OldFullPath seenAt
+
+            if not newLibrary then
+                admitRawLocalObservation CreatedOrChanged args.FullPath seenAt
+
+    /// A watcher error can drop local edits under Library roots as well as version-controlled paths.
     let OnError (args: ErrorEventArgs) =
+        requestLibraryWake ()
         let correlationId = generateCorrelationId ()
         let message = args.GetException().Message
 
@@ -10460,7 +10530,7 @@ module Watch =
                     logToAnsiConsole Colors.Verbose $"The change processor timer will tick every {timerTimeSpan.TotalSeconds:F1} seconds."
 
                     // Open a SignalR connection to the server.
-                    let signalRUrl = Uri($"{operationalConfiguration.ServerUri}/notifications")
+                    let server, signalRUrl = resolveWatchServer ()
                     logToConsole $"signalRUrl: {signalRUrl}."
 
                     match! getSignalRAccessToken () with
@@ -10505,6 +10575,10 @@ module Watch =
                             Log = fun message -> logToAnsiConsole Colors.Error message
                         }
 
+                    let catalogRefresh = LibraryWatch.CatalogRefresh(operationalConfiguration.RepositoryId, requestLibraryWake)
+
+                    use notifyLibraryCatalog = signalRConnection.On<RepositoryId>("NotifyLibraryCatalogChanged", (fun id -> catalogRefresh.Changed(id)))
+
                     use notifyLibraryContent =
                         signalRConnection.On<Grace.Types.Library.LibraryContentAvailable>(
                             "NotifyLibraryContentAvailable",
@@ -10526,6 +10600,20 @@ module Watch =
                         signalRConnection.On<string>(
                             "ServerToClientMessage",
                             (fun message -> logToAnsiConsole Colors.Important $"From Grace Server: {message}")
+                        )
+
+                    use notifyParentBranchUpdated =
+                        signalRConnection.On<RepositoryId, BranchId>(
+                            "NotifyParentBranchUpdated",
+                            fun repositoryId branchId ->
+                                handleParentBranchUpdated
+                                    (fun () -> signalRConnection.ConnectionId)
+                                    Branch.GetParentBranch
+                                    (registerParentOnConnection signalRConnection)
+                                    cancellationToken
+                                    repositoryId
+                                    branchId
+                                :> Task
                         )
 
                     use notifyAutomationEvent =
@@ -10615,8 +10703,13 @@ module Watch =
                             let! _ =
                                 completeSignalRReconnectWithReplay
                                     (fun () ->
-                                        refreshSignalRSubscriptionsForActiveConnection (fun () ->
-                                            registerCurrentSignalRParentBranch signalRConnection cancellationToken))
+                                        let registered =
+                                            refreshSignalRSubscriptionsForActiveConnection (fun () ->
+                                                registerCurrentSignalRParentBranch signalRConnection cancellationToken)
+
+                                        // Cover the gap before group registration, even if registration failed.
+                                        catalogRefresh.Reconnected()
+                                        registered)
                                     (fun () -> replayAfterCompletedBranchRegistration (fun wake -> replayCurrentBranchReferenceEvents wake cancellationToken))
 
                             ()
@@ -10703,7 +10796,8 @@ module Watch =
                         let libraryWoke = takeLibraryWake ()
                         let previousLibraryCatalog = libraryWatchState.Catalog
 
-                        let! nextLibraryWatchState = LibraryWatch.tick libraryWatchPorts cancellationToken observedLibraryPaths libraryWoke libraryWatchState
+                        let! nextLibraryWatchState =
+                            LibraryWatch.tick libraryWatchPorts cancellationToken observedLibraryPaths libraryWoke (catalogRefresh.BeforeTick libraryWatchState)
 
                         libraryWatchState <- nextLibraryWatchState
 
@@ -10781,7 +10875,7 @@ module Watch =
                     setGraceWatchRuntimeMode GraceWatchRuntimeMode.Stopping
 
                     if parseResult |> json then
-                        return renderJsonResult parseResult true true "Watch completed because cancellation was requested or the timer stopped."
+                        return renderJsonResult parseResult server
                     else
                         return 0
                 with

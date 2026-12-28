@@ -154,14 +154,62 @@ type CommonTypesTests() =
 
             Assert.That(actualIsBinary, Is.EqualTo(expectedIsBinary), caseName)
 
+    /// Both factories require a recorded full lowercase digest, even when SHA-256 is present.
+    [<Test>]
+    member _.FileVersionFactoriesRejectInvalidBlake3() =
+        let sha = String.replicate 64 "1"
+        let valid = String.replicate 64 "a"
+
+        for hash in
+            [
+                null
+                ""
+                " "
+                valid[..62]
+                valid + "0"
+                valid.ToUpperInvariant()
+                valid[..62] + "g"
+                valid + "\n"
+            ] do
+            Assert.Throws<ArgumentException> (fun () ->
+                FileVersion.CreateWithHashes "a" sha hash "" false 1L
+                |> ignore)
+            |> ignore
+
+            Assert.Throws<ArgumentException> (fun () ->
+                LocalFileVersion.CreateWithHashes "a" sha hash false 1L NodaTime.Instant.MinValue true DateTime.UnixEpoch
+                |> ignore)
+            |> ignore
+
+    /// Mutable and deserialized values can bypass construction. Refuse them before conversion or storage lookup.
+    [<Test>]
+    member _.FileVersionRejectsInvalidRecordedBlake3BeforeUse() =
+        let file = FileVersion.CreateWithHashes "a" (String.replicate 64 "1") (String.replicate 64 "a") "" false 1L
+        let local = file.ToLocalFileVersion DateTime.UnixEpoch
+        let invalid = { local with Blake3Hash = null }
+        file.Blake3Hash <- "bad"
+
+        Assert.Throws<ArgumentException> (fun () ->
+            StorageKeys.wholeFileContentObjectKey file
+            |> ignore)
+        |> ignore
+
+        Assert.Throws<ArgumentException> (fun () ->
+            file.ToLocalFileVersion DateTime.UnixEpoch
+            |> ignore)
+        |> ignore
+
+        Assert.Throws<ArgumentException>(fun () -> invalid.ToFileVersion |> ignore)
+        |> ignore
+
     /// Verifies that file version create defaults content reference to whole file content.
     [<Test>]
     member _.FileVersionCreateDefaultsContentReferenceToWholeFileContent() =
-        let fileVersion = FileVersion.CreateWithHashes "src/app.fs" "abc123" "def456" "https://example.test/blob" false 123L
+        let fileVersion = FileVersion.CreateWithHashes "src/app.fs" "abc123" (String.replicate 64 "d") "https://example.test/blob" false 123L
 
         Assert.That(fileVersion.ContentReference, Is.EqualTo(FileContentReference.WholeFileContent))
         Assert.That(fileVersion.Sha256Hash, Is.EqualTo(Sha256Hash "abc123"))
-        Assert.That(fileVersion.Blake3Hash, Is.EqualTo(Blake3Hash "def456"))
+        Assert.That(fileVersion.Blake3Hash, Is.EqualTo(Blake3Hash(String.replicate 64 "d")))
 
     /// Verifies that file version json without content reference defaults to whole file content.
     [<Test>]
@@ -390,7 +438,13 @@ type CommonTypesTests() =
             )
 
         let fileVersion =
-            FileVersion.CreateWithHashes "src/large.bin" (Sha256Hash "sha256-abc123") (Blake3Hash "blake3-def456") "https://example.test/blob" true 4096L
+            FileVersion.CreateWithHashes
+                "src/large.bin"
+                (Sha256Hash "sha256-abc123")
+                (Blake3Hash(String.replicate 64 "d"))
+                "https://example.test/blob"
+                true
+                4096L
 
         fileVersion.CreatedAt <- NodaTime.Instant.FromUtc(2025, 1, 1, 0, 0)
         fileVersion.ContentReference <- FileContentReference.FileManifest manifest
@@ -419,9 +473,9 @@ type CommonTypesTests() =
     /// Verifies that file version equality and hash code include blake3 hash.
     [<Test>]
     member _.FileVersionEqualityAndHashCodeIncludeBlake3Hash() =
-        let left = FileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256") (Blake3Hash "left-blake3") "blob" false 123L
+        let left = FileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256") (Blake3Hash(String.replicate 64 "a")) "blob" false 123L
 
-        let right = FileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256") (Blake3Hash "right-blake3") "blob" false 123L
+        let right = FileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256") (Blake3Hash(String.replicate 64 "b")) "blob" false 123L
         let createdAt = NodaTime.Instant.FromUtc(2025, 1, 1, 0, 0)
 
         left.CreatedAt <- createdAt
@@ -437,13 +491,21 @@ type CommonTypesTests() =
         let lastWriteTimeUtc = DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc)
 
         let localFileVersion =
-            LocalFileVersion.CreateWithHashes "src/app.fs" (Sha256Hash "sha256-abc123") (Blake3Hash "blake3-def456") false 123L createdAt true lastWriteTimeUtc
+            LocalFileVersion.CreateWithHashes
+                "src/app.fs"
+                (Sha256Hash "sha256-abc123")
+                (Blake3Hash(String.replicate 64 "d"))
+                false
+                123L
+                createdAt
+                true
+                lastWriteTimeUtc
 
         let fileVersion = localFileVersion.ToFileVersion
         let localRoundTrip = fileVersion.ToLocalFileVersion lastWriteTimeUtc
 
         Assert.That(localFileVersion.Sha256Hash, Is.EqualTo(Sha256Hash "sha256-abc123"))
-        Assert.That(localFileVersion.Blake3Hash, Is.EqualTo(Blake3Hash "blake3-def456"))
+        Assert.That(localFileVersion.Blake3Hash, Is.EqualTo(Blake3Hash(String.replicate 64 "d")))
         Assert.That(fileVersion.Sha256Hash, Is.EqualTo(localFileVersion.Sha256Hash))
         Assert.That(fileVersion.Blake3Hash, Is.EqualTo(localFileVersion.Blake3Hash))
         Assert.That(localRoundTrip.Sha256Hash, Is.EqualTo(localFileVersion.Sha256Hash))

@@ -109,18 +109,25 @@ module WatchTests =
 
         if not (proc.Start()) then failwith "Failed to start grace process."
 
-        let standardOut = proc.StandardOutput.ReadToEnd()
-        let standardError = proc.StandardError.ReadToEnd()
+        // Drain both pipes while the child runs. A blocked stream must not postpone the deadline.
+        let standardOut = proc.StandardOutput.ReadToEndAsync()
+        let standardError = proc.StandardError.ReadToEndAsync()
+        let finished = Task.WhenAll(standardOut, standardError, proc.WaitForExitAsync())
 
-        if not (proc.WaitForExit(30000)) then
+        if not (finished.Wait(30000)) then
             try
-                proc.Kill(true)
+                if not proc.HasExited then proc.Kill()
             with
-            | _ -> ()
+            | ex ->
+                let exited = proc.WaitForExit(5000)
+                raise (TimeoutException($"Timed out waiting for grace process to exit. Kill failed. Child exited: {exited}.", ex))
+
+            if not (proc.WaitForExit(5000)) then
+                Assert.Fail("Timed out waiting for grace process to exit. The child did not stop after Kill.")
 
             Assert.Fail("Timed out waiting for grace process to exit.")
 
-        proc.ExitCode, standardOut, standardError
+        proc.ExitCode, standardOut.Result, standardError.Result
 
     /// Runs the supplied action with env applied.
     let private withEnv (name: string) (value: string option) (action: unit -> unit) =
@@ -821,7 +828,7 @@ module WatchTests =
         LocalFileVersion.CreateWithHashes
             relativePath
             (Sha256Hash $"sha-{relativePath}")
-            (Blake3Hash $"blake3-{relativePath}")
+            (ContentAddress.computeBlake3Hex (Text.Encoding.UTF8.GetBytes(string relativePath)))
             false
             1L
             (getCurrentInstant ())
@@ -1007,21 +1014,6 @@ module WatchTests =
             (List<DirectoryVersionId>(childIds))
             (List<FileVersion>(files))
             (getDirectorySize (List<FileVersion>(files)))
-
-    /// Recomputes a test DirectoryVersion from the exact child records and files supplied to the metadata response.
-    let private setCanonicalRemoteDirectoryHashes (directoryVersion: DirectoryVersion) (children: DirectoryVersion array) =
-        let entries =
-            seq {
-                for child in children do
-                    yield DirectoryVersionPreimageEntry.Directory child.RelativePath child.Size child.Blake3Hash child.Sha256Hash
-
-                for fileVersion in directoryVersion.Files do
-                    yield DirectoryVersionPreimageEntry.File fileVersion.RelativePath fileVersion.Size fileVersion.Blake3Hash fileVersion.Sha256Hash
-            }
-
-        directoryVersion.Sha256Hash <- computeSha256ForDirectoryEntries directoryVersion.RelativePath entries
-        directoryVersion.Blake3Hash <- computeBlake3ForDirectory directoryVersion.RelativePath entries
-        directoryVersion
 
     /// Builds a GraceStatus snapshot around a caller-supplied root directory version.
     let private graceStatusFromRootDirectory (rootDirectory: LocalDirectoryVersion) =
@@ -1828,6 +1820,69 @@ module WatchTests =
             File.Exists(Services.IpcFileName())
             |> should equal false)
 
+    /// Both sides of a rename must respect Library ownership while ordinary callbacks are suppressed.
+    [<TestCase(true); TestCase(false); Category("WatchPathClassification")>]
+    let ``Library edits stay queued during an update or suspension while ordinary edits stay suppressed`` useMarker =
+        withTempRepo (fun root ->
+            use policy = Services.beginLibraryPolicy [| "Library" |]
+            activateWatchIgnoreSnapshot ()
+            Watch.setLocalObservationCandidateSchedulingForWatchTests true
+            let marker = Services.updateInProgressFileName ()
+
+            let library =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, "Library")
+                    )
+                    .FullName
+
+            let created = Path.Combine(library, "created.txt")
+            let changed = Path.Combine(library, "changed.txt")
+            let deleted = Path.Combine(library, "deleted.txt")
+            let movedIn = Path.Combine(library, "in.txt")
+            let movedOut = Path.Combine(library, "out.txt")
+            let ordinary = Path.Combine(root, "ordinary.txt")
+            let previousMode = Watch.currentGraceWatchRuntimeModeForWatchTests ()
+
+            try
+                if useMarker then
+                    Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.HealthyIncremental
+
+                    Directory.CreateDirectory(Path.GetDirectoryName(marker))
+                    |> ignore
+
+                    File.WriteAllText(marker, "update")
+                else
+                    Watch.setGraceWatchRuntimeModeForWatchTests Services.GraceWatchRuntimeMode.Suspended
+
+                Watch.OnCreated(createdEvent created)
+                Watch.OnChanged(changedEvent changed)
+                Watch.OnDeleted(deletedEvent deleted)
+                Watch.OnCreated(createdEvent ordinary)
+                Watch.OnChanged(changedEvent ordinary)
+                Watch.OnDeleted(deletedEvent ordinary)
+                Watch.OnRenamed(RenamedEventArgs(WatcherChangeTypes.Renamed, root, Path.GetRelativePath(root, movedIn), "ordinary.txt"))
+                Watch.OnRenamed(RenamedEventArgs(WatcherChangeTypes.Renamed, root, "ordinary.txt", Path.GetRelativePath(root, movedOut)))
+
+                Watch.libraryObservedPathsForWatchTests ()
+                |> Array.sort
+                |> should
+                    equal
+                    (Array.sort [| created
+                                   changed
+                                   deleted
+                                   movedIn
+                                   movedOut |])
+
+                Watch.localObservationCandidateSnapshotForWatchTests ()
+                |> should equal Array.empty<Watch.WatchObservationCandidate>
+
+                Watch.pendingWatchWorkEvidenceForWatchTests ()
+                |> should equal (false, false)
+            finally
+                Watch.setGraceWatchRuntimeModeForWatchTests previousMode
+                if useMarker && File.Exists(marker) then File.Delete(marker))
+
     /// After a catalog change, Watch keeps both the old and the new Library roots out of version control.
     [<Test; Category("WatchPathClassification")>]
     let ``catalog change widens Watch Library exclusion to old and new roots`` () =
@@ -1890,7 +1945,9 @@ module WatchTests =
             |> Array.sort
             |> should equal ([| added; ordinary |] |> Array.sort)
 
+            Watch.takeLibraryWake () |> ignore
             Watch.widenWatchLibraryExclusionForWatchTests [| "Added" |]
+            Watch.takeLibraryWake () |> should equal true
 
             (Watch.pendingWatchWorkSnapshotForTests ())
                 .FilesToProcess
@@ -1906,6 +1963,7 @@ module WatchTests =
             use policy = Services.beginLibraryPolicy [| "Library" |]
             activateWatchIgnoreSnapshot ()
             Watch.widenWatchLibraryExclusionForWatchTests [| "library" |]
+            Watch.takeLibraryWake () |> should equal false
 
             Watch.isGraceWatchResyncPendingForWatchTests ()
             |> should equal false)
@@ -1970,11 +2028,14 @@ module WatchTests =
         verifyRename "ignored.tmp" "eligible.txt" "eligible.txt" Watch.CreatedOrChanged
         verifyRename "eligible.txt" "ignored.tmp" "eligible.txt" Watch.Deleted
 
-    /// Verifies that explicit filesystem watcher failures remain visible while discarded observations become silent.
+    /// A watcher overflow can lose Library edits as well as version-controlled edits.
     [<Test; Category("WatchInternalAdmission"); Category("WatchSilentObservation")>]
     let ``filesystem watcher errors retain explicit resync diagnostics`` () =
         withTempRepo (fun _ ->
+            Watch.takeLibraryWake () |> ignore
             let output = captureAnsiConsoleOutput (fun () -> Watch.OnError(ErrorEventArgs(InternalBufferOverflowException("watch buffer overflow"))))
+            Watch.takeLibraryWake () |> should equal true
+            Watch.takeLibraryWake () |> should equal false
 
             output
             |> should contain "FileSystemWatcher threw an"
@@ -2489,7 +2550,7 @@ module WatchTests =
             pending.StatusUpdateTriggers
             |> should equal Array.empty<string>)
 
-    /// Verifies every filesystem callback shape inside an active marker window is terminal Grace-owned noise.
+    /// An active update marker suppresses ordinary version-controlled callbacks.
     [<Test>]
     let ``update marker suppresses create change delete and rename callback paths without local work`` () =
         withTempRepo (fun root ->
@@ -4075,6 +4136,92 @@ module WatchTests =
             (fun () -> Task.FromResult status)
             (fun (_: GraceStatus) -> task { processed.Add(label, Watch.signalRAutomationEventTargetsWatchedParentBranchForWatchTests parentId) })
             (promotionAppliedEnvelope parentId terminalReferenceId)
+
+    /// A running Watch on C trusts B only after a fresh lookup and a successful grant, and stops using A immediately.
+    [<TestCase("granted")>]
+    [<TestCase("refused")>]
+    [<TestCase("disconnected")>]
+    [<TestCase("switched")>]
+    let ``signalr parent update refreshes only the parent of the watched branch`` (outcome: string) =
+        withTempRepo (fun root ->
+            let repositoryId, branchC, parentA, parentB = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+
+            try
+                let initial = configureBranchRegistration root repositoryId branchC parentA "parent-update"
+                let connection = FakeSignalRConnection("watch-c")
+                let mutable parent = initial
+                let lookups = ResizeArray<string>()
+                let processed = ResizeArray<string * bool>()
+
+                /// The lookup answers from the current Branch, independently of the notification.
+                let getParent (parameters: GetBranchParameters) =
+                    lookups.Add parameters.BranchId
+                    Task.FromResult(Ok(GraceReturnValue.Create parent "parent-update"))
+
+                /// Deliver a repository-wide terminal Promotion.
+                let promote id label =
+                    connection.SendToRepositoryGroup(fun () -> deliverPromotionRecording processed id label (Guid.NewGuid()))
+                    |> should equal true
+
+                /// Deliver a Branch change without restarting Watch.
+                let notify repository branch =
+                    (Watch.handleParentBranchUpdated
+                        (fun () -> connection.ConnectionId)
+                        getParent
+                        connection.RegisterParentBranch
+                        CancellationToken.None
+                        repository
+                        branch)
+                        .GetAwaiter()
+                        .GetResult()
+
+                match registerWithoutExit connection getParent with
+                | Ok (Watch.Registered _) -> ()
+                | other -> Assert.Fail($"Expected C to register with A, got {other}.")
+
+                parent <- { initial with BranchId = parentB; BranchName = BranchName "release" }
+                notify (Guid.NewGuid()) branchC
+                notify repositoryId (Guid.NewGuid())
+                promote parentA "before"
+                promote parentB "unregistered"
+                lookups.Count |> should equal 1
+
+                connection.RefuseEveryParent <- (outcome = "refused")
+
+                connection.BeforeNextParentBranch <-
+                    Some (fun () ->
+                        promote parentA "pending A"
+                        promote parentB "pending B"
+
+                        match outcome with
+                        | "disconnected" -> Watch.invalidateSignalRRegistrationForConnectionLossForWatchTests ()
+                        | "switched" -> Watch.clearSignalRBranchSubscriptionForTransitionForWatchTests ()
+                        | _ -> ())
+
+                notify repositoryId branchC
+                promote parentB "after B"
+                promote parentA "after A"
+
+                let expected =
+                    if outcome = "granted" then
+                        [| "before", true; "after B", true |]
+                    else
+                        [| "before", true |]
+
+                processed.ToArray() |> should equal expected
+
+                lookups.ToArray()
+                |> should equal [| string branchC; string branchC |]
+
+                connection.RepositoryRegistrations
+                |> should equal [| "watch-c" |]
+
+                if outcome = "refused" then
+                    (Watch.signalRRegistrationForWatchTests ())
+                        .RegistrationCompleted
+                    |> should equal true
+            finally
+                Watch.resetSignalRSubscriptionRefreshForWatchTests ())
 
     /// #1244: a promotion of the parent that arrives while the hub has not yet granted the parent registration finds no
     /// trusted parent and starts no auto-rebase, even after the grant succeeds; the next promotion after the grant does.
@@ -16577,7 +16724,6 @@ module WatchTests =
     let ``parent directory delete resolves stale child add without requeueing missing upload`` () =
         withTempRepo (fun root ->
             let directoryRelativePath = "transient-parent"
-            let childRelativePath = "transient-parent/child.txt"
             let directoryPath = Path.Combine(root, directoryRelativePath)
             let childPath = Path.Combine(directoryPath, "child.txt")
             /// Tracks scan Calls changes so stale child resolution does not use a healthy scan.
@@ -23325,16 +23471,7 @@ module WatchTests =
         let relativePath = RelativePath "target.txt"
         let currentFile = localFileVersion relativePath
 
-        let remoteFileWithSha sha256Hash =
-            LocalFileVersion.CreateWithHashes
-                relativePath
-                sha256Hash
-                (Blake3Hash String.Empty)
-                currentFile.IsBinary
-                currentFile.Size
-                currentFile.CreatedAt
-                currentFile.UploadedToObjectStorage
-                currentFile.LastWriteTimeUtc
+        let remoteFileWithSha sha256Hash = { currentFile with Sha256Hash = sha256Hash; Blake3Hash = String.Empty }
 
         let remoteFile = remoteFileWithSha currentFile.Sha256Hash
         let currentRoot = localDirectoryVersion Constants.RootDirectoryPath (List<DirectoryVersionId>()) (List<LocalFileVersion>([| currentFile |]))

@@ -42,7 +42,8 @@ class GetReferencesParameters(BaseModel):
     branch_name: Optional[StrictStr] = Field(default=None, alias="BranchName")
     full_sha: Optional[StrictBool] = Field(default=None, alias="FullSha")
     max_count: Optional[Annotated[int, Field(strict=True, ge=1)]] = Field(default=None, alias="MaxCount")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "FullSha", "MaxCount"]
+    tag_name: Optional[StrictStr] = Field(default=None, description="Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.", alias="TagName")
+    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName", "OrganizationId", "OrganizationName", "RepositoryId", "RepositoryName", "BranchId", "BranchName", "FullSha", "MaxCount", "TagName"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -106,6 +107,7 @@ class GetReferencesParameters(BaseModel):
             "BranchId": obj.get("BranchId"),
             "BranchName": obj.get("BranchName"),
             "FullSha": obj.get("FullSha"),
-            "MaxCount": obj.get("MaxCount")
+            "MaxCount": obj.get("MaxCount"),
+            "TagName": obj.get("TagName")
         })
         return _obj

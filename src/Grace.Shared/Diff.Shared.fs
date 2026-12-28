@@ -22,55 +22,40 @@ module Diff =
     let lineChunker = Chunkers.LineChunker()
     let wordChunker = Chunkers.WordChunker()
 
-    /// Captures sections of file changes, with prefixed and suffixed unchanged lines for context.
+    /// Keep up to two unchanged lines on each side of a section. A single unchanged line joins two changes.
     let processDiffModel (diffLines: List<DiffPiece>) (includeImaginary: bool) =
-        let mutable mostRecentUnchangedLines = 0
-        let mutable changeIsInProcess = false
+        let mutable unchangedCount = 0
         let diffList = List<DiffPiece>()
         let diffSections = List<DiffPiece []>()
 
         for i = 0 to diffLines.Count - 1 do
             let diffLine = diffLines[i]
 
-            // If we have two consecutive unchanged lines, and we're already in the middle of a change, finish out that change
-            //  by adding those two unchanged lines.
-            if diffLine.Type = ChangeType.Unchanged
-               && (i < diffLines.Count - 1)
-               && (diffLines[i + 1].Type = ChangeType.Unchanged) then
-                mostRecentUnchangedLines <- i
+            if diffLine.Type = ChangeType.Unchanged then
+                unchangedCount <- unchangedCount + 1
 
-                if changeIsInProcess then
-                    // We've hit the first spot with unchanged lines after dealing with changes, so write the
-                    // unchanged lines and finish this section by saving it in DiffSections
-                    diffList.Add(diffLines[mostRecentUnchangedLines])
-                    diffList.Add(diffLines[mostRecentUnchangedLines + 1])
-                    changeIsInProcess <- false
-                    diffSections.Add(diffList.ToArray())
-                    diffList.Clear()
+                if diffList.Count > 0 then
+                    diffList.Add(diffLine)
 
-            // We have changes to process.
+                    if unchangedCount = 2 then
+                        diffSections.Add(diffList.ToArray())
+                        diffList.Clear()
             elif diffLine.Type = ChangeType.Deleted
                  || diffLine.Type = ChangeType.Inserted
                  || diffLine.Type = ChangeType.Modified
                  || (diffLine.Type = ChangeType.Imaginary
                      && includeImaginary) then
-                if not <| changeIsInProcess then
-                    // We're starting a new diff section, so flip the flag and write the most recent
-                    // unchanged lines to start the section.
-                    changeIsInProcess <- true
+                if diffList.Count = 0 then
+                    // The previous section's trailing lines can also introduce this section.
+                    for j = i - min 2 unchangedCount to i - 1 do
+                        diffList.Add(diffLines[j])
 
-                    if mostRecentUnchangedLines > 0 then
-                        diffList.Add(diffLines[mostRecentUnchangedLines])
-                        diffList.Add(diffLines[mostRecentUnchangedLines + 1])
-                // Write this change to the list.
+                unchangedCount <- 0
                 diffList.Add(diffLine)
+            else
+                unchangedCount <- 0
 
-        // Capture changes in the last couple of lines, if any.
-        if changeIsInProcess then
-            if diffLines[diffLines.Count - 1].Type = ChangeType.Unchanged then
-                diffList.Add(diffLines[diffLines.Count - 1])
-
-            diffSections.Add(diffList.ToArray())
+        if diffList.Count > 0 then diffSections.Add(diffList.ToArray())
 
         diffSections
 

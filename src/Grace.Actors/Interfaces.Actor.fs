@@ -61,22 +61,6 @@ module Interfaces =
         | OutOfRange
         | Exception of ExceptionResponse
 
-    /// Retrieves the RepositoryId for a grain.
-    /// This is used when computing the PartitionKey for grains in a repository during storage operations.
-    [<Interface>]
-    type IGrainRepositoryIdExtension =
-        inherit IGrainExtension
-
-        /// Retrieves the RepositoryId for a grain.
-        abstract member GetRepositoryId: correlationId: CorrelationId -> Task<RepositoryId>
-
-    /// Retrieves the RepositoryId for a grain.
-    /// This is used when computing the PartitionKey for grains in a repository during storage operations.
-    [<Interface>]
-    type IHasRepositoryId =
-        /// Gets the RepositoryId for this actor.
-        abstract member GetRepositoryId: correlationId: CorrelationId -> Task<RepositoryId>
-
     /// This is an experimental interface to explore how to back up and rehydrate actor instances.
     [<Interface>]
     type IExportable<'T> =
@@ -136,6 +120,11 @@ module Interfaces =
 
         /// Retrieves the most recent promotion from this branch.
         abstract member GetLatestPromotion: correlationId: CorrelationId -> Task<ReferenceDto>
+
+        /// Compare and commit a prepared terminal in one ordinary receiving Branch turn.
+        abstract member PublishPromotionSet:
+            setId: PromotionSetId * attempt: Guid * expected: ReferenceId * root: DirectoryVersionId * terminal: ReferenceDto * correlationId: CorrelationId ->
+                Task<bool>
 
         /// Retrieves the parent branch when this branch records one, without resolving the root-parent sentinel as an actor.
         abstract member GetParentBranch: correlationId: CorrelationId -> Task<BranchDto option>
@@ -213,21 +202,6 @@ module Interfaces =
         /// DeletedAt. Get answers the same question, but copies every file and manifest to do it.
         abstract member AcceptsOutgoingEdges: repositoryId: RepositoryId -> correlationId: CorrelationId -> Task<bool>
 
-        /// Returns the list of subdirectories contained in this directory.
-        abstract member GetCreatedAt: correlationId: CorrelationId -> Task<Instant>
-
-        /// Returns the list of subdirectories contained in this directory.
-        abstract member GetDirectories: correlationId: CorrelationId -> Task<List<DirectoryVersionId>>
-
-        /// Returns the list of files contained in this directory.
-        abstract member GetFiles: correlationId: CorrelationId -> Task<List<FileVersion>>
-
-        /// Returns the Sha256 hash value for this directory.
-        abstract member GetSha256Hash: correlationId: CorrelationId -> Task<Sha256Hash>
-
-        /// Returns the total size of files contained in this directory. This does not include files in subdirectories; for that, use GetSizeRecursive().
-        abstract member GetSize: correlationId: CorrelationId -> Task<int64>
-
         /// Returns this DirectoryVersion and all of its descendants, and raises when any of them can't be read. A child
         /// that doesn't exist is left out, while its parent still names it.
         ///
@@ -288,9 +262,6 @@ module Interfaces =
 
         /// Returns true if an organization with this ActorId has been deleted.
         abstract member IsDeleted: correlationId: CorrelationId -> Task<bool>
-
-        /// Returns true if an repository with this name exists for this owner.
-        abstract member RepositoryExists: repositoryName: RepositoryName -> correlationId: CorrelationId -> Task<bool>
 
         /// Returns the current state of the organization.
         abstract member Get: correlationId: CorrelationId -> Task<OrganizationDto>
@@ -362,9 +333,6 @@ module Interfaces =
         /// Returns the dto for this reference.
         abstract member Get: correlationId: CorrelationId -> Task<ReferenceDto>
 
-        /// Returns the ReferenceType for this reference.
-        abstract member GetReferenceType: correlationId: CorrelationId -> Task<ReferenceType>
-
         /// Converges the existing automatic physical-deletion reminder for this Reference when its type is eligible.
         abstract member EnsureAutomaticPhysicalDeletionReminderAsync: correlationId: CorrelationId -> Task
 
@@ -404,6 +372,9 @@ module Interfaces =
         /// Sends the reminder to the source actor.
         abstract member Remind: correlationId: CorrelationId -> Task<Result<unit, GraceError>>
 
+    /// Keep these fields together so Orleans uses Grace's JSON serializer for the F# status union.
+    type PromotionSetOutcome = { CommittedStatus: PromotionSetStatus; AppliedReferenceId: ReferenceId option; CommitPending: bool }
+
     /// Defines the operations for the PromotionSet actor.
     [<Interface>]
     type IPromotionSetActor =
@@ -412,11 +383,16 @@ module Interfaces =
         /// Returns true if this promotion set already exists in the database.
         abstract member Exists: correlationId: CorrelationId -> Task<bool>
 
-        /// Returns true if this promotion set has been deleted.
-        abstract member IsDeleted: correlationId: CorrelationId -> Task<bool>
-
         /// Returns the current state of the promotion set.
         abstract member Get: correlationId: CorrelationId -> Task<PromotionSetDto>
+
+        /// Only the live Apply waiting for this Branch turn may supply the matching callback.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member CommitApplied: attempt: Guid * terminal: ReferenceId -> Task<bool>
+
+        /// Read the last committed projection without waiting for a command. None means a write's outcome is unknown.
+        [<Orleans.Concurrency.AlwaysInterleave>]
+        abstract member GetOutcome: correlationId: CorrelationId -> Task<PromotionSetOutcome option>
 
         /// Returns None only when the actor loaded no record and has no events.
         abstract member GetStored: correlationId: CorrelationId -> Task<PromotionSetDto option>
@@ -616,6 +592,20 @@ module Interfaces =
 
         /// Validates incoming commands and converts them to persisted events.
         abstract member Handle: command: ApprovalRequestCommand -> eventMetadata: EventMetadata -> Task<GraceResult<ApprovalRequestDecisionResult>>
+
+    /// Holds every webhook rule of one Repository. The grain key is the RepositoryId.
+    [<Interface>]
+    type IWebhookRulesActor =
+        inherit IGrainWithGuidKey
+
+        /// Returns every rule, including disabled and deleted rules. Raises when the saved rules can't be read, so a
+        /// caller can't mistake a failed read for a Repository with no rules.
+        abstract member GetAll: correlationId: CorrelationId -> Task<WebhookRule array>
+
+        /// Saves one change and returns the rule as saved, or None when the Repository has no rule with that ID. Raises
+        /// when the change may not have been saved. The last write wins: an Update or SetStatus that a caller sends again
+        /// is applied again, even over a later change.
+        abstract member Handle: command: WebhookRuleCommand -> correlationId: CorrelationId -> Task<WebhookRule option>
 
     /// Defines the operations for the approval request scope index actor.
     [<Interface>]
@@ -833,18 +823,14 @@ module Interfaces =
         /// Returns a record with the current state of the repository.
         abstract member Get: correlationId: CorrelationId -> Task<RepositoryDto>
 
-        /// Returns the current state of the repository when its first event created it with this name, ignoring case,
-        /// the test a cold by-name lookup applies; otherwise RepositoryDto.Default. A request by name reads this instead
-        /// of Get, so a cached name for an erased repository can't answer for a new one that reuses its ID (#1155).
-        abstract member GetIfCreatedAs: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
+        /// Returns the selected record only if its current or created name matches, ignoring case.
+        /// A cached name for an erased repository must still match the record now using its ID (#1155).
+        abstract member GetIfNamed: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
 
         /// Returns the time this repository's committed deletions hold a Save's or Checkpoint's expiry until, when it came
         /// due at `due`, or None when no deletion holds it (#1219). It takes a bool because a ReferenceType loses its value
         /// between servers.
         abstract member GetExpiryHold: isCheckpoint: bool -> due: Instant -> correlationId: CorrelationId -> Task<Instant option>
-
-        /// Returns the object storage provider for this repository.
-        abstract member GetObjectStorageProvider: correlationId: CorrelationId -> Task<ObjectStorageProvider>
 
         /// Processes commands by checking that they're valid, and then converting them into events.
         abstract member Handle: command: RepositoryCommand -> eventMetadata: EventMetadata -> Task<GraceResult<string>>
@@ -1018,15 +1004,6 @@ module Interfaces =
 
         /// Returns the current workflow state.
         abstract member Get: correlationId: CorrelationId -> Task<ManifestContributionWorkflowDto>
-
-        /// Returns the ranges that still need active-count fan-out.
-        abstract member GetPendingRanges: correlationId: CorrelationId -> Task<ManifestContributionWorkflowRange array>
-
-        /// Returns true when this workflow still owns pending work for the range.
-        abstract member BlocksUnsafeDeletion: range: ManifestContributionWorkflowRange -> correlationId: CorrelationId -> Task<bool>
-
-        /// Returns the events handled by this manifest contribution workflow.
-        abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<ManifestContributionWorkflowEvent>>
 
         /// Starts a manifest contribution workflow from actor-to-actor save-boundary orchestration.
         abstract member Start:

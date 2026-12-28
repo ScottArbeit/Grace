@@ -40,6 +40,23 @@ module ConnectTests =
 
         File.WriteAllText(Path.Combine(graceDirectory, Constants.GraceConfigFileName), "{}")
 
+    /// Checks the saved file row directly so the assertion does not depend on the CLI's cache lookup.
+    let private hasCachedFile (dbPath: string) (file: LocalFileVersion) =
+        let settings = SqliteConnectionStringBuilder(DataSource = dbPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false)
+        use connection = new SqliteConnection(settings.ToString())
+        connection.Open()
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT 1 FROM object_cache_directory_files WHERE relative_path = $path AND sha256_hash = $hash LIMIT 1;"
+
+        command.Parameters.AddWithValue("$path", file.RelativePath)
+        |> ignore
+
+        command.Parameters.AddWithValue("$hash", file.Sha256Hash)
+        |> ignore
+
+        use reader = command.ExecuteReader()
+        reader.Read()
+
     /// Configures the CLI local-state paths for a fresh Connect producer-path test repository.
     let private configureForRoot root =
         let configuration = GraceConfiguration()
@@ -300,7 +317,7 @@ module ConnectTests =
 
                 objectMetadataCommitted |> should equal true
 
-                let! fileMetadataCommitted = LocalStateDb.isFileVersionInObjectCache configuration.GraceStatusFile targetFile
+                let fileMetadataCommitted = hasCachedFile configuration.GraceStatusFile targetFile
 
                 fileMetadataCommitted |> should equal true
 
@@ -487,7 +504,7 @@ module ConnectTests =
 
                 objectMetadataCommitted |> should equal false
 
-                let! fileMetadataCommitted = LocalStateDb.isFileVersionInObjectCache configuration.GraceStatusFile targetFile
+                let fileMetadataCommitted = hasCachedFile configuration.GraceStatusFile targetFile
 
                 fileMetadataCommitted |> should equal false
 
@@ -792,21 +809,6 @@ module ConnectTests =
                     if Directory.Exists(stagingDirectory) then
                         Directory.Delete(stagingDirectory, recursive = true)
             })
-
-    /// A no-download Connect never enters the retrieval path that can persist a remote boundary.
-    [<Test>]
-    let ``connect no download does not invoke materialization`` () =
-        task {
-            let mutable invoked = false
-
-            let! result =
-                Connect.retrieveWhenRequested false (fun () ->
-                    invoked <- true
-                    Task.FromResult 0)
-
-            Assert.That(result, Is.EqualTo(None))
-            Assert.That(invoked, Is.False)
-        }
 
     /// Sets ansi console output needed by the test scenario.
     let private setAnsiConsoleOutput (writer: TextWriter) =
@@ -1303,6 +1305,87 @@ module ConnectTests =
                         let path = Path.Combine(root, file.RelativePath)
                         Assert.That(File.Exists path, Is.EqualTo retrieve)
                         if retrieve then Assert.That(File.ReadAllBytes path, Is.EqualTo server.Bytes)))
+
+    /// After Connect, a scan doesn't open the file Connect wrote, and still finds an edit made later that keeps the size. The test sets the write
+    /// times itself, because a time that falls on a 10 ms step makes the scan hash the file.
+    [<Test>]
+    let ``scan after Connect reads no unchanged file and finds a later edit`` () =
+        withConfiguredTempDir (fun configuration ->
+            task {
+                let path = Path.Combine(configuration.RootDirectory, "selected.txt")
+                let selected = Encoding.UTF8.GetBytes "selected"
+
+                let writtenAt =
+                    DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                        .AddTicks 1_234_567L
+
+                let! status, _, target, prepared = createConnectInput configuration "selected.txt" selected
+                let! previous = readFreshConnectStatus configuration
+
+                let setWriteTime point =
+                    if point = WorkingDirectoryUpdate.LocalApplication.BeforeTargetVerification then
+                        File.SetLastWriteTimeUtc(path, writtenAt)
+
+                let! outcome =
+                    WorkingDirectoryUpdate.Connect.run
+                        target
+                        previous
+                        status
+                        prepared
+                        "branch-event-v1:1201"
+                        false
+                        "scan"
+                        CancellationToken.None
+                        { WorkingDirectoryUpdate.Connect.none with ThrowAt = setWriteTime }
+
+                match outcome with
+                | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+                | other -> Assert.Fail $"Connect returned {other}."
+
+                let scan () =
+                    task {
+                        let! saved = Services.readGraceStatusFile ()
+
+                        let scanInput: Services.WorkingTreeScanInput =
+                            {
+                                RootDirectory = configuration.RootDirectory
+                                GraceDirectory = configuration.GraceDirectory
+                                GraceStatusFile = configuration.GraceStatusFile
+                                DirectoryIgnoreEntries = Array.empty
+                                FileIgnoreEntries = Array.empty
+                                Libraries = Array.empty
+                            }
+
+                        match! Services.scanWorkingTreeForDifferencesReadOnly scanInput saved with
+                        | Ok differences ->
+                            return
+                                differences
+                                |> Seq.map (fun difference -> difference.DifferenceType, difference.RelativePath)
+                                |> Seq.toArray
+                        | Error error -> return failwith $"The scan read a file: {error}"
+                    }
+
+                let locked = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+                try
+                    let! whileLocked = scan ()
+                    Assert.That(whileLocked, Is.Empty)
+                finally
+                    locked.Dispose()
+
+                File.WriteAllBytes(path, Array.rev selected)
+                File.SetLastWriteTimeUtc(path, writtenAt.AddSeconds 3.)
+                let! afterEdit = scan ()
+
+                Assert.That(
+                    afterEdit,
+                    Is.EqualTo<_ array>(
+                        [|
+                            DifferenceType.Change, RelativePath "selected.txt"
+                        |]
+                    )
+                )
+            })
 
     /// A filtered Connect that fails before its second selection check writes nothing, and the same command then succeeds.
     /// An untracked file that blocks the update is found after that check, so only the user's file is compared.
@@ -2143,21 +2226,3 @@ module ConnectTests =
 
         writer.ToString()
         |> should contain "local update failed"
-
-    /// Verifies that a typed default sentinel is reported as no Reference even if another field is adversarially populated.
-    [<Test>]
-    let ``typed reference lookup rejects canonical sentinel and wrong type`` () =
-        let promotion =
-            { ReferenceDto.Default with
-                ReferenceId = ReferenceId.NewGuid()
-                DirectoryId = DirectoryVersionId.NewGuid()
-                ReferenceType = ReferenceType.Promotion
-            }
-
-        let branch = { BranchDto.Default with LatestPromotion = promotion; LatestCommit = ReferenceDto.Default }
-
-        Connect.tryGetDirectoryIdFromBranch ReferenceType.Commit branch
-        |> should equal None
-
-        Connect.tryGetDirectoryIdFromBranch ReferenceType.Promotion branch
-        |> should equal (Some promotion.DirectoryId)

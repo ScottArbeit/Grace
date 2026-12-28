@@ -11,10 +11,6 @@
     </PropertyGroup>
 
     <ItemGroup>
-      <EmbeddedResource Remove="Actors\**" />
-    </ItemGroup>
-
-    <ItemGroup>
         <Compile Include="..\Grace.Shared\Constants.Shared.fs" Link="Constants.Shared.fs" />
         <Compile Include="..\Grace.Shared\ApiContractVersion.Shared.fs" Link="ApiContractVersion.Shared.fs" />
         <Compile Include="..\Grace.Shared\Utilities.Shared.fs" Link="Utilities.Shared.fs" />
@@ -38,7 +34,6 @@
         <Compile Include="TextContent.Types.fs" />
         <Compile Include="WorkItem.Types.fs" />
         <Compile Include="Policy.Types.fs" />
-        <Compile Include="RequiredAction.Types.fs" />
         <Compile Include="Review.Types.fs" />
         <Compile Include="Queue.Types.fs" />
         <Compile Include="Artifact.Types.fs" />
@@ -56,11 +51,8 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
         <PackageReference Include="DiffPlex" Version="1.9.0" />
-        <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
         <PackageReference Include="FSharp.SystemTextJson" Version="1.4.36" />
-        <PackageReference Include="FSharpPlus" Version="1.9.1" />
         <PackageReference Include="MessagePack" Version="3.1.12" />
         <PackageReference Include="MessagePack.Annotations" Version="3.1.12" />
         <PackageReference Include="MessagePack.FSharpExtensions" Version="4.0.0" />

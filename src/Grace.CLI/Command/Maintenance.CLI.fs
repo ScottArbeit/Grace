@@ -103,15 +103,6 @@ module Maintenance =
                 DefaultValueFactory = (fun _ -> true)
             )
 
-        let path =
-            new Option<string>(
-                "path",
-                Required = false,
-                Description = "The relative path to list. Wildcards ? and * are permitted. [default: *.*]",
-                Arity = ArgumentArity.ExactlyOne,
-                DefaultValueFactory = (fun _ -> "*.*")
-            )
-
         let journalState =
             new Option<string>(
                 "--state",
@@ -343,6 +334,16 @@ module Maintenance =
 
         failedFiles
 
+    /// Reject colliding paths before update-index writes cached files or local status.
+    let private validateUpdatedIndex (status: GraceStatus) =
+        tryFindSavePathCollision status (System.Collections.Generic.List<FileSystemDifference>())
+        |> Option.iter invalidOp
+
+    /// Validate the scan before replacing local status in the JSON path.
+    let internal writeUpdatedIndexStatus write (status: GraceStatus) =
+        validateUpdatedIndex status
+        write status
+
     /// Routes the update index command from parsed options through validation, the SDK call, and result rendering.
     let private updateIndexHandler (parseResult: ParseResult) =
         task {
@@ -353,7 +354,7 @@ module Maintenance =
                 if parseResult |> json then
                     let! previousGraceStatus = readGraceStatusFile ()
                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
-                    do! writeGraceStatusFile graceStatus
+                    do! writeUpdatedIndexStatus writeGraceStatusFile graceStatus
                     do! upsertObjectCache graceStatus.Index.Values
                     return renderLocalJson parseResult (toStatsDto graceStatus)
                 elif parseResult |> hasOutput then
@@ -397,10 +398,7 @@ module Maintenance =
 
                                     t1.Value <- 100.0
 
-                                    // Write the new Grace status file to disk.
-                                    t2.StartTask()
-                                    do! writeGraceStatusFile graceStatus
-                                    t2.Value <- 100.0
+                                    validateUpdatedIndex graceStatus
 
                                     // Ensure all files are in the object cache.
                                     t3.StartTask()
@@ -419,25 +417,15 @@ module Maintenance =
 
                                     let incrementAmount = 100.0 / double fileVersions.Count
 
-                                    // Loop through the files, and copy them to the object cache if they don't already exist.
-                                    let plr =
-                                        Parallel.ForEach(
-                                            fileVersions,
-                                            Constants.ParallelOptions,
-                                            (fun kvp _ ->
-                                                let fileVersion = kvp.Value
-                                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                                if not <| File.Exists(fullObjectPath) then
-                                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                                    |> ignore // If the directory already exists, this will do nothing.
-
-                                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath)
-
-                                                t3.Increment(incrementAmount))
-                                        )
+                                    // Check every file in the object cache, and copy in the ones that are missing or damaged.
+                                    do! ensureScannedFilesInObjectCache (fun () -> t3.Increment(incrementAmount)) fileVersions.Values
 
                                     t3.Value <- 100.0
+
+                                    // Write the new Grace status file to disk, now that the object cache has every file it lists.
+                                    t2.StartTask()
+                                    do! writeGraceStatusFile graceStatus
+                                    t2.Value <- 100.0
 
                                     // Ensure the object cache index is up-to-date.
                                     t4.StartTask()
@@ -635,7 +623,7 @@ module Maintenance =
                 else
                     let! previousGraceStatus = readGraceStatusFile ()
                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
-                    do! writeGraceStatusFile graceStatus
+                    validateUpdatedIndex graceStatus
 
                     let fileVersions = ConcurrentDictionary<RelativePath, LocalFileVersion>()
 
@@ -649,20 +637,8 @@ module Maintenance =
                                     |> ignore)
                         )
 
-                    let plr =
-                        Parallel.ForEach(
-                            fileVersions,
-                            Constants.ParallelOptions,
-                            (fun kvp _ ->
-                                let fileVersion = kvp.Value
-                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                if not <| File.Exists(fullObjectPath) then
-                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                    |> ignore
-
-                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath))
-                        )
+                    do! ensureScannedFilesInObjectCache ignore fileVersions.Values
+                    do! writeGraceStatusFile graceStatus
 
                     match Current().ObjectStorageProvider with
                     | ObjectStorageProvider.Unknown -> return -1
@@ -793,15 +769,12 @@ module Maintenance =
 
                                     let t2 = progressContext.AddTask($"[{Color.DodgerBlue1}]Computing root directory SHA-256 value.[/]", autoStart = false)
 
-                                    t0.Increment(0.0)
                                     let! previousGraceStatus = readGraceStatusFile ()
                                     t0.Increment(100.0)
                                     t1.StartTask()
-                                    t1.Increment(0.0)
                                     let! differences = scanForDifferences previousGraceStatus
                                     t1.Increment(100.0)
                                     t2.StartTask()
-                                    t2.Increment(0.0)
 
                                     let! (newGraceIndex, newDirectoryVersions) = getNewGraceStatusAndDirectoryVersions previousGraceStatus differences
 
@@ -1001,6 +974,21 @@ module Maintenance =
                 | ex -> return renderMaintenanceError parseResult $"Exception in ShowJournal: {ExceptionResponse.Create ex}"
             }
 
+    /// Gets the reason that the Watch journal can't be cleared now, or None when clearing may go ahead.
+    let internal journalClearRefusal () =
+        task {
+            let! inspection = inspectGraceWatchStatus ()
+
+            if watchBlocksLocalStateChange (Current().RootDirectory) inspection.IsLiveProcess then
+                return Some "Grace Watch is running; stop grace watch before clearing the durable Watch journal."
+            elif inspection.Exists && inspection.ReadError.IsSome then
+                return
+                    Some
+                        "Grace Watch status exists but could not be read; stop grace watch or remove stale Watch IPC before clearing the durable Watch journal."
+            else
+                return None
+        }
+
     /// Executes the clear journal command while refusing to race a live Watch process.
     type ClearJournal() =
         inherit AsynchronousCommandLineAction()
@@ -1011,16 +999,9 @@ module Maintenance =
                 try
                     if parseResult |> verbose then printParseResult parseResult
 
-                    let! inspection = inspectGraceWatchStatus ()
-
-                    if inspection.IsLiveProcess then
-                        return renderMaintenanceError parseResult "Grace Watch is running; stop grace watch before clearing the durable Watch journal."
-                    elif inspection.Exists && inspection.ReadError.IsSome then
-                        return
-                            renderMaintenanceError
-                                parseResult
-                                "Grace Watch status exists but could not be read; stop grace watch or remove stale Watch IPC before clearing the durable Watch journal."
-                    else
+                    match! journalClearRefusal () with
+                    | Some reason -> return renderMaintenanceError parseResult reason
+                    | None ->
                         let! result = Grace.CLI.LocalStateDb.clearWatchJournal (Current().GraceStatusFile)
                         let dto = toClearJournalDto result
 

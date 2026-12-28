@@ -107,11 +107,6 @@ module Repository =
         member val public Force = false with get, set
         member val public DeleteReason = String.Empty with get, set
 
-    /// Represents enable promotion type parameters.
-    type EnablePromotionTypeParameters() =
-        inherit RepositoryParameters()
-        member val public Enabled = false with get, set
-
     /// Looks up 1 to 1000 ReferenceIds, counting repeated IDs.
     type GetReferencesByReferenceIdParameters() =
         inherit RepositoryParameters()
