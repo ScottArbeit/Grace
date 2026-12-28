@@ -4584,18 +4584,25 @@ module Watch =
                                 match candidate.Kind with
                                 | CreatedOrChanged ->
                                     if candidate.RequiresRemovalProof then
-                                        applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
+                                        applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                        |> ignore
 
-                                    applyCreatedOrChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
+                                    applyCreatedOrChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                    |> ignore
                                 | Changed ->
                                     if candidate.RequiresRemovalProof then
-                                        applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
+                                        applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                        |> ignore
 
-                                    applyChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
-                                | Deleted -> applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt |> ignore
+                                    applyChangedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                    |> ignore
+                                | Deleted ->
+                                    applyDeletedLocalObservationCandidate candidate.FullPath candidate.LastSeenAt
+                                    |> ignore
                     | None -> ()
 
-        if claimedCandidate || hasPendingLocalObservationCandidates () then
+        if claimedCandidate
+           || hasPendingLocalObservationCandidates () then
             publishPendingWatchWorkTransitionIfNeeded ()
 
     /// Drains due local candidates at a caller-supplied instant for deterministic Watch tests.

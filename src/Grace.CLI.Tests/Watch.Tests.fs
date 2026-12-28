@@ -2905,11 +2905,7 @@ module WatchTests =
             Watch.setGraceStatusForWatchTests status
             Watch.setLocalObservationCandidateSchedulingForWatchTests true
 
-            (Watch.tryPublishGraceWatchInterprocessFileForCurrentConfidence
-                status
-                directoryIds
-                Services.updateGraceWatchInterprocessFile
-                "test refresh")
+            (Watch.tryPublishGraceWatchInterprocessFileForCurrentConfidence status directoryIds Services.updateGraceWatchInterprocessFile "test refresh")
                 .GetAwaiter()
                 .GetResult()
             |> ignore
@@ -8394,14 +8390,7 @@ module WatchTests =
         let updateIpc _ _ = Task.FromResult(())
 
         let processTask =
-            Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc
+            Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc
 
         processTask.GetAwaiter().GetResult()
 
@@ -8437,14 +8426,7 @@ module WatchTests =
         /// Builds update ipc test data used to exercise CLI watch behavior.
         let updateIpc _ _ = Task.FromResult(())
 
-        (Watch.processChangedFilesWithClients
-            readStatus
-            readStatus
-            upload
-            scanForNoDifferences
-            updateGraceStatusFromDifferences
-            applyIncremental
-            updateIpc)
+        (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
             .GetAwaiter()
             .GetResult()
 
@@ -9395,14 +9377,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -9414,14 +9389,7 @@ module WatchTests =
             afterFirstUpload.FilesToProcess
             |> should equal [| changedFilePath |]
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -9781,6 +9749,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Applies the normalized observation after journal append succeeds.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     ordering.ToArray() |> should equal [| "append" |]
@@ -9906,6 +9875,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Applies only the replayed pending row after startup recovery has completed.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     ordering.ToArray()
@@ -10018,6 +9988,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Applies one coalesced difference while preserving all represented replay sequences.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     differences
@@ -10119,6 +10090,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Fails the test if inconsistent replay rows try to upload content.
                 let upload _ _ = Task.FromException<unit>(InvalidOperationException("inconsistent replay rows should not upload"))
+
                 /// Fails the test if inconsistent replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("inconsistent replay rows should not apply status"))
@@ -10448,6 +10420,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this directory replay scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Fails the test if an orphan directory add reaches status construction.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("orphan directory add should not apply status"))
@@ -10545,6 +10518,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Applies one replayed difference even though startup scan queued the same path afterward.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     differences
@@ -10644,6 +10618,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Applies one replayed difference even though startup scan queued a case variant afterward.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     differences
@@ -10745,6 +10720,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only replay scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Fails the test if stale replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("stale file replay rows should not apply status"))
@@ -10877,6 +10853,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Fails the test if ignored replay rows try to upload live but excluded content.
                 let upload _ _ = Task.FromException<unit>(InvalidOperationException("ignored replay rows should not upload"))
+
                 /// Fails the test if ignored replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("ignored file replay rows should not apply status"))
@@ -10997,6 +10974,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Fails the test if ignored directory replay rows try to upload content.
                 let upload _ _ = Task.FromException<unit>(InvalidOperationException("ignored directory replay rows should not upload"))
+
                 /// Fails the test if ignored directory replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("ignored directory replay rows should not apply status"))
@@ -11118,6 +11096,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Fails the test if changed-kind replay rows try to upload content.
                 let upload _ _ = Task.FromException<unit>(InvalidOperationException("changed-kind replay rows should not upload"))
+
                 /// Fails the test if changed-kind replay rows reach status application after quarantine.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("changed-kind replay rows should not apply status"))
@@ -11224,6 +11203,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this replayed delete scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Applies the replayed pending row that delayed startup recovery queued.
                 let updateGraceStatusFromDifferences currentStatus differences _ =
                     differences
@@ -11261,11 +11241,8 @@ module WatchTests =
                                 updateIpc
                     }
 
-                (Watch.completeStartupRecoveryIfPendingWorkDrainedWithReplayForWatchTests
-                    readStatus
-                    updateIpc
-                    processStartupReplay
-                    (fun () -> Task.FromResult(())))
+                (Watch.completeStartupRecoveryIfPendingWorkDrainedWithReplayForWatchTests readStatus updateIpc processStartupReplay (fun () ->
+                    Task.FromResult(())))
                     .GetAwaiter()
                     .GetResult()
 
@@ -11341,6 +11318,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only replay scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Fails the test if resolved replay work reaches status application.
                 let updateGraceStatusFromDifferences _ _ _ =
                     Task.FromException<GraceStatus option>(InvalidOperationException("resolved replay rows should not apply status"))
@@ -11626,14 +11604,7 @@ module WatchTests =
                 /// Keeps IPC publication deterministic for the replay quarantine test.
                 let updateIpc _ _ = Task.FromResult(())
 
-                (Watch.processChangedFilesWithClients
-                    readStatus
-                    readStatus
-                    upload
-                    cleanScan
-                    updateGraceStatusFromDifferences
-                    applyIncremental
-                    updateIpc)
+                (Watch.processChangedFilesWithClients readStatus readStatus upload cleanScan updateGraceStatusFromDifferences applyIncremental updateIpc)
                     .GetAwaiter()
                     .GetResult()
 
@@ -11726,6 +11697,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Fails the test if unjournaled work reaches status application.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -11901,6 +11873,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Simulates an exception after the journal append succeeds but before status can be trusted.
                 let updateGraceStatusFromDifferences _ _ _ =
                     applyCalls <- applyCalls + 1
@@ -12011,6 +11984,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Simulates successful status application after the corresponding journal append.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -12126,6 +12100,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Simulates a successful status application after only a later journal sequence was appended.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -12231,6 +12206,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Simulates successful status application before the boundary advancement failure.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -12319,6 +12295,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Simulates successful status application before the boundary repair fails.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -12402,6 +12379,7 @@ module WatchTests =
                 let readStatus () = Task.FromResult(status)
                 /// Keeps uploads out of this status-only observation scenario.
                 let upload _ _ = Task.FromResult(())
+
                 /// Simulates cancellation after append and before the commit boundary can advance.
                 let updateGraceStatusFromDifferences currentStatus _ _ =
                     applyCalls <- applyCalls + 1
@@ -13248,14 +13226,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -13631,14 +13602,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -13686,14 +13650,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -13744,14 +13701,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -13794,14 +13744,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -13853,14 +13796,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -13900,14 +13836,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -13952,14 +13881,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -14008,14 +13930,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -14542,14 +14457,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -14605,14 +14513,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -14652,14 +14553,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -14928,14 +14822,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -14989,14 +14876,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15045,14 +14925,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15103,14 +14976,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15190,14 +15056,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15262,14 +15121,7 @@ module WatchTests =
             let applyIncremental _ _ _ = Task.FromResult(())
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15352,14 +15204,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15417,14 +15262,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15467,14 +15305,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15542,14 +15373,7 @@ module WatchTests =
 
             statusIsReadable <- true
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15603,14 +15427,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15662,14 +15479,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -15950,14 +15760,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -16030,14 +15833,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -16096,14 +15892,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -16149,14 +15938,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -16523,14 +16305,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -16809,14 +16584,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForNoDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForNoDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -19756,14 +19524,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -19825,14 +19586,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -19873,14 +19627,7 @@ module WatchTests =
                 let applyIncremental _ _ _ = Task.FromResult(())
                 let updateIpc _ _ = Task.FromResult(())
 
-                (Watch.processChangedFilesWithClients
-                    readStatus
-                    readStatus
-                    upload
-                    recovery
-                    updateGraceStatusFromDifferences
-                    applyIncremental
-                    updateIpc)
+                (Watch.processChangedFilesWithClients readStatus readStatus upload recovery updateGraceStatusFromDifferences applyIncremental updateIpc)
                     .GetAwaiter()
                     .GetResult()
 
@@ -19927,14 +19674,7 @@ module WatchTests =
                 publicationResyncStates.Add(Watch.isGraceWatchResyncPendingForWatchTests ())
                 Services.updateGraceWatchInterprocessFile status (Some(HashSet<DirectoryVersionId>(status.Index.Keys)))
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20323,14 +20063,7 @@ module WatchTests =
             let applyIncremental _ _ _ = Task.FromResult(())
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20449,14 +20182,7 @@ module WatchTests =
 
                 Services.updateGraceWatchInterprocessFile currentStatus directoryIds
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20554,14 +20280,7 @@ module WatchTests =
             Watch.localObservationCandidateSnapshotForWatchTests ()
             |> should equal Array.empty<Watch.WatchObservationCandidate>
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20596,14 +20315,7 @@ module WatchTests =
 
                 Services.updateGraceWatchInterprocessFile currentStatus directoryIds
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20780,14 +20492,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20802,14 +20507,7 @@ module WatchTests =
             uploadCalls |> should equal 0
             applyFromDifferencesCalls |> should equal 1
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20863,14 +20561,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20880,14 +20571,7 @@ module WatchTests =
             Watch.currentGraceWatchRuntimeModeForWatchTests ()
             |> should equal Services.GraceWatchRuntimeMode.Resynchronizing
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20945,14 +20629,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20961,14 +20638,7 @@ module WatchTests =
                 .FilesToProcess
             |> should equal [| filePath |]
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -20983,14 +20653,7 @@ module WatchTests =
                 .FilesToProcess
             |> should equal [| filePath |]
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -21032,14 +20695,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -21072,14 +20728,7 @@ module WatchTests =
             /// Builds update ipc test data used to exercise CLI watch behavior.
             let updateIpc _ _ = Task.FromResult(())
 
-            (Watch.processChangedFilesWithClients
-                readStatus
-                readStatus
-                upload
-                scanForDifferences
-                updateGraceStatusFromDifferences
-                applyIncremental
-                updateIpc)
+            (Watch.processChangedFilesWithClients readStatus readStatus upload scanForDifferences updateGraceStatusFromDifferences applyIncremental updateIpc)
                 .GetAwaiter()
                 .GetResult()
 
@@ -21165,11 +20814,7 @@ module WatchTests =
 
             Watch.requestGraceWatchExplicitResyncForWatchTests "test resync refresh"
 
-            (Watch.tryPublishGraceWatchInterprocessFileForCurrentConfidence
-                status
-                directoryIds
-                Services.updateGraceWatchInterprocessFile
-                "test refresh")
+            (Watch.tryPublishGraceWatchInterprocessFileForCurrentConfidence status directoryIds Services.updateGraceWatchInterprocessFile "test refresh")
                 .GetAwaiter()
                 .GetResult()
             |> ignore
