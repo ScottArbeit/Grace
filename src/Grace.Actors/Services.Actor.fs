@@ -169,11 +169,11 @@ module Services =
     let internal shardBlobHostForConfiguredHost (accountName: string) (configuredHost: string) =
         let firstDot = configuredHost.IndexOf('.')
 
-        if firstDot > 0
-           && configuredHost
-               .Substring(firstDot)
-                  .IndexOf(".blob.", StringComparison.OrdinalIgnoreCase)
-              >= 0 then
+        if
+            firstDot > 0
+            && configuredHost.Substring(firstDot).IndexOf(".blob.", StringComparison.OrdinalIgnoreCase)
+               >= 0
+        then
             $"{accountName}{configuredHost.Substring(firstDot)}"
         else
             $"{accountName}.blob.core.windows.net"
@@ -186,12 +186,7 @@ module Services =
             Uri($"{configuredEndpoint.AbsoluteUri.TrimEnd('/')}/{containerAndObjectPath.TrimStart('/')}")
             |> normalizeLocalAzuriteBlobUri accountName
         else
-            UriBuilder(
-                configuredEndpoint.Scheme,
-                shardBlobHostForConfiguredHost accountName configuredEndpoint.Host,
-                -1,
-                containerAndObjectPath.TrimStart('/')
-            )
+            UriBuilder(configuredEndpoint.Scheme, shardBlobHostForConfiguredHost accountName configuredEndpoint.Host, -1, containerAndObjectPath.TrimStart('/'))
                 .Uri
 
     /// Coordinates storage shared key credential for shard logic for the Services workflow.
@@ -242,10 +237,7 @@ module Services =
 
     /// Resolves version hash prefix matches data required by the Services workflow.
     let internal resolveVersionHashPrefixMatches<'T> (matches: seq<'T>) : VersionHashPrefixResolution<'T> =
-        let boundedMatches =
-            matches
-            |> Seq.truncate maxVersionHashPrefixResolutionMatches
-            |> Seq.toArray
+        let boundedMatches = matches |> Seq.truncate maxVersionHashPrefixResolutionMatches |> Seq.toArray
 
         match boundedMatches.Length with
         | 0 -> NoMatches
@@ -332,12 +324,10 @@ module Services =
                 message.Subject <- "GraceEvent"
                 message.CorrelationId <- metadata.CorrelationId
                 message.MessageId <- messageId
-                message.ApplicationProperties[ "graceEventType" ] <- getDiscriminatedUnionFullName graceEvent
+                message.ApplicationProperties["graceEventType"] <- getDiscriminatedUnionFullName graceEvent
 
-                for property in
-                    metadata.Properties
-                    |> Seq.sortBy (fun property -> property.Key) do
-                    message.ApplicationProperties[ property.Key ] <- property.Value
+                for property in metadata.Properties |> Seq.sortBy (fun property -> property.Key) do
+                    message.ApplicationProperties[property.Key] <- property.Value
 
                 let sender = exactServiceBusSenders.GetOrAdd(settings.TopicName, (fun topicName -> serviceBusClient.Value.CreateSender topicName))
                 do! sender.SendMessageAsync(message, cancellationToken)
@@ -375,11 +365,7 @@ module Services =
                      (Environment.GetEnvironmentVariable RepositoryIdVariable
                       |> Option.ofObj
                       |> Option.defaultValue String.Empty)
-                         .Split(
-                             ';',
-                             StringSplitOptions.RemoveEmptyEntries
-                             ||| StringSplitOptions.TrimEntries
-                         )
+                         .Split(';', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
                      |> Array.choose (fun entry ->
                          let parts = entry.Split('@')
 
@@ -446,10 +432,10 @@ module Services =
                         message.Subject <- "GraceEvent"
                         message.CorrelationId <- metadata.CorrelationId
                         message.MessageId <- $"{metadata.CorrelationId}-{getCurrentInstant().ToUnixTimeMilliseconds()}" //Guid.NewGuid().ToString("N")
-                        message.ApplicationProperties[ "graceEventType" ] <- getDiscriminatedUnionFullName graceEvent
+                        message.ApplicationProperties["graceEventType"] <- getDiscriminatedUnionFullName graceEvent
 
                         for kvp in metadata.Properties do
-                            message.ApplicationProperties[ kvp.Key ] <- kvp.Value
+                            message.ApplicationProperties[kvp.Key] <- kvp.Value
 
                         BranchDeletionSendFault.throwIfRefused graceEvent metadata
                         do! serviceBusSender.Value.SendMessageAsync(message)
@@ -462,8 +448,7 @@ module Services =
                         )
 
                         return true
-                    with
-                    | ex ->
+                    with ex ->
                         log.LogError(
                             ex,
                             "{CurrentInstant}: Failed publishing GraceEvent via Azure Service Bus. CorrelationId: {CorrelationId}; EventType: {EventType}.",
@@ -524,11 +509,7 @@ module Services =
     let internal routeToRepositoryPartition (options: QueryRequestOptions) (repositoryId: RepositoryId) =
         let routed = options.ShallowCopy() :?> QueryRequestOptions
 
-        routed.PartitionKey <-
-            PartitionKeyBuilder()
-                .Add(string repositoryId)
-                .Add(StateName.Reference)
-                .Build()
+        routed.PartitionKey <- PartitionKeyBuilder().Add(string repositoryId).Add(StateName.Reference).Build()
 
         routed
 
@@ -578,11 +559,7 @@ module Services =
 
             let routed = options.ShallowCopy() :?> QueryRequestOptions
 
-            routed.PartitionKey <-
-                PartitionKeyBuilder()
-                    .Add(string repositoryId)
-                    .Add(StateName.AccessControl)
-                    .Build()
+            routed.PartitionKey <- PartitionKeyBuilder().Add(string repositoryId).Add(StateName.AccessControl).Build()
 
             use iterator = container.GetItemQueryIterator<string>(query, requestOptions = routed)
             let branchIds = HashSet<BranchId>()
@@ -594,10 +571,7 @@ module Services =
                     match scopeKey.Split(':') with
                     | [| "branch"; _; _; scopeRepositoryId; scopeBranchId |] ->
                         match Guid.TryParse scopeRepositoryId, Guid.TryParse scopeBranchId with
-                        | (true, actualRepositoryId), (true, branchId) when
-                            actualRepositoryId = repositoryId
-                            && branchId <> Guid.Empty
-                            ->
+                        | (true, actualRepositoryId), (true, branchId) when actualRepositoryId = repositoryId && branchId <> Guid.Empty ->
                             branchIds.Add branchId |> ignore
                         | _ -> invalidOp "AccessControl query returned an invalid Branch scope for the Repository."
                     | _ -> invalidOp "AccessControl query returned an invalid Branch scope."
@@ -661,8 +635,8 @@ module Services =
                 let blobClient = containerClient.GetBlobClient(blobPath)
                 let! deleted = blobClient.DeleteIfExistsAsync()
                 return Ok deleted.Value
-            with
-            | ex -> return Error(GraceError.Create $"Artifact payload could not be deleted from object storage: {ex.Message}" correlationId)
+            with ex ->
+                return Error(GraceError.Create $"Artifact payload could not be deleted from object storage: {ex.Message}" correlationId)
         }
 
     /// Reads one Artifact Blob's stored length with a single properties request. This doesn't use getContainerClient, because
@@ -696,7 +670,7 @@ module Services =
         task {
             match StoragePoolRouting.validateShard correlationId shard with
             | Error error -> return Error error
-            | Ok () ->
+            | Ok() ->
                 let key = $"CasCon:{shard.StorageAccountName}-{shard.StorageContainerName}"
 
                 let! blobContainerClient =
@@ -746,7 +720,7 @@ module Services =
         | Ok decodedBlock ->
             match ContentBlockFormat.validateAddress contentBlockAddress decodedBlock with
             | Error error -> Error(contentBlockPayloadValidationError contentBlockAddress error correlationId)
-            | Ok () -> Ok decodedBlock
+            | Ok() -> Ok decodedBlock
 
     /// Implements content block payloads are equivalent for staged and existing content blocks.
     let private contentBlockPayloadsAreEquivalent (expected: ContentBlockFormat.DecodedContentBlock) (actual: ContentBlockFormat.DecodedContentBlock) =
@@ -772,8 +746,7 @@ module Services =
                 | Ok blobClient ->
                     let! downloadResult = blobClient.DownloadContentAsync()
                     return Ok(downloadResult.Value.Content.ToArray(), Some(downloadResult.Value.Details.ETag.ToString()))
-            with
-            | :? RequestFailedException as ex ->
+            with :? RequestFailedException as ex ->
                 return Error(GraceError.Create $"ContentBlock payload could not be read from object storage: {ex.Message}" correlationId)
         }
 
@@ -807,9 +780,10 @@ module Services =
                     | :? RequestFailedException as ex when isExistingBlobConflict ex ->
                         match! readContentBlockPayloadFromPlacement placement correlationId with
                         | Error error -> return Error error
-                        | Ok (existing, tag) ->
-                            match decodeContentBlockPayload address existing correlationId, decodeContentBlockPayload address confirmation.Payload correlationId
-                                with
+                        | Ok(existing, tag) ->
+                            match
+                                decodeContentBlockPayload address existing correlationId, decodeContentBlockPayload address confirmation.Payload correlationId
+                            with
                             | Error error, _ ->
                                 return
                                     Error(
@@ -848,27 +822,25 @@ module Services =
                 | Ok blobClient ->
                     let! deleted = blobClient.DeleteIfExistsAsync()
                     return Ok deleted.Value
-            with
-            | :? RequestFailedException as ex ->
+            with :? RequestFailedException as ex ->
                 return Error(GraceError.Create $"ContentBlock payload could not be deleted from object storage: {ex.Message}" correlationId)
         }
 
     /// Deletes upload session staging payloads for route data from Services storage.
     let deleteUploadSessionStagingPayloadsForRoute (route: StoragePoolRouting.StoragePoolRoute) (session: UploadSessionDto) correlationId =
         task {
-            if session.UploadSessionId = UploadSessionId.Empty
-               || session.RepositoryId = RepositoryId.Empty
-               || isNull session.BlockUploadIntents
-               || session.BlockUploadIntents.Length = 0 then
+            if
+                session.UploadSessionId = UploadSessionId.Empty
+                || session.RepositoryId = RepositoryId.Empty
+                || isNull session.BlockUploadIntents
+                || session.BlockUploadIntents.Length = 0
+            then
                 return Ok 0
             else
                 let distinctAddresses =
                     session.BlockUploadIntents
                     |> Array.choose (fun intent ->
-                        if
-                            isNull (box intent)
-                            || String.IsNullOrWhiteSpace intent.ContentBlockAddress
-                        then
+                        if isNull (box intent) || String.IsNullOrWhiteSpace intent.ContentBlockAddress then
                             None
                         else
                             Some intent.ContentBlockAddress)
@@ -878,12 +850,13 @@ module Services =
                 let mutable firstError = None
                 let mutable index = 0
 
-                while index < distinctAddresses.Length
-                      && firstError.IsNone do
+                while index < distinctAddresses.Length && firstError.IsNone do
                     let placement = getContentBlockStagingPlacement route session.RepositoryId session.UploadSessionId distinctAddresses[index] None
 
                     match! deleteAzureContentBlockPlacementIfExists placement correlationId with
-                    | Ok deleted -> if deleted then deletedCount <- deletedCount + 1
+                    | Ok deleted ->
+                        if deleted then
+                            deletedCount <- deletedCount + 1
                     | Error error -> firstError <- Some error
 
                     index <- index + 1
@@ -896,10 +869,12 @@ module Services =
     /// Deletes upload session staging payloads data from Services storage.
     let deleteUploadSessionStagingPayloads (session: UploadSessionDto) correlationId =
         task {
-            if session.UploadSessionId = UploadSessionId.Empty
-               || session.RepositoryId = RepositoryId.Empty
-               || isNull session.BlockUploadIntents
-               || session.BlockUploadIntents.Length = 0 then
+            if
+                session.UploadSessionId = UploadSessionId.Empty
+                || session.RepositoryId = RepositoryId.Empty
+                || isNull session.BlockUploadIntents
+                || session.BlockUploadIntents.Length = 0
+            then
                 return Ok 0
             else
                 match resolveUploadSessionStoragePoolRoute session.RepositoryId session.StoragePoolId correlationId with
@@ -1003,7 +978,7 @@ module Services =
         task {
             match StoragePoolRouting.validateShard correlationId route.Shard with
             | Error error -> return Error error
-            | Ok () when
+            | Ok() when
                 not AzureEnvironment.useManagedIdentityForStorage
                 && not (StoragePoolRouting.sharedKeyCanSignShard route.Shard)
                 ->
@@ -1013,7 +988,7 @@ module Services =
                             $"StorageShard '{route.Shard.StorageAccountName}/{route.Shard.StorageContainerName}' cannot be signed with the configured shared-key account '{AzureEnvironment.storageEndpoints.AccountName}'. Configure managed identity for cross-account CAS SAS."
                             correlationId
                     )
-            | Ok () ->
+            | Ok() ->
                 match! getCasContainerClient route.Shard correlationId with
                 | Error error -> return Error error
                 | Ok blobContainerClient ->
@@ -1116,9 +1091,7 @@ module Services =
          ||| BlobSasPermissions.Tag
          ||| BlobSasPermissions.Read)
 
-    let azureBlobCreatePermissions =
-        (BlobSasPermissions.Create
-         ||| BlobSasPermissions.Write)
+    let azureBlobCreatePermissions = (BlobSasPermissions.Create ||| BlobSasPermissions.Write)
 
     /// Gets a full Uri, including shared access signature, for writing from the object storage provider.
     let getUriWithWriteSharedAccessSignature (repositoryDto: RepositoryDto) (blobName: string) (correlationId: CorrelationId) =
@@ -1190,8 +1163,7 @@ module Services =
                 for id, currentName, createdName in page do
                     if current.IsNone && matches currentName then
                         current <- Some id
-                    elif fallback.IsNone
-                         && Option.exists matches createdName then
+                    elif fallback.IsNone && Option.exists matches createdName then
                         fallback <- Some id
 
             return current |> Option.orElse fallback
@@ -1199,14 +1171,11 @@ module Services =
 
     /// Consume one query iterator, folding only the candidate histories returned by each page.
     let private storedNameHolder name (iterator: FeedIterator<'T>) names =
-        findNameHolder
-            name
-            (fun () -> iterator.HasMoreResults)
-            (fun () ->
-                task {
-                    let! page = iterator.ReadNextAsync()
-                    return page.Resource |> Seq.map names
-                })
+        findNameHolder name (fun () -> iterator.HasMoreResults) (fun () ->
+            task {
+                let! page = iterator.ReadNextAsync()
+                return page.Resource |> Seq.map names
+            })
 
     /// Read the Owner name grain or rebuild it from saved events under the same key used by a rename.
     let private lookupOwnerIdByName (ownerName: string) (correlationId: CorrelationId) =
@@ -1236,7 +1205,7 @@ module Services =
                                     .WithParameter("@partitionKey", StateName.Owner)
 
                             use iterator =
-                                DefaultRetryPolicy.Execute (fun () ->
+                                DefaultRetryPolicy.Execute(fun () ->
                                     cosmosContainer.GetItemQueryIterator<OwnerEventValue>(queryDefinition, requestOptions = queryRequestOptions))
 
                             return! storedNameHolder ownerName iterator (fun row -> ownerNames row.State)
@@ -1245,7 +1214,8 @@ module Services =
 
                 match holder with
                 | Some ownerId ->
-                    if cached.IsNone then do! actor.SetOwnerId ownerId correlationId
+                    if cached.IsNone then
+                        do! actor.SetOwnerId ownerId correlationId
 
                     memoryCache.CreateOwnerNameEntry ownerName ownerId
                     memoryCache.CreateOwnerIdEntry ownerId MemoryCache.Exists
@@ -1299,10 +1269,7 @@ module Services =
         task {
             let mutable ownerGuid = Guid.Empty
 
-            if
-                not <| String.IsNullOrEmpty(ownerId)
-                && Guid.TryParse(ownerId, &ownerGuid)
-            then
+            if not <| String.IsNullOrEmpty(ownerId) && Guid.TryParse(ownerId, &ownerGuid) then
                 // Check if we have this owner id in MemoryCache.
                 match memoryCache.GetOwnerIdEntry ownerGuid with
                 | Some value ->
@@ -1375,13 +1342,11 @@ module Services =
 
     /// Stop after the first row or the final empty page.
     let private firstStoredRow (iterator: FeedIterator<'T>) =
-        firstQueryRow
-            (fun () -> iterator.HasMoreResults)
-            (fun () ->
-                task {
-                    let! page = iterator.ReadNextAsync()
-                    return page.Resource
-                })
+        firstQueryRow (fun () -> iterator.HasMoreResults) (fun () ->
+            task {
+                let! page = iterator.ReadNextAsync()
+                return page.Resource
+            })
 
     /// Looks up an organization name under an owner, past the MemoryCache: in its OrganizationName actor, then in storage,
     ///   and publishes what it finds. Callers hold the name's gate; see resolveOrganizationId.
@@ -1462,18 +1427,13 @@ module Services =
                     // Hold the name's gate from the lookup through publishing, so a physical deletion of this name can't
                     //   run between them and have its ID published again after its cleanup.
                     return!
-                        lookupUnderNameGate
-                            nameLookupGate
-                            [
-                                organizationNameKey ownerId organizationName
-                            ]
-                            (fun () ->
-                                task {
-                                    // Another lookup may have published this name while this one waited.
-                                    match memoryCache.GetOrganizationNameEntry ownerId organizationName with
-                                    | Some organizationGuid -> return Some $"{organizationGuid}"
-                                    | None -> return! lookupOrganizationIdByName ownerId organizationName correlationId
-                                })
+                        lookupUnderNameGate nameLookupGate [ organizationNameKey ownerId organizationName ] (fun () ->
+                            task {
+                                // Another lookup may have published this name while this one waited.
+                                match memoryCache.GetOrganizationNameEntry ownerId organizationName with
+                                | Some organizationGuid -> return Some $"{organizationGuid}"
+                                | None -> return! lookupOrganizationIdByName ownerId organizationName correlationId
+                            })
         }
 
     /// Reads the owner and organization Grace recorded for a repository, from the repository's own record. None means no
@@ -1532,10 +1492,7 @@ module Services =
             let repositoryGuid = Guid.Parse(repositoryId)
 
             match! getRecordedRepositoryScope repositoryGuid correlationId with
-            | Some (recordedOwnerId, recordedOrganizationId) when
-                recordedOwnerId = ownerId
-                && recordedOrganizationId = organizationId
-                ->
+            | Some(recordedOwnerId, recordedOrganizationId) when recordedOwnerId = ownerId && recordedOrganizationId = organizationId ->
                 memoryCache.CreateRepositoryIdEntry ownerId organizationId repositoryGuid MemoryCache.Exists
                 return Some repositoryGuid
             | _ -> return None
@@ -1621,18 +1578,13 @@ module Services =
                     // Hold the name's gate from the lookup through publishing, so a physical deletion of this name can't
                     //   run between them and have its ID published again after its cleanup.
                     return!
-                        lookupUnderNameGate
-                            nameLookupGate
-                            [
-                                repositoryNameKey ownerId organizationId repositoryName
-                            ]
-                            (fun () ->
-                                task {
-                                    // Another lookup may have published this name while this one waited.
-                                    match memoryCache.GetRepositoryNameEntry ownerId organizationId repositoryName with
-                                    | Some repositoryGuid -> return Some repositoryGuid
-                                    | None -> return! lookupRepositoryIdByName ownerId organizationId repositoryName correlationId
-                                })
+                        lookupUnderNameGate nameLookupGate [ repositoryNameKey ownerId organizationId repositoryName ] (fun () ->
+                            task {
+                                // Another lookup may have published this name while this one waited.
+                                match memoryCache.GetRepositoryNameEntry ownerId organizationId repositoryName with
+                                | Some repositoryGuid -> return Some repositoryGuid
+                                | None -> return! lookupRepositoryIdByName ownerId organizationId repositoryName correlationId
+                            })
         }
 
     /// Checks whether a branch exists by querying the actor, and updates the MemoryCache with the result.
@@ -1799,11 +1751,9 @@ module Services =
                         while iterator.HasMoreResults do
                             let! results = iterator.ReadNextAsync()
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let eventsForAllOrganizations = results.Resource
 
@@ -1812,23 +1762,21 @@ module Services =
                                 let organizationDto =
                                     eventsForOneOrganization.State
                                     |> Seq.fold
-                                        (fun organizationDto organizationEvent ->
-                                            organizationDto
-                                            |> OrganizationDto.UpdateDto organizationEvent)
+                                        (fun organizationDto organizationEvent -> organizationDto |> OrganizationDto.UpdateDto organizationEvent)
                                         OrganizationDto.Default
 
                                 organizations.Add(organizationDto))
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            (indexMetrics.Length >= 2)
+                            && (requestCharge.Length >= 2)
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
                 finally
@@ -1836,10 +1784,7 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
-            return
-                organizations
-                    .OrderBy(fun o -> o.OrganizationName)
-                    .ToArray()
+            return organizations.OrderBy(fun o -> o.OrganizationName).ToArray()
         }
 
     /// Checks the current name of each Organization under this Owner, including logically deleted Organizations.
@@ -1866,11 +1811,7 @@ module Services =
 
                     let options = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
 
-                    options.PartitionKey <-
-                        PartitionKeyBuilder()
-                            .Add(StateName.Organization)
-                            .Add(StateName.Organization)
-                            .Build()
+                    options.PartitionKey <- PartitionKeyBuilder().Add(StateName.Organization).Add(StateName.Organization).Build()
 
                     use iterator = cosmosContainer.GetItemQueryIterator<OrganizationEventValue>(queryDefinition, requestOptions = options)
                     let mutable held = false
@@ -1885,15 +1826,12 @@ module Services =
                                     history.State
                                     |> Array.fold (fun dto event -> OrganizationDto.UpdateDto event dto) OrganizationDto.Default
 
-                                not (
-                                    renamingId
-                                    |> Option.contains current.OrganizationId
-                                )
+                                not (renamingId |> Option.contains current.OrganizationId)
                                 && String.Equals(current.OrganizationName, organizationName, StringComparison.OrdinalIgnoreCase))
 
                     return Ok(not held)
-                with
-                | ex -> return Error $"{ExceptionResponse.Create ex}"
+                with ex ->
+                    return Error $"{ExceptionResponse.Create ex}"
             | MongoDB -> return Ok false
         }
 
@@ -1910,14 +1848,9 @@ module Services =
         |> Seq.exists (fun repositoryEvents ->
             let repositoryDto =
                 repositoryEvents
-                |> Array.fold
-                    (fun repositoryDto repositoryEvent ->
-                        repositoryDto
-                        |> RepositoryDto.UpdateDto repositoryEvent)
-                    RepositoryDto.Default
+                |> Array.fold (fun repositoryDto repositoryEvent -> repositoryDto |> RepositoryDto.UpdateDto repositoryEvent) RepositoryDto.Default
 
-            Some repositoryDto.RepositoryId
-            <> excludedRepositoryId
+            Some repositoryDto.RepositoryId <> excludedRepositoryId
             && String.Equals(repositoryDto.RepositoryName, repositoryName, StringComparison.OrdinalIgnoreCase))
 
     /// Checks whether no repository in the organization other than excludedRepositoryId holds the specified name.
@@ -1963,8 +1896,8 @@ module Services =
                         |> Seq.iter (fun eventsForOneRepository -> repositoryEventHistories.Add(eventsForOneRepository.State))
 
                     return Ok(not (repositoryNameIsHeld excludedRepositoryId repositoryName repositoryEventHistories))
-                with
-                | ex -> return Error $"{ExceptionResponse.Create ex}"
+                with ex ->
+                    return Error $"{ExceptionResponse.Create ex}"
             | MongoDB -> return Ok false
         }
 
@@ -2017,11 +1950,9 @@ module Services =
                         while iterator.HasMoreResults do
                             let! results = iterator.ReadNextAsync()
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let eventsForAllRepositories = results.Resource
 
@@ -2030,23 +1961,21 @@ module Services =
                                 let repositoryDto =
                                     eventsForOneRepository.State
                                     |> Array.fold
-                                        (fun repositoryDto repositoryEvent ->
-                                            repositoryDto
-                                            |> RepositoryDto.UpdateDto repositoryEvent)
+                                        (fun repositoryDto repositoryEvent -> repositoryDto |> RepositoryDto.UpdateDto repositoryEvent)
                                         RepositoryDto.Default
 
                                 repositories.Add(repositoryDto))
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            (indexMetrics.Length >= 2)
+                            && (requestCharge.Length >= 2)
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
                 finally
@@ -2054,10 +1983,7 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
-            return
-                repositories
-                    .OrderBy(fun r -> r.RepositoryName)
-                    .ToArray()
+            return repositories.OrderBy(fun r -> r.RepositoryName).ToArray()
         }
 
     /// Coordinates is not deleted reference logic for the Services workflow.
@@ -2135,9 +2061,7 @@ module Services =
         correlationId
         (row: DirectoryVersionEventValue)
         =
-        if isNull (box row)
-           || isNull row.State
-           || row.State.Length = 0 then
+        if isNull (box row) || isNull row.State || row.State.Length = 0 then
             raise (InvalidDataException "DirectoryVersion source is missing Created data.")
 
         let created =
@@ -2147,10 +2071,12 @@ module Services =
                 | DirectoryVersionEventType.Created directory -> Some directory
                 | _ -> None)
 
-        if created.Length <> 1
-           || (match row.State[0].Event with
-               | DirectoryVersionEventType.Created _ -> false
-               | _ -> true) then
+        if
+            created.Length <> 1
+            || (match row.State[0].Event with
+                | DirectoryVersionEventType.Created _ -> false
+                | _ -> true)
+        then
             raise (InvalidDataException "DirectoryVersion source must start with exactly one Created event.")
 
         let directory =
@@ -2158,13 +2084,15 @@ module Services =
              |> Array.fold (fun dto event -> DirectoryVersionDto.UpdateDto event dto) DirectoryVersionDto.Default)
                 .DirectoryVersion
 
-        if isNull (box directory)
-           || directory.DirectoryVersionId = Guid.Empty
-           || directory.CreatedAt = Constants.DefaultTimestamp
-           || directory.OwnerId <> scope.OwnerId
-           || directory.OrganizationId <> scope.OrganizationId
-           || directory.RepositoryId <> scope.RepositoryId
-           || isNull directory.Files then
+        if
+            isNull (box directory)
+            || directory.DirectoryVersionId = Guid.Empty
+            || directory.CreatedAt = Constants.DefaultTimestamp
+            || directory.OwnerId <> scope.OwnerId
+            || directory.OrganizationId <> scope.OrganizationId
+            || directory.RepositoryId <> scope.RepositoryId
+            || isNull directory.Files
+        then
             raise (InvalidDataException "DirectoryVersion source is incomplete or does not match the requested scope.")
 
         directory.Files
@@ -2185,7 +2113,7 @@ module Services =
             | FileContentReferenceType.FileManifest, Some manifest ->
                 match validateManifest correlationId file manifest with
                 | Error error -> raise (InvalidDataException error.Error)
-                | Ok () -> struct ("manifest", manifest.StoragePoolId, manifest.ManifestAddress), manifest.Size
+                | Ok() -> struct ("manifest", manifest.StoragePoolId, manifest.ManifestAddress), manifest.Size
             | _ -> raise (InvalidDataException "DirectoryVersion contains an inconsistent content reference."))
 
     /// Counts distinct declarations to exhaustion, using the existing manifest validator and caller cancellation.
@@ -2212,9 +2140,7 @@ module Services =
                 while index < rows.Length do
                     cancellationToken.ThrowIfCancellationRequested()
 
-                    use entries =
-                        (directoryVersionDeclarations validateManifest scope correlationId rows[index])
-                            .GetEnumerator()
+                    use entries = (directoryVersionDeclarations validateManifest scope correlationId rows[index]).GetEnumerator()
 
                     while entries.MoveNext() do
                         cancellationToken.ThrowIfCancellationRequested()
@@ -2254,8 +2180,7 @@ module Services =
         requireFields [ "State" ] document
         let state = document.GetProperty "State"
 
-        if state.ValueKind <> JsonValueKind.Array
-           || state.GetArrayLength() = 0 then
+        if state.ValueKind <> JsonValueKind.Array || state.GetArrayLength() = 0 then
             raise (InvalidDataException "DirectoryVersion source is missing Created data.")
 
         let first = state[0]
@@ -2281,14 +2206,7 @@ module Services =
 
         files.EnumerateArray()
         |> Seq.iter (fun file ->
-            requireFields
-                [
-                    "RelativePath"
-                    "Sha256Hash"
-                    "Blake3Hash"
-                    "ContentReference"
-                ]
-                file
+            requireFields [ "RelativePath"; "Sha256Hash"; "Blake3Hash"; "ContentReference" ] file
 
             requireFields [ "ReferenceType"; "Manifest" ] (file.GetProperty "ContentReference")
             let mutable size = Unchecked.defaultof<JsonElement>
@@ -2296,15 +2214,14 @@ module Services =
 
             if
                 file.TryGetProperty("Size", &size)
-                && (size.ValueKind <> JsonValueKind.Number
-                    || not (size.TryGetInt64(&bytes)))
+                && (size.ValueKind <> JsonValueKind.Number || not (size.TryGetInt64(&bytes)))
             then
                 raise (InvalidDataException "DirectoryVersion file Size must be an integer or omitted for zero."))
 
         try
             JsonSerializer.Deserialize<DirectoryVersionEventValue>(document.GetRawText(), Constants.JsonSerializerOptions)
-        with
-        | :? JsonException as error -> raise (InvalidDataException("DirectoryVersion source could not be decoded.", error))
+        with :? JsonException as error ->
+            raise (InvalidDataException("DirectoryVersion source could not be decoded.", error))
 
     /// Enumerates only the configured repository partition and DirectoryVersion grain without provisioning storage.
     let internal readDirectoryVersionSizeFromContainer (container: Container) validateManifest (scope: UsageScope) correlationId cancellationToken =
@@ -2324,11 +2241,7 @@ module Services =
                         task {
                             let! page = iterator.ReadNextAsync token
 
-                            return
-                                page.Resource
-                                |> Seq.map decodeDirectoryVersionSizeDocument
-                                |> Seq.toArray,
-                                iterator.HasMoreResults
+                            return page.Resource |> Seq.map decodeDirectoryVersionSizeDocument |> Seq.toArray, iterator.HasMoreResults
                         })
                     scope
                     correlationId
@@ -2374,19 +2287,12 @@ module Services =
                 let content = description.GetProperty "TextContent"
 
                 if content.ValueKind <> JsonValueKind.Null then
-                    requireFields
-                        [
-                            "TextContentId"
-                            "Blake3Hash"
-                            "Utf8ByteLength"
-                        ]
-                        content
+                    requireFields [ "TextContentId"; "Blake3Hash"; "Utf8ByteLength" ] content
 
         requireFields [ "State" ] document
         let state = document.GetProperty "State"
 
-        if state.ValueKind <> JsonValueKind.Array
-           || state.GetArrayLength() = 0 then
+        if state.ValueKind <> JsonValueKind.Array || state.GetArrayLength() = 0 then
             raise (InvalidDataException "WorkItem source is missing Created data.")
 
         state.EnumerateArray()
@@ -2400,15 +2306,7 @@ module Services =
             let mutable payload = Unchecked.defaultof<JsonElement>
 
             if event.TryGetProperty("created", &payload) then
-                requireFields
-                    [
-                        "workItemId"
-                        "ownerId"
-                        "organizationId"
-                        "repositoryId"
-                        "description"
-                    ]
-                    payload
+                requireFields [ "workItemId"; "ownerId"; "organizationId"; "repositoryId"; "description" ] payload
 
                 requireDescription true (payload.GetProperty "description")
             elif
@@ -2419,8 +2317,8 @@ module Services =
 
         try
             JsonSerializer.Deserialize<Grace.Types.WorkItem.WorkItemEvent array>(state.GetRawText(), Grace.Shared.Constants.JsonSerializerOptions)
-        with
-        | :? JsonException as error -> raise (InvalidDataException("WorkItem source could not be decoded.", error))
+        with :? JsonException as error ->
+            raise (InvalidDataException("WorkItem source could not be decoded.", error))
 
     /// Validates the document's Created authority and returns all retained description references, including superseded content.
     let private textContentDeclarations (scope: UsageScope) (events: Grace.Types.WorkItem.WorkItemEvent array) =
@@ -2439,7 +2337,7 @@ module Services =
             raise (InvalidDataException "WorkItem source must contain exactly one Created event.")
 
         match events[0].Event with
-        | Grace.Types.WorkItem.WorkItemEventType.Created (workItemId, _, ownerId, organizationId, repositoryId, _, _) when
+        | Grace.Types.WorkItem.WorkItemEventType.Created(workItemId, _, ownerId, organizationId, repositoryId, _, _) when
             workItemId <> Guid.Empty
             && ownerId = scope.OwnerId
             && organizationId = scope.OrganizationId
@@ -2451,22 +2349,16 @@ module Services =
         events
         |> Seq.choose (fun event ->
             match event.Event with
-            | Grace.Types.WorkItem.WorkItemEventType.Created (_, _, _, _, _, _, description) -> description
+            | Grace.Types.WorkItem.WorkItemEventType.Created(_, _, _, _, _, _, description) -> description
             | Grace.Types.WorkItem.WorkItemEventType.DescriptionSet description ->
-                if
-                    isNull (box description)
-                    || description.TextContent.IsNone
-                then
+                if isNull (box description) || description.TextContent.IsNone then
                     raise (InvalidDataException "A retained description set is missing its TextContent reference.")
 
                 Some description
             | Grace.Types.WorkItem.WorkItemEventType.DescriptionCleared description -> Some description
             | _ -> None)
         |> Seq.map (fun description ->
-            if
-                isNull (box description)
-                || description.DescriptionId = Guid.Empty
-            then
+            if isNull (box description) || description.DescriptionId = Guid.Empty then
                 raise (InvalidDataException "WorkItem source contains an invalid description identity.")
 
             description.TextContent)
@@ -2492,9 +2384,7 @@ module Services =
                 while index < rows.Length do
                     cancellationToken.ThrowIfCancellationRequested()
 
-                    use entries =
-                        (textContentDeclarations scope rows[index])
-                            .GetEnumerator()
+                    use entries = (textContentDeclarations scope rows[index]).GetEnumerator()
 
                     while entries.MoveNext() do
                         cancellationToken.ThrowIfCancellationRequested()
@@ -2544,11 +2434,7 @@ module Services =
                         task {
                             let! page = iterator.ReadNextAsync token
 
-                            return
-                                page.Resource
-                                |> Seq.map decodeTextContentSizeDocument
-                                |> Seq.toArray,
-                                iterator.HasMoreResults
+                            return page.Resource |> Seq.map decodeTextContentSizeDocument |> Seq.toArray, iterator.HasMoreResults
                         })
                     scope
                     cancellationToken
@@ -2588,28 +2474,26 @@ module Services =
             raise (InvalidDataException "Artifact State must be an array.")
 
         for snapshot in state.EnumerateArray() do
-            for name in
-                [
-                    "ArtifactId"
-                    "OwnerId"
-                    "OrganizationId"
-                    "RepositoryId"
-                ] do
+            for name in [ "ArtifactId"; "OwnerId"; "OrganizationId"; "RepositoryId" ] do
                 let value = require name snapshot
                 let mutable id = Guid.Empty
 
-                if value.ValueKind <> JsonValueKind.String
-                   || not (value.TryGetGuid(&id))
-                   || id = Guid.Empty then
+                if
+                    value.ValueKind <> JsonValueKind.String
+                    || not (value.TryGetGuid(&id))
+                    || id = Guid.Empty
+                then
                     raise (InvalidDataException "Artifact source identity is invalid.")
 
             for name in [ "Size"; "CreatedAtUnixTimeTicks" ] do
                 let value = require name snapshot
                 let mutable number = 0L
 
-                if value.ValueKind <> JsonValueKind.Number
-                   || not (value.TryGetInt64(&number))
-                   || (name = "Size" && number < 0L) then
+                if
+                    value.ValueKind <> JsonValueKind.Number
+                    || not (value.TryGetInt64(&number))
+                    || (name = "Size" && number < 0L)
+                then
                     raise (InvalidDataException "Artifact declaration is invalid.")
 
             for name in [ "Event"; "BlobPath" ] do
@@ -2623,20 +2507,20 @@ module Services =
 
         try
             JsonSerializer.Deserialize<Grace.Types.Artifact.ArtifactEvent array>(state.GetRawText(), Constants.JsonSerializerOptions)
-        with
-        | :? JsonException as error -> raise (InvalidDataException("Artifact source could not be decoded.", error))
+        with :? JsonException as error ->
+            raise (InvalidDataException("Artifact source could not be decoded.", error))
 
     /// Projects one surviving stream and rejects a change of identity or scope inside it.
     let internal projectArtifactSize (scope: UsageScope) (events: Grace.Types.Artifact.ArtifactEvent array) =
-        if isNull events then raise (InvalidDataException "Artifact State is missing.")
+        if isNull events then
+            raise (InvalidDataException "Artifact State is missing.")
 
         if events.Length = 0 then
             None
         else
             let first = events[0]
 
-            if first.Event
-               <> Grace.Types.Artifact.ArtifactEventNames.Created then
+            if first.Event <> Grace.Types.Artifact.ArtifactEventNames.Created then
                 raise (InvalidDataException "Artifact stream must start with Created.")
 
             let mutable projected = Grace.Types.Artifact.ArtifactMetadata.Default
@@ -2644,39 +2528,38 @@ module Services =
             for index in 0 .. events.Length - 1 do
                 let snapshot = events[index]
 
-                if snapshot.ArtifactId = Guid.Empty
-                   || snapshot.ArtifactId <> first.ArtifactId
-                   || snapshot.OwnerId <> scope.OwnerId
-                   || snapshot.OrganizationId <> scope.OrganizationId
-                   || snapshot.RepositoryId <> scope.RepositoryId
-                   || snapshot.BlobPath <> first.BlobPath
-                   || snapshot.CreatedAtUnixTimeTicks
-                      <> first.CreatedAtUnixTimeTicks
-                   || snapshot.Size < 0L then
+                if
+                    snapshot.ArtifactId = Guid.Empty
+                    || snapshot.ArtifactId <> first.ArtifactId
+                    || snapshot.OwnerId <> scope.OwnerId
+                    || snapshot.OrganizationId <> scope.OrganizationId
+                    || snapshot.RepositoryId <> scope.RepositoryId
+                    || snapshot.BlobPath <> first.BlobPath
+                    || snapshot.CreatedAtUnixTimeTicks <> first.CreatedAtUnixTimeTicks
+                    || snapshot.Size < 0L
+                then
                     raise (InvalidDataException "Artifact stream identity or scope conflicts.")
 
                 if
-                    not
-                        (
-                            List.contains
-                                snapshot.Event
-                                [
-                                    Grace.Types.Artifact.ArtifactEventNames.Created
-                                    Grace.Types.Artifact.ArtifactEventNames.LogicalDeleted
-                                    Grace.Types.Artifact.ArtifactEventNames.Undeleted
-                                    Grace.Types.Artifact.ArtifactEventNames.BlobDeleted
-                                    Grace.Types.Artifact.ArtifactEventNames.WorkItemLinkRemoved
-                                ]
-                        )
-                    || (index > 0
-                        && snapshot.Event = Grace.Types.Artifact.ArtifactEventNames.Created)
+                    not (
+                        List.contains
+                            snapshot.Event
+                            [
+                                Grace.Types.Artifact.ArtifactEventNames.Created
+                                Grace.Types.Artifact.ArtifactEventNames.LogicalDeleted
+                                Grace.Types.Artifact.ArtifactEventNames.Undeleted
+                                Grace.Types.Artifact.ArtifactEventNames.BlobDeleted
+                                Grace.Types.Artifact.ArtifactEventNames.WorkItemLinkRemoved
+                            ]
+                    )
+                    || (index > 0 && snapshot.Event = Grace.Types.Artifact.ArtifactEventNames.Created)
                 then
                     raise (InvalidDataException "Artifact event order is invalid.")
 
                 try
                     projected <- Grace.Types.Artifact.ArtifactMetadata.UpdateDto snapshot projected
-                with
-                | :? ArgumentException as error -> raise (InvalidDataException("Artifact snapshot contains an invalid metadata value.", error))
+                with :? ArgumentException as error ->
+                    raise (InvalidDataException("Artifact snapshot contains an invalid metadata value.", error))
 
             Some projected
 
@@ -2706,9 +2589,11 @@ module Services =
                     | Some artifact ->
                         match distinct.TryGetValue artifact.ArtifactId with
                         | true, previous ->
-                            if previous.Size <> artifact.Size
-                               || previous.BlobPath <> artifact.BlobPath
-                               || previous.CreatedAt <> artifact.CreatedAt then
+                            if
+                                previous.Size <> artifact.Size
+                                || previous.BlobPath <> artifact.BlobPath
+                                || previous.CreatedAt <> artifact.CreatedAt
+                            then
                                 raise (InvalidDataException "Repeated Artifact identity conflicts.")
                         | _ ->
                             total <- Checked.op_Addition total artifact.Size
@@ -2835,11 +2720,9 @@ module Services =
                           && directoryVersion.DirectoryVersionId = DirectoryVersionId.Empty do
                         let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                        indexMetrics.Append($"{results.IndexMetrics}, ")
-                        |> ignore
+                        indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                        requestCharge.Append($"{results.RequestCharge:F3}, ")
-                        |> ignore
+                        requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                         let eventsForAllDirectories = results.Resource |> Seq.toArray
                         let mutable index = 0
@@ -2849,19 +2732,18 @@ module Services =
                             let directoryVersionDto =
                                 eventsForAllDirectories[index].State
                                 |> Array.fold
-                                    (fun directoryVersionDto directoryEvent ->
-                                        directoryVersionDto
-                                        |> DirectoryVersionDto.UpdateDto directoryEvent)
+                                    (fun directoryVersionDto directoryEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryEvent)
                                     DirectoryVersionDto.Default
 
                             directoryVersion <- directoryVersionDto.DirectoryVersion
                             index <- index + 1
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -2870,8 +2752,7 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
-            if directoryVersion.DirectoryVersionId
-               <> DirectoryVersionId.Empty then
+            if directoryVersion.DirectoryVersionId <> DirectoryVersionId.Empty then
                 return Some directoryVersion
             else
                 return None
@@ -2987,11 +2868,7 @@ module Services =
 
     /// Formats a whole second exactly as the first 19 characters of the stored Metadata.Timestamp text.
     let internal recordedSecondPrefix (unixSeconds: int64) =
-        NodaTime
-            .Text
-            .InstantPattern
-            .CreateWithInvariantCulture("uuuu'-'MM'-'dd'T'HH':'mm':'ss")
-            .Format(Instant.FromUnixTimeSeconds(unixSeconds))
+        NodaTime.Text.InstantPattern.CreateWithInvariantCulture("uuuu'-'MM'-'dd'T'HH':'mm':'ss").Format(Instant.FromUnixTimeSeconds(unixSeconds))
 
     /// Reports whether one Reference is newer than another, breaking exact recorded-time ties by ReferenceId.
     let internal isNewerReference (candidate: ReferenceDto) (current: ReferenceDto) =
@@ -3001,10 +2878,7 @@ module Services =
 
     /// Orders References newest first by recorded creation time, breaking exact ties by ReferenceId so results are deterministic.
     let internal sortNewestFirst (references: ReferenceDto seq) =
-        references
-            .OrderByDescending(fun referenceDto -> referenceDto.CreatedAt)
-            .ThenByDescending(fun referenceDto -> referenceDto.ReferenceId)
-            .ToArray()
+        references.OrderByDescending(fun referenceDto -> referenceDto.CreatedAt).ThenByDescending(fun referenceDto -> referenceDto.ReferenceId).ToArray()
 
     /// Selects the newest maxCount References for a bounded reader, then keeps the ones the reader returns, oldest first.
     ///
@@ -3043,12 +2917,7 @@ module Services =
                     }
 
             // Callers receive the selected References oldest first, as they always have.
-            return
-                selected
-                    .Where(keep)
-                    .OrderBy(fun referenceDto -> referenceDto.CreatedAt)
-                    .ThenBy(fun referenceDto -> referenceDto.ReferenceId)
-                    .ToArray()
+            return selected.Where(keep).OrderBy(fun referenceDto -> referenceDto.CreatedAt).ThenBy(fun referenceDto -> referenceDto.ReferenceId).ToArray()
         }
 
     /// Finds the newest Reference that qualifies, reading a source ordered by the stored timestamp text DESC.
@@ -3070,8 +2939,7 @@ module Services =
                 while not finished && index < page.Length do
                     let referenceDto = page[index]
 
-                    if newest.IsSome
-                       && recordedSecond referenceDto < boundarySecond then
+                    if newest.IsSome && recordedSecond referenceDto < boundarySecond then
                         finished <- true
                     else
                         let couldBeNewest =
@@ -3123,14 +2991,10 @@ module Services =
                     let referenceDto = page[index]
                     let rowSecond = recordedSecond referenceDto
 
-                    if
-                        referenceTypes
-                        |> Array.forall (isSettled rowSecond)
-                    then
+                    if referenceTypes |> Array.forall (isSettled rowSecond) then
                         finished <- true
                     elif
-                        referenceTypes
-                        |> Array.contains referenceDto.ReferenceType
+                        referenceTypes |> Array.contains referenceDto.ReferenceType
                         && not (isSettled rowSecond referenceDto.ReferenceType)
                     then
                         let couldBeNewest =
@@ -3141,9 +3005,10 @@ module Services =
                         if couldBeNewest && qualifies referenceDto then
                             newest[referenceDto.ReferenceType] <- referenceDto
 
-                            boundarySeconds[referenceDto.ReferenceType] <- match boundarySeconds.TryGetValue referenceDto.ReferenceType with
-                                                                           | true, boundarySecond -> min boundarySecond rowSecond
-                                                                           | false, _ -> rowSecond
+                            boundarySeconds[referenceDto.ReferenceType] <-
+                                match boundarySeconds.TryGetValue referenceDto.ReferenceType with
+                                | true, boundarySecond -> min boundarySecond rowSecond
+                                | false, _ -> rowSecond
 
                     index <- index + 1
 
@@ -3182,7 +3047,7 @@ module Services =
 
                 let settled =
                     newest
-                    |> Seq.filter (fun (KeyValue (_, referenceDto)) -> recordedSecond referenceDto > oldestSecond)
+                    |> Seq.filter (fun (KeyValue(_, referenceDto)) -> recordedSecond referenceDto > oldestSecond)
                     |> Dictionary<ReferenceType, ReferenceDto>
 
                 return
@@ -3205,11 +3070,9 @@ module Services =
                         task {
                             let! results = iterator.ReadNextAsync()
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3254,11 +3117,12 @@ module Services =
                         selectNewestReferencesAsync maxCount isNotDeletedReference (openReferenceQuery repositoryId readPage topQuery) (fun boundarySecond ->
                             openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3299,11 +3163,9 @@ module Services =
                             addTiming TimingFlag.BeforeStorageQuery "getReferences" correlationId
                             let! results = iterator.ReadNextAsync()
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3341,15 +3203,14 @@ module Services =
                             .WithParameter("@boundarySecond", boundarySecond)
 
                     let! references =
-                        selectNewestReferencesAsync
-                            maxCount
-                            (fun _ -> true)
-                            (openReferenceQuery repositoryId readPage topQuery)
-                            (fun boundarySecond -> openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
+                        selectNewestReferencesAsync maxCount (fun _ -> true) (openReferenceQuery repositoryId readPage topQuery) (fun boundarySecond ->
+                            openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
 
-                    if indexMetrics.Length >= 2
-                       && requestCharge.Length >= 2
-                       && Activity.Current <> null then
+                    if
+                        indexMetrics.Length >= 2
+                        && requestCharge.Length >= 2
+                        && Activity.Current <> null
+                    then
                         Activity.Current.SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                         |> ignore
 
@@ -3450,8 +3311,7 @@ module Services =
                 //    $"In Services.deleteAllFromCosmosDBThatMatch(): batch duration (s): {duration_s:F3}; batch requests/second: {rps:F3}; failed.Count: {failed.Count}; totalRequestCharge: {float totalRequestCharge / 1000.0:F2}; totalRecordsDeleted: {totalRecordsDeleted}; overall duration (m): {overall_duration_s / 60.0:F3}; overall requests/second: {overallRps:F3}."
 
                 return failed
-            with
-            | ex ->
+            with ex ->
                 failed.Add((ExceptionResponse.Create ex).``exception``)
                 return failed
 #else
@@ -3506,11 +3366,9 @@ module Services =
                             let! results = iterator.ReadNextAsync()
                             addTiming TimingFlag.AfterStorageQuery "getReferencesByType" correlationId
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3552,17 +3410,15 @@ module Services =
                             .WithParameter("@boundarySecond", boundarySecond)
 
                     let! references =
-                        selectNewestReferencesAsync
-                            maxCount
-                            (fun _ -> true)
-                            (openReferenceQuery repositoryId readPage topQuery)
-                            (fun boundarySecond -> openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
+                        selectNewestReferencesAsync maxCount (fun _ -> true) (openReferenceQuery repositoryId readPage topQuery) (fun boundarySecond ->
+                            openReferenceQuery repositoryId readPage (boundaryQuery boundarySecond))
 
-                    if indexMetrics.Length >= 2
-                       && requestCharge.Length >= 2
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        indexMetrics.Length >= 2
+                        && requestCharge.Length >= 2
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3636,9 +3492,7 @@ module Services =
                                                     (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
                                             match latestReference with
-                                            | Some referenceDto ->
-                                                referenceDtos.TryAdd(referenceType, referenceDto)
-                                                |> ignore
+                                            | Some referenceDto -> referenceDtos.TryAdd(referenceType, referenceDto) |> ignore
                                             | None -> ()
                                         }
                                     ))
@@ -3655,11 +3509,12 @@ module Services =
                             for r in requestChargeBag do
                                 requestChargeSb.Append($"{r}, ") |> ignore
 
-                            if (indexMetricsSb.Length >= 2)
-                               && (requestChargeSb.Length >= 2)
-                               && Activity.Current <> null then
-                                Activity
-                                    .Current
+                            if
+                                (indexMetricsSb.Length >= 2)
+                                && (requestChargeSb.Length >= 2)
+                                && Activity.Current <> null
+                            then
+                                Activity.Current
                                     .SetTag("indexMetrics", $"{indexMetricsSb.Remove(indexMetricsSb.Length - 2, 2)}")
                                     .SetTag("requestCharge", $"{requestChargeSb.Remove(requestChargeSb.Length - 2, 2)}")
                                 |> ignore
@@ -3691,11 +3546,9 @@ module Services =
                         task {
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3751,11 +3604,12 @@ module Services =
                                 return newest, Array.empty
                             }
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3787,11 +3641,9 @@ module Services =
                         task {
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3821,17 +3673,16 @@ module Services =
                             .WithParameter("@partitionKey", repositoryId)
 
                     tagName
-                    |> Option.iter (fun name ->
-                        queryDefinition.WithParameter("@tagName", name)
-                        |> ignore)
+                    |> Option.iter (fun name -> queryDefinition.WithParameter("@tagName", name) |> ignore)
 
                     let! latestReference = search (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3878,11 +3729,9 @@ module Services =
                         task {
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3906,16 +3755,15 @@ module Services =
 
                     let! latestPromotion =
                         findNewestQualifyingReferenceAsync
-                            (fun referenceDto ->
-                                isNotDeletedReference referenceDto
-                                && referenceIsVisible referenceDto)
+                            (fun referenceDto -> isNotDeletedReference referenceDto && referenceIsVisible referenceDto)
                             (openLatestReferenceQuery repositoryId readPage queryDefinition)
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -3949,11 +3797,9 @@ module Services =
                         task {
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             return results
                         }
@@ -3983,11 +3829,12 @@ module Services =
 
                     let! latestPromotion = search (referencePageSource iterator (fun () -> readPage iterator))
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -4039,11 +3886,9 @@ module Services =
                         let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
                         addTiming TimingFlag.AfterStorageQuery timingName correlationId
 
-                        indexMetrics.Append($"{results.IndexMetrics}, ")
-                        |> ignore
+                        indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                        requestCharge.Append($"{results.RequestCharge:F3}, ")
-                        |> ignore
+                        requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                         let eventsForAllReferences = results.Resource |> Seq.toArray
                         let mutable index = 0
@@ -4053,11 +3898,12 @@ module Services =
                             references.Add(projected)
                             index <- index + 1
 
-                    if indexMetrics.Length >= 2
-                       && requestCharge.Length >= 2
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        indexMetrics.Length >= 2
+                        && requestCharge.Length >= 2
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -4254,20 +4100,14 @@ module Services =
     let private routeToRepositoryState (repositoryId: RepositoryId) (stateName: string) =
         let routed = queryRequestOptions.ShallowCopy() :?> QueryRequestOptions
 
-        routed.PartitionKey <-
-            PartitionKeyBuilder()
-                .Add(string repositoryId)
-                .Add(stateName)
-                .Build()
+        routed.PartitionKey <- PartitionKeyBuilder().Add(string repositoryId).Add(stateName).Build()
 
         routed
 
     /// Names one query parameter per value, as `@prefix0, @prefix1, ...`, and adds the values to the query.
     let private addListParameters (queryDefinition: QueryDefinition) (prefix: string) (values: string array) =
         values
-        |> Array.iteri (fun index value ->
-            queryDefinition.WithParameter($"@{prefix}{index}", value)
-            |> ignore)
+        |> Array.iteri (fun index value -> queryDefinition.WithParameter($"@{prefix}{index}", value) |> ignore)
 
     /// The parameter list text `addListParameters` fills.
     let private parameterList (prefix: string) (count: int) = String.Join(", ", Array.init count (fun index -> $"@{prefix}{index}"))
@@ -4422,9 +4262,7 @@ module Services =
                 addListParameters queryDefinition "directory" (directoryIds |> Array.map string)
 
                 match filter with
-                | ObservableWithoutBranchAuthority (Some callerUserId) ->
-                    queryDefinition.WithParameter("@callerUserId", callerUserId)
-                    |> ignore
+                | ObservableWithoutBranchAuthority(Some callerUserId) -> queryDefinition.WithParameter("@callerUserId", callerUserId) |> ignore
                 | OnBranches branchIds -> addListParameters queryDefinition "branch" (branchIds |> Array.map string)
                 | _ -> ()
 
@@ -4508,11 +4346,7 @@ module Services =
                         page.Resource
                         |> Seq.map (fun row ->
                             (row.State
-                             |> Array.fold
-                                 (fun dto directoryEvent ->
-                                     dto
-                                     |> DirectoryVersionDto.UpdateDto directoryEvent)
-                                 DirectoryVersionDto.Default)
+                             |> Array.fold (fun dto directoryEvent -> dto |> DirectoryVersionDto.UpdateDto directoryEvent) DirectoryVersionDto.Default)
                                 .DirectoryVersion)
                         |> Seq.toArray
 
@@ -4658,27 +4492,25 @@ module Services =
                             let! results = iterator.ReadNextAsync()
                             addTiming TimingFlag.AfterStorageQuery "getBranches" correlationId
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let branchIdValues = results.Resource
 
                             for branchIdValue in branchIdValues do
                                 branchIds.Add(branchIdValue.branchId)
 
-                        if indexMetrics.Length >= 2
-                           && requestCharge.Length >= 2
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            indexMetrics.Length >= 2
+                            && requestCharge.Length >= 2
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         logToConsole $"Got an exception."
                         logToConsole $"{ExceptionResponse.Create ex}"
                 finally
@@ -4695,10 +4527,7 @@ module Services =
             let! branchIds = getBranchIds ownerId organizationId repositoryId maxCount includeDeleted correlationId
             let! branches = getPublicBranchDtos repositoryId branchIds correlationId
 
-            return
-                branches
-                    .OrderBy(fun branchDto -> branchDto.UpdatedAt)
-                    .ToArray()
+            return branches.OrderBy(fun branchDto -> branchDto.UpdatedAt).ToArray()
         }
 
     /// Gets the most recent DirectoryVersion with HashesValidated = true by RelativePath.
@@ -4734,11 +4563,9 @@ module Services =
                     while iterator.HasMoreResults do
                         let! results = iterator.ReadNextAsync()
 
-                        indexMetrics.Append($"{results.IndexMetrics}, ")
-                        |> ignore
+                        indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                        requestCharge.Append($"{results.RequestCharge:F3}, ")
-                        |> ignore
+                        requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                         let eventsForAllDirectories = results.Resource
 
@@ -4747,18 +4574,17 @@ module Services =
                             let directoryVersionDto =
                                 eventsForOneDirectory.State
                                 |> Array.fold
-                                    (fun directoryVersionDto directoryEvent ->
-                                        directoryVersionDto
-                                        |> DirectoryVersionDto.UpdateDto directoryEvent)
+                                    (fun directoryVersionDto directoryEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryEvent)
                                     DirectoryVersionDto.Default
 
                             directoryVersion <- directoryVersionDto.DirectoryVersion)
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -4767,8 +4593,10 @@ module Services =
                     stringBuilderPool.Return(requestCharge)
             | MongoDB -> ()
 
-            if directoryVersion.DirectoryVersionId
-               <> DirectoryVersion.Default.DirectoryVersionId then
+            if
+                directoryVersion.DirectoryVersionId
+                <> DirectoryVersion.Default.DirectoryVersionId
+            then
                 return Some directoryVersion
             else
                 return None
@@ -4814,11 +4642,9 @@ module Services =
                         while iterator.HasMoreResults do
                             let! results = iterator.ReadNextAsync()
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let eventsForAllDirectories = results.Resource
 
@@ -4827,23 +4653,21 @@ module Services =
                                 let directoryVersionDto =
                                     eventsForOneDirectory.State
                                     |> Array.fold
-                                        (fun directoryVersionDto directoryEvent ->
-                                            directoryVersionDto
-                                            |> DirectoryVersionDto.UpdateDto directoryEvent)
+                                        (fun directoryVersionDto directoryEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryEvent)
                                         DirectoryVersionDto.Default
 
                                 directoryVersions.Add(directoryVersionDto.DirectoryVersion))
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            (indexMetrics.Length >= 2)
+                            && (requestCharge.Length >= 2)
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         let parameters =
                             queryDefinition.GetQueryParameters()
                             |> Seq.fold (fun (state: StringBuilder) (struct (k, v)) -> state.Append($"{k} = {v}; ")) (StringBuilder())
@@ -4927,11 +4751,9 @@ module Services =
                         while iterator.HasMoreResults do
                             let! results = DefaultAsyncRetryPolicy.ExecuteAsync(fun () -> iterator.ReadNextAsync())
 
-                            indexMetrics.Append($"{results.IndexMetrics}, ")
-                            |> ignore
+                            indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                            requestCharge.Append($"{results.RequestCharge:F3}, ")
-                            |> ignore
+                            requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                             let eventsForAllDirectories = results.Resource
 
@@ -4940,23 +4762,21 @@ module Services =
                                 let directoryVersionDto =
                                     eventsForOneDirectory.State
                                     |> Array.fold
-                                        (fun directoryVersionDto directoryEvent ->
-                                            directoryVersionDto
-                                            |> DirectoryVersionDto.UpdateDto directoryEvent)
+                                        (fun directoryVersionDto directoryEvent -> directoryVersionDto |> DirectoryVersionDto.UpdateDto directoryEvent)
                                         DirectoryVersionDto.Default
 
                                 directoryVersions.Add(directoryVersionDto.DirectoryVersion))
 
-                        if (indexMetrics.Length >= 2)
-                           && (requestCharge.Length >= 2)
-                           && Activity.Current <> null then
-                            Activity
-                                .Current
+                        if
+                            (indexMetrics.Length >= 2)
+                            && (requestCharge.Length >= 2)
+                            && Activity.Current <> null
+                        then
+                            Activity.Current
                                 .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                                 .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                             |> ignore
-                    with
-                    | ex ->
+                    with ex ->
                         log.LogError(
                             ex,
                             "{CurrentInstant}: Exception in Services.getRootDirectoryVersionResolutionByHashPrefixes(). QueryDefinition: {queryDefinition}",
@@ -5017,9 +4837,10 @@ module Services =
                             targets.Add referenceDto.DirectoryId |> ignore
 
                 if targets.Count = 1 then
-                    match candidates
-                          |> Array.tryFind (fun candidate -> targets.Contains candidate.DirectoryVersionId)
-                        with
+                    match
+                        candidates
+                        |> Array.tryFind (fun candidate -> targets.Contains candidate.DirectoryVersionId)
+                    with
                     | Some target -> return UniqueMatch target
                     | None -> return resolution
                 else
@@ -5116,8 +4937,10 @@ module Services =
         task {
             let referenceIds = referenceIds |> Seq.toArray
 
-            if referenceIds
-               |> Array.exists (fun referenceId -> referenceId = ReferenceId.Empty) then
+            if
+                referenceIds
+                |> Array.exists (fun referenceId -> referenceId = ReferenceId.Empty)
+            then
                 invalidArg (nameof referenceIds) "ReferenceId.Empty cannot be queried as a public Reference."
 
             let referenceDtos = List<ReferenceDto>()
@@ -5146,10 +4969,7 @@ module Services =
                         referenceIds.Distinct()
                         |> Seq.iteri (fun i referenceId -> queryText.Append($"@referenceId{i},") |> ignore)
                         // Then we remove the last comma and close the parenthesis.
-                        queryText
-                            .Remove(queryText.Length - 1, 1)
-                            .Append(")")
-                        |> ignore
+                        queryText.Remove(queryText.Length - 1, 1).Append(")") |> ignore
 
                         // Create the query definition.
                         let queryDefinition =
@@ -5160,9 +4980,7 @@ module Services =
 
                         // Add a .WithParameter for each referenceId.
                         referenceIds.Distinct()
-                        |> Seq.iteri (fun i referenceId ->
-                            queryDefinition.WithParameter($"@referenceId{i}", $"{referenceId}")
-                            |> ignore)
+                        |> Seq.iteri (fun i referenceId -> queryDefinition.WithParameter($"@referenceId{i}", $"{referenceId}") |> ignore)
 
                         // Execute the query.
                         let iterator =
@@ -5182,9 +5000,7 @@ module Services =
                             addTiming TimingFlag.AfterStorageQuery "getReferencesByReferenceId" correlationId
                             requestCharge <- requestCharge + results.RequestCharge
 
-                            clientElapsedTime <-
-                                clientElapsedTime
-                                + results.Diagnostics.GetClientElapsedTime()
+                            clientElapsedTime <- clientElapsedTime + results.Diagnostics.GetClientElapsedTime()
 
                             let eventsForAllReferences = results.Resource |> Seq.toArray
                             let mutable index = 0
@@ -5201,8 +5017,7 @@ module Services =
                             if queryResults.ContainsKey(referenceId) then
                                 referenceDtos.Add(queryResults[referenceId]))
 
-                        Activity
-                            .Current
+                        Activity.Current
                             .SetTag("referenceDtos.Count", $"{referenceDtos.Count}")
                             .SetTag("clientElapsedTime", $"{clientElapsedTime}")
                             .SetTag("totalRequestCharge", $"{requestCharge}")
@@ -5255,19 +5070,13 @@ module Services =
                         |> Seq.iter (fun branchIdValue -> matchingBranchIds.Add(branchIdValue.branchId))
 
                 if Activity.Current <> null then
-                    Activity
-                        .Current
-                        .SetTag("branchDtos.Count", $"{matchingBranchIds.Count}")
-                        .SetTag("totalRequestCharge", $"{requestCharge}")
+                    Activity.Current.SetTag("branchDtos.Count", $"{matchingBranchIds.Count}").SetTag("totalRequestCharge", $"{requestCharge}")
                     |> ignore
             | MongoDB -> ()
 
             let! branchDtos = getPublicBranchDtos repositoryId matchingBranchIds correlationId
 
-            return
-                branchDtos
-                    .OrderBy(fun branchDto -> branchDto.BranchName)
-                    .ToArray()
+            return branchDtos.OrderBy(fun branchDto -> branchDto.BranchName).ToArray()
         }
 
 
@@ -5414,17 +5223,14 @@ module Services =
 
     /// Retain only matching live sets until successful exhaustion permits notification dispatch.
     let internal collectValidationSets eligible previous (rows: ValidationSetDto list) =
-        (rows
-         |> List.filter (fun dto -> dto.DeletedAt.IsNone && eligible dto))
+        (rows |> List.filter (fun dto -> dto.DeletedAt.IsNone && eligible dto))
         @ previous
 
     /// Keep one representative per required name and version, preserving newest-first precedence.
     let internal collectRequirements branch previous (rows: ValidationSetDto list) =
         let current =
             rows
-            |> List.filter (fun dto ->
-                dto.DeletedAt.IsNone
-                && dto.TargetBranchId = branch)
+            |> List.filter (fun dto -> dto.DeletedAt.IsNone && dto.TargetBranchId = branch)
             |> List.collect (fun dto ->
                 dto.Validations
                 |> List.filter (fun v -> v.RequiredForApply)
@@ -5439,9 +5245,7 @@ module Services =
     /// Share one Repository scan between the two caller-specific folds.
     let private foldValidationSets (repositoryId: RepositoryId) fold correlationId =
         /// Read the current state, including any deletion.
-        let load id =
-            (ValidationSet.CreateActorProxy id repositoryId correlationId)
-                .Get correlationId
+        let load id = (ValidationSet.CreateActorProxy id repositoryId correlationId).Get correlationId
 
         readValidations (validationSetQuery repositoryId) (matchesValidationSet repositoryId) load fold []
 
@@ -5482,9 +5286,7 @@ module Services =
     /// Keep only outstanding requirements, independent of the number or order of results.
     let getMissingValidations repositoryId promotionSetId attempt required correlationId =
         /// Load the immutable result for the projected grain.
-        let load id =
-            (ValidationResult.CreateActorProxy id repositoryId correlationId)
-                .Get correlationId
+        let load id = (ValidationResult.CreateActorProxy id repositoryId correlationId).Get correlationId
 
         readValidations
             (validationResultQuery repositoryId promotionSetId attempt)
@@ -5517,8 +5319,7 @@ module Services =
                     use iterator = cosmosContainer.GetItemQueryIterator<ActorIdValue>(queryDefinition, requestOptions = queryRequestOptions)
                     let! row = firstStoredRow iterator
                     return Option.bind grainGuid row
-                with
-                | ex ->
+                with ex ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Error in getWorkItemIdByNumber. CorrelationId: {correlationId}; RepositoryId: {repositoryId}; WorkItemNumber: {workItemNumber}.",
@@ -5552,13 +5353,7 @@ module Services =
             // time order between seconds but not within one.
 
             /// Writes a time as ReminderTime is stored, without the Z. Text in this form sorts in time order.
-            let comparableTime (instant: Instant) =
-                NodaTime
-                    .Text
-                    .InstantPattern
-                    .ExtendedIso
-                    .Format(instant)
-                    .TrimEnd('Z')
+            let comparableTime (instant: Instant) = NodaTime.Text.InstantPattern.ExtendedIso.Format(instant).TrimEnd('Z')
 
             /// Writes a time's whole second. As text, every stored time within that second is at least this text with its Z
             /// replaced by a period, and at most this text.
@@ -5595,10 +5390,7 @@ module Services =
                         queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ReminderType, @reminderType, true)")
                         |> ignore
 
-                    if
-                        actorNameFilter.IsSome
-                        && not (String.IsNullOrEmpty(actorNameFilter.Value))
-                    then
+                    if actorNameFilter.IsSome && not (String.IsNullOrEmpty(actorNameFilter.Value)) then
                         queryBuilder.Append(" AND STRINGEQUALS(c.State.Reminder.ActorName, @actorName, true)")
                         |> ignore
 
@@ -5616,8 +5408,7 @@ module Services =
                             .Append(" AND REPLACE(c.State.Reminder.ReminderTime, \"Z\", \"\") <= @dueBefore")
                         |> ignore
 
-                    queryBuilder.Append(" ORDER BY c.State.Reminder.ReminderTime ASC")
-                    |> ignore
+                    queryBuilder.Append(" ORDER BY c.State.Reminder.ReminderTime ASC") |> ignore
 
                     let queryDefinition =
                         QueryDefinition(queryBuilder.ToString())
@@ -5635,12 +5426,8 @@ module Services =
                         queryDefinition.WithParameter("@reminderType", reminderTypeFilter.Value)
                         |> ignore
 
-                    if
-                        actorNameFilter.IsSome
-                        && not (String.IsNullOrEmpty(actorNameFilter.Value))
-                    then
-                        queryDefinition.WithParameter("@actorName", actorNameFilter.Value)
-                        |> ignore
+                    if actorNameFilter.IsSome && not (String.IsNullOrEmpty(actorNameFilter.Value)) then
+                        queryDefinition.WithParameter("@actorName", actorNameFilter.Value) |> ignore
 
                     if dueAfter.IsSome then
                         queryDefinition
@@ -5661,18 +5448,14 @@ module Services =
                     let mutable haveEarliest = maxCount = 0
 
                     /// The whole second in which the reminder at `index` is due.
-                    let secondOf index =
-                        reminders[index]
-                            .ReminderTime.ToUnixTimeSeconds()
+                    let secondOf index = reminders[index].ReminderTime.ToUnixTimeSeconds()
 
                     while not haveEarliest && iterator.HasMoreResults do
                         let! results = iterator.ReadNextAsync()
 
-                        indexMetrics.Append($"{results.IndexMetrics}, ")
-                        |> ignore
+                        indexMetrics.Append($"{results.IndexMetrics}, ") |> ignore
 
-                        requestCharge.Append($"{results.RequestCharge:F3}, ")
-                        |> ignore
+                        requestCharge.Append($"{results.RequestCharge:F3}, ") |> ignore
 
                         let reminderValues = results.Resource
 
@@ -5692,11 +5475,12 @@ module Services =
                     reminders.Clear()
                     reminders.AddRange(earliest)
 
-                    if (indexMetrics.Length >= 2)
-                       && (requestCharge.Length >= 2)
-                       && Activity.Current <> null then
-                        Activity
-                            .Current
+                    if
+                        (indexMetrics.Length >= 2)
+                        && (requestCharge.Length >= 2)
+                        && Activity.Current <> null
+                    then
+                        Activity.Current
                             .SetTag("indexMetrics", $"{indexMetrics.Remove(indexMetrics.Length - 2, 2)}")
                             .SetTag("requestCharge", $"{requestCharge.Remove(requestCharge.Length - 2, 2)}")
                         |> ignore
@@ -5811,11 +5595,13 @@ module StateWriteOutcome =
             let intended = List<'Event>(state.State)
             do! state.ReadStateAsync()
 
-            if state.RecordExists
-               && not (String.IsNullOrEmpty state.Etag)
-               && state.Etag <> originalEtag
-               && not (isNull state.State)
-               && state.State.Count >= intended.Count then
+            if
+                state.RecordExists
+                && not (String.IsNullOrEmpty state.Etag)
+                && state.Etag <> originalEtag
+                && not (isNull state.State)
+                && state.State.Count >= intended.Count
+            then
                 return Known
             else
                 state.State <- intended
@@ -5839,6 +5625,6 @@ module StateWriteOutcome =
                     try
                         do! state.WriteStateAsync()
                         return Known
-                    with
-                    | :? Orleans.Storage.InconsistentStateException -> return! refreshAsync state originalEtag
+                    with :? Orleans.Storage.InconsistentStateException ->
+                        return! refreshAsync state originalEtag
         }

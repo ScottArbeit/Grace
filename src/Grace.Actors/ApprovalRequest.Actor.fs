@@ -58,9 +58,7 @@ module ApprovalRequest =
 
     /// Validates a ApprovalRequest command and derives the events needed for a state transition.
     let decideCommand (request: ApprovalRequest) (command: ApprovalRequestCommand) (metadata: EventMetadata) =
-        let exists =
-            request.ApprovalRequestId
-            <> ApprovalRequestId.Empty
+        let exists = request.ApprovalRequestId <> ApprovalRequestId.Empty
 
         match command with
         | ApprovalRequestCommand.Create candidate ->
@@ -127,8 +125,10 @@ module ApprovalRequest =
                 Error(graceError metadata.CorrelationId "Approval request must be created before superseding.")
             elif supersededByApprovalRequestId = ApprovalRequestId.Empty then
                 Error(graceError metadata.CorrelationId "SupersededByApprovalRequestId must be a non-empty Guid.")
-            elif request.Status = ApprovalRequestStatus.Superseded
-                 && request.SupersededByApprovalRequestId = Some supersededByApprovalRequestId then
+            elif
+                request.Status = ApprovalRequestStatus.Superseded
+                && request.SupersededByApprovalRequestId = Some supersededByApprovalRequestId
+            then
                 ok request [] true "Approval request supersede command replayed."
             elif request.Status.IsTerminal then
                 Error(graceError metadata.CorrelationId $"Approval request is already {request.Status}.")
@@ -147,7 +147,8 @@ module ApprovalRequest =
             let activateStartTime = getCurrentInstant ()
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
-            if isNull state.State then state.State <- List<ApprovalRequestEvent>()
+            if isNull state.State then
+                state.State <- List<ApprovalRequestEvent>()
 
             request <-
                 state.State
@@ -158,7 +159,8 @@ module ApprovalRequest =
         /// Replays persisted ApprovalRequest events into an in-memory state snapshot.
         member private this.ApplyEvents(events: ApprovalRequestEvent list) =
             task {
-                if isNull state.State then state.State <- List<ApprovalRequestEvent>()
+                if isNull state.State then
+                    state.State <- List<ApprovalRequestEvent>()
 
                 state.State.AddRange(events)
                 do! state.WriteStateAsync()
@@ -185,13 +187,14 @@ module ApprovalRequest =
 
                 match decideCommand currentRequest command metadata with
                 | Ok decision ->
-                    if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
+                    if not decision.Events.IsEmpty then
+                        do! this.ApplyEvents decision.Events
 
                     let returnValue =
                         (GraceReturnValue.Create decision metadata.CorrelationId)
                             .enhance(nameof ApprovalRequestId, decision.Request.ApprovalRequestId)
                             .enhance(nameof RepositoryId, decision.Request.Scope.RepositoryId)
-                            .enhance (nameof ApprovalRequestStatus, decision.Request.Status)
+                            .enhance(nameof ApprovalRequestStatus, decision.Request.Status)
 
                     return Ok returnValue
                 | Error error ->
@@ -209,10 +212,7 @@ module ApprovalRequest =
 
         interface IApprovalRequestActor with
             /// Reports whether this ApprovalRequest actor has persisted state.
-            member this.Exists correlationId =
-                (request.ApprovalRequestId
-                 <> ApprovalRequestId.Empty)
-                |> returnTask
+            member this.Exists correlationId = (request.ApprovalRequestId <> ApprovalRequestId.Empty) |> returnTask
 
             /// Returns the current ApprovalRequest actor state snapshot.
             member this.Get correlationId =
@@ -231,9 +231,7 @@ module ApprovalRequest =
                 |> returnTask
 
             /// Returns the persisted ApprovalRequest event stream for replay or audit.
-            member this.GetEvents correlationId =
-                (state.State :> IReadOnlyList<ApprovalRequestEvent>)
-                |> returnTask
+            member this.GetEvents correlationId = (state.State :> IReadOnlyList<ApprovalRequestEvent>) |> returnTask
 
             /// Serializes the approval-request event history and current state as JSON.
             member this.GetHistoryJson correlationId =

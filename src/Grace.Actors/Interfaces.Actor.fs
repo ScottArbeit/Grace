@@ -1031,8 +1031,4 @@ module Interfaces =
 
         /// Validates token before the operation continues.
         abstract member ValidateToken:
-            tokenId: PersonalAccessTokenId ->
-            secret: byte [] ->
-            now: Instant ->
-            correlationId: CorrelationId ->
-                Task<PersonalAccessTokenValidationResult option>
+            tokenId: PersonalAccessTokenId -> secret: byte[] -> now: Instant -> correlationId: CorrelationId -> Task<PersonalAccessTokenValidationResult option>

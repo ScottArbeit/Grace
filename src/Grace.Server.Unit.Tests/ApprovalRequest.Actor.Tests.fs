@@ -51,18 +51,12 @@ type ApprovalRequestActorDecisionTests() =
     member _.ListOrdersOldestFirstThenByAscendingRequestId() =
         let older = requestFor None
 
-        let newer =
-            older.CreatedAt
-            + NodaTime.Duration.FromSeconds(1L)
+        let newer = older.CreatedAt + NodaTime.Duration.FromSeconds(1L)
 
         let first = { older with CreatedAt = newer; ApprovalRequestId = Guid.Parse "10000000-0000-0000-0000-000000000000" }
         let second = { older with CreatedAt = newer; ApprovalRequestId = Guid.Parse "20000000-0000-0000-0000-000000000000" }
 
-        for rows in
-            [
-                [| older; second; first |]
-                [| second; first; older |]
-            ] do
+        for rows in [ [| older; second; first |]; [| second; first; older |] ] do
             Assert.That(ApprovalStore.orderRequests rows, Is.EqualTo([| older; first; second |]))
 
     /// Verifies that create For Same Policy Subject Scope And Attempt Is Idempotent.
