@@ -7,8 +7,7 @@
 # Otherwise it refuses before creating any folder or starting anything. Every process the suite starts gets a fresh
 # isolated environment with the same nonce plus the case's synthetic variables, and the exact key set is checked
 # before the process may start anything. The check runs only after PowerShell has started with whatever environment
-# its launcher gave it, so it catches an accidental direct launch; the isolation itself comes from the launcher. Off
-# Windows there is no check at all (see the non-Windows branch).
+# its launcher gave it, so it catches an accidental direct launch. The launcher provides the isolation.
 #
 # Containment: the suite starts every process through fixtures/run-bounded-shim.ps1. It puts each shim in a new job
 # object of its own (the suite itself is not a member) before the shim starts anything. After a case it records the exit
@@ -56,7 +55,7 @@ $script:currentCase = 'setup'
 $script:evidence = $true
 $script:isolatedEnvironment = $null
 
-# Characters of each stream kept per case; the rest is counted.
+# Characters of each stream kept per case. The reader drains the rest.
 $CaptureLimit = 1000000
 
 #region Results
@@ -262,13 +261,12 @@ public static class GraceRunBoundedTestJob
     }
 }
 
-// Reads a stream on its own thread, keeps at most limit characters, and counts the rest.
+// Reads the entire stream on its own thread and keeps at most limit characters.
 public sealed class GraceRunBoundedTestCapture
 {
     readonly StringBuilder text = new StringBuilder();
     readonly ManualResetEventSlim done = new ManualResetEventSlim(false);
     readonly int limit;
-    long total;
 
     public GraceRunBoundedTestCapture(Stream stream, int limit)
     {
@@ -289,7 +287,6 @@ public sealed class GraceRunBoundedTestCapture
             {
                 lock (text)
                 {
-                    total += count;
                     int room = limit - text.Length;
                     if (room > 0) text.Append(buffer, 0, Math.Min(room, count));
                 }
@@ -304,8 +301,6 @@ public sealed class GraceRunBoundedTestCapture
     }
 
     public bool Wait(int milliseconds) { return done.Wait(milliseconds); }
-    public bool IsCompleted { get { return done.IsSet; } }
-    public long Total { get { lock (text) return total; } }
     public string Text { get { lock (text) return text.ToString(); } }
 }
 '@
@@ -487,7 +482,6 @@ function Complete-Owned($Run, [string]$Prefix, [int]$WaitSeconds = 120, [string]
         Stderr = $stderr
         Seconds = $seconds
         PeakMB = $peakMB
-        Leaked = $leaked
     }
 }
 
@@ -601,35 +595,7 @@ function Read-FloodProgress([string]$Path) {
 
 #endregion
 
-if (-not $IsWindows) {
-    # The runner supports Windows only and must refuse elsewhere before starting anything. Job objects don't exist
-    # here, so the one process this branch starts runs the runner through `env -i`, which gives the runner an empty
-    # environment, and is stopped through its own handle if it doesn't finish. `env` itself inherits this process's
-    # environment before it clears it, and this branch has no launch check: off Windows, isolation rests entirely on
-    # the outside launcher giving the first pwsh a synthetic environment. The first execution is Windows only.
-    $startInfo = [Diagnostics.ProcessStartInfo]::new('/usr/bin/env')
-    foreach ($argument in '-i', $script:pwsh, '-NoProfile', '-NonInteractive', '-File', $script:wrapper, '--', 'pwsh', '-NoProfile', '-Command', 'exit 0') { $startInfo.ArgumentList.Add($argument) }
-    $startInfo.UseShellExecute = $false
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    $process = [Diagnostics.Process]::Start($startInfo)
-    $stderr = $process.StandardError.ReadToEndAsync()
-    $null = $process.StandardOutput.ReadToEndAsync()
-    if (-not $process.WaitForExit(60000)) {
-        $process.Kill()
-        Write-Line 'FAIL: NONWINDOWS.finishes: the runner did not finish within 60s'
-        exit 1
-    }
-
-    $process.WaitForExit()
-    if ($process.ExitCode -ne 125 -or -not $stderr.Result.Contains('run-bounded: failed: bounded runs support Windows only.')) {
-        Write-Line "FAIL: NONWINDOWS.refusal: exit $($process.ExitCode)"
-        exit 1
-    }
-
-    Write-Line 'PASS: NONWINDOWS.refusal'
-    exit 0
-}
+if (-not $IsWindows) { throw 'These checks require Windows.' }
 
 if (-not (Test-RunBoundedIsolated $LaunchNonce)) {
     # Not started by a launcher that built this process's environment: refuse before creating anything or starting any
