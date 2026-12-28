@@ -1,5 +1,6 @@
 namespace Grace.Server.Unit.Tests
 
+open Giraffe
 open Grace.Actors
 open Grace.Actors.Interfaces
 open Grace.Server.ManifestContributionAccounting
@@ -12,6 +13,8 @@ open Grace.Types.DirectoryVersion
 open Grace.Types.ManifestContributionAccounting
 open Grace.Types.Reference
 open Grace.Types.Reminder
+open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open NodaTime
 open NUnit.Framework
 open Orleans.Runtime
@@ -28,6 +31,22 @@ module DirectoryVersionActor = Grace.Actors.DirectoryVersion
 type IGatedBranchActor =
     inherit IBranchActor
     inherit Orleans.IGrainBase
+
+/// Reclaim effects recorded by `batchedReclaim`, counted overall and for the current delivery, and logged in order.
+type BatchedReclaim =
+    {
+        Dependencies: Grace.Actors.DirectoryVersion.PhysicalDeletionDependencies
+        ScheduleChild: ParentChildRelationship -> Task
+        Released: Dictionary<ExactRelationship, int>
+        Confirmed: Dictionary<ExactRelationship, int>
+        Scheduled: Dictionary<DirectoryVersionId, int>
+        Pass: Dictionary<string, int>
+        /// Every edge read, removal, release, confirmation and hand-off in order, with the edge it was for.
+        Log: ResizeArray<string * ExactRelationship>
+    }
+
+/// One delivery of a reclaim reminder: what it answered and the logical I/O it made.
+type ReclaimDelivery = { Disposition: string; Counts: Dictionary<string, int> }
 
 /// Covers the narrow Reference-created manifest contribution tracer without starting Aspire resources.
 [<Parallelizable(ParallelScope.All)>]
@@ -255,6 +274,7 @@ type ManifestContributionAccountingServerTests() =
                     fun _ _ _ ->
                         effects.Add "directory-read"
                         Task.FromResult(currentDirectoryVersionDto ())
+                AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                 ExactRelationships = store
                 EnsureAutomaticPhysicalDeletionReminder =
                     fun _ _ _ _ ->
@@ -369,6 +389,7 @@ type ManifestContributionAccountingServerTests() =
                             loseOnce "remove"
                             return DirectoryVersionActor.Released
                     }
+            BatchLimit = 100
             ConfirmManifestRelease =
                 fun relationship metadata _ ->
                     task {
@@ -412,6 +433,7 @@ type ManifestContributionAccountingServerTests() =
                     fun _ _ _ _ ->
                         calls.Add "release"
                         Task.FromResult DirectoryVersionActor.Released
+                BatchLimit = 100
                 ConfirmManifestRelease =
                     fun _ _ _ ->
                         calls.Add "confirm"
@@ -427,6 +449,275 @@ type ManifestContributionAccountingServerTests() =
             Task.CompletedTask
 
         dependencies, condemn, scheduleChild
+
+    /// A finalized manifest whose content hash and only block are numbered `index`, so every file has its own manifest.
+    let numberedManifest (index: int) =
+        let manifest =
+            FileManifest.Create(
+                ManifestAddress String.Empty,
+                ChunkingSuiteId "fixed-v1",
+                FileContentHash(index.ToString("x64")),
+                4L,
+                storagePoolId,
+                [
+                    ContentBlock.Create(ContentBlockAddress((index + 0x100000).ToString("x64")), 0L, 4L)
+                ]
+            )
+
+        { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
+
+    /// A DirectoryVersion with `fileCount` manifest-backed files and `childCount` child directories, and the outgoing
+    /// edges it holds: each file's manifest edge first, then each child link, the order reclaim walks them.
+    let wideDirectoryVersion fileCount childCount =
+        let files = List<FileVersion>()
+        let children = List<DirectoryVersionId>()
+        let edges = ResizeArray<ExactRelationship>()
+
+        for index in 1..fileCount do
+            let manifest = numberedManifest index
+
+            let file =
+                FileVersion.CreateWithHashes (RelativePath $"file-{index}.bin") (Sha256Hash $"sha-{index}") (Blake3Hash(index.ToString("x64"))) "" true 4L
+
+            file.ContentReference <- FileContentReference.FileManifest manifest
+            files.Add file
+
+            edges.Add(
+                ExactRelationship.DirectoryVersionManifest
+                    {
+                        RepositoryId = repositoryId
+                        StoragePoolId = storagePoolId
+                        ManifestAddress = manifest.ManifestAddress
+                        DirectoryVersionId = currentDirectoryVersionId
+                    }
+            )
+
+        for index in 1..childCount do
+            let childId = Guid($"{index:D8}-7a7a-4000-8000-7a7a7a7a7a7a")
+            children.Add childId
+
+            edges.Add(
+                ExactRelationship.ParentChild
+                    { RepositoryId = repositoryId; ParentDirectoryVersionId = currentDirectoryVersionId; ChildDirectoryVersionId = childId }
+            )
+
+        nestedDirectoryVersionDto currentDirectoryVersionId (RelativePath ".") children files, edges
+
+    /// The physical-deletion reminder a reclaim hand-off delivers to one DirectoryVersion.
+    let reclaimReminder (directoryVersionId: DirectoryVersionId) correlationId =
+        ReminderDto.CreateWithId
+            (Guid.NewGuid())
+            Grace.Actors.Constants.ActorName.DirectoryVersion
+            $"directoryversion/{directoryVersionId:N}"
+            ownerId
+            organizationId
+            repositoryId
+            ReminderTypes.PhysicalDeletion
+            (getCurrentInstant ())
+            (ReminderState.DirectoryVersionPhysicalDeletion(
+                { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+            ))
+            correlationId
+
+    /// Wires reclaim to an in-memory edge set with a batch limit, counting per delivery the edge reads, removals,
+    /// releases, confirmations and child hand-offs, and logging them in order. `failOnce` names one effect that fails
+    /// once, after it took effect, the `failAt`th time it happens: "edge-read", "edge-delete", "release", "confirm" or
+    /// "schedule-child".
+    let batchedReclaim (present: HashSet<ExactRelationship>) batchLimit (failOnce: string) (failAt: int) =
+        let released = Dictionary<ExactRelationship, int>()
+        let confirmed = Dictionary<ExactRelationship, int>()
+        let scheduled = Dictionary<DirectoryVersionId, int>()
+        let pass = Dictionary<string, int>()
+        let seen = Dictionary<string, int>()
+        let log = ResizeArray<string * ExactRelationship>()
+        let failed = ref false
+
+        let bump (counts: Dictionary<'K, int>) key =
+            counts[key] <- (match counts.TryGetValue key with
+                            | true, value -> value
+                            | _ -> 0)
+                           + 1
+
+        let effect name relationship =
+            bump pass name
+            bump seen name
+            log.Add((name, relationship))
+
+            if name = failOnce
+               && seen[name] = failAt
+               && not failed.Value then
+                failed.Value <- true
+                raise (TimeoutException $"{name} reply lost")
+
+        let dependencies: DirectoryVersionActor.PhysicalDeletionDependencies =
+            {
+                EnumerateIncoming = fun _ _ _ -> Task.FromResult Array.empty
+                Verify =
+                    fun relationship _ ->
+                        let presence =
+                            if present.Contains relationship then
+                                ExactRelationshipPresence.Present
+                            else
+                                ExactRelationshipPresence.Absent
+
+                        effect "edge-read" relationship
+                        Task.FromResult presence
+                EnsureAbsent =
+                    fun relationship _ ->
+                        present.Remove relationship |> ignore
+                        effect "edge-delete" relationship
+                        Task.FromResult ExactRelationshipWriteOutcome.Changed
+                ReleaseManifest =
+                    fun relationship _ _ _ ->
+                        let edge = ExactRelationship.DirectoryVersionManifest relationship
+                        bump released edge
+                        effect "release" edge
+                        Task.FromResult DirectoryVersionActor.Released
+                BatchLimit = batchLimit
+                ConfirmManifestRelease =
+                    fun relationship _ _ ->
+                        let edge = ExactRelationship.DirectoryVersionManifest relationship
+                        bump confirmed edge
+                        effect "confirm" edge
+                        Task.CompletedTask
+            }
+
+        let scheduleChild (relationship: ParentChildRelationship) =
+            bump scheduled relationship.ChildDirectoryVersionId
+            effect "schedule-child" (ExactRelationship.ParentChild relationship)
+            Task.CompletedTask
+
+        {
+            Dependencies = dependencies
+            ScheduleChild = scheduleChild
+            Released = released
+            Confirmed = confirmed
+            Scheduled = scheduled
+            Pass = pass
+            Log = log
+        }
+
+    /// How many confirmations and child hand-offs were made again for an item that already had one.
+    let repeatedEffects (reclaim: BatchedReclaim) =
+        (reclaim.Confirmed.Values
+         |> Seq.sumBy (fun count -> count - 1))
+        + (reclaim.Scheduled.Values
+           |> Seq.sumBy (fun count -> count - 1))
+
+    /// A delivery's count of an effect, zero when it didn't happen.
+    let deliveryCount (delivery: ReclaimDelivery) name =
+        match delivery.Counts.TryGetValue name with
+        | true, value -> value
+        | _ -> 0
+
+    /// The position a DirectoryVersion reclaim reminder holds.
+    let savedPosition (reminder: ReminderDto) =
+        match reminder.State with
+        | ReminderState.DirectoryVersionPhysicalDeletion state -> state.ReclaimPosition
+        | other -> failwith $"Not a DirectoryVersion reclaim reminder: {other}."
+
+    /// A reminder as a Server reads it back after a restart: saved and loaded through its stored JSON.
+    let afterRestart (reminder: ReminderDto) =
+        let wrapper = ReminderWrapper()
+        wrapper.Reminder <- reminder
+
+        (Text.Json.JsonSerializer.Deserialize<ReminderWrapper>(
+            Text.Json.JsonSerializer.Serialize(wrapper, Constants.JsonSerializerOptions),
+            Constants.JsonSerializerOptions
+        ))
+            .Reminder
+
+    /// Delivers a reclaim reminder as the Reminder grain does until the DirectoryVersion clears: each delivery reclaims
+    /// from the reminder's saved position, and a delivery that hasn't finished answers the DirectoryVersion's retryable
+    /// error, which the Reminder turns into its deferral. A delivery that throws saves nothing and is delivered again.
+    /// `beforeDelivery` runs before each delivery with its 0-based number; `restart` reads the reminder back through
+    /// storage after every deferral, as a restarted Server does.
+    let deliverReclaimUntilClear (reclaim: BatchedReclaim) (dto: DirectoryVersionDto) (restart: bool) (beforeDelivery: int -> unit) =
+        task {
+            let metadata = EventMetadata.New "reclaim-batched" "unit-test"
+            let condemned = { dto with DeletedAt = Some(getCurrentInstant ()) }
+            let deliveries = ResizeArray<ReclaimDelivery>()
+            let mutable reminder = reclaimReminder currentDirectoryVersionId "reclaim-batched"
+            let mutable isCondemned = false
+            let mutable finished = false
+
+            while not finished && deliveries.Count < 200 do
+                beforeDelivery deliveries.Count
+                reclaim.Pass.Clear()
+
+                try
+                    let! outcome =
+                        DirectoryVersionActor.reclaimWith
+                            reclaim.Dependencies
+                            (fun () ->
+                                isCondemned <- true
+                                Task.CompletedTask)
+                            reclaim.ScheduleChild
+                            (if isCondemned then condemned else dto)
+                            metadata
+                            (savedPosition reminder)
+                            CancellationToken.None
+
+                    deliveries.Add { Disposition = getDiscriminatedUnionCaseName outcome.Disposition; Counts = Dictionary(reclaim.Pass) }
+
+                    match outcome.Disposition with
+                    | DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear -> finished <- true
+                    | DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship -> failwith "Nothing reaches this DirectoryVersion."
+                    | _ ->
+                        let answer = Error(DirectoryVersionActor.reclaimError outcome metadata.CorrelationId)
+                        let deferred = Grace.Actors.Reminder.deferredReminder reminder answer
+                        reminder <- if restart then afterRestart deferred else deferred
+                with
+                | :? TimeoutException -> deliveries.Add { Disposition = "Interrupted"; Counts = Dictionary(reclaim.Pass) }
+
+            Assert.That(finished, Is.True, "The reclaim clears.")
+            return deliveries
+        }
+
+    /// Asserts the bound every delivery keeps: at most the limit of edge reads, removals, releases, and confirmations
+    /// and hand-offs together.
+    let assertEachDeliveryWithinTheLimit (deliveries: ResizeArray<ReclaimDelivery>) =
+        let limit = DirectoryVersionActor.DefaultReclaimBatchSize
+
+        for delivery in deliveries do
+            Assert.That(deliveryCount delivery "edge-read", Is.LessThanOrEqualTo limit, "A delivery reads at most the limit of edges.")
+            Assert.That(deliveryCount delivery "edge-delete", Is.LessThanOrEqualTo limit, "A delivery removes at most the limit of edges.")
+            Assert.That(deliveryCount delivery "release", Is.LessThanOrEqualTo limit, "A delivery releases at most the limit of manifests.")
+
+            Assert.That(
+                deliveryCount delivery "confirm"
+                + deliveryCount delivery "schedule-child",
+                Is.LessThanOrEqualTo limit,
+                "A delivery makes at most the limit of confirmations and hand-offs."
+            )
+
+    /// Asserts no follow-up was lost: every manifest edge's last removal is followed by its confirmation, every child
+    /// link's by its hand-off, and every child, its link written or not, is handed its reclaim. The interruption tests
+    /// call this hundreds of times over hundreds of edges, so it indexes the log once and formats an edge, which is slow,
+    /// only for a failure.
+    let assertEveryFollowUpAfterItsRemoval (reclaim: BatchedReclaim) (edges: ResizeArray<ExactRelationship>) =
+        let lastIndexes = Dictionary<struct (string * ExactRelationship), int>()
+
+        for index in 0 .. reclaim.Log.Count - 1 do
+            let name, relationship = reclaim.Log[index]
+            lastIndexes[struct (name, relationship)] <- index
+
+        let lastIndex name edge =
+            match lastIndexes.TryGetValue(struct (name, edge)) with
+            | true, index -> index
+            | _ -> -1
+
+        for edge in edges do
+            let followUp =
+                match edge with
+                | ExactRelationship.DirectoryVersionManifest _ -> "confirm"
+                | _ -> "schedule-child"
+
+            let last = lastIndex followUp edge
+            if last < 0 then Assert.Fail($"{edge} gets its {followUp}.")
+
+            if last <= lastIndex "edge-delete" edge then
+                Assert.Fail($"{edge}'s {followUp} follows its last removal.")
 
     /// An in-memory exact relationship store that answers each partition from its edges, as the Cosmos store does.
     let inMemoryExactStore (present: HashSet<ExactRelationship>) =
@@ -515,22 +806,6 @@ type ManifestContributionAccountingServerTests() =
             methodInfo.Invoke(target, arguments)
         with
         | :? System.Reflection.TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
-
-    /// The physical-deletion reminder a reclaim hand-off delivers to one DirectoryVersion.
-    let reclaimReminder (directoryVersionId: DirectoryVersionId) correlationId =
-        ReminderDto.CreateWithId
-            (Guid.NewGuid())
-            Grace.Actors.Constants.ActorName.DirectoryVersion
-            $"directoryversion/{directoryVersionId:N}"
-            ownerId
-            organizationId
-            repositoryId
-            ReminderTypes.PhysicalDeletion
-            (getCurrentInstant ())
-            (ReminderState.DirectoryVersionPhysicalDeletion(
-                { DeleteReason = "unit-test"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
-            ))
-            correlationId
 
     /// A manifest contribution workflow that accepts every start.
     let acceptingWorkflow correlationId =
@@ -635,6 +910,7 @@ type ManifestContributionAccountingServerTests() =
                 let dependencies: ManifestContributionAccountingDependencies =
                     {
                         ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                        AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                         GetReference =
                             fun _ _ _ ->
                                 Task.FromResult
@@ -686,6 +962,10 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges =
+                        fun _ _ _ ->
+                            effectOrder.Add("deletion-check")
+                            Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             referenceReads <- referenceReads + 1
@@ -710,6 +990,7 @@ type ManifestContributionAccountingServerTests() =
                     EnsureDirectoryVersionManifest =
                         fun relationship currentManifest _ _ ->
                             Assert.That(currentManifest, Is.EqualTo(manifest))
+                            effectOrder.Add("manifest")
                             manifestWrites.Add(relationship)
                             Task.CompletedTask
                 }
@@ -722,9 +1003,21 @@ type ManifestContributionAccountingServerTests() =
                 "The Reference is reread before and after the root write, before the manifest mutation, and before lifecycle convergence."
             )
 
-            Assert.That(directoryReads, Is.EqualTo(2), "The current root is read to discover candidates and reread immediately before the manifest mutation.")
+            Assert.That(directoryReads, Is.EqualTo(1), "The current root is read once to discover its manifests.")
             Assert.That(exactWrites.Count, Is.EqualTo(1))
-            Assert.That(effectOrder |> Seq.toArray, Is.EqualTo<string array>([| "exact-root"; "lifecycle" |]))
+
+            Assert.That(
+                effectOrder |> Seq.toArray,
+                Is.EqualTo<string array>(
+                    [|
+                        "exact-root"
+                        "deletion-check"
+                        "manifest"
+                        "lifecycle"
+                    |]
+                ),
+                "The root's deletion state is read again immediately before the manifest mutation."
+            )
 
             match exactWrites[0] with
             | ExactRelationship.ReferenceRoot relationship ->
@@ -736,6 +1029,140 @@ type ManifestContributionAccountingServerTests() =
             Assert.That(manifestWrites[0].DirectoryVersionId, Is.EqualTo(currentDirectoryVersionId))
             Assert.That(manifestWrites[0].StoragePoolId, Is.EqualTo(storagePoolId))
             Assert.That(manifestWrites[0].ManifestAddress, Is.EqualTo(manifestAddress))
+        }
+
+    /// #1401 15A: physical deletion of a DirectoryVersion sets its DeletedAt first and then removes its edges over
+    /// several deliveries, so Reference accounting can read it in between. Accounting writes no manifest edge or child
+    /// link out of a DirectoryVersion whose DeletedAt is set, and goes no further below it, so nothing it writes there
+    /// can outlast the deletion. A DirectoryVersion without DeletedAt is accounted as before, its link to a marked
+    /// child included, at no extra read.
+    [<TestCase("none", ExpectedResult = "manifests=g,root,x; links=root>x,x>g")>]
+    [<TestCase("x", ExpectedResult = "manifests=root; links=root>x")>]
+    [<TestCase("root", ExpectedResult = "manifests=; links=")>]
+    member _.AccountingWritesNothingOutOfADirectoryVersionWithDeletedAt(marked: string) =
+        task {
+            let childId = Guid.Parse("aaaaaaaa-15a0-4000-8000-aaaaaaaaaaaa")
+            let grandchildId = Guid.Parse("bbbbbbbb-15a0-4000-8000-bbbbbbbbbbbb")
+
+            let label id =
+                if id = currentDirectoryVersionId then "root"
+                elif id = childId then "x"
+                else "g"
+
+            let directory id (children: DirectoryVersionId list) =
+                let file, _ = manifestBackedFile ()
+                let dto = nestedDirectoryVersionDto id (RelativePath(label id)) (List<DirectoryVersionId>(children)) (List<FileVersion>([ file ]))
+
+                if label id = marked then
+                    { dto with DeletedAt = Some(getCurrentInstant ()) }
+                else
+                    dto
+
+            let directories =
+                dict [ currentDirectoryVersionId, directory currentDirectoryVersionId [ childId ]
+                       childId, directory childId [ grandchildId ]
+                       grandchildId, directory grandchildId [] ]
+
+            let edges = HashSet<ExactRelationship>()
+            let recording, effects, _ = lateRootAccounting edges (fun _ -> true) String.Empty
+            let manifests = ResizeArray<string>()
+
+            let dependencies =
+                { recording with
+                    GetDirectoryVersion =
+                        fun _ directoryVersionId _ ->
+                            effects.Add "directory-read"
+                            Task.FromResult directories[directoryVersionId]
+                    AcceptsOutgoingEdges = fun _ directoryVersionId _ -> Task.FromResult directories[directoryVersionId].DeletedAt.IsNone
+                    EnsureDirectoryVersionManifest =
+                        fun relationship _ _ _ ->
+                            manifests.Add(label relationship.DirectoryVersionId)
+                            Task.CompletedTask
+                }
+
+            do! handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ())
+
+            let links =
+                edges
+                |> Seq.choose (fun edge ->
+                    match edge with
+                    | ExactRelationship.ParentChild link -> Some $"{label link.ParentDirectoryVersionId}>{label link.ChildDirectoryVersionId}"
+                    | _ -> None)
+                |> Seq.sort
+
+            return $"""manifests={String.Join(",", Seq.sort manifests)}; links={String.Join(",", links)}"""
+        }
+
+    /// A folder's deletion that starts, or finishes, between two manifest writes stops the second write. The folder is the
+    /// real DirectoryVersion actor, restarted for every read, and its manifests are listed only once.
+    [<TestCase("none", ExpectedResult = 2)>]
+    [<TestCase("deleted", ExpectedResult = 1)>]
+    [<TestCase("cleared", ExpectedResult = 1)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.DeletionBetweenTwoManifestWritesStopsTheSecond(change: string) =
+        task {
+            let metadata = EventMetadata.New "deletion-between-writes" "unit-test"
+            let first, _ = manifestBackedFile ()
+            let secondHash = FileContentHash(String.replicate 64 "c")
+            let unaddressed = { finalizedManifest with FileContentHash = secondHash }
+            let secondManifest = { unaddressed with ManifestAddress = ContentAddress.computeManifestAddressForManifest unaddressed }
+            let second = FileVersion.CreateWithHashes (RelativePath "second.bin") (Sha256Hash "sha-second") (Blake3Hash secondHash) "" true 4L
+            second.ContentReference <- FileContentReference.FileManifest secondManifest
+
+            let folder =
+                nestedDirectoryVersionDto currentDirectoryVersionId (RelativePath ".") (List<DirectoryVersionId>()) (List<FileVersion>([ first; second ]))
+
+            let created: DirectoryVersionEvent = { Event = DirectoryVersionEventType.Created folder.DirectoryVersion; Metadata = metadata }
+            let deleted: DirectoryVersionEvent = { Event = DirectoryVersionEventType.LogicalDeleted "Reclaim started."; Metadata = metadata }
+            let document = directoryVersionDocument [ created ]
+            let factory = ActorTestHarness.grainFactory (fun grainInterface _ -> failwith $"Unexpected grain {grainInterface.Name}.")
+            let recording, _, _ = lateRootAccounting (HashSet<ExactRelationship>()) (fun _ -> true) String.Empty
+            let written = ref 0
+
+            /// Loads what storage holds now into a new activation.
+            let activate () =
+                task {
+                    let grain = DirectoryVersionActor.DirectoryVersionActor(document.Activate(), recording.ExactRelationships)
+
+                    ActorTestHarness.attachGrain
+                        grain
+                        (GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(currentDirectoryVersionId)))
+                        factory
+                        ignore
+
+                    do! grain.OnActivateAsync CancellationToken.None
+                    return grain :> IDirectoryVersionActor
+                }
+
+            let dependencies =
+                { recording with
+                    GetDirectoryVersion =
+                        fun _ _ correlationId ->
+                            task {
+                                let! grain = activate ()
+                                return! grain.Get correlationId
+                            }
+                    AcceptsOutgoingEdges =
+                        fun repositoryId _ correlationId ->
+                            task {
+                                let! grain = activate ()
+                                return! grain.AcceptsOutgoingEdges repositoryId correlationId
+                            }
+                    EnsureDirectoryVersionManifest =
+                        fun _ _ _ _ ->
+                            written.Value <- written.Value + 1
+
+                            match change with
+                            | "deleted" -> document.Document <- Some(box (List<DirectoryVersionEvent>([ created; deleted ])))
+                            | "cleared" -> document.Document <- None
+                            | _ -> ()
+
+                            Task.CompletedTask
+                }
+
+            do! ActorTestHarness.withActorContext factory (fun () -> handleReferenceCreatedWith dependencies CancellationToken.None (checkpointCreatedEvent ()))
+
+            return written.Value
         }
 
     /// #1401, normal path: a retained Reference costs one more Reference read after its root edge, and no extra write.
@@ -990,6 +1417,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1175,6 +1603,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1240,6 +1669,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1291,6 +1721,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1353,6 +1784,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1427,6 +1859,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1592,6 +2025,7 @@ type ManifestContributionAccountingServerTests() =
                         fun _ _ _ _ ->
                             releaseCalls <- releaseCalls + 1
                             Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
@@ -1670,6 +2104,7 @@ type ManifestContributionAccountingServerTests() =
                                 Task.FromException<Grace.Actors.DirectoryVersion.ManifestReleaseOutcome>(TimeoutException("counter response lost"))
                             else
                                 Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
@@ -1707,6 +2142,7 @@ type ManifestContributionAccountingServerTests() =
                             Task.FromResult ExactRelationshipPresence.Present
                     EnsureAbsent = fun _ _ -> Task.FromResult ExactRelationshipWriteOutcome.Changed
                     ReleaseManifest = fun _ _ _ _ -> Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
@@ -1744,6 +2180,7 @@ type ManifestContributionAccountingServerTests() =
                         fun _ _ _ _ ->
                             releaseCalls <- releaseCalls + 1
                             Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease = fun _ _ _ -> Task.CompletedTask
                 }
 
@@ -1788,6 +2225,7 @@ type ManifestContributionAccountingServerTests() =
                         fun _ _ _ _ ->
                             outgoingCalls <- outgoingCalls + 1
                             Task.FromResult Grace.Actors.DirectoryVersion.Released
+                    BatchLimit = 100
                     ConfirmManifestRelease =
                         fun _ _ _ ->
                             outgoingCalls <- outgoingCalls + 1
@@ -1821,6 +2259,7 @@ type ManifestContributionAccountingServerTests() =
             let dependencies: ManifestContributionAccountingDependencies =
                 {
                     ScheduleRootReclaim = fun _ _ _ _ _ _ -> Task.CompletedTask
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
                     GetReference =
                         fun _ _ _ ->
                             Task.FromResult
@@ -1881,16 +2320,17 @@ type ManifestContributionAccountingServerTests() =
             let calls = ResizeArray<string>()
             let dependencies, condemn, scheduleChild = recordingReclaim present [| incoming |] calls
 
-            let! disposition =
+            let! outcome =
                 DirectoryVersionActor.reclaimWith
                     dependencies
                     condemn
                     scheduleChild
                     dto
                     (EventMetadata.New "reclaim-reachable" "unit-test")
+                    0
                     CancellationToken.None
 
-            Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
+            Assert.That(outcome.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
             Assert.That(calls, Is.EqualTo<string array>([| "check-incoming" |]), "A reachable DirectoryVersion is only looked at.")
             Assert.That(present.Contains manifestEdge, Is.True)
         }
@@ -1938,16 +2378,17 @@ type ManifestContributionAccountingServerTests() =
                             DirectoryVersionActor.readIncomingRelationship store repository directoryVersion cancellationToken
                 }
 
-            let! disposition =
+            let! outcome =
                 DirectoryVersionActor.reclaimWith
                     dependencies
                     condemn
                     scheduleChild
                     dto
                     (EventMetadata.New "reclaim-cosmos-rows" "unit-test")
+                    0
                     CancellationToken.None
 
-            Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
+            Assert.That(outcome.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.BlockedByIncomingRelationship))
             Assert.That(calls, Is.EqualTo<string array>([| "check-incoming" |]), "A held root is never condemned or released.")
         }
 
@@ -2081,9 +2522,9 @@ type ManifestContributionAccountingServerTests() =
             let dependencies, condemn, scheduleChild = recordingReclaim present Array.empty calls
             let metadata = EventMetadata.New "reclaim-unreachable" "unit-test"
 
-            let! disposition = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild dto metadata CancellationToken.None
+            let! outcome = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild dto metadata 0 CancellationToken.None
 
-            Assert.That(disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
+            Assert.That(outcome.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
 
             Assert.That(
                 calls,
@@ -2108,31 +2549,218 @@ type ManifestContributionAccountingServerTests() =
             let dependencies, condemn, scheduleChild = recordingReclaim present [| lateIncoming |] retryCalls
             let condemned = { dto with DeletedAt = Some(getCurrentInstant ()) }
 
-            let! retried = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild condemned metadata CancellationToken.None
+            let! retried = DirectoryVersionActor.reclaimWith dependencies condemn scheduleChild condemned metadata 0 CancellationToken.None
 
-            Assert.That(retried, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
+            Assert.That(retried.Disposition, Is.EqualTo(DirectoryVersionActor.PhysicalDeletionDisposition.ReadyToClear))
 
             Assert.That(
                 retryCalls,
                 Is.EqualTo<string array>(
                     [|
                         "confirm"
-                        "remove:ParentChild"
                         $"schedule-child:{childDirectoryVersionId}"
                     |]
                 ),
-                "A condemned retry skips the check and the condemn, confirms the gone manifest edge, and repeats the hand-off."
+                "A condemned retry skips the check and the condemn, and repeats each confirmation and hand-off, which are idempotent."
             )
         }
 
+    /// #1401 15A: a directory with more files and child links than one delivery may handle is reclaimed over several
+    /// deliveries of its reminder, each continuing from the position the one before it saved. The walk reads each edge
+    /// once, then reads them all once more to verify nothing came back: 2n reads over ceil(2n / 100) deliveries, at
+    /// most 100 of each kind of I/O per delivery, and no confirmation or hand-off made twice. After a restart the next
+    /// delivery reads from where the last one stopped, not from the start.
+    [<TestCase(30, 70, false, ExpectedResult = "deliveries=2 reads=200 repeats=0")>]
+    [<TestCase(30, 71, false, ExpectedResult = "deliveries=3 reads=202 repeats=0")>]
+    [<TestCase(0, 101, false, ExpectedResult = "deliveries=3 reads=202 repeats=0")>]
+    [<TestCase(101, 0, false, ExpectedResult = "deliveries=3 reads=202 repeats=0")>]
+    [<TestCase(40, 210, false, ExpectedResult = "deliveries=5 reads=500 repeats=0")>]
+    [<TestCase(40, 210, true, ExpectedResult = "deliveries=5 reads=500 repeats=0")>]
+    [<TestCase(0, 1000, false, ExpectedResult = "deliveries=20 reads=2000 repeats=0")>]
+    [<TestCase(0, 1000, true, ExpectedResult = "deliveries=20 reads=2000 repeats=0")>]
+    member _.ReclaimDeliveriesStayWithinTheLimitAndContinueWhereTheyStopped(fileCount: int, childCount: int, restart: bool) =
+        task {
+            let dto, edges = wideDirectoryVersion fileCount childCount
+            let present = HashSet<ExactRelationship>(edges)
+            let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize String.Empty 0
+            let! deliveries = deliverReclaimUntilClear reclaim dto restart ignore
+
+            assertEachDeliveryWithinTheLimit deliveries
+
+            let reads =
+                reclaim.Log
+                |> Seq.filter (fun (name, _) -> name = "edge-read")
+                |> Seq.map snd
+                |> Seq.toArray
+
+            Assert.That(reads, Is.EqualTo(Array.append (edges.ToArray()) (edges.ToArray())), "Each edge is read once to work and once to verify.")
+
+            Assert.That(
+                deliveries
+                |> Seq.map (fun delivery -> delivery.Disposition)
+                |> Seq.toArray,
+                Is.EqualTo(Array.append (Array.create (deliveries.Count - 1) "BatchLimitReached") [| "ReadyToClear" |])
+            )
+
+            Assert.That(present, Is.Empty, "Every file and child link is gone once the directory is clear.")
+            Assert.That(reclaim.Released.Values |> Seq.forall ((=) 1), Is.True, "Each manifest is released once.")
+            Assert.That(reclaim.Released.Count, Is.EqualTo fileCount)
+            Assert.That(reclaim.Confirmed.Count, Is.EqualTo fileCount, "Each release is confirmed.")
+            Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, "Each child is handed its reclaim.")
+            assertEveryFollowUpAfterItsRemoval reclaim edges
+            return $"deliveries={deliveries.Count} reads={reads.Length} repeats={repeatedEffects reclaim}"
+        }
+
+    /// #1401 15A: a child link whose edge was never written (accounting hasn't run, or stopped) is still a child of the
+    /// directory, so it is handed its reclaim like every other child: absent links before, between and after written
+    /// ones, and in a list long enough to take many deliveries.
+    [<TestCase(0, 5, "1,2")>]
+    [<TestCase(2, 3, "3")>]
+    [<TestCase(30, 71, "1,30,31,50,71")>]
+    [<TestCase(0, 1000, "1,150,499,500,999,1000")>]
+    member _.ReclaimHandsOffChildLinksWhoseEdgesWereNeverWritten(fileCount: int, childCount: int, neverWritten: string) =
+        task {
+            let dto, edges = wideDirectoryVersion fileCount childCount
+            let present = HashSet<ExactRelationship>(edges)
+
+            for child in neverWritten.Split(',') |> Array.map int do
+                present.Remove edges[fileCount + child - 1]
+                |> ignore
+
+            let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize String.Empty 0
+            let! deliveries = deliverReclaimUntilClear reclaim dto false ignore
+
+            assertEachDeliveryWithinTheLimit deliveries
+            Assert.That(present, Is.Empty)
+            Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, "Every child, its link written or not, is handed its reclaim.")
+            Assert.That(reclaim.Confirmed.Count, Is.EqualTo fileCount)
+            assertEveryFollowUpAfterItsRemoval reclaim edges
+        }
+
+    /// #1401 15A: a delivery interrupted at any point (after any edge read, removal, release, confirmation or hand-off
+    /// took effect, before it answered) saves nothing, so the reminder's next delivery redoes that delivery's positions.
+    /// No confirmation or hand-off is lost, including for child links never written next to the interruption, and no
+    /// delivery goes over the limit.
+    [<TestCase("edge-read")>]
+    [<TestCase("edge-delete")>]
+    [<TestCase("release")>]
+    [<TestCase("confirm")>]
+    [<TestCase("schedule-child")>]
+    member _.AnInterruptedReclaimDeliveryLosesNoFollowUp(failOnce: string) =
+        task {
+            let fileCount, childCount = 30, 171
+            let neverWritten = [| 3; 70; 71; 100 |]
+            let mutable windows = 0
+            let mutable failAt = 1
+            let mutable interrupted = true
+
+            // Every occurrence of the effect, one interruption per run, until a run has none left to interrupt.
+            while interrupted do
+                let dto, edges = wideDirectoryVersion fileCount childCount
+                let present = HashSet<ExactRelationship>(edges)
+
+                for child in neverWritten do
+                    present.Remove edges[fileCount + child - 1]
+                    |> ignore
+
+                let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize failOnce failAt
+                let! deliveries = deliverReclaimUntilClear reclaim dto false ignore
+
+                interrupted <-
+                    deliveries
+                    |> Seq.exists (fun delivery -> delivery.Disposition = "Interrupted")
+
+                if interrupted then windows <- windows + 1
+                assertEachDeliveryWithinTheLimit deliveries
+                Assert.That(present, Is.Empty, $"Interrupted at {failOnce} #{failAt}.")
+                Assert.That(reclaim.Scheduled.Count, Is.EqualTo childCount, $"Interrupted at {failOnce} #{failAt}: every child is handed its reclaim.")
+                Assert.That(reclaim.Confirmed.Count, Is.EqualTo fileCount, $"Interrupted at {failOnce} #{failAt}: every release is confirmed.")
+                assertEveryFollowUpAfterItsRemoval reclaim edges
+                failAt <- failAt + 1
+
+            Assert.That(windows, Is.GreaterThan 0)
+        }
+
+    /// #1401 15A: an edge written again behind the walk (accounting that read a retained Reference just before it
+    /// was deleted) is found when the verifying read reaches it. The walk goes back to that item, removes the edge and
+    /// hands off or confirms again, and verifies every edge again from the start before the directory clears, as the
+    /// old final read did. An edge written ahead of the walk is simply handled when the walk reaches it.
+    /// Positions of this 201-item directory: 0-200 work, 201-401 verify; each delivery handles 100.
+    [<TestCase(1,
+               34,
+               true,
+               ExpectedResult = "BatchLimitReached;BatchLimitReached;OutgoingRelationshipStillPresent;BatchLimitReached;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
+    [<TestCase(3,
+               150,
+               true,
+               ExpectedResult = "BatchLimitReached;BatchLimitReached;BatchLimitReached;OutgoingRelationshipStillPresent;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
+    [<TestCase(1, 150, false, ExpectedResult = "BatchLimitReached;BatchLimitReached;BatchLimitReached;BatchLimitReached;ReadyToClear")>]
+    member _.AnEdgeWrittenAgainDuringReclaimIsFoundBeforeTheDirectoryClears(afterDelivery: int, item: int, writtenAtStart: bool) =
+        task {
+            let fileCount, childCount = 30, 171
+            let dto, edges = wideDirectoryVersion fileCount childCount
+            let present = HashSet<ExactRelationship>(edges)
+            if not writtenAtStart then present.Remove edges[item] |> ignore
+            let reclaim = batchedReclaim present DirectoryVersionActor.DefaultReclaimBatchSize String.Empty 0
+            let returning = edges[item]
+
+            let! deliveries = deliverReclaimUntilClear reclaim dto false (fun delivery -> if delivery = afterDelivery then present.Add returning |> ignore)
+
+            assertEachDeliveryWithinTheLimit deliveries
+            Assert.That(present, Is.Empty, "The edge written again is gone before the directory clears.")
+            assertEveryFollowUpAfterItsRemoval reclaim edges
+
+            let lastSweep =
+                reclaim.Log
+                |> Seq.filter (fun (name, _) -> name = "edge-read")
+                |> Seq.map snd
+                |> Seq.toArray
+                |> fun reads -> reads[reads.Length - edges.Count ..]
+
+            Assert.That(lastSweep, Is.EqualTo(edges.ToArray()), "Every edge is verified, in order, after the last one is removed.")
+
+            return
+                String.Join(
+                    ";",
+                    deliveries
+                    |> Seq.map (fun delivery -> delivery.Disposition)
+                )
+        }
+
+    /// #1401 7A: the batch limit is a Server setting. Unset or blank uses 100; anything but a positive integer is a
+    /// configuration error that stops the Server from starting.
+    [<TestCase(null, ExpectedResult = "Ok 100")>]
+    [<TestCase("  ", ExpectedResult = "Ok 100")>]
+    [<TestCase("250", ExpectedResult = "Ok 250")>]
+    [<TestCase(" 1 ", ExpectedResult = "Ok 1")>]
+    [<TestCase("0", ExpectedResult = "Error")>]
+    [<TestCase("-5", ExpectedResult = "Error")>]
+    [<TestCase("ten", ExpectedResult = "Error")>]
+    [<TestCase("1.5", ExpectedResult = "Error")>]
+    member _.ReclaimBatchSizeSettingMustBePositive(configured: string) =
+        match DirectoryVersionActor.parseReclaimBatchSize configured with
+        | Ok value -> $"Ok {value}"
+        | Error error ->
+            Assert.That(error, Does.Contain Grace.Shared.Constants.EnvironmentVariables.GraceReclaimBatchSize)
+            "Error"
+
     /// Reference creation leaves the root relationship to background accounting. A root already reclaimed or
     /// marked for deletion must still fail validation, including after interrupted writes and stale reads.
+    /// A stale activation can finish reclaim once it reads the winning condemn.
     [<TestCase("live-root")>]
     [<TestCase("reclaim-before-the-root-check")>]
     [<TestCase("reclaim-condemned-before-the-root-check")>]
     [<TestCase("condemn-reply-lost-before-the-root-check")>]
     [<TestCase("condemn-reply-lost-then-stale-read-before-the-root-check")>]
     [<TestCase("condemn-write-failed-then-release-interrupted")>]
+    [<TestCase("competing-condemn")>]
+    [<TestCase("competing-condemn-lagging-read")>]
+    [<TestCase("competing-condemn-failed-read")>]
+    [<TestCase("own-condemn")>]
+    [<TestCase("own-condemn-lagging-read")>]
+    [<TestCase("losing-condemn-held")>]
+    [<TestCase("losing-condemn-held-lagging-read")>]
+    [<TestCase("losing-condemn-unheld-control")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferenceCreationDefersRootAccountingAndRefusesReclaimedRoots(case: string) =
         task {
@@ -2149,7 +2777,32 @@ type ManifestContributionAccountingServerTests() =
 
             // The root holds the manifest, counted once, and nothing reaches it.
             let present = HashSet<ExactRelationship>([ manifestEdge ])
-            let exactRelationships = inMemoryExactStore present
+            let innerStore = inMemoryExactStore present
+            // Runs once, after an incoming page is computed and before the caller sees it.
+            let afterIncomingRead: (unit -> Task) option ref = ref None
+            let mutable incomingReads = 0
+
+            let exactRelationships =
+                { new IExactRelationshipStore with
+                    member _.EnsurePresentAsync(relationship, cancellationToken) = innerStore.EnsurePresentAsync(relationship, cancellationToken)
+                    member _.EnsureAbsentAsync(relationship, cancellationToken) = innerStore.EnsureAbsentAsync(relationship, cancellationToken)
+                    member _.VerifyAsync(relationship, cancellationToken) = innerStore.VerifyAsync(relationship, cancellationToken)
+
+                    member _.EnumerateAsync(partition, bound, continuationToken, cancellationToken) =
+                        task {
+                            let! page = innerStore.EnumerateAsync(partition, bound, continuationToken, cancellationToken)
+                            incomingReads <- incomingReads + 1
+
+                            match afterIncomingRead.Value with
+                            | Some run ->
+                                afterIncomingRead.Value <- None
+                                do! run ()
+                            | None -> ()
+
+                            return page
+                        }
+                }
+
             let counterDocument = ActorTestHarness.counterDocument ()
 
             counterDocument.Document <-
@@ -2190,13 +2843,9 @@ type ManifestContributionAccountingServerTests() =
 
                     invokeOn (activateCounter ()) methodInfo arguments)
 
-            let activateDirectoryVersion (directoryVersionId: DirectoryVersionId) =
-                let grain =
-                    DirectoryVersionActor.DirectoryVersionActor(
-                        directoryDocuments[directoryVersionId]
-                            .Activate(),
-                        exactRelationships
-                    )
+            /// Keep the activation's storage view observable across reminder deliveries.
+            let activateWithState (directoryVersionId: DirectoryVersionId) state =
+                let grain = DirectoryVersionActor.DirectoryVersionActor(state, exactRelationships)
 
                 ActorTestHarness.attachGrain
                     grain
@@ -2209,6 +2858,13 @@ type ManifestContributionAccountingServerTests() =
                     .GetResult()
 
                 grain :> IDirectoryVersionActor
+
+            /// Load the latest committed events into a new activation.
+            let activateDirectoryVersion directoryVersionId =
+                activateWithState
+                    directoryVersionId
+                    (directoryDocuments[directoryVersionId]
+                        .Activate())
 
             /// Delivers the root's reclaim reminder to a fresh activation, as the reminder service would.
             let reclaimRoot () =
@@ -2286,6 +2942,161 @@ type ManifestContributionAccountingServerTests() =
                 ActorTestHarness.withActorContext factory.Value (fun () ->
                     task {
                         match case with
+                        | "competing-condemn"
+                        | "competing-condemn-lagging-read"
+                        | "competing-condemn-failed-read"
+                        | "own-condemn"
+                        | "own-condemn-lagging-read" ->
+                            let competing = case.StartsWith("competing-", StringComparison.Ordinal)
+                            let lag = case.EndsWith("-lagging-read", StringComparison.Ordinal)
+                            let doc = directoryDocuments[currentDirectoryVersionId]
+                            doc.EnforceEtag <- true
+                            let view = doc.Activate()
+                            let original = view.Etag
+                            let b = activateWithState currentDirectoryVersionId view
+                            let reminder = reclaimReminder currentDirectoryVersionId "writer-B"
+                            /// Redeliver the same reminder to B without reactivating it.
+                            let deliver () = b.ReceiveReminderAsync reminder
+                            let mutable reads = 0
+
+                            doc.BeforeRead <-
+                                fun () ->
+                                    reads <- reads + 1
+
+                                    if reads = 1
+                                       && case = "competing-condemn-failed-read" then
+                                        raise (TimeoutException "Recovery read failed.")
+
+                            if competing then
+                                // A commits with a distinct correlation ID even if both timestamps coincide.
+                                failNextRelease.Value <- true
+                                let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> reclaimRoot () :> Task))
+                                Assert.That(failNextRelease.Value, Is.False)
+                                Assert.That(view.Etag, Is.EqualTo original)
+                            else
+                                doc.AfterCommit <- fun _ -> raise (TimeoutException "B lost its reply.")
+
+                            let! _ = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(fun () -> deliver () :> Task))
+                            let winner = doc.CurrentEtag
+                            let events = storedDirectoryVersionEvents doc
+                            Assert.That(events, Has.Length.EqualTo 2)
+                            Assert.That(events[1].Metadata.CorrelationId, Is.EqualTo(if competing then correlationId else "writer-B"))
+                            Assert.That(winner, Is.Not.EqualTo original)
+                            Assert.That(doc.Writes, Is.EqualTo 1)
+                            Assert.That(doc.RejectedWrites, Is.EqualTo(if competing then 1 else 0))
+                            if lag then doc.StaleReads <- 1
+
+                            if case = "competing-condemn-failed-read" then
+                                let! _ = Assert.ThrowsAsync<TimeoutException>(Func<Task>(fun () -> deliver () :> Task))
+                                Assert.That(doc.ClearAttempts, Is.Zero)
+                                Assert.That(present.Contains manifestEdge, Is.True)
+                            elif lag then
+                                match! deliver () with
+                                | Error error ->
+                                    Assert.That(error.Error, Does.Contain "still being confirmed")
+                                    Assert.That(error.Properties["IsRetryable"], Is.EqualTo "true")
+                                | Ok _ -> Assert.Fail("The unresolved activation cleared the root.")
+
+                                Assert.That(doc.ClearAttempts, Is.Zero)
+                                Assert.That(doc.CurrentEtag, Is.EqualTo winner)
+                                Assert.That(present.Contains manifestEdge, Is.True, "Wait for a confirmed condemn before release.")
+
+                                Assert.That(view.Etag, Is.EqualTo original)
+                                Assert.That(view.State[1].Metadata.CorrelationId, Is.EqualTo "writer-B")
+
+                            let! recovered = deliver ()
+
+                            match recovered with
+                            | Error error -> Assert.Fail($"B failed to recover: {error.Error}")
+                            | Ok () -> ()
+
+                            Assert.That(reads, Is.EqualTo(if lag || case = "competing-condemn-failed-read" then 2 else 1))
+
+                            Assert.That(
+                                doc.RejectedWrites,
+                                Is.EqualTo(
+                                    if case = "competing-condemn-failed-read" then 3
+                                    elif competing then 2
+                                    else 1
+                                )
+                            )
+
+                            Assert.That(doc.ClearAttempts, Is.EqualTo 1)
+                            Assert.That(doc.Document.IsNone, Is.True)
+                            Assert.That(doc.Writes, Is.EqualTo 1)
+
+                        | "losing-condemn-held"
+                        | "losing-condemn-held-lagging-read"
+                        | "losing-condemn-unheld-control" ->
+                            let held = case.StartsWith("losing-condemn-held", StringComparison.Ordinal)
+                            let lag = case.EndsWith("-lagging-read", StringComparison.Ordinal)
+                            let doc = directoryDocuments[currentDirectoryVersionId]
+                            doc.EnforceEtag <- true
+
+                            let holder =
+                                ExactRelationship.ReferenceRoot
+                                    {
+                                        RepositoryId = repositoryId
+                                        RootDirectoryVersionId = currentDirectoryVersionId
+                                        ReferenceId = Guid.Parse("eeeeeeee-7290-4000-8000-eeeeeeeeeeee")
+                                    }
+
+                            let view = doc.Activate()
+                            let original = view.Etag
+                            let b = activateWithState currentDirectoryVersionId view
+                            let deliver () = b.ReceiveReminderAsync(reclaimReminder currentDirectoryVersionId "writer-B")
+
+                            // After B reads no holder, A wins with SetRecursiveSize. In held cases a separate ReferenceRoot edge
+                            // supplies the holder. Together they stand in for a committed root change. No Decision 36A pin is involved.
+                            afterIncomingRead.Value <-
+                                Some (fun () ->
+                                    task {
+                                        if held then present.Add holder |> ignore
+
+                                        let! kept =
+                                            (activateDirectoryVersion currentDirectoryVersionId)
+                                                .Handle
+                                                (DirectoryVersionCommand.SetRecursiveSize 7L)
+                                                (EventMetadata.New "writer-A" "unit-test")
+
+                                        Assert.That(Result.isOk kept, Is.True, $"A's write answered {kept}.")
+                                    }
+                                    :> Task)
+
+                            let! _ = Assert.ThrowsAsync<InvalidOperationException>(Func<Task>(fun () -> deliver () :> Task))
+                            let winner = doc.CurrentEtag
+                            Assert.That(winner, Is.Not.EqualTo original)
+                            Assert.That(doc.RejectedWrites, Is.EqualTo 1, "B's condemn lost its conditional write.")
+                            Assert.That(present.Contains manifestEdge, Is.True, "The losing delivery releases nothing.")
+
+                            if lag then
+                                doc.StaleReads <- 1
+
+                                match! deliver () with
+                                | Error error -> Assert.That(error.Error, Does.Contain "still being confirmed")
+                                | Ok _ -> Assert.Fail("The unresolved activation finished the reclaim.")
+
+                                Assert.That(present.Contains manifestEdge, Is.True, "An unresolved condemn releases nothing.")
+                                Assert.That(doc.CurrentEtag, Is.EqualTo winner)
+
+                            let! recovered = deliver ()
+                            Assert.That(Result.isOk recovered, Is.True, $"B answered {recovered}.")
+
+                            if held then
+                                Assert.That(present.Contains manifestEdge, Is.True, "Reclaim released the held root's manifest edge.")
+                                let events = storedDirectoryVersionEvents doc
+                                Assert.That(events, Has.Length.EqualTo 2, "The held root must retain both events.")
+                                Assert.That(events[1].Metadata.CorrelationId, Is.EqualTo "writer-A", "The winning write must survive.")
+                                Assert.That(doc.ClearAttempts, Is.Zero, "Reclaim must never attempt to clear a held root.")
+                                Assert.That(doc.CurrentEtag, Is.EqualTo winner)
+                                Assert.That(incomingReads, Is.EqualTo 2, "B checks the holders again after it reloads.")
+                                heldRoot.Value <- Some b
+                            else
+                                Assert.That(present.Contains manifestEdge, Is.False)
+                                Assert.That(doc.Document.IsNone, Is.True, "Reclaim must clear the unheld root.")
+                                Assert.That(doc.Writes, Is.EqualTo 2, "The successful condemn follows A's write.")
+                                Assert.That(doc.ClearAttempts, Is.EqualTo 1)
+
                         | "reclaim-before-the-root-check" ->
                             let! reclaimed = reclaimRoot ()
                             Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
@@ -2366,6 +3177,8 @@ type ManifestContributionAccountingServerTests() =
                         let! created = createReference ()
 
                         match case with
+                        | "losing-condemn-held"
+                        | "losing-condemn-held-lagging-read"
                         | "live-root" ->
                             Assert.That(Result.isOk created, Is.True, $"The create answered {created}.")
                             Assert.That(storedReference.Document.IsSome, Is.True, "The Reference was persisted.")
@@ -2427,9 +3240,9 @@ type ManifestContributionAccountingServerTests() =
     /// nothing more: the first delivery already did. A Save's expiry that fires after its branch was deleted does
     /// nothing: the deletion's own reminder, due when the repository's logical-delete period ends, deletes the Reference
     /// and hands off its root. That holds when the delete's write committed but its reply was lost, and the expiry
-    /// reaches the same activation before any reload, including when that activation's next read reaches a replica that
-    /// hasn't seen the delete. A deletion reminder whose logical delete never reached storage does nothing: the Reference
-    /// is retained.
+    /// reaches the same activation before any reload. When that activation's next read reaches a replica that hasn't seen
+    /// the delete, the expiry waits for a later delivery (#1401, Decision 45A). A deletion reminder whose logical delete
+    /// never reached storage does nothing: the Reference is retained.
     [<TestCase("save-expiry")>]
     [<TestCase("checkpoint-expiry")>]
     [<TestCase("save-expiry-redelivered-after-clear")>]
@@ -2438,11 +3251,16 @@ type ManifestContributionAccountingServerTests() =
     [<TestCase("save-expiry-after-a-lost-delete-reply")>]
     [<TestCase("save-expiry-after-a-lost-delete-reply-and-a-stale-read")>]
     [<TestCase("deletion-reminder-after-an-uncommitted-delete")>]
+    [<TestCase("losing-delete-reminder")>]
+    [<TestCase("losing-delete-reminder-lagging-read")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ReferencePhysicalDeletionHandsItsRootToReclaim(case: string) =
         task {
             let correlationId = $"reference-hand-off-{case}"
             let metadata = EventMetadata.New correlationId "unit-test"
+
+            let losing = case.StartsWith("losing-delete-reminder", StringComparison.Ordinal)
+            let reminderCorrelationId = if losing then $"{correlationId}-delete" else correlationId
 
             let rootEdge =
                 ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = currentDirectoryVersionId; ReferenceId = referenceId }
@@ -2485,6 +3303,8 @@ type ManifestContributionAccountingServerTests() =
                 | "checkpoint-expiry"
                 | "save-expiry-after-a-lost-delete-reply"
                 | "save-expiry-after-a-lost-delete-reply-and-a-stale-read"
+                | "losing-delete-reminder"
+                | "losing-delete-reminder-lagging-read"
                 | "deletion-reminder-after-an-uncommitted-delete" -> [ created ]
                 | "save-expiry-redelivered-after-clear" -> []
                 | _ ->
@@ -2525,6 +3345,13 @@ type ManifestContributionAccountingServerTests() =
             let directoryVersion =
                 ActorTestHarness.dispatchProxy<IDirectoryVersionActor> (fun methodInfo _ -> failwith $"Unexpected DirectoryVersion call {methodInfo.Name}.")
 
+            // The Repository was never deleted, so it holds no expiry.
+            let repository =
+                ActorTestHarness.dispatchProxy<IRepositoryActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "GetExpiryHold" -> box (Task.FromResult<Instant option> None)
+                    | name -> failwith $"Unexpected Repository call {name}.")
+
             let turns (grainType: string) (key: Guid) = SimulatedGrainTurns($"{grainType}/{key:N}", TimeSpan.FromSeconds 5.0)
             let grainId (grainType: string) (key: Guid) = GrainId.Create(GrainType.Create(grainType), GrainIdKeyExtensions.CreateGuidKey(key))
 
@@ -2534,6 +3361,8 @@ type ManifestContributionAccountingServerTests() =
 
                     if grainInterface = typeof<IReminderActor> then
                         box (ActorTestHarness.turnGated<IGatedReminderActor> (turns "reminder" key) (grainId "reminder" key) (reminderFor key))
+                    elif grainInterface = typeof<IRepositoryActor> then
+                        box repository
                     elif grainInterface = typeof<IBranchActor> then
                         box (ActorTestHarness.turnGated<IGatedBranchActor> (turns "branch" key) (grainId "branch" key) branch)
                     elif grainInterface = typeof<IDirectoryVersionActor> then
@@ -2550,6 +3379,8 @@ type ManifestContributionAccountingServerTests() =
             let reminderId =
                 match case with
                 | "branch-cascade"
+                | "losing-delete-reminder"
+                | "losing-delete-reminder-lagging-read"
                 | "deletion-reminder-after-an-uncommitted-delete" -> Guid.NewGuid()
                 | _ -> Grace.Actors.Reference.automaticPhysicalDeletionReminderId repositoryId referenceId
 
@@ -2571,9 +3402,9 @@ type ManifestContributionAccountingServerTests() =
                             Sha256Hash = Sha256Hash "sha-current"
                             Blake3Hash = Blake3Hash "b3-current"
                             DeleteReason = case
-                            CorrelationId = correlationId
+                            CorrelationId = reminderCorrelationId
                         })
-                    correlationId
+                    reminderCorrelationId
 
             let answered = ref None
 
@@ -2604,6 +3435,30 @@ type ManifestContributionAccountingServerTests() =
                         let! reminderTarget =
                             task {
                                 match case with
+                                | _ when losing ->
+                                    // B scheduled this reminder, but only A's logical delete committed.
+                                    storedReference.EnforceEtag <- true
+                                    let! a = activateReference ()
+                                    let delete = ReferenceCommand.DeleteLogical(true, "Branch is being deleted.")
+                                    let winner = EventMetadata.New "writer-A" "unit-test"
+                                    winner.Properties[ "RepositoryLogicalDeleteDays" ] <- "30.00"
+                                    let! committed = a.Handle delete winner
+                                    Assert.That(Result.isOk committed, Is.True, $"A answered {committed}.")
+                                    let! rejected = deleteLogical ()
+                                    Assert.That(Result.isError rejected, Is.True)
+                                    Assert.That(storedReference.RejectedWrites, Is.EqualTo 1)
+
+                                    if case = "losing-delete-reminder-lagging-read" then
+                                        storedReference.StaleReads <- 1
+
+                                        match! grain.ReceiveReminderAsync reminder with
+                                        | Error error -> Assert.That(error.Properties["IsRetryable"], Is.EqualTo "true")
+                                        | Ok () -> Assert.Fail("The deletion reminder finished before reading the winning delete.")
+
+                                        Assert.That(present.Contains rootEdge, Is.True)
+                                        Assert.That(scheduled, Is.Empty)
+
+                                    return grain
                                 | "save-expiry-after-a-lost-delete-reply"
                                 | "save-expiry-after-a-lost-delete-reply-and-a-stale-read" ->
                                     // The branch delete's write commits, and its reply is lost.
@@ -2634,8 +3489,17 @@ type ManifestContributionAccountingServerTests() =
                                     )
 
                                     if case = "save-expiry-after-a-lost-delete-reply-and-a-stale-read" then
-                                        // The next read reaches a replica that hasn't seen the delete yet.
+                                        // The next read reaches a replica that hasn't seen the delete yet, so the expiry
+                                        // waits. The delivery below reads the delete and skips the expiry.
                                         storedReference.StaleReads <- 1
+
+                                        match! grain.ReceiveReminderAsync reminder with
+                                        | Error error -> Assert.That(error.Properties["IsRetryable"], Is.EqualTo "true")
+                                        | Ok () -> Assert.Fail("The expiry finished before reading the delete.")
+
+                                        Assert.That(storedReference.StaleReads, Is.Zero, "The read reached the older record.")
+                                        Assert.That(present.Contains rootEdge, Is.True)
+                                        Assert.That(scheduled, Is.Empty)
 
                                     return grain
                                 | "deletion-reminder-after-an-uncommitted-delete" ->
@@ -2674,12 +3538,19 @@ type ManifestContributionAccountingServerTests() =
                             }
 
                         answered.Value <- Some result
+
+                        if losing then
+                            Assert.That(storedReference.RejectedWrites, Is.EqualTo 2)
+                            Assert.That(storedReference.Writes, Is.EqualTo 1)
+                            Assert.That(storedReference.ClearAttempts, Is.Zero)
                     })
 
             match case with
             | "save-expiry-after-branch-delete"
             | "save-expiry-after-a-lost-delete-reply"
             | "save-expiry-after-a-lost-delete-reply-and-a-stale-read"
+            | "losing-delete-reminder"
+            | "losing-delete-reminder-lagging-read"
             | "deletion-reminder-after-an-uncommitted-delete" ->
                 Assert.That(present.Contains rootEdge, Is.True, "The Reference keeps its root until its logical-delete period ends.")
                 Assert.That(storedReference.Document.IsSome, Is.True, "The Reference stays stored until its own deletion reminder.")
@@ -2719,6 +3590,386 @@ type ManifestContributionAccountingServerTests() =
             match answered.Value with
             | Some result -> Assert.That(Result.isOk result, Is.True, $"The reminder answered {result}.")
             | None -> Assert.Fail("The reminder never answered.")
+        }
+
+    /// #1398: a blocked PromotionSet's conflicts are read through `/promotion-set/get` by the root IDs it recorded, after
+    /// its input Reference is physically deleted and the root's reclaim is delivered. While another Reference holds that
+    /// root, the caller gets the submitted file's original hashes. With no other holder the root and its child are gone,
+    /// and the answer says the incoming version is unavailable instead of substituting another one. The holder is an
+    /// ordinary ReferenceRoot: a PromotionSet doesn't retain its own roots yet.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ConflictInspectionReadsRecordedRootsAfterTheInputReferenceIsDeleted(anotherReferenceHoldsRoot: bool) =
+        task {
+            let correlationId = "input-reference-deleted"
+            let metadata = EventMetadata.New correlationId "unit-test"
+            let promotionSetId = Guid.NewGuid()
+            let path = RelativePath "nested/private.bin"
+
+            /// Stores a root whose nested child holds the conflicting file, and returns the root's and child's documents.
+            let storeTree rootId (hash: string) =
+                let childId = Guid.NewGuid()
+                let file = FileVersion.CreateWithHashes path (Sha256Hash hash) (Blake3Hash hash) "" true 4L
+                let child = nestedDirectoryVersionDto childId (RelativePath "nested") (List<DirectoryVersionId>()) (List<FileVersion>([ file ]))
+                let root = nestedDirectoryVersionDto rootId (RelativePath ".") (List<DirectoryVersionId>([ childId ])) (List<FileVersion>())
+
+                [ root; child ]
+                |> List.map (fun dto ->
+                    dto.DirectoryVersion.DirectoryVersionId,
+                    directoryVersionDocument [ { Event = DirectoryVersionEventType.Created dto.DirectoryVersion; Metadata = metadata } ])
+
+            let baseHash, accumulatedHash, incomingHash = String.replicate 64 "1", String.replicate 64 "2", String.replicate 64 "3"
+            let baseRootId, accumulatedRootId, incomingRootId = Guid.NewGuid(), Guid.NewGuid(), currentDirectoryVersionId
+            let incomingTree = storeTree incomingRootId incomingHash
+
+            let directoryDocuments =
+                dict (
+                    storeTree baseRootId baseHash
+                    @ storeTree accumulatedRootId accumulatedHash
+                      @ incomingTree
+                )
+
+            let rootEdge holder = ExactRelationship.ReferenceRoot { RepositoryId = repositoryId; RootDirectoryVersionId = incomingRootId; ReferenceId = holder }
+
+            let childEdge =
+                ExactRelationship.ParentChild
+                    { RepositoryId = repositoryId; ParentDirectoryVersionId = incomingRootId; ChildDirectoryVersionId = fst incomingTree[1] }
+
+            let present = HashSet<ExactRelationship>([ rootEdge referenceId; childEdge ])
+
+            if anotherReferenceHoldsRoot then
+                present.Add(rootEdge (Guid.NewGuid())) |> ignore
+
+            let exactRelationships = inMemoryExactStore present
+
+            let storedReference =
+                referenceDocument [ {
+                                        Event =
+                                            ReferenceEventType.Created(
+                                                referenceId,
+                                                ownerId,
+                                                organizationId,
+                                                repositoryId,
+                                                branchId,
+                                                incomingRootId,
+                                                Sha256Hash $"sha-{incomingRootId:N}",
+                                                Blake3Hash $"b3-{incomingRootId:N}",
+                                                ReferenceType.Promotion,
+                                                ReferenceText "submitted",
+                                                [],
+                                                System.Text.Json.Serialization.Skippable.Skip
+                                            )
+                                        Metadata = metadata
+                                    }
+                                    { Event = ReferenceEventType.LogicalDeleted(true, "Branch is being deleted."); Metadata = metadata } ]
+
+            let reclaims = Queue<ReminderDto>()
+            let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
+            let mutable promotionSet = Unchecked.defaultof<IPromotionSetActor>
+
+            /// Every call loads the stored document into a new activation, as it would after a restart.
+            let activateDirectoryVersion (directoryVersionId: DirectoryVersionId) =
+                let grain =
+                    DirectoryVersionActor.DirectoryVersionActor(
+                        directoryDocuments[directoryVersionId]
+                            .Activate(),
+                        exactRelationships
+                    )
+
+                ActorTestHarness.attachGrain
+                    grain
+                    (GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId)))
+                    factory.Value
+                    ignore
+
+                (grain.OnActivateAsync CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                grain :> IDirectoryVersionActor
+
+            let activateReference () =
+                task {
+                    let grain = Grace.Actors.Reference.ReferenceActor(storedReference.Activate(), exactRelationships)
+
+                    ActorTestHarness.attachGrain
+                        grain
+                        (GrainId.Create(GrainType.Create("reference"), GrainIdKeyExtensions.CreateGuidKey(referenceId)))
+                        factory.Value
+                        ignore
+
+                    do! grain.OnActivateAsync CancellationToken.None
+                    return grain :> IReferenceActor
+                }
+
+            // No Reference grain is reachable, so an inspection that needs the original Reference fails.
+            factory.Value <-
+                ActorTestHarness.grainFactory (fun grainInterface key ->
+                    let key = unbox<Guid> key
+                    let grainId = GrainId.Create(GrainType.Create(grainInterface.Name), GrainIdKeyExtensions.CreateGuidKey(key))
+                    let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.0)
+
+                    if grainInterface = typeof<IDirectoryVersionActor> then
+                        box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns grainId (activateDirectoryVersion key))
+                    elif grainInterface = typeof<IPromotionSetActor>
+                         && key = promotionSetId then
+                        box promotionSet
+                    elif grainInterface = typeof<IBranchActor> then
+                        box (
+                            ActorTestHarness.turnGated<IGatedBranchActor>
+                                turns
+                                grainId
+                                (ActorTestHarness.dispatchProxy<IBranchActor> (fun methodInfo _ ->
+                                    match methodInfo.Name with
+                                    | "MarkForRecompute" -> box Task.CompletedTask
+                                    | name -> failwith $"Unexpected branch call {name}."))
+                        )
+                    elif grainInterface = typeof<IReminderActor> then
+                        box (
+                            ActorTestHarness.turnGated<IGatedReminderActor>
+                                turns
+                                grainId
+                                (ActorTestHarness.dispatchProxy<IReminderActor> (fun methodInfo arguments ->
+                                    match methodInfo.Name with
+                                    | "GetOrAdd" ->
+                                        let reminder = unbox<ReminderDto> arguments[0]
+                                        reclaims.Enqueue reminder
+                                        box (Task.FromResult reminder)
+                                    | name -> failwith $"Unexpected reminder call {name}."))
+                        )
+                    else
+                        failwith $"Unexpected grain {grainInterface.Name}.")
+
+            /// Loads the PromotionSet from its stored events.
+            let activatePromotionSet (events: Grace.Actors.PromotionSet.StoredPromotionSetEvent list) =
+                task {
+                    let document =
+                        StoredGrainDocument<ResizeArray<Grace.Actors.PromotionSet.StoredPromotionSetEvent>>(
+                            (fun state -> box (ActorTestHarness.toCosmosGrainDocument state)),
+                            (fun json -> ActorTestHarness.fromCosmosGrainDocument (unbox<string> json)),
+                            (fun () -> ResizeArray())
+                        )
+
+                    document.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (ResizeArray events)))
+                    let grain = Grace.Actors.PromotionSet.PromotionSetActor(document.Activate())
+                    ActorTestHarness.attachGrain grain (GrainId.Create("promotionset", string promotionSetId)) factory.Value ignore
+                    do! grain.OnActivateAsync CancellationToken.None
+                    promotionSet <- grain
+                }
+
+            /// Reads the conflicts through the server's route handler as a caller who has only RepositoryRead.
+            let inspect () =
+                task {
+                    use activity = new Diagnostics.Activity("inspect")
+                    activity.Start() |> ignore
+
+                    let evaluator =
+                        { new Grace.Server.Security.IGracePermissionEvaluator with
+                            member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check."
+                            member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected visibility check."
+                            member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected assignment read."
+
+                            member _.CheckAsync(_, _, operation, _) =
+                                Task.FromResult(
+                                    Grace.Server.Security.Decided(
+                                        if operation = Grace.Types.Authorization.Operation.RepositoryRead then
+                                            Grace.Types.Authorization.Allowed "read"
+                                        else
+                                            Grace.Types.Authorization.Denied "no access"
+                                    )
+                                )
+                        }
+
+                    use services =
+                        ServiceCollection()
+                            .AddGiraffe()
+                            .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
+                            .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
+                            .BuildServiceProvider()
+
+                    let context = DefaultHttpContext()
+                    context.RequestServices <- services
+                    context.Request.Method <- "POST"
+                    context.Request.Path <- PathString "/promotion-set/get"
+                    context.Request.ContentType <- "application/json"
+                    context.Items[ Constants.CorrelationId ] <- "inspect"
+
+                    context.Items[ nameof GraceIds ] <-
+                        { GraceIds.Default with
+                            OwnerId = ownerId
+                            OwnerIdString = string ownerId
+                            OrganizationId = organizationId
+                            OrganizationIdString = string organizationId
+                            RepositoryId = repositoryId
+                            RepositoryIdString = string repositoryId
+                            CorrelationId = "inspect"
+                        }
+
+                    let request: PromotionSet.ConflictInspectionRequest = { BlockedCorrelationId = "blocked"; Offset = 0; PageSize = 100; Path = "" }
+
+                    let parameters =
+                        Parameters.PromotionSet.GetPromotionSetParameters(PromotionSetId = string promotionSetId, ConflictInspection = Some request)
+
+                    context.Request.Body <- new IO.MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(parameters, Constants.JsonSerializerOptions))
+                    use output = new IO.MemoryStream()
+                    context.Response.Body <- output
+                    let! _ = Grace.Server.PromotionSet.Get earlyReturn context
+                    let body = Text.Encoding.UTF8.GetString(output.ToArray())
+                    Assert.That(context.Response.StatusCode, Is.EqualTo 200, body)
+                    let response = deserialize<GraceReturnValue<PromotionSet.PromotionSetDto>> body
+                    return deserialize<PromotionSet.ConflictInspection> (serialize response.Properties["ConflictInspection"])
+                }
+
+            /// Requires the complete inventory, with the hash each recorded root held.
+            let assertOriginalContent (inspection: PromotionSet.ConflictInspection) =
+                Assert.That(inspection.Complete, Is.True, $"{inspection.Recovery}")
+                let entry = List.exactlyOne inspection.Entries
+                Assert.That(entry.RelativePath, Is.EqualTo(string path))
+                Assert.That(entry.Kind, Is.EqualTo "modify/modify")
+                Assert.That(entry.BaseSha256, Is.EqualTo(Some baseHash))
+                Assert.That(entry.AccumulatedSha256, Is.EqualTo(Some accumulatedHash))
+                Assert.That(entry.IncomingSha256, Is.EqualTo(Some incomingHash))
+
+            do!
+                ActorTestHarness.withActorContext factory.Value (fun () ->
+                    task {
+                        let previousProvider = Context.actorStateStorageProvider
+
+                        try
+                            Context.setActorStateStorageProvider ActorStateStorageProvider.Unknown
+
+                            let stored correlationId event : Grace.Actors.PromotionSet.StoredPromotionSetEvent =
+                                {
+                                    Event = event
+                                    Metadata = EventMetadata.New correlationId "unit-test"
+                                    BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                                }
+
+                            let submitted =
+                                [
+                                    stored
+                                        "create"
+                                        (PromotionSet.PromotionSetEventType.Created(
+                                            promotionSetId,
+                                            ownerId,
+                                            organizationId,
+                                            repositoryId,
+                                            Guid.NewGuid(),
+                                            Visibility.ResourceVisibility.Public,
+                                            Visibility.ResourceOwnership.RepositoryOwned,
+                                            None
+                                        ))
+                                    stored
+                                        "submit"
+                                        (PromotionSet.PromotionSetEventType.InputPromotionsUpdated [ {
+                                                                                                         BranchId = branchId
+                                                                                                         ReferenceId = referenceId
+                                                                                                         DirectoryVersionId = incomingRootId
+                                                                                                     } ])
+                                ]
+
+                            // Replay assigns the step ID that the blocked computation names.
+                            do! activatePromotionSet submitted
+                            let! pending = promotionSet.Get "step"
+
+                            let blocked =
+                                { stored
+                                      "blocked"
+                                      (PromotionSet.PromotionSetEventType.Blocked(
+                                          PromotionSet.PromotionSetBlockedReason.BinaryConflictRequiresManualOverride,
+                                          None
+                                      )) with
+                                    BlockedDetails =
+                                        System.Text.Json.Serialization.Skippable.Include
+                                            {
+                                                StepId = (List.exactlyOne pending.Steps).StepId
+                                                Paths = [ path ]
+                                                TotalCount = 1
+                                                Inputs =
+                                                    System.Text.Json.Serialization.Skippable.Include
+                                                        { Base = baseRootId; Accumulated = accumulatedRootId; Incoming = incomingRootId }
+                                            }
+                                }
+
+                            let history =
+                                submitted
+                                @ [
+                                    stored "recompute" (PromotionSet.PromotionSetEventType.RecomputeStarted(Guid.NewGuid()))
+                                    blocked
+                                ]
+
+                            do! activatePromotionSet history
+                            let! before = inspect ()
+                            assertOriginalContent before
+
+                            let deletion =
+                                ReminderDto.CreateWithId
+                                    (Guid.NewGuid())
+                                    Grace.Actors.Constants.ActorName.Reference
+                                    $"reference/{referenceId:N}"
+                                    ownerId
+                                    organizationId
+                                    repositoryId
+                                    ReminderTypes.PhysicalDeletion
+                                    (getCurrentInstant ())
+                                    (ReminderState.ReferencePhysicalDeletion
+                                        {
+                                            RepositoryId = repositoryId
+                                            BranchId = branchId
+                                            DirectoryVersionId = incomingRootId
+                                            Sha256Hash = Sha256Hash $"sha-{incomingRootId:N}"
+                                            Blake3Hash = Blake3Hash $"b3-{incomingRootId:N}"
+                                            DeleteReason = "Branch is being deleted."
+                                            CorrelationId = correlationId
+                                        })
+                                    correlationId
+
+                            let! reference = activateReference ()
+                            let! deleted = reference.ReceiveReminderAsync deletion
+                            Assert.That(Result.isOk deleted, Is.True, $"The Reference's deletion answered {deleted}.")
+                            Assert.That(storedReference.Document.IsNone, Is.True, "The input Reference is physically deleted.")
+                            Assert.That(present.Contains(rootEdge referenceId), Is.False, "The input Reference no longer holds the root.")
+
+                            // Deliver the root's reclaim, then any child reclaim it hands off.
+                            let delivered = List<DirectoryVersionId>()
+
+                            while reclaims.Count > 0 do
+                                let reminder = reclaims.Dequeue()
+
+                                let directoryVersionId =
+                                    incomingTree
+                                    |> List.map fst
+                                    |> List.find (fun id -> reminder.ActorId.EndsWith($"{id:N}", StringComparison.OrdinalIgnoreCase))
+
+                                let! reclaimed =
+                                    (activateDirectoryVersion directoryVersionId)
+                                        .ReceiveReminderAsync reminder
+
+                                Assert.That(Result.isOk reclaimed, Is.True, $"The reclaim answered {reclaimed}.")
+                                delivered.Add directoryVersionId
+
+                            // A restarted PromotionSet has only its stored events to read from.
+                            do! activatePromotionSet history
+                            let! after = inspect ()
+
+                            if anotherReferenceHoldsRoot then
+                                assertOriginalContent after
+                                Assert.That(delivered, Is.EqualTo<DirectoryVersionId array>([| incomingRootId |]), "The held root hands its child no reclaim.")
+                            else
+                                Assert.That(delivered, Is.EqualTo<DirectoryVersionId list>(List.map fst incomingTree), "The root and its child are reclaimed.")
+
+                                for _, document in incomingTree do
+                                    Assert.That(document.Document.IsNone, Is.True, "Nothing is stored for the reclaimed tree.")
+
+                                Assert.That(after.Complete, Is.False, "A missing input is never reported as a complete answer.")
+                                Assert.That(after.Recovery.Value, Does.Contain "The incoming DirectoryVersion or a descendant is unavailable.")
+                                let entry = List.exactlyOne after.Entries
+                                Assert.That(entry.RelativePath, Is.EqualTo(string path), "The saved path is still reported.")
+                                Assert.That(entry.IncomingSha256, Is.EqualTo(None: string option), "No other version stands in for the submitted file.")
+                        finally
+                            Context.setActorStateStorageProvider previousProvider
+                    })
         }
 
     /// #1158: the reclaim's incoming check follows a page's continuation token. Cosmos can answer a partition query
@@ -3007,7 +4258,7 @@ type ManifestContributionAccountingServerTests() =
                     ReminderTypes.PhysicalDeletion
                     metadata.Timestamp
                     (ReminderState.DirectoryVersionPhysicalDeletion(
-                        { DeleteReason = "unit-test"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                        { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                     ))
                     correlationId
 
@@ -3750,7 +5001,7 @@ type ManifestContributionAccountingServerTests() =
                                 ReminderTypes.PhysicalDeletion
                                 metadata.Timestamp
                                 (ReminderState.DirectoryVersionPhysicalDeletion(
-                                    { DeleteReason = "unit-test"; CorrelationId = correlationId }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                                    { DeleteReason = "unit-test"; CorrelationId = correlationId; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                                 ))
                                 correlationId
 

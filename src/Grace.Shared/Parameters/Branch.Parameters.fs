@@ -39,6 +39,8 @@ module Branch =
         member val public ParentBranchName: BranchName = String.Empty with get, set
         member val public ReferenceId: ReferenceId = ReferenceId.Empty with get, set
         member val public InitialPermissions: ReferenceType seq = [ Commit; Checkpoint; Save; Tag ] with get, set
+        member val public Visibility = String.Empty with get, set
+        member val public Ownership = String.Empty with get, set
 
     /// Parameters for the /branch/assign endpoint.
     type AssignParameters() =
@@ -110,6 +112,13 @@ module Branch =
     type GetReferenceParameters() =
         inherit BranchQueryParameters()
 
+    /// Parameters for the /branch/revealReference endpoint.
+    type RevealReferenceParameters() =
+        inherit BranchParameters()
+        member val public ReferenceId: ReferenceId = ReferenceId.Empty with get, set
+        member val public OperationId = String.Empty with get, set
+        member val public Reason = String.Empty with get, set
+
     /// Selects the branch root whose server-ordered Reference boundary will accompany Connect materialization.
     type GetReferenceMaterializationBoundaryParameters() =
         inherit BranchQueryParameters()
@@ -135,6 +144,10 @@ module Branch =
         inherit BranchParameters()
         member val public FullSha = false with get, set
         member val public MaxCount = 50 with get, set
+
+        /// GetTags matches the whole name ignoring case and returns the newest visible Tag with its stored spelling.
+        [<JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)>]
+        member val public TagName: string = null with get, set
 
     /// Represents get latest references by reference type parameters.
     type GetLatestReferencesByReferenceTypeParameters() =

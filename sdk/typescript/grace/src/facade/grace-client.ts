@@ -3,6 +3,9 @@ import { GraceRawClient } from "../internal/generated/grace-raw-client.js";
 import { createHash } from "node:crypto";
 import { stat, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
+import { computeBlake3Hex } from "../protocol/content-address.js";
 import { GraceError } from "./grace-error.js";
 import {
   DEFAULT_GRACE_BASE_URL,
@@ -61,6 +64,7 @@ export interface GraceFileVersion {
   readonly Class?: "FileVersion" | string;
   readonly RelativePath: string;
   readonly Sha256Hash: string;
+  readonly Blake3Hash?: string;
   readonly IsBinary?: boolean;
   readonly Size?: number;
   readonly CreatedAt?: string;
@@ -84,6 +88,7 @@ export interface GraceUploadFileRequest extends GraceStorageScope {
 }
 
 export interface GraceDownloadFileRequest extends GraceStorageScope {
+  readonly referenceId: string;
   readonly fileVersion: GraceFileVersion;
   readonly outputPath: string;
   readonly correlationId?: string;
@@ -129,6 +134,8 @@ export interface GraceDownloadFileResult {
   readonly uriRequest: GraceClientResponse<string>;
   readonly transfer: GraceTransferStep;
 }
+
+const gunzipAsync = promisify(gunzip);
 
 export class GraceClient {
   public readonly contract: GraceClientContractMetadata;
@@ -186,7 +193,7 @@ export class GraceClient {
   }
 
   public async uploadFile(request: GraceUploadFileRequest): Promise<GraceUploadFileResult> {
-    const fileVersion = await createWholeFileVersion(request.filePath, request.relativePath);
+    const { fileBytes, fileVersion } = await readWholeFile(request.filePath, request.relativePath);
     const correlationId = request.correlationId ?? (await resolveValue(this.correlationId));
     const uriRequest = await this.request<Record<string, string>>({
       body: createStorageParameters({ ...request, correlationId }, {
@@ -206,7 +213,6 @@ export class GraceClient {
     });
 
     const uploadUri = readUploadUri(uriRequest.body, request.relativePath);
-    const fileBytes = await readFile(request.filePath);
     await emitProgress(request.onProgress, {
       bytesTransferred: 0,
       operation: "upload",
@@ -250,10 +256,14 @@ export class GraceClient {
   public async downloadFile(request: GraceDownloadFileRequest): Promise<GraceDownloadFileResult> {
     await assertOutputPathIsWritable(request.outputPath, request.allowOverwrite ?? false);
     const correlationId = request.correlationId ?? (await resolveValue(this.correlationId));
+    const normalizedFileVersion = normalizeFileVersion(request.fileVersion);
 
     const uriRequest = await this.request<string>({
       body: createStorageParameters({ ...request, correlationId }, {
-        FileVersion: normalizeFileVersion(request.fileVersion),
+        Blake3Hash: normalizedFileVersion.Blake3Hash,
+        ReferenceId: normalizeRequiredString(request.referenceId, "referenceId"),
+        RelativePath: normalizedFileVersion.RelativePath,
+        Sha256Hash: normalizedFileVersion.Sha256Hash,
       }),
       correlationId,
       headers: {
@@ -267,7 +277,6 @@ export class GraceClient {
       throw new Error("Grace did not return a download URI.");
     }
 
-    const normalizedFileVersion = normalizeFileVersion(request.fileVersion);
     await emitProgress(request.onProgress, {
       bytesTransferred: 0,
       operation: "download",
@@ -295,7 +304,10 @@ export class GraceClient {
       throw GraceError.fromResponse(response, transfer.body, transfer.lifecycle);
     }
 
-    const bytes = transfer.bytes ?? new Uint8Array();
+    const transferredBytes = transfer.bytes ?? new Uint8Array();
+    const bytes = isFileManifestReference(normalizedFileVersion.ContentReference)
+      ? await decodeAssembledFile(request.fileVersion.IsBinary === true, normalizedFileVersion.Sha256Hash, transferredBytes, response.headers)
+      : transferredBytes;
     await writeFile(request.outputPath, bytes);
     await emitProgress(request.onProgress, {
       bytesTransferred: bytes.byteLength,
@@ -390,7 +402,14 @@ function serializeBody(body: unknown, headers: Headers): BodyInit | undefined {
   return JSON.stringify(body);
 }
 
-async function createWholeFileVersion(filePath: string, relativePath: string): Promise<GraceFileVersion> {
+/**
+ * Reads a file once and describes it as a whole-file FileVersion. The hashes and size come from the returned bytes, so
+ * uploading those bytes matches the FileVersion even if the file changes on disk afterward.
+ */
+async function readWholeFile(
+  filePath: string,
+  relativePath: string,
+): Promise<{ readonly fileBytes: Uint8Array; readonly fileVersion: GraceFileVersion }> {
   let fileInfo;
 
   try {
@@ -411,18 +430,22 @@ async function createWholeFileVersion(filePath: string, relativePath: string): P
   const sha256Hash = createHash("sha256").update(fileBytes).digest("hex");
 
   return {
-    BlobUri: "",
-    Class: "FileVersion",
-    ContentReference: {
-      Class: "FileContentReference",
-      Manifest: null,
-      ReferenceType: "WholeFileContent",
+    fileBytes,
+    fileVersion: {
+      BlobUri: "",
+      Class: "FileVersion",
+      ContentReference: {
+        Class: "FileContentReference",
+        Manifest: null,
+        ReferenceType: "WholeFileContent",
+      },
+      CreatedAt: fileInfo.mtime.toISOString(),
+      IsBinary: true,
+      Blake3Hash: computeBlake3Hex(fileBytes),
+      RelativePath: normalizeRelativePath(relativePath),
+      Sha256Hash: sha256Hash,
+      Size: fileBytes.byteLength,
     },
-    CreatedAt: fileInfo.mtime.toISOString(),
-    IsBinary: true,
-    RelativePath: normalizeRelativePath(relativePath),
-    Sha256Hash: sha256Hash,
-    Size: fileInfo.size,
   };
 }
 
@@ -445,10 +468,44 @@ function normalizeFileVersion(fileVersion: GraceFileVersion): GraceFileVersion {
     },
     CreatedAt: fileVersion.CreatedAt,
     IsBinary: fileVersion.IsBinary ?? true,
+    Blake3Hash: fileVersion.Blake3Hash,
     RelativePath: normalizeRelativePath(fileVersion.RelativePath),
     Sha256Hash: fileVersion.Sha256Hash,
     Size: fileVersion.Size,
   };
+}
+
+/**
+ * Reports whether a FileVersion's bytes come from a FileManifest. Grace serializes ReferenceType in camelCase
+ * ("fileManifest"), so the comparison ignores case.
+ */
+function isFileManifestReference(reference: GraceFileContentReference | undefined): boolean {
+  return (reference?.ReferenceType ?? "").toLowerCase() === "filemanifest";
+}
+
+/**
+ * Turns the file Grace assembled from a manifest-backed FileVersion into the file's own bytes. Grace stores a text
+ * file's assembled object gzip-compressed without a Content-Encoding header, so it is decompressed here unless the
+ * HTTP stack already decoded it. Grace omits IsBinary when it is false, so only an explicit true marks a binary file.
+ * The result must match the FileVersion's SHA-256 hash before anything is written.
+ */
+async function decodeAssembledFile(isBinary: boolean, sha256Hash: string, transferred: Uint8Array, headers: Headers): Promise<Uint8Array> {
+  const alreadyDecoded = (headers.get("Content-Encoding") ?? "").toLowerCase().includes("gzip");
+  let bytes = transferred;
+
+  if (!isBinary && !alreadyDecoded) {
+    try {
+      bytes = new Uint8Array(await gunzipAsync(transferred));
+    } catch {
+      throw new Error("Grace's assembled text file could not be decompressed.");
+    }
+  }
+
+  if (createHash("sha256").update(bytes).digest("hex") !== sha256Hash.toLowerCase()) {
+    throw new Error("The downloaded file does not match its SHA-256 hash.");
+  }
+
+  return bytes;
 }
 
 function createStorageParameters(scope: GraceStorageScope & { readonly correlationId?: string }, body: Record<string, unknown>): Record<string, unknown> {
@@ -485,11 +542,12 @@ function createUploadHeaders(contentType?: string): Headers {
 
 async function readTransferStep(response: Response): Promise<GraceTransferStep & { readonly body?: unknown; readonly bytes?: Uint8Array }> {
   const lifecycle = parseLifecycleDiagnostics(response.headers);
-  const contentType = response.headers.get("Content-Type") ?? "";
 
   if (!response.ok) {
+    const contentType = response.headers.get("Content-Type") ?? "";
+    const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
     const text = await response.text();
-    const body = contentType.toLowerCase().includes("application/json") && text ? JSON.parse(text) : text;
+    const body = mediaType === "application/json" && text ? JSON.parse(text) : text;
     return {
       body,
       headers: response.headers,
@@ -554,6 +612,14 @@ async function assertOutputPathIsWritable(outputPath: string, allowOverwrite: bo
 
 function normalizeRelativePath(relativePath: string): string {
   return relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+}
+
+function normalizeRequiredString(value: string, fieldName: string): string {
+  if (!value || value.trim() === "") {
+    throw new Error(`${fieldName} is required.`);
+  }
+
+  return value.trim();
 }
 
 function removeUndefined(value: Record<string, unknown>): Record<string, unknown> {

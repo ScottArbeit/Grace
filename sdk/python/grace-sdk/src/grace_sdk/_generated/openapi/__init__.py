@@ -93,6 +93,9 @@ __all__ = [
     "CommonParameters",
     "ConfirmContentBlockUploadParameters",
     "ConfirmedBlockUpload",
+    "ConnectReadDto",
+    "ConnectReadDtoBoundary",
+    "ConnectReadReturnValue",
     "ContentBlock",
     "ContentBlockDiscoveryCandidate",
     "ContentBlockDiscoveryPolicy",
@@ -275,6 +278,7 @@ __all__ = [
     "ReferenceReplayReturnValue",
     "ReferenceReturnValue",
     "ReferenceType",
+    "ReferenceTypeName",
     "RegisterContentBlockUploadParameters",
     "RemoveLibraryParameters",
     "ReplayReferenceEventsParameters",
@@ -291,6 +295,8 @@ __all__ = [
     "RepositoryStorageUsageScope",
     "RepositoryVisibility",
     "ResolveReferenceEventBoundaryParameters",
+    "ResourceOwnership",
+    "ResourceVisibility",
     "SaveDirectoryVersionsParameters",
     "ScopedOutboundUrl",
     "SearchVisibility",
@@ -437,6 +443,9 @@ from grace_sdk._generated.openapi.models.clear_work_item_description_parameters 
 from grace_sdk._generated.openapi.models.common_parameters import CommonParameters as CommonParameters
 from grace_sdk._generated.openapi.models.confirm_content_block_upload_parameters import ConfirmContentBlockUploadParameters as ConfirmContentBlockUploadParameters
 from grace_sdk._generated.openapi.models.confirmed_block_upload import ConfirmedBlockUpload as ConfirmedBlockUpload
+from grace_sdk._generated.openapi.models.connect_read_dto import ConnectReadDto as ConnectReadDto
+from grace_sdk._generated.openapi.models.connect_read_dto_boundary import ConnectReadDtoBoundary as ConnectReadDtoBoundary
+from grace_sdk._generated.openapi.models.connect_read_return_value import ConnectReadReturnValue as ConnectReadReturnValue
 from grace_sdk._generated.openapi.models.content_block import ContentBlock as ContentBlock
 from grace_sdk._generated.openapi.models.content_block_discovery_candidate import ContentBlockDiscoveryCandidate as ContentBlockDiscoveryCandidate
 from grace_sdk._generated.openapi.models.content_block_discovery_policy import ContentBlockDiscoveryPolicy as ContentBlockDiscoveryPolicy
@@ -619,6 +628,7 @@ from grace_sdk._generated.openapi.models.reference_replay_event_api_dto import R
 from grace_sdk._generated.openapi.models.reference_replay_return_value import ReferenceReplayReturnValue as ReferenceReplayReturnValue
 from grace_sdk._generated.openapi.models.reference_return_value import ReferenceReturnValue as ReferenceReturnValue
 from grace_sdk._generated.openapi.models.reference_type import ReferenceType as ReferenceType
+from grace_sdk._generated.openapi.models.reference_type_name import ReferenceTypeName as ReferenceTypeName
 from grace_sdk._generated.openapi.models.register_content_block_upload_parameters import RegisterContentBlockUploadParameters as RegisterContentBlockUploadParameters
 from grace_sdk._generated.openapi.models.remove_library_parameters import RemoveLibraryParameters as RemoveLibraryParameters
 from grace_sdk._generated.openapi.models.replay_reference_events_parameters import ReplayReferenceEventsParameters as ReplayReferenceEventsParameters
@@ -635,6 +645,8 @@ from grace_sdk._generated.openapi.models.repository_storage_usage_return_value i
 from grace_sdk._generated.openapi.models.repository_storage_usage_scope import RepositoryStorageUsageScope as RepositoryStorageUsageScope
 from grace_sdk._generated.openapi.models.repository_visibility import RepositoryVisibility as RepositoryVisibility
 from grace_sdk._generated.openapi.models.resolve_reference_event_boundary_parameters import ResolveReferenceEventBoundaryParameters as ResolveReferenceEventBoundaryParameters
+from grace_sdk._generated.openapi.models.resource_ownership import ResourceOwnership as ResourceOwnership
+from grace_sdk._generated.openapi.models.resource_visibility import ResourceVisibility as ResourceVisibility
 from grace_sdk._generated.openapi.models.save_directory_versions_parameters import SaveDirectoryVersionsParameters as SaveDirectoryVersionsParameters
 from grace_sdk._generated.openapi.models.scoped_outbound_url import ScopedOutboundUrl as ScopedOutboundUrl
 from grace_sdk._generated.openapi.models.search_visibility import SearchVisibility as SearchVisibility

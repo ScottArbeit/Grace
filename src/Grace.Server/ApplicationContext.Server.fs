@@ -28,7 +28,6 @@ open System.Globalization
 open System.IO
 open System.Linq
 open System.Net.Http
-open System.Net.Sockets
 open System.Reflection
 open System.Security.Cryptography.X509Certificates
 open System.Text
@@ -45,14 +44,12 @@ module ApplicationContext =
 
     let mutable private configuration: IConfiguration = null
     let Configuration () : IConfiguration = configuration
-    let mutable private log: ILogger = null
 
     /// Global dictionary of timing information for each request.
     let timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
 
     /// Orleans client instance for the application.
     let mutable grainFactory: IGrainFactory = null
-    //let orleansClient = ServiceCollection().FirstOrDefault(fun service -> service.ServiceType = typeof<IGrainFactory>).ImplementationInstance :?> IGrainFactory
 
     let mutable serviceProvider: IServiceProvider = null
 
@@ -80,7 +77,37 @@ module ApplicationContext =
         logToConsole $"Grace Server build: {buildInfo.InformationalVersion}."
 
         configuration <- config
-    //configuration.AsEnumerable() |> Seq.iter (fun kvp -> logToConsole $"{kvp.Key}: {kvp.Value}")
+
+    /// Whether this server creates contributor-owned Branches and private PromotionSets. Off until startup reads
+    /// `grace__visibility__contributor_owned_work_enabled` as `true` (Issue #1248). Tests turn it on.
+    let mutable private contributorOwnedWorkEnabled = false
+
+    /// Returns the contributor-owned work setting this server read at startup.
+    let ContributorOwnedWorkEnabled () = contributorOwnedWorkEnabled
+
+    /// Parses the contributor-owned work setting: absent or blank is off; otherwise `true` or `false` in any case.
+    let parseContributorOwnedWorkEnabled (configured: string) =
+        if String.IsNullOrWhiteSpace configured then
+            Ok false
+        else
+            match Boolean.TryParse(configured.Trim()) with
+            | true, enabled -> Ok enabled
+            | _ -> Error $"Configuration '{EnvironmentVariables.GraceContributorOwnedWorkEnabled}' must be true or false."
+
+    /// Reads the contributor-owned work setting once, at startup. A malformed value stops the server.
+    let loadContributorOwnedWorkEnabled () =
+        let configured =
+            if isNull configuration then
+                null
+            else
+                configuration[getConfigKey EnvironmentVariables.GraceContributorOwnedWorkEnabled]
+
+        match parseContributorOwnedWorkEnabled configured with
+        | Ok enabled ->
+            contributorOwnedWorkEnabled <- enabled
+            let state = if enabled then "enabled" else "not enabled"
+            logToConsole $"Contributor-owned work is {state} on this server."
+        | Error error -> invalidOp error
 
     /// Sets the Orleans client (IGrainFactory instance) for the application.
     let setOrleansClient client =
@@ -96,7 +123,6 @@ module ApplicationContext =
     /// Sets the ILoggerFactory for the application.
     let setLoggerFactory logFactory =
         loggerFactory <- logFactory
-        log <- loggerFactory.CreateLogger("ApplicationContext.Server")
         setLoggerFactory loggerFactory
 
     /// Writes pub sub settings onto the current response or server state.
@@ -104,11 +130,7 @@ module ApplicationContext =
         pubSubSettings <- settings
         setPubSubSettings settings
 
-    /// Holds information about each Azure Storage Account used by the application.
-    type StorageAccount = { StorageAccountName: string; StorageAccountConnectionString: string }
-
     let mutable sharedKeyCredential: StorageSharedKeyCredential = null
-    let mutable grpcPortListener: TcpListener = null
     let secondsToDelayReminderProcessing = 30.0
 
     let useManagedIdentity = AzureEnvironment.useManagedIdentity
@@ -119,10 +141,12 @@ module ApplicationContext =
         if not (String.IsNullOrWhiteSpace storageKey) then
             sharedKeyCredential <- StorageSharedKeyCredential(DefaultObjectStorageAccount, storageKey)
 
-    let defaultObjectStorageProvider = ObjectStorageProvider.AzureBlobStorage
-
     let cosmosClientOptions =
-        CosmosClientOptions(ApplicationName = "Grace.Server", LimitToEndpoint = false, UseSystemTextJsonSerializerWithOptions = Constants.JsonSerializerOptions)
+        CosmosClientOptions(
+            ApplicationName = "Grace.Server",
+            LimitToEndpoint = false,
+            UseSystemTextJsonSerializerWithOptions = Grace.Actors.BranchStorage.options
+        )
 
     /// Gets try get config value data needed by the server flow.
     let private tryGetConfigValue (config: IConfiguration) (name: string) =
@@ -181,6 +205,8 @@ module ApplicationContext =
             // When using the CosmosDB Emulator, these settings help with connectivity.
             cosmosClientOptions.LimitToEndpoint <- true
             cosmosClientOptions.ConnectionMode <- ConnectionMode.Gateway
+
+        useLocalEmulatorSettings
 
     /// Resolves resolve setting data from request or repository state.
     let private resolveSetting (config: IConfiguration) (name: string) =
@@ -243,6 +269,7 @@ module ApplicationContext =
 
         let system =
             match rawSystem with
+            | null -> GracePubSubSystem.UnknownPubSubProvider
             | value when value.Equals("AzureEventHubs", StringComparison.OrdinalIgnoreCase) -> GracePubSubSystem.AzureEventHubs
             | value when value.Equals("AzureServiceBus", StringComparison.OrdinalIgnoreCase) -> GracePubSubSystem.AzureServiceBus
             | value when value.Equals("AWS_SQS", StringComparison.OrdinalIgnoreCase) -> GracePubSubSystem.AwsSqs
@@ -412,7 +439,7 @@ module ApplicationContext =
                 if isNull configuration then
                     invalidOp "Configuration must be set before initializing ApplicationContext."
 
-                applyLocalEmulatorSettings configuration
+                let emulatorConfigured = applyLocalEmulatorSettings configuration
 
                 let cosmosDatabaseName = resolveSetting configuration EnvironmentVariables.AzureCosmosDBDatabaseName
                 let cosmosContainerName = resolveSetting configuration EnvironmentVariables.AzureCosmosDBContainerName
@@ -435,6 +462,7 @@ module ApplicationContext =
 
                 // Inject things into Actor Services.
                 setCosmosClient cosmosClient
+                Grace.Actors.Context.localEmulatorClient <- if emulatorConfigured then cosmosClient else null
                 setCosmosContainer cosmosContainer
                 setTimings timings
 

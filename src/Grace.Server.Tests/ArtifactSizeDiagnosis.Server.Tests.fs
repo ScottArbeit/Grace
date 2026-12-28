@@ -187,7 +187,6 @@ type ArtifactSizeDiagnosisHttpTests() =
             Assert.That(stateZero.GetProperty("Size").GetInt64(), Is.Zero)
 
             let realEvents = decodeArtifactSizeDocument positiveDocument
-            let inserted = ResizeArray<string>()
 
             /// Seeds duplicate and lifecycle envelopes using the real public event shape; this does not execute actor cleanup.
             let seed grain events =
@@ -195,7 +194,6 @@ type ArtifactSizeDiagnosisHttpTests() =
                     let id = string (Guid.NewGuid())
                     let document = {| id = id; PartitionKey = string repository; PartitionKey2 = grain; PartitionKey3 = id; GrainType = grain; State = events |}
                     let! _ = container.CreateItemAsync(document, point grain id)
-                    inserted.Add id
                     return id
                 }
 
@@ -268,11 +266,6 @@ type ArtifactSizeDiagnosisHttpTests() =
             let! zeroBlobAfter = blobs.GetBlobClient(zero.BlobPath).ExistsAsync()
             Assert.That(positiveBlobAfter.Value, Is.False)
             Assert.That(zeroBlobAfter.Value, Is.False)
-
-            TestContext.Error.WriteLine(
-                "ARTIFACT_SIZE_DIAGNOSTIC_HOSTED_JSON_BASE64:"
-                + Convert.ToBase64String(Encoding.UTF8.GetBytes wire)
-            )
 
             let output = IO.Path.Combine(TestContext.CurrentContext.WorkDirectory, "artifact-size-diagnostic-hosted-response.json")
             IO.File.WriteAllText(output, wire)

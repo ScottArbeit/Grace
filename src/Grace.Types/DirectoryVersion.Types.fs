@@ -6,16 +6,15 @@ open Grace.Types.Repository
 open Grace.Types.Common
 open NodaTime
 open MessagePack
-open Orleans
 open System
-open System.Collections.Generic
 open System.Runtime.Serialization
 
 /// Contains directory version helpers.
 module DirectoryVersion =
 
     /// The state held in the database when creating a physical deletion reminder for a DirectoryVersion.
-    type PhysicalDeletionReminderState = { DeleteReason: DeleteReason; CorrelationId: CorrelationId }
+    /// `ReclaimPosition` is where a reclaim continues on the reminder's next delivery; every other use leaves it 0.
+    type PhysicalDeletionReminderState = { DeleteReason: DeleteReason; CorrelationId: CorrelationId; ReclaimPosition: int }
 
     /// Represents directory version command.
     [<KnownType("GetKnownTypes")>]
@@ -80,7 +79,8 @@ module DirectoryVersion =
             match directoryVersionEventType with
             | Created directoryVersion -> { currentDirectoryVersionDto with DirectoryVersion = directoryVersion }
             | RecursiveSizeSet recursiveSize -> { currentDirectoryVersionDto with RecursiveSize = recursiveSize }
-            | LogicalDeleted deleteReason -> { currentDirectoryVersionDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }
+            | LogicalDeleted deleteReason ->
+                { currentDirectoryVersionDto with DeletedAt = Some directoryVersionEvent.Metadata.Timestamp; DeleteReason = deleteReason }
             | PhysicalDeleted -> currentDirectoryVersionDto // Do nothing because it's about to be deleted anyway.
             | Undeleted -> { currentDirectoryVersionDto with DeletedAt = None; DeleteReason = String.Empty }
 

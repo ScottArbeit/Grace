@@ -9,21 +9,11 @@ open Grace.Shared.Constants
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open Microsoft.Azure.Cosmos
-open Microsoft.Extensions.Caching.Memory
-open Microsoft.Extensions.ObjectPool
 open Microsoft.Extensions.Logging
 open Orleans
 open System
-open System.Text
 open System.Collections.Concurrent
 open System.Collections.Generic
-open Azure.Storage.Blobs.Models
-open NodaTime.Serialization.SystemTextJson
-open MessagePack
-open MessagePack.Resolvers
-open MessagePack.FSharp
-open MessagePack.NodaTime
-open MessagePack.Resolvers
 
 open Grace.Shared.AzureEnvironment
 
@@ -46,6 +36,9 @@ module Context =
 
     /// Cosmos client instance
     let mutable internal cosmosClient: CosmosClient = null
+
+    /// Only the client configured by Grace Server for its local emulator may use ordinary Gateway reads.
+    let mutable internal localEmulatorClient: CosmosClient = null
 
     /// Setter for Cosmos client
     let setCosmosClient (client: CosmosClient) = cosmosClient <- client
@@ -72,6 +65,17 @@ module Context =
     let mutable internal pubSubSettings: GracePubSubSettings = GracePubSubSettings.Empty
     /// Replaces the process-wide pub/sub settings used by actor helpers.
     let setPubSubSettings (settings: GracePubSubSettings) = pubSubSettings <- settings
+
+    /// The most steps (one file or child link handled or verified) one DirectoryVersion reclaim delivery takes, from
+    /// `grace__reclaim__batch_size`. Startup validates the setting and sets it; 100 until then.
+    let mutable internal reclaimBatchSize = 100
+
+    /// Sets the per-delivery reclaim limit; Startup passes only a positive value it parsed from configuration.
+    let setReclaimBatchSize (batchSize: int) =
+        if batchSize <= 0 then
+            invalidArg (nameof batchSize) "The reclaim batch size must be positive."
+
+        reclaimBatchSize <- batchSize
 
     let mutable internal timings = ConcurrentDictionary<CorrelationId, List<Timing>>()
     /// Replaces the process-wide timing dictionary used to aggregate actor timings.

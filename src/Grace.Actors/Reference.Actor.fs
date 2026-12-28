@@ -5,7 +5,6 @@ open Azure.Messaging.ServiceBus
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Timing
@@ -21,6 +20,7 @@ open Grace.Types.Reference
 open Grace.Types.Reminder
 open Grace.Types.RepositoryContentCounter
 open Grace.Types.Common
+open Grace.Types.Visibility
 open Microsoft.Extensions.Logging
 open NodaTime
 open Orleans
@@ -146,18 +146,6 @@ module Reference =
             WorkflowRanges: ManifestContributionWorkflowRange array
         }
 
-    /// Coordinates manifest contribution operation id logic for the Reference actor.
-    let private manifestContributionOperationId (referenceId: ReferenceId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
-        RepositoryContentCounterOperationId $"reference:{referenceId:N}:{storagePoolId}:{manifestAddress}"
-
-    /// Coordinates repository content counter primary key logic for the Reference actor.
-    let private repositoryContentCounterPrimaryKey (repositoryId: RepositoryId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
-        $"{repositoryId:N}|{storagePoolId}|{manifestAddress}"
-
-    /// Coordinates manifest contribution workflow primary key logic for the Reference actor.
-    let private manifestContributionWorkflowPrimaryKey (repositoryId: RepositoryId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
-        $"{repositoryId:N}|{storagePoolId}|{manifestAddress}"
-
     /// Coordinates counter command direction logic for the Reference actor.
     let private counterCommandDirection command =
         match command with
@@ -172,23 +160,6 @@ module Reference =
         | ManifestContributionDirection.Decrement ->
             ManifestContributionWorkflowOperationId $"reference-expiry:{referenceId:N}:{storagePoolId}:{manifestAddress}:fanout"
 
-    /// Coordinates workflow ranges for manifest logic for the Reference actor.
-    let private workflowRangesForManifest (manifest: FileManifest) =
-        let storagePoolId = manifest.StoragePoolId
-        let seenContentBlocks = HashSet<ContentBlockAddress>()
-        let ranges = ResizeArray<ManifestContributionWorkflowRange>()
-        let mutable index = 0
-
-        while index < manifest.Blocks.Count do
-            let block = manifest.Blocks[index]
-
-            if seenContentBlocks.Add block.Address then
-                ranges.Add({ StoragePoolId = storagePoolId; ContentBlockAddress = block.Address })
-
-            index <- index + 1
-
-        ranges.ToArray()
-
     /// Coordinates workflow start command for plan logic for the Reference actor.
     let private workflowStartCommandForPlan plan counterRevision =
         let direction = counterCommandDirection plan.CounterCommand
@@ -202,47 +173,6 @@ module Reference =
             plan.WorkflowRanges,
             counterRevision
         )
-
-    let private planManifestReferences
-        repositoryId
-        referenceId
-        (manifestReferences: DirectoryVersion.ManifestReferenceForSaveBoundary seq)
-        : ManifestSaveContributionPlan list
-        =
-        manifestReferences
-        |> Seq.distinctBy (fun manifestReference -> manifestReference.Manifest.StoragePoolId, manifestReference.Manifest.ManifestAddress)
-        |> Seq.map (fun manifestReference -> manifestReference.Manifest)
-        |> Seq.toList
-        |> List.map (fun manifest ->
-            let operationId = manifestContributionOperationId referenceId manifest.StoragePoolId manifest.ManifestAddress
-
-            {
-                RepositoryId = repositoryId
-                ReferenceId = referenceId
-                Manifest = manifest
-                CounterCommand =
-                    RepositoryContentCounterCommand.AddReference(operationId, repositoryId, manifest.StoragePoolId, manifest.ManifestAddress, manifest.Size)
-                WorkflowRanges = workflowRangesForManifest manifest
-            })
-
-    /// Plans plan manifest save boundary for directory versions work for the Reference actor workflow.
-    let planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId (directoryVersions: DirectoryVersion seq) correlationId =
-        let directoryVersionArray = directoryVersions |> Seq.toArray
-        let manifestReferences = ResizeArray<DirectoryVersion.ManifestReferenceForSaveBoundary>()
-        let mutable index = 0
-        let mutable error: GraceError option = None
-
-        while index < directoryVersionArray.Length
-              && error.IsNone do
-            match DirectoryVersion.getManifestReferencesForSaveBoundary directoryVersionArray[index] correlationId with
-            | Error graceError -> error <- Some graceError
-            | Ok directoryManifestReferences -> manifestReferences.AddRange directoryManifestReferences
-
-            index <- index + 1
-
-        match error with
-        | Some graceError -> Error graceError
-        | None -> Ok(planManifestReferences repositoryId referenceId manifestReferences)
 
     /// Validates recursive directory versions complete before the operation continues.
     let validateRecursiveDirectoryVersionsComplete rootDirectoryVersionId (directoryVersions: DirectoryVersion seq) correlationId =
@@ -276,16 +206,6 @@ module Reference =
                         .enhance ("ChildDirectoryVersionId", childDirectoryVersionId)
                 )
             | None -> Ok directoryVersionArray
-
-    /// Plans plan manifest save boundary for recursive directory versions work for the Reference actor workflow.
-    let planManifestSaveBoundaryForRecursiveDirectoryVersions repositoryId referenceId rootDirectoryVersionId directoryVersions correlationId =
-        match validateRecursiveDirectoryVersionsComplete rootDirectoryVersionId directoryVersions correlationId with
-        | Error graceError -> Error graceError
-        | Ok completeDirectoryVersions -> planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId completeDirectoryVersions correlationId
-
-    /// Plans plan manifest save boundary work for the Reference actor workflow.
-    let planManifestSaveBoundary repositoryId referenceId (directoryVersion: DirectoryVersion) correlationId =
-        planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId [ directoryVersion ] correlationId
 
     /// Completes Reference physical deletion in order: remove its `ReferenceRoot` edge, run `afterRootRemoval` (which
     /// hands a logically deleted Reference's root, or an expired Save's or Checkpoint's, to reclaim), then clear its
@@ -396,6 +316,24 @@ module Reference =
             && (referenceDto.Links |> Seq.toArray) = (links |> Seq.toArray)
         | _ -> false
 
+    /// Finds the durable reveal event for the supplied operation id so reveal retries do not depend on correlation ids.
+    let internal tryFindRevealEventByOperationId operationId (events: seq<ReferenceEvent>) =
+        events
+        |> Seq.tryPick (fun referenceEvent ->
+            match referenceEvent.Event with
+            | Revealed (eventOperationId, revealedBy, reason, fromVisibility, toVisibility) when eventOperationId = operationId ->
+                Some(referenceEvent.Metadata, revealedBy, reason, fromVisibility, toVisibility)
+            | _ -> None)
+
+    /// Checks whether an already-persisted reveal event represents the same semantic reveal command.
+    let internal revealEventMatchesCommand operationId reason revealedBy toVisibility (events: seq<ReferenceEvent>) =
+        match tryFindRevealEventByOperationId operationId events with
+        | Some (_, eventRevealedBy, eventReason, _, eventToVisibility) ->
+            String.Equals(eventReason, reason, StringComparison.Ordinal)
+            && String.Equals(eventRevealedBy, revealedBy, StringComparison.Ordinal)
+            && eventToVisibility = toVisibility
+        | None -> false
+
     /// Builds the Created event that a validated Create command stores. The command's Library anchor, present when its
     /// creation path read the Library catalog, is stored on the event as internal metadata; no public route returns it.
     let internal createdEventFor command =
@@ -479,84 +417,6 @@ module Reference =
         decision.Intents
         |> List.tryPick (tryCreateManifestContributionStart plan)
 
-    /// Builds repository content counter actor data needed by the Reference actor.
-    let private createRepositoryContentCounterActor repositoryId storagePoolId manifestAddress correlationId =
-        let grain =
-            orleansClient.CreateActorProxyWithCorrelationId<IRepositoryContentCounterActor>(
-                repositoryContentCounterPrimaryKey repositoryId storagePoolId manifestAddress,
-                correlationId
-            )
-
-        let orleansContext = Dictionary<string, obj>()
-        orleansContext.Add(nameof RepositoryId, repositoryId)
-        orleansContext.Add(nameof StoragePoolId, storagePoolId)
-        orleansContext.Add(Constants.ActorNameProperty, ActorName.RepositoryContentCounter)
-        memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
-        grain
-
-    /// Builds manifest contribution workflow actor data needed by the Reference actor.
-    let private createManifestContributionWorkflowActor repositoryId storagePoolId manifestAddress correlationId =
-        let grain =
-            orleansClient.CreateActorProxyWithCorrelationId<IManifestContributionWorkflowActor>(
-                manifestContributionWorkflowPrimaryKey repositoryId storagePoolId manifestAddress,
-                correlationId
-            )
-
-        let orleansContext = Dictionary<string, obj>()
-        orleansContext.Add(nameof RepositoryId, repositoryId)
-        orleansContext.Add(nameof StoragePoolId, storagePoolId)
-        orleansContext.Add(Constants.ActorNameProperty, ActorName.ManifestContributionWorkflow)
-        memoryCache.CreateOrleansContextEntry(grain.GetGrainId(), orleansContext)
-        grain
-
-    /// Applies manifest contribution boundary changes to the Reference actor state.
-    let private applyManifestContributionBoundary (plans: ManifestSaveContributionPlan list) (metadata: EventMetadata) =
-        task {
-            let planArray = plans |> List.toArray
-            let mutable planIndex = 0
-            let mutable error: GraceError option = None
-
-            while planIndex < planArray.Length && error.IsNone do
-                let plan = planArray[planIndex]
-
-                let counterActor =
-                    createRepositoryContentCounterActor plan.RepositoryId plan.Manifest.StoragePoolId plan.Manifest.ManifestAddress metadata.CorrelationId
-
-                match! counterActor.Handle plan.CounterCommand metadata with
-                | Error graceError -> error <- Some graceError
-                | Ok counterReturnValue ->
-                    let! counterEvents = counterActor.GetEvents metadata.CorrelationId
-
-                    match tryCreateManifestContributionStartForCounterDecision plan counterReturnValue.ReturnValue counterEvents with
-                    | None -> ()
-                    | Some startCommand ->
-                        let workflowActor =
-                            createManifestContributionWorkflowActor
-                                plan.RepositoryId
-                                plan.Manifest.StoragePoolId
-                                plan.Manifest.ManifestAddress
-                                metadata.CorrelationId
-
-                        match startCommand with
-                        | ManifestContributionWorkflowCommand.Start (operationId,
-                                                                     repositoryId,
-                                                                     storagePoolId,
-                                                                     manifestAddress,
-                                                                     direction,
-                                                                     ranges,
-                                                                     counterRevision) ->
-                            match! workflowActor.Start operationId repositoryId storagePoolId manifestAddress direction ranges counterRevision metadata with
-                            | Ok _ -> ()
-                            | Error graceError -> error <- Some graceError
-                        | _ -> error <- Some(GraceError.Create "Manifest contribution save boundary expected a workflow start command." metadata.CorrelationId)
-
-                planIndex <- planIndex + 1
-
-            match error with
-            | Some graceError -> return Error graceError
-            | None -> return Ok()
-        }
-
     /// Implements the Orleans grain for reference actor.
     type ReferenceActor
         (
@@ -568,8 +428,6 @@ module Reference =
         static let actorName = ActorName.Reference
 
         let log = loggerFactory.CreateLogger("Reference.Actor")
-
-        let mutable currentCommand = String.Empty
 
         let mutable referenceDto = ReferenceDto.Default
 
@@ -623,6 +481,19 @@ module Reference =
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
+                        stateWrite <> StateWriteOutcome.Known
+                        ->
+                        // Wait before trusting the logical delete, testing the deletion identity or handing the root to
+                        // reclaim. An unconfirmed delete may have lost (#1401, Decision 45A), and an Ok here would delete the
+                        // only Reminder that expires the Reference.
+                        return
+                            Error(
+                                (GraceError.Create
+                                    "Reference state is still being confirmed after a failed write; retry."
+                                    physicalDeletionReminderState.CorrelationId)
+                                    .enhance ("IsRetryable", "true")
+                            )
+                    | ReminderTypes.PhysicalDeletion, ReminderState.ReferencePhysicalDeletion physicalDeletionReminderState when
                         referenceDto.DeletedAt.IsSome
                         && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
                         ->
@@ -673,76 +544,92 @@ module Reference =
                             else
                                 referenceDto.ReferenceId
 
-                        do!
-                            completeReferencePhysicalDeletion
-                                (fun () ->
-                                    task {
-                                        let relationship =
-                                            ExactRelationship.ReferenceRoot
-                                                {
-                                                    RepositoryId = physicalDeletionReminderState.RepositoryId
-                                                    RootDirectoryVersionId = physicalDeletionReminderState.DirectoryVersionId
-                                                    ReferenceId = referenceId
-                                                }
+                        // Every delivery checks here, immediately before it removes the ReferenceRoot, and the answer is the
+                        // cutoff for this delivery (#1219, 1219R7). Do no other work between the check and the removal.
+                        match! this.ExpiryHeldUntilAsync reminder with
+                        | Some heldUntil ->
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Held automatic expiry until {heldUntil} because the repository was deleted; RepositoryId: {RepositoryId}; ReferenceId: {ReferenceId}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                heldUntil,
+                                referenceDto.RepositoryId,
+                                referenceDto.ReferenceId
+                            )
 
-                                        let! _ = exactRelationships.EnsureAbsentAsync(relationship, CancellationToken.None)
+                            return Error(Reminder.heldExpiryError heldUntil physicalDeletionReminderState.CorrelationId)
+                        | None ->
+                            do!
+                                completeReferencePhysicalDeletion
+                                    (fun () ->
+                                        task {
+                                            let relationship =
+                                                ExactRelationship.ReferenceRoot
+                                                    {
+                                                        RepositoryId = physicalDeletionReminderState.RepositoryId
+                                                        RootDirectoryVersionId = physicalDeletionReminderState.DirectoryVersionId
+                                                        ReferenceId = referenceId
+                                                    }
 
-                                        match! exactRelationships.VerifyAsync(relationship, CancellationToken.None) with
-                                        | ExactRelationshipPresence.Absent -> ()
-                                        | ExactRelationshipPresence.Present ->
-                                            invalidOp $"Reference-root relationship remained present for Reference {referenceId}."
-                                    })
-                                (fun () ->
-                                    task {
-                                        // A logically deleted Reference (the branch cascade) and an expired Save or
-                                        // Checkpoint hand their root to reclaim. A redelivery that finds no stored
-                                        // Reference hands off nothing: the delivery that cleared it already did.
-                                        let handsRootToReclaim =
-                                            referenceDto.DeletedAt.IsSome
-                                            || (referenceDto.ReferenceId <> ReferenceId.Empty
-                                                && (referenceDto.ReferenceType = ReferenceType.Save
-                                                    || referenceDto.ReferenceType = ReferenceType.Checkpoint))
+                                            let! _ = exactRelationships.EnsureAbsentAsync(relationship, CancellationToken.None)
 
-                                        if handsRootToReclaim then
-                                            do!
-                                                DirectoryVersion.scheduleReclaimAsync
-                                                    (DirectoryVersion.rootReclaimReminderId
+                                            match! exactRelationships.VerifyAsync(relationship, CancellationToken.None) with
+                                            | ExactRelationshipPresence.Absent -> ()
+                                            | ExactRelationshipPresence.Present ->
+                                                invalidOp $"Reference-root relationship remained present for Reference {referenceId}."
+                                        })
+                                    (fun () ->
+                                        task {
+                                            // A logically deleted Reference (the branch cascade) and an expired Save or
+                                            // Checkpoint hand their root to reclaim. A redelivery that finds no stored
+                                            // Reference hands off nothing: the delivery that cleared it already did.
+                                            let handsRootToReclaim =
+                                                referenceDto.DeletedAt.IsSome
+                                                || (referenceDto.ReferenceId <> ReferenceId.Empty
+                                                    && (referenceDto.ReferenceType = ReferenceType.Save
+                                                        || referenceDto.ReferenceType = ReferenceType.Checkpoint))
+
+                                            if handsRootToReclaim then
+                                                do!
+                                                    DirectoryVersion.scheduleReclaimAsync
+                                                        (DirectoryVersion.rootReclaimReminderId
+                                                            physicalDeletionReminderState.RepositoryId
+                                                            referenceId
+                                                            physicalDeletionReminderState.DirectoryVersionId)
+                                                        physicalDeletionReminderState.DirectoryVersionId
+                                                        referenceDto.OwnerId
+                                                        referenceDto.OrganizationId
                                                         physicalDeletionReminderState.RepositoryId
-                                                        referenceId
-                                                        physicalDeletionReminderState.DirectoryVersionId)
-                                                    physicalDeletionReminderState.DirectoryVersionId
-                                                    referenceDto.OwnerId
-                                                    referenceDto.OrganizationId
+                                                        $"Reference {referenceId} was physically deleted."
+                                                        physicalDeletionReminderState.CorrelationId
+
+                                            // Mark the branch as needing to update its latest references.
+                                            let branchActorProxy =
+                                                Branch.CreateActorProxy
+                                                    physicalDeletionReminderState.BranchId
                                                     physicalDeletionReminderState.RepositoryId
-                                                    $"Reference {referenceId} was physically deleted."
-                                                    physicalDeletionReminderState.CorrelationId
+                                                    this.correlationId
 
-                                        // Mark the branch as needing to update its latest references.
-                                        let branchActorProxy =
-                                            Branch.CreateActorProxy
-                                                physicalDeletionReminderState.BranchId
-                                                physicalDeletionReminderState.RepositoryId
-                                                this.correlationId
+                                            do! branchActorProxy.MarkForRecompute physicalDeletionReminderState.CorrelationId
+                                        }
+                                        :> Task)
+                                    (fun () -> this.ClearStateWhenKnownAsync())
 
-                                        do! branchActorProxy.MarkForRecompute physicalDeletionReminderState.CorrelationId
-                                    }
-                                    :> Task)
-                                (fun () -> this.ClearStateWhenKnownAsync())
+                            log.LogInformation(
+                                "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for reference; RepositoryId: {RepositoryId}; BranchId: {BranchId}; ReferenceId: {ReferenceId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
+                                getCurrentInstantExtended (),
+                                getMachineName,
+                                physicalDeletionReminderState.CorrelationId,
+                                physicalDeletionReminderState.RepositoryId,
+                                physicalDeletionReminderState.BranchId,
+                                referenceId,
+                                physicalDeletionReminderState.DirectoryVersionId,
+                                physicalDeletionReminderState.DeleteReason
+                            )
 
-                        log.LogInformation(
-                            "{CurrentInstant}: Node: {hostName}; CorrelationId: {correlationId}; Deleted physical state for reference; RepositoryId: {RepositoryId}; BranchId: {BranchId}; ReferenceId: {ReferenceId}; DirectoryVersionId: {DirectoryVersionId}; deleteReason: {deleteReason}.",
-                            getCurrentInstantExtended (),
-                            getMachineName,
-                            physicalDeletionReminderState.CorrelationId,
-                            physicalDeletionReminderState.RepositoryId,
-                            physicalDeletionReminderState.BranchId,
-                            referenceId,
-                            physicalDeletionReminderState.DirectoryVersionId,
-                            physicalDeletionReminderState.DeleteReason
-                        )
-
-                        this.DeactivateActorOnIdle()
-                        return Ok()
+                            this.DeactivateActorOnIdle()
+                            return Ok()
                     | reminderType, state ->
                         return
                             Error(
@@ -753,15 +640,64 @@ module Reference =
                             )
                 }
 
-        /// Resolves a state write whose outcome is unknown before this activation acts on its state or answers a read of
-        /// it. Storage then holds this activation's state, including the failed write, so a logical delete whose write
-        /// failed is durable before a reminder decides anything from it. Until storage answers, this throws.
+        /// Returns the later time this Save's or Checkpoint's automatic expiry is due, when its repository's deletion holds
+        /// it and it is still readable (#1219, 1219O1 and 1219R4). An expiry interrupted after it removed the ReferenceRoot
+        /// finishes, unless the root was restored and its DirectoryVersion is neither erased nor marked for deletion.
+        ///
+        /// The root is read before the DirectoryVersion. Reclaim checks for a root and marks the DirectoryVersion in one
+        /// turn, so a turn that found no root has marked it by the time this read is answered, and a later turn finds the
+        /// root. Read the other way round, reclaim could mark it after both reads passed.
+        ///
+        /// `GetExpiryHold`'s answer is the cutoff for this delivery (1219R7): a repository deletion that commits after it doesn't
+        /// stop this delivery. A redelivery asks again. `ReceiveReminderAsync` has already answered for an unconfirmed state write
+        /// and for a logically deleted Reference.
+        member private this.ExpiryHeldUntilAsync(reminder: ReminderDto) : Task<Instant option> =
+            task {
+                let expires =
+                    (referenceDto.ReferenceType = ReferenceType.Save
+                     || referenceDto.ReferenceType = ReferenceType.Checkpoint)
+                    && reminder.ReminderId = automaticPhysicalDeletionReminderId referenceDto.RepositoryId referenceDto.ReferenceId
+
+                if not expires then
+                    return None
+                else
+                    let repositoryActor = Repository.CreateActorProxy referenceDto.RepositoryId reminder.CorrelationId
+                    let isCheckpoint = (referenceDto.ReferenceType = ReferenceType.Checkpoint)
+
+                    match! repositoryActor.GetExpiryHold isCheckpoint reminder.ReminderTime reminder.CorrelationId with
+                    | None -> return None
+                    | Some heldUntil when heldUntil <= getCurrentInstant () -> return None
+                    | Some heldUntil ->
+                        let root =
+                            ExactRelationship.ReferenceRoot
+                                {
+                                    RepositoryId = referenceDto.RepositoryId
+                                    RootDirectoryVersionId = referenceDto.DirectoryId
+                                    ReferenceId = referenceDto.ReferenceId
+                                }
+
+                        match! exactRelationships.VerifyAsync(root, CancellationToken.None) with
+                        | ExactRelationshipPresence.Absent -> return None
+                        | ExactRelationshipPresence.Present ->
+                            let directoryVersionActor =
+                                DirectoryVersion.CreateActorProxy referenceDto.DirectoryId referenceDto.RepositoryId reminder.CorrelationId
+
+                            let! directoryVersionDto = directoryVersionActor.Get reminder.CorrelationId
+
+                            return
+                                if directoryVersionDto.DirectoryVersion.DirectoryVersionId = referenceDto.DirectoryId
+                                   && directoryVersionDto.DeletedAt.IsNone then
+                                    Some heldUntil
+                                else
+                                    None
+            }
+
+        /// Rebuilds the snapshot from the winning events so the reminder checks the saved logical delete.
+        /// A lagging read leaves the tentative snapshot in place and blocks physical deletion.
         member private this.EnsureStateResolvedAsync() : Task =
             task {
                 if stateWrite <> StateWriteOutcome.Known then
-                    let! knowledge =
-                        StateWriteOutcome.resolveAsync state stateWrite (fun (left: ReferenceEvent) right ->
-                            StateWriteOutcome.sameMetadata left.Metadata right.Metadata)
+                    let! knowledge = StateWriteOutcome.resolveAsync state stateWrite
 
                     stateWrite <- knowledge
 
@@ -777,8 +713,9 @@ module Reference =
             else
                 state.ClearStateAsync()
 
-        /// Applies one persisted Reference event to this activation's in-memory state.
-        member private this.ApplyEvent(referenceEvent: ReferenceEvent) =
+        /// Applies one persisted Reference event to this activation's in-memory state. The event is published unless
+        /// `publish` is false.
+        member private this.ApplyEvent(referenceEvent: ReferenceEvent, publish: bool) =
             task {
                 let correlationId = referenceEvent.Metadata.CorrelationId
 
@@ -803,11 +740,19 @@ module Reference =
                         :> Task
 
                     match referenceEvent.Event with
+                    | ReferenceEventType.Revealed (_, _, _, _, ResourceVisibility.Public) when referenceDto.ReferenceType = ReferenceType.Promotion ->
+                        let branchActorProxy = Branch.CreateActorProxy referenceDto.BranchId referenceDto.RepositoryId correlationId
+                        do! branchActorProxy.MarkForRecompute correlationId
+                    | _ -> ()
+
+                    match referenceEvent.Event with
                     | ReferenceEventType.Created _ ->
                         do! persistReferenceCreatedThenPublish persistEvent (fun () -> publishReferenceCreatedGraceEvent referenceEvent)
                     | _ ->
                         do! persistEvent ()
-                        do! publishGraceEvent (GraceEvent.ReferenceEvent referenceEvent) referenceEvent.Metadata
+
+                        if publish then
+                            do! publishGraceEvent (GraceEvent.ReferenceEvent referenceEvent) referenceEvent.Metadata
 
                     let graceReturnValue =
                         (GraceReturnValue.Create referenceDto correlationId)
@@ -849,10 +794,6 @@ module Reference =
                         | _ -> Error graceError
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Reference actor state.
-            member this.GetRepositoryId correlationId = referenceDto.RepositoryId |> returnTask
-
         interface IReferenceActor with
             /// Reports whether this Reference actor has persisted state.
             member this.Exists correlationId =
@@ -874,11 +815,6 @@ module Reference =
                     do! this.EnsureStateResolvedAsync()
                     return referenceDto
                 }
-
-            /// Returns reference type data from the Reference actor state or related storage.
-            member this.GetReferenceType correlationId =
-                this.correlationId <- correlationId
-                referenceDto.ReferenceType |> returnTask
 
             /// Converges the existing Save or Checkpoint automatic-expiry reminder through its stable Reminder actor.
             member this.EnsureAutomaticPhysicalDeletionReminderAsync correlationId =
@@ -996,7 +932,15 @@ module Reference =
                             if createCommandMatchesReference referenceDto command then
                                 return Ok command
                             else
-                                return Error(GraceError.Create (getErrorMessage ReferenceError.DuplicateCorrelationId) metadata.CorrelationId)
+                                match command with
+                                | Reveal (operationId, reason) when
+                                    revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State
+                                    ->
+                                    return Ok command
+                                // It carries the Branch Reveal's CorrelationId, which the caller may also have used for a
+                                // command on this Reference. Its operationId keeps a redelivery from storing it twice.
+                                | RevealWithBranch _ -> return Ok command
+                                | _ -> return Error(GraceError.Create (getErrorMessage ReferenceError.DuplicateCorrelationId) metadata.CorrelationId)
                         else
                             match command with
                             | Create _ ->
@@ -1085,6 +1029,12 @@ module Reference =
                     task {
                         match command with
                         | Create _ when createCommandMatchesReference referenceDto command -> return! republishSavedCreatedEvent ()
+                        | Reveal (operationId, reason)
+                        | RevealWithBranch (operationId, reason) when
+                            referenceDto.Visibility = ResourceVisibility.Public
+                            && revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State
+                            ->
+                            return Ok(existingReferenceReturnValue ())
                         | _ ->
                             let! (referenceEventTypeResult: Result<ReferenceEventType, GraceError>) =
                                 task {
@@ -1171,6 +1121,28 @@ module Reference =
 
                                         this.DeactivateActorOnIdle()
                                         return Ok PhysicalDeleted
+                                    | Reveal (operationId, reason)
+                                    | RevealWithBranch (operationId, reason) ->
+                                        if String.IsNullOrWhiteSpace operationId then
+                                            return Error(GraceError.Create "Reference reveal operationId is required." metadata.CorrelationId)
+                                        elif referenceDto.DeletedAt.IsSome then
+                                            return Error(GraceError.Create "Deleted references cannot be revealed." metadata.CorrelationId)
+                                        elif referenceDto.Visibility = ResourceVisibility.Public then
+                                            if revealEventMatchesCommand operationId reason metadata.Principal ResourceVisibility.Public state.State then
+                                                return Error(GraceError.Create "Reference reveal operation was already applied." metadata.CorrelationId)
+                                            else
+                                                return Error(GraceError.Create "Reference is already public." metadata.CorrelationId)
+                                        else
+                                            match tryFindRevealEventByOperationId operationId state.State with
+                                            | Some _ ->
+                                                return
+                                                    Error(
+                                                        GraceError.Create
+                                                            "Reference reveal operationId was already used for a different reveal."
+                                                            metadata.CorrelationId
+                                                    )
+                                            | None ->
+                                                return Ok(Revealed(operationId, metadata.Principal, reason, referenceDto.Visibility, ResourceVisibility.Public))
                                     | Undelete -> return Ok Undeleted
                                 }
 
@@ -1178,13 +1150,19 @@ module Reference =
                             | Ok ReferenceEventType.PhysicalDeleted -> return Ok(referenceReturnValue PhysicalDeleted)
                             | Ok referenceEventType ->
                                 let referenceEvent: ReferenceEvent = { Event = referenceEventType; Metadata = metadata }
-                                return! this.ApplyEvent referenceEvent
+
+                                // The Branch Reveal's own event is the one notification for every Reference it reveals.
+                                let publish =
+                                    match command with
+                                    | RevealWithBranch _ -> false
+                                    | _ -> true
+
+                                return! this.ApplyEvent(referenceEvent, publish)
                             | Error graceError -> return Error graceError
                     }
 
                 task {
                     do! this.EnsureStateResolvedAsync()
-                    currentCommand <- $"{getDiscriminatedUnionCaseName command} {getDiscriminatedUnionCaseName referenceDto.ReferenceType}"
                     this.correlationId <- metadata.CorrelationId
 
                     match! isValid command metadata with

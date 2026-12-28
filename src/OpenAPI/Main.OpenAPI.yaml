@@ -141,6 +141,8 @@ paths:
     $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1getParentBranch'
   /branch/getReference:
     $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1getReference'
+  /branch/getConnect:
+    $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1getConnect'
   /branch/getReferenceMaterializationBoundary:
     $ref: './Branch.Paths.OpenAPI.yaml#/~1branch~1getReferenceMaterializationBoundary'
   /branch/resolveReferenceEventBoundary:

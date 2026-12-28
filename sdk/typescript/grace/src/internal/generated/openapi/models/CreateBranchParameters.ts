@@ -13,6 +13,20 @@
  */
 
 import { mapValues } from '../runtime.js';
+import type { ResourceVisibility } from './ResourceVisibility.js';
+import {
+    ResourceVisibilityFromJSON,
+    ResourceVisibilityFromJSONTyped,
+    ResourceVisibilityToJSON,
+    ResourceVisibilityToJSONTyped,
+} from './ResourceVisibility.js';
+import type { ResourceOwnership } from './ResourceOwnership.js';
+import {
+    ResourceOwnershipFromJSON,
+    ResourceOwnershipFromJSONTyped,
+    ResourceOwnershipToJSON,
+    ResourceOwnershipToJSONTyped,
+} from './ResourceOwnership.js';
 import type { ReferenceType } from './ReferenceType.js';
 import {
     ReferenceTypeFromJSON,
@@ -111,7 +125,21 @@ export interface CreateBranchParameters {
      * @memberof CreateBranchParameters
      */
     InitialPermissions?: Array<ReferenceType>;
+    /**
+     *
+     * @type {ResourceVisibility}
+     * @memberof CreateBranchParameters
+     */
+    Visibility?: ResourceVisibility;
+    /**
+     *
+     * @type {ResourceOwnership}
+     * @memberof CreateBranchParameters
+     */
+    Ownership?: ResourceOwnership;
 }
+
+
 
 /**
  * Check if a given object implements the CreateBranchParameters interface.
@@ -145,6 +173,8 @@ export function CreateBranchParametersFromJSONTyped(json: any, ignoreDiscriminat
         'ParentBranchName': json['ParentBranchName'] == null ? undefined : json['ParentBranchName'],
         'ReferenceId': json['ReferenceId'],
         'InitialPermissions': json['InitialPermissions'] == null ? undefined : ((json['InitialPermissions'] as Array<any>).map(ReferenceTypeFromJSON)),
+        'Visibility': json['Visibility'] == null ? undefined : ResourceVisibilityFromJSON(json['Visibility']),
+        'Ownership': json['Ownership'] == null ? undefined : ResourceOwnershipFromJSON(json['Ownership']),
     };
 }
 
@@ -173,5 +203,7 @@ export function CreateBranchParametersToJSONTyped(value?: CreateBranchParameters
         'ParentBranchName': value['ParentBranchName'],
         'ReferenceId': value['ReferenceId'],
         'InitialPermissions': value['InitialPermissions'] == null ? undefined : ((value['InitialPermissions'] as Array<any>).map(ReferenceTypeToJSON)),
+        'Visibility': ResourceVisibilityToJSON(value['Visibility']),
+        'Ownership': ResourceOwnershipToJSON(value['Ownership']),
     };
 }

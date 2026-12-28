@@ -1,0 +1,6 @@
+# These archived, hash-pinned NDJSON files keep their CRLF line endings.
+/artifacts/manifest-accounting-measurements/raw/assertions.ndjson whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+/artifacts/manifest-accounting-measurements/raw/run.ndjson whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+/artifacts/manifest-accounting-measurements/raw/samples.ndjson whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+/artifacts/manifest-accounting-measurements/raw/summaries.ndjson whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+/artifacts/manifest-accounting-measurements/samples.ndjson whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol

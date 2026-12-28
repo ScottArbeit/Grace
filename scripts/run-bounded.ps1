@@ -24,7 +24,9 @@ environment variable's value.
   A child value that isn't on its list is replaced by fixed text such as "<not shown>". The runner never copies
   test, resource, file, or assembly names from child output. At most 200 such lines are printed.
 - How many lines it held back from each stream, and how many were longer than 400 characters.
-- The teardown result and the exit code.
+- The teardown result and the exit code. When teardown can't be confirmed, also why: the type of the runner's own
+  exception or how many processes were not shown to have stopped, then the numbers from its last query for the run's
+  processes.
 
 The run owns every process its command starts, including descendants whose parent has exited: the script places itself
 in a new job object that kills its members when the script's process ends, and at teardown it stops every member except
@@ -468,6 +470,12 @@ public static class GraceBoundedJob
         job = created;
     }
 
+    // The last completed member query, kept only to explain a teardown that can't be confirmed: its Windows error (0 when
+    // it succeeded), how many processes Windows said the job has, how many it listed, and how many the buffer could
+    // hold. -1 means unknown. A larger buffer helps only after ErrorMoreData; a query that succeeds but lists fewer
+    // processes than the job has already had room for them.
+    public static int LastError = -1, LastAssigned = -1, LastListed = -1, LastCapacity = -1;
+
     static int[] Members()
     {
         for (int capacity = 256; ; capacity *= 4)
@@ -477,16 +485,16 @@ public static class GraceBoundedJob
             try
             {
                 int returned;
-                if (!QueryInformationJobObject(job, JobObjectBasicProcessIdList, buffer, size, out returned))
-                {
-                    int error = Marshal.GetLastWin32Error();
-                    if (error == ErrorMoreData) continue;
-                    throw new Win32Exception(error);
-                }
-
-                int assigned = Marshal.ReadInt32(buffer, 0);
-                int listed = Marshal.ReadInt32(buffer, 4);
-                if (listed < assigned) continue;
+                int error = QueryInformationJobObject(job, JobObjectBasicProcessIdList, buffer, size, out returned) ? 0 : Marshal.GetLastWin32Error();
+                bool answered = error == 0 || error == ErrorMoreData;
+                int assigned = answered ? Marshal.ReadInt32(buffer, 0) : -1;
+                int listed = answered ? Marshal.ReadInt32(buffer, 4) : -1;
+                LastError = error;
+                LastAssigned = assigned;
+                LastListed = listed;
+                LastCapacity = capacity;
+                if (!answered) throw new Win32Exception(error);
+                if (error == ErrorMoreData || listed < assigned) continue;
 
                 var ids = new int[listed];
                 for (int i = 0; i < listed; i++)
@@ -724,6 +732,7 @@ try {
     }
 
     $teardown = $null
+    $teardownFailure = $null
     try {
         if ($null -ne $startedAt) {
             if ($outcome -eq "interrupted") {
@@ -736,6 +745,7 @@ try {
         }
     } catch {
         $teardown = @{ Before = -1; Remaining = -1 }
+        $teardownFailure = $_.Exception.GetBaseException().GetType().Name
     }
 
     if ($null -ne $startedAt) {
@@ -751,6 +761,9 @@ try {
             Write-StdOut ("Teardown: stopped {0} owned process(es); 0 remain." -f $teardown.Before)
         } else {
             Write-StdOut "Teardown: could not confirm that every owned process stopped."
+            $why = if ($null -ne $teardownFailure) { $teardownFailure } else { "{0} process(es) not shown to have stopped" -f $teardown.Remaining }
+            Write-StdOut ("Teardown check: {0}; last process query: error {1}, assigned {2}, listed {3}, room for {4}." -f $why,
+                [GraceBoundedJob]::LastError, [GraceBoundedJob]::LastAssigned, [GraceBoundedJob]::LastListed, [GraceBoundedJob]::LastCapacity)
             if ($exitCode -eq 0) { $exitCode = $ExitRunnerFailure }
         }
     }

@@ -701,8 +701,12 @@ type DedupeIndexLocalRequestUnitsTests() =
                             return ({ Charge = charge; SentBytes = 0 }: DedupeIndexLocalRequestUnits.Sample)
                         }
 
-                    /// Measures once per record, in order.
-                    let each (records: DedupeIndexLocalRequestUnits.SyntheticRecord array) measure =
+                    /// Measures once per record, in order. The type of measure keeps this helper from being generic over awaitables,
+                    /// which a Debug build can't statically compile inside a task (FS3511).
+                    let each
+                        (records: DedupeIndexLocalRequestUnits.SyntheticRecord array)
+                        (measure: DedupeIndexLocalRequestUnits.SyntheticRecord -> Task<DedupeIndexLocalRequestUnits.Sample>)
+                        =
                         task {
                             let samples = ResizeArray<DedupeIndexLocalRequestUnits.Sample>()
 

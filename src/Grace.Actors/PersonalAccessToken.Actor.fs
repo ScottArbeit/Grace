@@ -217,7 +217,7 @@ module PersonalAccessToken =
                     return Ok(this.Summarize updated)
             }
 
-        /// Validates token before the operation continues.
+        /// Accepts the token only if it is known, unrevoked, unexpired and its secret matches. Every call checks all four; only saving LastUsedAt is skipped.
         member private this.ValidateToken (tokenId: PersonalAccessTokenId) (secret: byte array) (now: Instant) (_correlationId: CorrelationId) =
             task {
                 /// Checks whether the token expiration timestamp is in the past.
@@ -225,6 +225,15 @@ module PersonalAccessToken =
                     match token.ExpiresAt with
                     | None -> false
                     | Some expiresAt -> expiresAt <= now
+
+                /// True when the saved LastUsedAt is missing or a minute or more from now. A saved time ahead of now means the clock moved back.
+                let lastUsedNeedsSave (token: PersonalAccessTokenRecord) =
+                    match token.LastUsedAt with
+                    | None -> true
+                    | Some lastUsedAt ->
+                        let age = now - lastUsedAt
+                        let oneMinute = Duration.FromMinutes 1L
+                        age >= oneMinute || age <= -oneMinute
 
                 match tokenState.Tokens
                       |> List.tryFind (fun token -> token.TokenId = tokenId)
@@ -237,14 +246,15 @@ module PersonalAccessToken =
                         let computed = this.ComputeHash record.Salt secret
 
                         if CryptographicOperations.FixedTimeEquals(computed, record.Hash) then
-                            let updated = { record with LastUsedAt = Some now }
+                            if lastUsedNeedsSave record then
+                                let updated = { record with LastUsedAt = Some now }
 
-                            let remaining =
-                                tokenState.Tokens
-                                |> List.filter (fun token -> token.TokenId <> tokenId)
+                                let remaining =
+                                    tokenState.Tokens
+                                    |> List.filter (fun token -> token.TokenId <> tokenId)
 
-                            let proposedState = { tokenState with Tokens = updated :: remaining }
-                            do! this.SaveState proposedState
+                                let proposedState = { tokenState with Tokens = updated :: remaining }
+                                do! this.SaveState proposedState
 
                             let result = { TokenId = record.TokenId; UserId = this.GetPrimaryKeyString(); Claims = record.Claims; GroupIds = record.GroupIds }
 

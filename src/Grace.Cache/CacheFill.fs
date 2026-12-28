@@ -3,8 +3,10 @@ namespace Grace.Cache
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Net
 open System.Net.Http
 open System.Net.Http.Json
+open System.Net.Sockets
 open System.Security.Cryptography
 open System.Text
 open System.Threading
@@ -53,115 +55,173 @@ type CacheFillError =
     | CapacityExceeded
     | RedemptionFailed
     | SourceFailed
+    | SourceUnavailable
     | IntegrityFailed
     | TupleConflict
     | RecoveryRequired
 
-/// Coalesces exact fills and limits only distinct active network retrievals.
+/// Shares verified artifact work between callers whose own permits the Server redeemed, and limits how many ZIPs download at once.
 type CacheFillCoordinator(store: CacheArtifactStore, processKey: CacheProcessKey, serverUri: Uri, httpClient: HttpClient, maxConcurrentFills: int) =
 
     let capacity = new SemaphoreSlim(maxConcurrentFills, maxConcurrentFills)
     let fills = ConcurrentDictionary<string, Lazy<Task<Result<DirectoryVersionZipCacheArtifact, CacheFillError>>>>(StringComparer.Ordinal)
 
-    /// Redeems, retrieves, verifies, and commits one immutable artifact without honoring a disconnected request token.
-    let execute repositoryId directoryVersionId permit =
+    let downloads = ConcurrentDictionary<CacheArtifactTuple, Lazy<Task<Result<DirectoryVersionZipCacheArtifact, CacheFillError>>>>()
+
+    /// The winning operation removes itself even when every waiter has disconnected.
+    let join (operations: ConcurrentDictionary<'key, Lazy<Task<'result>>>) key start =
+        let operation =
+            operations.GetOrAdd(
+                key,
+                fun _ ->
+                    lazy
+                        (task {
+                            let owner = operations[key]
+
+                            try
+                                return! start ()
+                            finally
+                                operations.TryRemove(System.Collections.Generic.KeyValuePair(key, owner))
+                                |> ignore
+                        })
+            )
+
+        operation.Value
+
+    /// Only transient source statuses warrant preparing a new permit and trying the download again.
+    let sourceError status =
+        match status with
+        | HttpStatusCode.RequestTimeout
+        | HttpStatusCode.TooManyRequests
+        | HttpStatusCode.InternalServerError
+        | HttpStatusCode.BadGateway
+        | HttpStatusCode.ServiceUnavailable
+        | HttpStatusCode.GatewayTimeout -> SourceUnavailable
+        | _ -> SourceFailed
+
+    /// The initiating fill POST is already waiting when the source GET starts. Use the 15-second connectivity
+    /// timeout from Utilities.getHttpClient for headers only, so the Cache can reply before the POST times out.
+    let getSourceHeaders (uri: Uri) =
         task {
-            if not (capacity.Wait(0)) then
-                return Error CapacityExceeded
-            else
-                try
-                    let redemption = RedeemDirectoryVersionZipFillParameters()
-                    redemption.Permit <- permit
-                    redemption.Signature <- processKey.SignPermit permit
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15.0))
 
-                    use! response =
-                        httpClient.PostAsJsonAsync(
-                            Uri(serverUri, "cache/redeemDirectoryVersionZipFill"),
-                            redemption,
-                            Constants.JsonSerializerOptions,
-                            CancellationToken.None
-                        )
-
-                    if not response.IsSuccessStatusCode then
-                        return Error RedemptionFailed
-                    else
-                        let! envelope =
-                            response.Content.ReadFromJsonAsync<GraceReturnValue<DirectoryVersionZipFillSource>>(
-                                Constants.JsonSerializerOptions,
-                                CancellationToken.None
-                            )
-
-                        if isNull (box envelope) then
-                            return Error RedemptionFailed
-                        else
-                            let source = envelope.ReturnValue
-                            let artifact = source.Artifact
-
-                            if artifact.RepositoryId <> repositoryId
-                               || artifact.DirectoryVersionId <> directoryVersionId then
-                                return Error RedemptionFailed
-                            else
-                                try
-                                    use! sourceResponse = httpClient.GetAsync(Uri(source.SourceUri), HttpCompletionOption.ResponseHeadersRead)
-
-                                    if not sourceResponse.IsSuccessStatusCode then
-                                        return Error SourceFailed
-                                    else
-                                        use! sourceStream = sourceResponse.Content.ReadAsStreamAsync()
-
-                                        let tuple =
-                                            {
-                                                Kind = CacheArtifactGrantContract.ArtifactKind
-                                                CanonicalIdentity =
-                                                    CacheArtifactStore.canonicalIdentity artifact.RepositoryId artifact.DirectoryVersionId artifact.Blake3Hash
-                                                RepositoryId = artifact.RepositoryId
-                                                DirectoryVersionId = artifact.DirectoryVersionId
-                                                ExpectedBlake3 = artifact.Blake3Hash
-                                            }
-
-                                        match CacheArtifactStore.stage store tuple sourceStream with
-                                        | Error _ -> return Error IntegrityFailed
-                                        | Ok staged ->
-                                            match CacheArtifactStore.publishStaged store staged with
-                                            | Filled
-                                            | Hit _ -> return Ok artifact
-                                            | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
-                                            | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
-                                            | CacheArtifactOutcome.Rejected _
-                                            | CacheArtifactOutcome.Absent -> return Error IntegrityFailed
-                                with
-                                | :? HttpRequestException
-                                | :? IOException -> return Error SourceFailed
-                finally
-                    capacity.Release() |> ignore
+            try
+                let! response = httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+                return Some response
+            with
+            | :? OperationCanceledException as ex when
+                timeout.IsCancellationRequested
+                || (ex.InnerException :? TimeoutException)
+                ->
+                return None
         }
 
-    /// Joins one exact process-owned fill or starts it when distinct-fill capacity is available.
+    /// A fill after a failed GET checks the stored ZIP once. Reports that overlap share this check and any replacement.
+    let retrieve (source: DirectoryVersionZipFillSource) tuple =
+        task {
+            let artifact = source.Artifact
+
+            let outcome, damaged = CacheArtifactStore.inspectForFill store tuple
+
+            match outcome with
+            | Hit _ -> return Ok artifact
+            | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
+            | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
+            | Rejected _
+            | Filled -> return Error IntegrityFailed
+            | Absent ->
+                if not (capacity.Wait(0)) then
+                    return Error CapacityExceeded
+                else
+                    try
+                        try
+                            match! getSourceHeaders (Uri(source.SourceUri)) with
+                            | None -> return Error SourceUnavailable
+                            | Some response ->
+                                use sourceResponse = response
+
+                                if not sourceResponse.IsSuccessStatusCode then
+                                    return Error(sourceError sourceResponse.StatusCode)
+                                else
+                                    use! sourceStream = sourceResponse.Content.ReadAsStreamAsync()
+
+                                    match CacheArtifactStore.stage store tuple sourceStream with
+                                    | Error _ -> return Error IntegrityFailed
+                                    | Ok staged ->
+                                        match CacheArtifactStore.publishAfterInspection store damaged staged with
+                                        | Filled
+                                        | Hit _ -> return Ok artifact
+                                        | CacheArtifactOutcome.Conflict _ -> return Error TupleConflict
+                                        | CacheArtifactOutcome.RecoveryRequired _ -> return Error CacheFillError.RecoveryRequired
+                                        | CacheArtifactOutcome.Rejected _
+                                        | CacheArtifactOutcome.Absent -> return Error IntegrityFailed
+                        with
+                        | :? HttpRequestException
+                        | :? HttpIOException -> return Error SourceUnavailable
+                        | :? IOException as ex when (ex.InnerException :? SocketException) -> return Error SourceUnavailable
+                        | :? IOException -> return Error SourceFailed
+                    finally
+                        capacity.Release() |> ignore
+        }
+
+    /// Redeems this caller's own permit with the Server, then joins or starts the download it authorizes.
+    let execute repositoryId directoryVersionId permit =
+        task {
+            let redemption = RedeemDirectoryVersionZipFillParameters()
+            redemption.Permit <- permit
+            redemption.Signature <- processKey.SignPermit permit
+
+            use! response =
+                httpClient.PostAsJsonAsync(
+                    Uri(serverUri, "cache/redeemDirectoryVersionZipFill"),
+                    redemption,
+                    Constants.JsonSerializerOptions,
+                    CancellationToken.None
+                )
+
+            if not response.IsSuccessStatusCode then
+                return Error RedemptionFailed
+            else
+                let! envelope =
+                    response.Content.ReadFromJsonAsync<GraceReturnValue<DirectoryVersionZipFillSource>>(Constants.JsonSerializerOptions, CancellationToken.None)
+
+                if isNull (box envelope) then
+                    return Error RedemptionFailed
+                else
+                    let source = envelope.ReturnValue
+                    let artifact = source.Artifact
+
+                    if artifact.RepositoryId <> repositoryId
+                       || artifact.DirectoryVersionId <> directoryVersionId then
+                        return Error RedemptionFailed
+                    else
+                        let tuple =
+                            {
+                                Kind = CacheArtifactGrantContract.ArtifactKind
+                                CanonicalIdentity = CacheArtifactStore.canonicalIdentity artifact.RepositoryId artifact.DirectoryVersionId artifact.Blake3Hash
+                                RepositoryId = artifact.RepositoryId
+                                DirectoryVersionId = artifact.DirectoryVersionId
+                                ExpectedBlake3 = artifact.Blake3Hash
+                            }
+
+                        return! join downloads tuple (fun () -> retrieve source tuple)
+        }
+
+    /// Fills one ZIP for a permit. Requests that carry the same permit share one redemption and its result.
     member _.Fill(repositoryId: string, directoryVersionId: string, permit: string, waiterCancellation: CancellationToken) =
         task {
             let permitIdentity =
                 permit
                 |> Encoding.UTF8.GetBytes
-                |> SHA256.HashData
-                |> Base64Url.encode
+                |> ContentAddress.computeBlake3Hex
 
             let key = $"{repositoryId}/{directoryVersionId}/{permitIdentity}"
 
-            let operation =
-                fills.GetOrAdd(
-                    key,
-                    (fun _ -> Lazy<Task<Result<DirectoryVersionZipCacheArtifact, CacheFillError>>>(fun () -> execute repositoryId directoryVersionId permit))
-                )
-
-            let fill = operation.Value
-
-            try
-                return! fill.WaitAsync(waiterCancellation)
-            finally
-                if fill.IsCompleted then fills.TryRemove(key) |> ignore
+            let fill = join fills key (fun () -> execute repositoryId directoryVersionId permit)
+            return! fill.WaitAsync(waiterCancellation)
         }
 
-    /// Joins one exact process-owned fill without a detachable waiter token.
+    /// Fills one ZIP for a permit without a detachable waiter token.
     member this.Fill(repositoryId: string, directoryVersionId: string, permit: string) =
         this.Fill(repositoryId, directoryVersionId, permit, CancellationToken.None)
 

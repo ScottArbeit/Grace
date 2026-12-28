@@ -1,10 +1,15 @@
 namespace Grace.Server.Tests
 
 open Grace.Actors
+open Grace.Server
+open Grace.Shared
+open Grace.Shared.Parameters.PromotionSet
 open Grace.Types.Events
 open Grace.Types.PromotionSet
 open Grace.Types.Common
+open Grace.Types.Visibility
 open Grace.Types.Webhooks
+open Microsoft.AspNetCore.Http
 open NodaTime
 open NUnit.Framework
 open System
@@ -101,15 +106,55 @@ type PromotionSetCommandValidationTests() =
         Assert.That(summary.ApprovalPolicyId, Is.EqualTo(Some policy.ApprovalPolicyId))
         Assert.That(summary.Reason, Is.EqualTo(Some "Approval request is expired."))
 
-    /// Verifies that apply Rejected When Promotion Set Already Succeeded.
+    /// Verifies that hidden PromotionSet get uses the stable empty missing DTO shape.
     [<Test>]
-    member _.ApplyRejectedWhenPromotionSetAlreadySucceeded() =
-        let dto = existingPromotionSet PromotionSetStatus.Succeeded StepsComputationStatus.Computed
-        let metadata = createMetadata "corr-apply-succeeded"
+    member _.MissingPromotionSetRouteDtoKeepsEmptyPromotionSetId() =
+        let missingDto = PromotionSet.missingPromotionSetDtoForRoute ()
 
-        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply []) metadata with
-        | Ok _ -> Assert.Fail("Expected apply validation to fail for succeeded PromotionSet.")
-        | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet has already been applied successfully."))
+        Assert.That(missingDto, Is.EqualTo(PromotionSetDto.Default))
+        Assert.That(missingDto.PromotionSetId, Is.EqualTo(PromotionSetId.Empty))
+
+    /// Verifies that hidden conflict resolution states do not leak blocked or attempt-specific information.
+    [<Test>]
+    member _.ConflictResolutionPrecheckHidesStateBeforeStatusAndAttemptChecks() =
+        let correlationId = "corr-hidden-conflict"
+        let hiddenBlocked = existingPromotionSet PromotionSetStatus.Blocked StepsComputationStatus.ComputeFailed
+        let hiddenNotBlocked = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
+        let hiddenBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError false hiddenBlocked correlationId
+        let hiddenNotBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError false hiddenNotBlocked correlationId
+        let missingError = PromotionSet.tryGetConflictResolutionPrecheckError false PromotionSetDto.Default correlationId
+
+        for error in
+            [
+                hiddenBlockedError
+                hiddenNotBlockedError
+                missingError
+            ] do
+            match error with
+            | Option.Some graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet does not exist."))
+            | Option.None -> Assert.Fail("Expected hidden or missing conflict resolution to return the missing-equivalent error.")
+
+    /// Verifies that observable conflict resolution still reports state-specific route errors.
+    [<Test>]
+    member _.ConflictResolutionPrecheckKeepsObservableStateSpecificErrors() =
+        let correlationId = "corr-visible-conflict"
+        let notBlocked = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
+        let blocked = existingPromotionSet PromotionSetStatus.Blocked StepsComputationStatus.ComputeFailed
+        let notBlockedError = PromotionSet.tryGetConflictResolutionPrecheckError true notBlocked correlationId
+        let allowed = PromotionSet.tryGetConflictResolutionPrecheckError true blocked correlationId
+
+        match notBlockedError with
+        | Option.Some graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is not blocked for conflict resolution."))
+        | Option.None -> Assert.Fail("Expected an observable non-blocked PromotionSet to keep the route-specific error.")
+
+        Assert.That(allowed.IsNone, Is.True)
+
+    /// An already applied command must reach the no-op handler.
+    [<Test>]
+    member _.ApplyAllowedWhenPromotionSetAlreadySucceeded() =
+        let dto = existingPromotionSet PromotionSetStatus.Succeeded StepsComputationStatus.Computed
+        let result = PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply([], Option.None)) (createMetadata "repeat")
+        Assert.That(Result.isOk result, Is.True)
 
     /// Verifies that apply Rejected When Promotion Set Already Running.
     [<Test>]
@@ -117,7 +162,7 @@ type PromotionSetCommandValidationTests() =
         let dto = existingPromotionSet PromotionSetStatus.Running StepsComputationStatus.Computing
         let metadata = createMetadata "corr-apply-running"
 
-        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply []) metadata with
+        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply([], Option.None)) metadata with
         | Ok _ -> Assert.Fail("Expected apply validation to fail for running PromotionSet.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is already running."))
 
@@ -142,7 +187,7 @@ type PromotionSetCommandValidationTests() =
                 { FilePath = "src/app.fs"; Accepted = true; OverrideContentArtifactId = Option.None }
             ]
 
-        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.ResolveConflicts(Guid.NewGuid(), resolutions)) metadata with
+        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.ResolveConflicts(Guid.NewGuid(), "blocked", resolutions)) metadata with
         | Ok _ -> Assert.Fail("Expected resolve validation to fail when PromotionSet is not blocked.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is not blocked for conflict review."))
 
@@ -152,12 +197,16 @@ type PromotionSetCommandValidationTests() =
         let dto = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
         let duplicateCorrelationId = "corr-duplicate"
 
-        let existingEvents: PromotionSetEvent list =
+        let existingEvents: PromotionSet.StoredPromotionSetEvent list =
             [
-                { Event = PromotionSetEventType.ApplyStarted; Metadata = createMetadata duplicateCorrelationId }
+                {
+                    Event = PromotionSetEventType.ApplyStarted
+                    Metadata = createMetadata duplicateCorrelationId
+                    BlockedDetails = System.Text.Json.Serialization.Skippable.Skip
+                }
             ]
 
-        match PromotionSet.validateCommandForState existingEvents dto (PromotionSetCommand.Apply []) (createMetadata duplicateCorrelationId) with
+        match PromotionSet.validateCommandForState existingEvents dto (PromotionSetCommand.Apply([], Option.None)) (createMetadata duplicateCorrelationId) with
         | Ok _ -> Assert.Fail("Expected duplicate correlation ID validation to fail.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("Duplicate correlation ID for PromotionSet command."))
 
@@ -386,18 +435,20 @@ type PromotionSetCommandValidationTests() =
                 ConflictStatus = StepConflictStatus.NoConflicts
             }
 
-        let referenceId = PromotionSet.buildPromotionReferenceId promotionSetId step false
+        let baseId = Guid.NewGuid()
+        let referenceId = PromotionSet.buildPromotionReferenceId promotionSetId baseId step false
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId (Guid.NewGuid()) step false, Is.Not.EqualTo(referenceId))
 
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId step false, Is.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId step false, Is.EqualTo(referenceId))
 
         Assert.That(
-            PromotionSet.buildPromotionReferenceId promotionSetId { step with AppliedDirectoryVersionId = Guid.NewGuid() } false,
+            PromotionSet.buildPromotionReferenceId promotionSetId baseId { step with AppliedDirectoryVersionId = Guid.NewGuid() } false,
             Is.Not.EqualTo(referenceId)
         )
 
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId { step with Order = 2 } false, Is.Not.EqualTo(referenceId))
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId { step with StepId = Guid.NewGuid() } false, Is.Not.EqualTo(referenceId))
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId step true, Is.Not.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId { step with Order = 2 } false, Is.Not.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId { step with StepId = Guid.NewGuid() } false, Is.Not.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId step true, Is.Not.EqualTo(referenceId))
 
     /// Verifies that update Input Promotions Rejected After Success.
     [<Test>]
@@ -413,3 +464,57 @@ type PromotionSetCommandValidationTests() =
         match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.UpdateInputPromotions pointers) metadata with
         | Ok _ -> Assert.Fail("Expected update-input validation to fail for succeeded PromotionSet.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet has already succeeded and cannot be edited."))
+
+    /// Verifies that blank PromotionSet visibility inputs preserve the existing public workflow default.
+    [<Test>]
+    member _.PromotionSetVisibilityResolverDefaultsToPublicRepositoryOwned() =
+        let parameters = CreatePromotionSetParameters()
+
+        match Grace.Server.PromotionSet.resolvePromotionSetVisibility parameters with
+        | Ok (visibility, ownership) ->
+            Assert.That(visibility, Is.EqualTo(ResourceVisibility.Public))
+            Assert.That(ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
+        | Error errorMessage -> Assert.Fail($"Expected default visibility resolution, got {errorMessage}.")
+
+    /// Verifies that private PromotionSet visibility always resolves to contributor-owned hidden workflow state.
+    [<Test>]
+    member _.PromotionSetVisibilityResolverMakesPrivateContributorOwned() =
+        let parameters = CreatePromotionSetParameters()
+        parameters.Visibility <- "Private"
+
+        match Grace.Server.PromotionSet.resolvePromotionSetVisibility parameters with
+        | Ok (visibility, ownership) ->
+            Assert.That(visibility, Is.EqualTo(ResourceVisibility.Private))
+            Assert.That(ownership, Is.EqualTo(ResourceOwnership.ContributorOwned))
+        | Error errorMessage -> Assert.Fail($"Expected private visibility resolution, got {errorMessage}.")
+
+    /// Verifies that conflicting PromotionSet visibility inputs are rejected instead of becoming observable no-ops.
+    [<Test>]
+    member _.PromotionSetVisibilityResolverRejectsPrivateRepositoryOwnedConflict() =
+        let parameters = CreatePromotionSetParameters()
+        parameters.Visibility <- "Private"
+        parameters.Ownership <- "RepositoryOwned"
+
+        match Grace.Server.PromotionSet.resolvePromotionSetVisibility parameters with
+        | Error errorMessage -> Assert.That(errorMessage, Is.EqualTo("Private PromotionSet visibility requires ContributorOwned ownership."))
+        | Ok _ -> Assert.Fail("Expected private RepositoryOwned conflict to be rejected.")
+
+    /// Verifies that hidden duplicate creates use the same success body type as unused caller-supplied create ids.
+    [<Test>]
+    member _.HiddenDuplicateCreateReturnValueMatchesCreateSuccessEnvelopeShape() =
+        let promotionSetId: PromotionSetId = Guid.Parse("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee")
+        let context = DefaultHttpContext()
+        context.Items[ Constants.CorrelationId ] <- "corr-hidden-duplicate-create"
+        context.Request.Path <- PathString("/promotionSet/create")
+
+        let parameters = CreatePromotionSetParameters()
+        parameters.PromotionSetId <- $"{promotionSetId}"
+        parameters.TargetBranchId <- "ffffffff-ffff-ffff-ffff-ffffffffffff"
+        parameters.Visibility <- "Private"
+
+        let returnValue = Grace.Server.PromotionSet.hiddenPromotionSetCreateReturnValue context parameters promotionSetId
+
+        Assert.That(returnValue.ReturnValue, Is.EqualTo("Promotion set command succeeded."))
+        Assert.That(returnValue.CorrelationId, Is.EqualTo("corr-hidden-duplicate-create"))
+        Assert.That(returnValue.Properties[nameof PromotionSetId], Is.EqualTo(box promotionSetId))
+        Assert.That(returnValue.Properties["Path"], Is.EqualTo("/promotionSet/create"))

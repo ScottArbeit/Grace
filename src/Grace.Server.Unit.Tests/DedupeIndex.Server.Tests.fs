@@ -171,10 +171,6 @@ type DedupeIndexServerTests() =
 
     let defaultRepository repositoryId = { RepositoryDto.Default with RepositoryId = repositoryId; StoragePoolId = StoragePoolRouting.defaultStoragePoolId }
 
-    /// Builds candidate Shape test data for the server unit dedupe Index scenarios in this file.
-    let candidateShape (candidate: ContentBlockDiscoveryCandidate) =
-        candidate.ContentBlockAddress, candidate.OrdinalStart, candidate.OrdinalCount, candidate.MetadataVersion, candidate.ProtectedChunkAddresses
-
     /// Builds protected Chunk Address test data for the server unit dedupe Index scenarios in this file.
     let protectedChunkAddress storagePoolId chunkAddress =
         let preimage = $"grace.dedupe-index.v1.protected-window\n{storagePoolId}\n{chunkAddress}"
@@ -942,7 +938,7 @@ type DedupeIndexServerTests() =
                 "Grace.Actors/DirectoryVersion.Actor.fs"
                 "Grace.Actors/UploadSession.Actor.fs"
                 "Grace.Server/AnnotationMaterialization.Server.fs"
-                "Grace.Server/NormalFileMaterialization.Server.fs"
+                "Grace.Actors/NormalFileMaterialization.Actor.fs"
                 "Grace.Server/Storage.Server.fs"
                 "Grace.Shared/DedupeIndex.Shared.fs"
             ] do

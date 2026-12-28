@@ -10,9 +10,6 @@
         <NoWarn>67;1057,3391</NoWarn>
         <WarningsAsErrors>FS0025</WarningsAsErrors>
         <Platforms>AnyCPU;x64</Platforms>
-        <OtherFlags>--test:GraphBasedChecking</OtherFlags>
-        <OtherFlags>--test:ParallelOptimization</OtherFlags>
-        <OtherFlags>--test:ParallelIlxGen</OtherFlags>
     </PropertyGroup>
     <ItemGroup>
         <Compile Include="Extensions.Shared.fs" />
@@ -22,7 +19,6 @@
         <Compile Include="Resources\Text\Languages.Resources.fs" />
         <Compile Include="Resources\Text\en-US.fs" />
         <Compile Include="Resources\Utilities.Resources.fs" />
-        <Compile Include="Combinators.fs" />
         <Compile Include="Utilities.Shared.fs" />
         <Compile Include="ContentAddress.Shared.fs" />
         <Compile Include="ArtifactGrant.Shared.fs" />
@@ -33,7 +29,6 @@
         <Compile Include="RabinChunking.Shared.fs" />
         <Compile Include="BuildInfo.Shared.fs" />
         <Compile Include="Authorization.Shared.fs" />
-        <Compile Include="Converters\BranchDtoConverter.Shared.fs" />
         <Compile Include="Services.Shared.fs" />
         <Compile Include="ManifestEligibility.Shared.fs" />
         <Compile Include="Diff.Shared.fs" />
@@ -51,9 +46,9 @@
         <Compile Include="Parameters\Owner.Parameters.fs" />
         <Compile Include="Parameters\Organization.Parameters.fs" />
         <Compile Include="Parameters\Repository.Parameters.fs" />
+        <Compile Include="Parameters\Visibility.Parameters.fs" />
         <Compile Include="Parameters\Library.Parameters.fs" />
         <Compile Include="Parameters\Branch.Parameters.fs" />
-        <Compile Include="Parameters\Reference.Parameters.fs" />
         <Compile Include="Parameters\Directory.Parameters.fs" />
         <Compile Include="Parameters\Diff.Parameters.fs" />
         <Compile Include="Parameters\Storage.Parameters.fs" />
@@ -72,23 +67,16 @@
         <Compile Include="Validation\Errors.Validation.fs" />
         <Compile Include="Validation\Common.Validation.fs" />
         <Compile Include="Validation\Utilities.Validation.fs" />
-        <Compile Include="Validation\Connect.Validation.fs" />
         <Compile Include="Validation\Repository.Validation.fs" />
+        <Compile Include="Validation\Branch.Validation.fs" />
         <Compile Include="Validation\LibraryNameIdentityTable.Validation.fs" />
         <Compile Include="Validation\Library.Validation.fs" />
-    </ItemGroup>
-
-    <ItemGroup>
-        <content Include="Monikers.imagemanifest">
-            <IncludeInVSIX>true</IncludeInVSIX>
-        </content>
     </ItemGroup>
 
     <ItemGroup>
         <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
         <PackageReference Include="Blake3" Version="3.0.2" />
         <PackageReference Include="DiffPlex" Version="1.9.0" />
-        <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
         <PackageReference Include="FSharp.SystemTextJson" Version="1.4.36" />
         <PackageReference Include="FSharpPlus" Version="1.9.1" />
         <PackageReference Include="MessagePack" Version="3.1.12" />
@@ -112,6 +100,10 @@
 
     <ItemGroup>
         <ProjectReference Include="..\Grace.Types\Grace.Types.fsproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="Grace.CLI.Tests" />
     </ItemGroup>
 
     <ItemGroup>

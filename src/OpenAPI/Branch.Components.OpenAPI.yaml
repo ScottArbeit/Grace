@@ -71,6 +71,10 @@
               type: array
               items:
                 $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceType'
+            Visibility:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ResourceVisibility'
+            Ownership:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ResourceOwnership'
     AssignParameters:
       description: Parameters for the /branch/assign endpoint.
       allOf:
@@ -239,6 +243,9 @@
               format: int32
               minimum: 1
               example: 50
+            TagName:
+              type: string
+              description: Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.
     AnnotateParameters:
       description: Parameters for the /branch/annotate endpoint.
       allOf:
@@ -441,7 +448,7 @@
         DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
         Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
         Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-        ReferenceType: Save
+        ReferenceType: save
         ReferenceText: Current branch reference
         Links: []
         CreatedAt: '2026-06-04T18:15:00Z'
@@ -486,7 +493,7 @@
           enum: ['']
         ReferenceType:
           type: string
-          enum: [Save]
+          enum: [save]
         ReferenceText:
           type: string
           enum: ['']
@@ -530,7 +537,7 @@
         DirectoryId: 00000000-0000-0000-0000-000000000000
         Sha256Hash: ''
         Blake3Hash: ''
-        ReferenceType: Save
+        ReferenceType: save
         ReferenceText: ''
         Links: []
         CreatedAt: '2000-01-01T00:00:00Z'
@@ -701,13 +708,66 @@
           DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
           Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
           Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-          ReferenceType: Commit
+          ReferenceType: commit
           ReferenceText: Capture release candidate.
           CreatedAt: '2026-06-04T18:15:00Z'
         EventTime: '2026-06-04T18:15:00Z'
         CorrelationId: cli-20260604T181500Z-0001
         Properties:
           Path: /branch/getReference
+    ConnectReadDto:
+      description: The selected Reference and the content available to this reader.
+      type: object
+      properties:
+        BranchName:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchName'
+        ReferenceId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
+        Filtered:
+          type: boolean
+          default: false
+          description: True when only the listed files may be retrieved. Absent for whole-root retrieval.
+        Boundary:
+          type: object
+          description: Filtered reads omit the stored root identity or return empty values for it.
+          properties:
+            RepositoryId:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/RepositoryId'
+            BranchId:
+              $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/BranchId'
+            EventCursor:
+              type: string
+            DirectoryId:
+              type: string
+              format: uuid
+            Sha256Hash:
+              type: string
+            Blake3Hash:
+              type: string
+          required: [RepositoryId, BranchId, EventCursor]
+        RelativeDirectories:
+          type: array
+          items:
+            type: string
+        Files:
+          type: array
+          items:
+            $ref: '#/BranchContentsFileVersion'
+      required: [BranchName, ReferenceId, Boundary, RelativeDirectories, Files]
+    ConnectReadReturnValue:
+      type: object
+      properties:
+        ReturnValue:
+          $ref: '#/ConnectReadDto'
+        EventTime:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/Instant'
+        CorrelationId:
+          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/CorrelationId'
+        Properties:
+          type: object
+          additionalProperties:
+            type: string
+      required: [ReturnValue, EventTime, CorrelationId, Properties]
     ReferenceMaterializationBoundaryApiDto:
       description: Exact materialized root identity coupled to an opaque server-ordered branch event cursor.
       type: object
@@ -855,7 +915,7 @@
             DirectoryId: 33a4e36b-828f-4fae-9343-50b6560dc842
             Sha256Hash: 805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243
             Blake3Hash: 9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d
-            ReferenceType: Commit
+            ReferenceType: commit
             ReferenceText: Capture release candidate.
             CreatedAt: '2026-06-04T18:15:00Z'
         EventTime: '2026-06-04T18:15:00Z'
@@ -886,6 +946,13 @@
         Text:
           type: string
       required: [LineNumber, Text]
+    ReferenceTypeName:
+      description: >-
+        ReferenceType name in an annotation. Annotations carry the name as text, so it is PascalCase here and camelCase
+        in ReferenceType.
+      type: string
+      enum: [Promotion, Commit, Checkpoint, Save, Tag, External, Rebase]
+      example: Commit
     AnnotationSourceReference:
       description: Reference that contributed annotation source rows.
       type: object
@@ -895,7 +962,7 @@
         ReferenceId:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceId'
         ReferenceType:
-          $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceType'
+          $ref: '#/ReferenceTypeName'
         ReferenceText:
           $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceText'
         DirectoryVersionId:
@@ -967,7 +1034,7 @@
         ReferenceTypeFilter:
           type: array
           items:
-            $ref: 'Shared.Components.OpenAPI.yaml#/components/schemas/ReferenceType'
+            $ref: '#/ReferenceTypeName'
         MaxReferences:
           type: integer
           format: int32
@@ -1340,6 +1407,12 @@
             reference:
               summary: Reference response envelope
               value: *referenceReturnValueExample
+    ConnectReadResponse:
+      description: OK
+      content:
+        application/json:
+          schema:
+            $ref: '#/ConnectReadReturnValue'
     ReferenceMaterializationBoundaryResponse:
       description: OK
       content:

@@ -7,8 +7,6 @@ open Asp.Versioning.ApiExplorer
 open Azure.Core
 open Azure.Identity
 open Azure.Monitor.OpenTelemetry.Exporter
-open Azure.Storage.Blobs
-open Azure.Storage.Blobs.Models
 open Giraffe
 open Giraffe.EndpointRouting
 open Grace.Actors
@@ -20,7 +18,6 @@ open Grace.Server.Middleware
 open Grace.Server.ReminderService
 open Grace.Server.Security
 open Grace.Server.Security.TestAuth
-open Grace.Shared.Converters
 open Grace.Shared.Parameters
 open Grace.Shared.Parameters.Library
 open Grace.Types.Automation
@@ -56,14 +53,12 @@ open Orleans.Serialization
 open Orleans.Serialization.NodaTime
 open Swashbuckle.AspNetCore.Swagger
 open System
-open System.Linq
 open System.Reflection
 open System.Text.Json
 open System.Collections.Generic
 open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
-open System.Linq
 open System.Text
 open System.Threading
 open System.Threading.Tasks
@@ -90,6 +85,54 @@ module Application =
                 RecordedAtNanoseconds = change.RecordedAt.InUtc().NanosecondOfSecond
             |})
         |> System.Text.Json.JsonSerializer.Serialize
+
+    /// Refuses local-only mode on a deployed server, which must keep storage history, and beside a connection string,
+    /// where one of the two settings must be a mistake. DebugAzure is Development too, but only local runs set GRACE_TESTING.
+    let internal validateOperationsSqlLocalOnly (isDevelopment: bool) (isTesting: bool) (connectionString: string) =
+        let localOnly = Constants.EnvironmentVariables.OperationsSqlLocalOnly
+
+        if not (isDevelopment && isTesting) then
+            invalidOp $"{localOnly} works only on a local development server. Every other server requires Operations SQL."
+
+        if not (String.IsNullOrWhiteSpace connectionString) then
+            invalidOp $"Set {localOnly} or {Constants.EnvironmentVariables.OperationsSqlConnectionString}, not both."
+
+    /// Stands in for the Operations SQL writer in local-only mode. The meter still applies each change to its current total
+    /// and its counters release it, but no history is kept, so storage history is Unknown and never zero. Logs once.
+    let internal skipStorageHistory (log: ILogger) : RepositoryStorageMeter.RecordChanges =
+        let logged = ref 0
+
+        fun _ _ _ ->
+            if Interlocked.Exchange(logged, 1) = 0 then
+                log.LogWarning(
+                    "{CurrentInstant}: Node: {HostName}; Local-only mode is on, so this server keeps no storage history. Storage history is Unknown, not zero.",
+                    getCurrentInstantExtended (),
+                    getMachineName
+                )
+
+            Task.CompletedTask
+
+    /// Selects how the storage meter records changes. Only the explicit local-only setting skips Operations SQL, and it is
+    /// checked here, before the server starts. A missing connection string never turns it on. Recording a change then fails
+    /// and is retried.
+    let internal selectRecordChanges
+        (configuration: IConfiguration)
+        (isDevelopment: bool)
+        (isTesting: bool)
+        : ILoggerFactory -> RepositoryStorageMeter.RecordChanges
+        =
+        let connectionString = configuration[getConfigKey Constants.EnvironmentVariables.OperationsSqlConnectionString]
+
+        if configuration.GetValue<bool>(getConfigKey Constants.EnvironmentVariables.OperationsSqlLocalOnly) then
+            validateOperationsSqlLocalOnly isDevelopment isTesting connectionString
+            fun loggerFactory -> skipStorageHistory (loggerFactory.CreateLogger("RepositoryStorageMeter.Server"))
+        else
+            let storageChanges = Grace.Operations.Data.OperationsStorageChanges(connectionString)
+
+            let recordChanges: RepositoryStorageMeter.RecordChanges =
+                fun ct repositoryId batch -> storageChanges.RecordAsync(repositoryId, storageChangeJson batch, ct) :> Task
+
+            fun _ -> recordChanges
 
     /// Waits until a local Cosmos sentinel write and its cleanup have both completed successfully.
     let internal waitForLocalCosmosWriteReadiness
@@ -148,6 +191,14 @@ module Application =
                 configuration["Grace:ApplicationInsightsConnectionString"]
             else
                 connectionString
+
+    /// Describes Grace Server in every trace and metric it exports. The service name is the same as Grace Server's
+    /// resource name in the Aspire AppHost.
+    let describeTelemetryResource (attributes: IEnumerable<KeyValuePair<string, obj>>) (resourceBuilder: ResourceBuilder) =
+        resourceBuilder
+            .AddService("grace-server")
+            .AddTelemetrySdk()
+            .AddAttributes(attributes)
 
     /// Represents cosmos warmup used by Grace Server APIs and background services.
     type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
@@ -246,13 +297,10 @@ module Application =
 
         do
             ApplicationContext.setConfiguration configuration
+            ApplicationContext.loadContributorOwnedWorkEnabled ()
 
             ApplicationContext.loadPubSubSettings ()
             |> ApplicationContext.setPubSubSettings
-
-        let notLoggedIn = RequestErrors.UNAUTHORIZED "Basic" "Some Realm" "You must be logged in."
-
-        let mustBeLoggedIn = requiresAuthentication notLoggedIn
 
         let graceServerVersion =
             BuildInfo
@@ -355,15 +403,16 @@ module Application =
         /// Implements download path resource from context for the server request pipeline.
         let downloadPathResourceFromContext (context: HttpContext) =
             task {
-                context.Request.EnableBuffering()
-                let! parameters = context.BindJsonAsync<Storage.GetDownloadUriParameters>()
-
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
-
                 let graceIds = Services.getGraceIds context
 
-                return StorageAuthorizationResources.downloadUriResource graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId parameters
+                match! StorageDownloadRequestBinding.bindGetDownloadUriParameters context (Services.getCorrelationId context) with
+                | Error error -> return Error error
+                | Ok parameters ->
+                    return
+                        Ok(
+                            Operation.PathRead,
+                            StorageAuthorizationResources.downloadUriResource graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId parameters
+                        )
             }
 
         /// Implements annotate path resource from context for the server request pipeline.
@@ -545,23 +594,28 @@ module Application =
         /// Handles the Grace Server require artifact repository read request.
         let requireArtifactRepositoryRead: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved artifactRepositoryPermissionFromQuery
 
-        /// Handles the Grace Server require branch admin request.
-        let requireBranchAdmin: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.BranchAdmin branchResourceFromContext
+        /// Requires BranchAdmin for a command on a Branch the caller can observe; a hidden Branch answers as missing (#1251).
+        let requireBranchAdmin: HttpHandler =
+            composeHandlers Branch.HiddenBranchCommandAsMissing (AuthorizationMiddleware.requiresPermission Operation.BranchAdmin branchResourceFromContext)
 
-        /// Handles the Grace Server require branch write or admin request.
+        /// Requires BranchWrite or BranchAdmin for a command on a Branch the caller can observe; a hidden Branch answers as
+        /// missing (#1251).
         let requireBranchWriteOrAdmin: HttpHandler =
-            AuthorizationMiddleware.requiresAnyPermission
-                [
-                    Operation.BranchAdmin
-                    Operation.BranchWrite
-                ]
-                branchResourceFromContext
+            composeHandlers
+                Branch.HiddenBranchCommandAsMissing
+                (AuthorizationMiddleware.requiresAnyPermission
+                    [
+                        Operation.BranchAdmin
+                        Operation.BranchWrite
+                    ]
+                    branchResourceFromContext)
 
         /// Handles the Grace Server require branch read request.
         let requireBranchRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.BranchRead branchResourceFromContext
 
-        /// Handles the Grace Server require branch write request.
-        let requireBranchWrite: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.BranchWrite branchResourceFromContext
+        /// Requires BranchWrite for a command on a Branch the caller can observe; a hidden Branch answers as missing (#1251).
+        let requireBranchWrite: HttpHandler =
+            composeHandlers Branch.HiddenBranchCommandAsMissing (AuthorizationMiddleware.requiresPermission Operation.BranchWrite branchResourceFromContext)
 
         /// Implements approval policy resource from context for the server request pipeline.
         let approvalPolicyResourceFromContext (context: HttpContext) =
@@ -585,7 +639,7 @@ module Application =
                 context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
                 |> ignore
 
-                let scope = ApprovalCommon.scopeFromRequestParameters parameters
+                let scope = ApprovalRequest.resolveRequestLookupScope context parameters
                 return ApprovalCommon.resourceFromApprovalScope scope
             }
 
@@ -721,7 +775,7 @@ module Application =
             |> StorageAuthorizationResources.requireUploadScope uploadBranchExists
 
         /// Handles the Grace Server require path read request.
-        let requirePathRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.PathRead downloadPathResourceFromContext
+        let requirePathRead: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved downloadPathResourceFromContext
 
         /// Handles the Grace Server require annotate path read request.
         let requireAnnotatePathRead: HttpHandler = AuthorizationMiddleware.requiresPermissionResolved annotatePathResourceFromContext
@@ -1423,6 +1477,9 @@ module Application =
                                route "/getEvents" Branch.GetEvents
                                |> addMetadata typeof<Branch.GetBranchParameters>
 
+                               route "/getConnect" (composeHandlers requireRepositoryRead (composeHandlers requireBranchRead Branch.GetConnect))
+                               |> addMetadata typeof<Branch.GetReferenceMaterializationBoundaryParameters>
+
                                route "/getReferenceMaterializationBoundary" (composeHandlers requireBranchRead Branch.GetReferenceMaterializationBoundary)
                                |> addMetadata typeof<Branch.GetReferenceMaterializationBoundaryParameters>
 
@@ -1476,6 +1533,9 @@ module Application =
 
                                route "/rebase" (composeHandlers requireBranchWrite Branch.Rebase)
                                |> addMetadata typeof<Branch.RebaseParameters>
+
+                               route "/revealReference" (composeHandlers requireBranchWriteOrAdmin Branch.RevealReference)
+                               |> addMetadata typeof<Branch.RevealReferenceParameters>
 
                                route "/save" (composeHandlers requireBranchWriteOrAdmin Branch.Save)
                                |> addMetadata typeof<Branch.CreateReferenceParameters>
@@ -1725,10 +1785,7 @@ module Application =
                                |> addMetadata typeof<Review.ReviewCheckpointParameters>
 
                                route "/resolve" Review.ResolveFinding
-                               |> addMetadata typeof<Review.ResolveFindingParameters>
-
-                               route "/deepen" Review.Deepen
-                               |> addMetadata typeof<Review.DeepenReviewParameters> ]
+                               |> addMetadata typeof<Review.ResolveFindingParameters> ]
                     ]
                 subRoute
                     "/queue"
@@ -1783,6 +1840,9 @@ module Application =
 
                                route "/get" ValidationSet.Get
                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.GetValidationSetParameters>
+
+                               route "/list" (composeHandlers requireRepositoryRead ValidationSet.List)
+                               |> addMetadata typeof<Grace.Shared.Parameters.Validation.ListValidationSetsParameters>
 
                                route "/update" ValidationSet.Update
                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.UpdateValidationSetParameters>
@@ -1873,16 +1933,16 @@ module Application =
                                route "/setAllowsLargeFiles" Repository.SetAllowsLargeFiles
                                |> addMetadata typeof<Repository.SetAllowsLargeFilesParameters>
 
-                               route "/setAnonymousAccess" Repository.SetAnonymousAccess
+                               route "/setAnonymousAccess" (composeHandlers requireRepositoryAdmin Repository.SetAnonymousAccess)
                                |> addMetadata typeof<Repository.SetAnonymousAccessParameters>
 
-                               route "/setCheckpointDays" Repository.SetCheckpointDays
+                               route "/setCheckpointDays" (composeHandlers requireRepositoryAdmin Repository.SetCheckpointDays)
                                |> addMetadata typeof<Repository.SetCheckpointDaysParameters>
 
-                               route "/setDiffCacheDays" Repository.SetDiffCacheDays
+                               route "/setDiffCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDiffCacheDays)
                                |> addMetadata typeof<Repository.SetDiffCacheDaysParameters>
 
-                               route "/setDirectoryVersionCacheDays" Repository.SetDirectoryVersionCacheDays
+                               route "/setDirectoryVersionCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDirectoryVersionCacheDays)
                                |> addMetadata typeof<Repository.SetDirectoryVersionCacheDaysParameters>
 
                                route "/setDefaultServerApiVersion" Repository.SetDefaultServerApiVersion
@@ -1894,7 +1954,7 @@ module Application =
                                route "/setDescription" (composeHandlers requireRepositoryAdmin Repository.SetDescription)
                                |> addMetadata typeof<Repository.SetRepositoryDescriptionParameters>
 
-                               route "/setLogicalDeleteDays" Repository.SetLogicalDeleteDays
+                               route "/setLogicalDeleteDays" (composeHandlers requireRepositoryAdmin Repository.SetLogicalDeleteDays)
                                |> addMetadata typeof<Repository.SetLogicalDeleteDaysParameters>
 
                                route "/setName" Repository.SetName
@@ -1903,16 +1963,16 @@ module Application =
                                route "/setRecordSaves" Repository.SetRecordSaves
                                |> addMetadata typeof<Repository.RecordSavesParameters>
 
-                               route "/setSaveDays" Repository.SetSaveDays
+                               route "/setSaveDays" (composeHandlers requireRepositoryAdmin Repository.SetSaveDays)
                                |> addMetadata typeof<Repository.SetSaveDaysParameters>
 
-                               route "/setStatus" Repository.SetStatus
+                               route "/setStatus" (composeHandlers requireRepositoryAdmin Repository.SetStatus)
                                |> addMetadata typeof<Repository.SetRepositoryStatusParameters>
 
                                route "/setVisibility" (composeHandlers requireRepositoryAdmin Repository.SetVisibility)
                                |> addMetadata typeof<Repository.SetRepositoryVisibilityParameters>
 
-                               route "/undelete" Repository.Undelete
+                               route "/undelete" (composeHandlers requireRepositoryAdmin Repository.Undelete)
                                |> addMetadata typeof<Repository.UndeleteRepositoryParameters> ]
                     ]
                 subRoute
@@ -2046,6 +2106,10 @@ module Application =
                                route "/manifest-contribution/diagnose" (composeHandlers requireSystemAdmin ManifestContributionDiagnosis.Diagnose)
                                |> addMetadata typeof<ManifestContributionDiagnosis.DiagnoseManifestContributionParameters>
 
+                               // Without a registered body type, ValidateIds can't look up the Repository before this permission check.
+                               // The handler makes the deleted-Repository check itself.
+                               route "/manifest-contribution/compare" (composeHandlers requireSystemAdmin ManifestHolderComparison.Compare)
+
                                route "/manifest-contribution/repair" (composeHandlers requireSystemAdmin ManifestContributionRepair.Repair)
 #if DEBUG
                                route "/deleteAllFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllFromCosmosDB)
@@ -2105,6 +2169,10 @@ module Application =
             | Ok _ -> ()
             | Error error -> invalidOp error
 
+            match Grace.Actors.DirectoryVersion.parseReclaimBatchSize configuration[getConfigKey Constants.EnvironmentVariables.GraceReclaimBatchSize] with
+            | Ok batchSize -> Grace.Actors.Context.setReclaimBatchSize batchSize
+            | Error error -> invalidOp error
+
             let azureMonitorConnectionString = resolveAzureMonitorConnectionString Environment.GetEnvironmentVariable configuration
 
             ApplicationContext.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
@@ -2135,17 +2203,13 @@ module Application =
             openApiInfo.Contact.Url <- Uri("https://gracevcs.com")
 
             // Telemetry configuration
-            let graceServerAppId = "grace-server-integration-test"
-
             let tracingOtlpEndpoint = Environment.GetEnvironmentVariable("OTLP_ENDPOINT_URL")
             let otel = services.AddOpenTelemetry()
 
             otel
                 .ConfigureResource(fun resourceBuilder ->
                     resourceBuilder
-                        .AddService(graceServerAppId)
-                        .AddTelemetrySdk()
-                        .AddAttributes(globalOpenTelemetryAttributes)
+                    |> describeTelemetryResource globalOpenTelemetryAttributes
                     |> ignore)
 
                 .WithMetrics(fun metricsBuilder ->
@@ -2169,7 +2233,6 @@ module Application =
                     traceBuilder
                         .AddAspNetCoreInstrumentation()
                         .AddHttpClientInstrumentation()
-                        .AddSource(graceServerAppId)
                         .AddSource(ManifestContributionTelemetry.InstrumentationName)
                     |> ignore
 
@@ -2181,8 +2244,6 @@ module Application =
 
                         traceBuilder.AddOtlpExporter(fun options -> options.Endpoint <- Uri(tracingOtlpEndpoint))
                         |> ignore
-                    else
-                        traceBuilder.AddConsoleExporter() |> ignore
 
                     if
                         not
@@ -2272,6 +2333,9 @@ module Application =
             services.AddSingleton<IGracePermissionEvaluator, GracePermissionEvaluator>()
             |> ignore
 
+            services.AddSingleton<IBranchScopeRoleReader, BranchScopeRoleReader>()
+            |> ignore
+
             services.AddSingleton<Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>>(
                 Func<IServiceProvider, Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>> (fun serviceProvider ->
                     let evaluator = serviceProvider.GetRequiredService<IGracePermissionEvaluator>()
@@ -2350,7 +2414,7 @@ module Application =
                 let options = CosmosClientOptions()
                 options.ApplicationName <- "Grace.Server"
                 options.LimitToEndpoint <- false
-                options.UseSystemTextJsonSerializerWithOptions <- Constants.JsonSerializerOptions
+                options.UseSystemTextJsonSerializerWithOptions <- Grace.Actors.BranchStorage.options
 
                 if isLocal
                    && not
@@ -2396,13 +2460,14 @@ module Application =
             services.AddSingleton<byte array>(libraryTokenKey)
             |> ignore
 
-            let storageChanges =
-                Grace.Operations.Data.OperationsStorageChanges(configuration[getConfigKey Constants.EnvironmentVariables.OperationsSqlConnectionString])
+            let isDevelopment = String.Equals(Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"), "Development", StringComparison.OrdinalIgnoreCase)
 
-            let recordChanges: RepositoryStorageMeter.RecordChanges =
-                fun ct repositoryId batch -> storageChanges.RecordAsync(repositoryId, storageChangeJson batch, ct) :> Task
+            let recordChanges = selectRecordChanges configuration isDevelopment isTesting
 
-            services.AddSingleton<RepositoryStorageMeter.RecordChanges>(recordChanges)
+            services.AddSingleton<RepositoryStorageMeter.RecordChanges>(
+                Func<IServiceProvider, RepositoryStorageMeter.RecordChanges> (fun serviceProvider ->
+                    recordChanges (serviceProvider.GetRequiredService<ILoggerFactory>()))
+            )
             |> ignore
 
             services.AddSingleton<IRepositoryCounterRecentResult> (fun serviceProvider ->
@@ -2517,18 +2582,6 @@ module Application =
 
         /// Builds the ASP.NET Core middleware and endpoint pipeline for Grace Server.
         member _.Configure(app: IApplicationBuilder, env: IWebHostEnvironment) =
-            let blobServiceClient = Context.blobServiceClient
-            let containers = blobServiceClient.GetBlobContainers()
-
-            let diffContainerName = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.DiffContainerName
-
-            if not
-               <| containers.Any(fun c -> c.Name = diffContainerName) then
-                logToConsole $"Creating blob container: {diffContainerName}."
-
-                blobServiceClient.CreateBlobContainer(diffContainerName, PublicAccessType.None)
-                |> ignore
-
             if env.IsDevelopment() then app.UseDeveloperExceptionPage() |> ignore
 
             app
@@ -2581,6 +2634,10 @@ module Application =
                 .UseStatusCodePages()
                 //.UseMiddleware<TimingMiddleware>()
                 .UseMiddleware<ValidateIdsMiddleware>()
+                // A handler that lets a failure escape still answers the retryable 503 when a visibility check could not run.
+                .Use(
+                    AuthorizationMiddleware.answerUnavailableVisibilityChecks
+                )
                 .UseEndpoints(fun endpointBuilder ->
                     // Add Giraffe (Web API) endpoints
                     endpointBuilder.MapGiraffeEndpoints(endpoints)

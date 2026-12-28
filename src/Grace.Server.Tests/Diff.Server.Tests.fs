@@ -111,18 +111,86 @@ type DiffServer() =
             Assert.That(invalidHashError.CorrelationId, Is.Not.Empty)
         }
 
+    /// Even the uploader must have a live Reference for each side of a comparison.
+    [<Test>]
+    member _.DiffTreatsUnreferencedUploadsAsMissingOnEitherSide() =
+        task {
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DiffVisibility"
+            let child = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/visible-{Guid.NewGuid():N}/" []
+            let visible = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ child ]
+            let uploadedChild = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/upload-{Guid.NewGuid():N}/" []
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch visible [ child; visible ]
+            let upload = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ uploadedChild ]
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ uploadedChild; upload ]
+
+            /// Compare public responses for absent and uploaded IDs using the same caller.
+            let compareAsync first second =
+                task {
+                    let parameters = DiffServerTestHelpers.getDiffParameters repositoryId first second
+                    use! response = Client.PostAsync("/diff/getDiff", createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), body)
+                    let error = deserialize<GraceError> body
+                    Assert.That(error.Error, Is.EqualTo(DiffError.getErrorMessage DiffError.DirectoryDoesNotExist))
+                    Assert.That(error.CorrelationId, Is.Not.Empty)
+                }
+
+            for id in
+                [
+                    Guid.NewGuid()
+                    upload.DirectoryVersionId
+                ] do
+                do! compareAsync visible.DirectoryVersionId id
+                do! compareAsync id visible.DirectoryVersionId
+
+            let populate =
+                Parameters.Diff.PopulateParameters(
+                    OwnerId = ownerId,
+                    OrganizationId = organizationId,
+                    RepositoryId = repositoryId,
+                    DirectoryVersionId1 = visible.DirectoryVersionId,
+                    DirectoryVersionId2 = upload.DirectoryVersionId,
+                    CorrelationId = generateCorrelationId ()
+                )
+
+            use! populated = Client.PostAsync("/diff/populate", createJsonContent populate)
+            do! DirectoryVersionServerTestHelpers.assertBadRequestGraceError (DiffError.getErrorMessage DiffError.DirectoryDoesNotExist) populated
+
+            let sha = DiffServerTestHelpers.getDiffBySha256HashParameters repositoryId visible.Sha256Hash upload.Sha256Hash
+            use! bySha = Client.PostAsync("/diff/getDiffBySha256Hash", createJsonContent sha)
+
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    $"No DirectoryVersion matched Sha256Hash2 prefix '{upload.Sha256Hash}' in repository scope."
+                    bySha
+
+            let blake = DiffServerTestHelpers.getDiffByBlake3HashParameters repositoryId upload.Blake3Hash visible.Blake3Hash
+            use! byBlake = Client.PostAsync("/diff/getDiffByBlake3Hash", createJsonContent blake)
+
+            do!
+                DirectoryVersionServerTestHelpers.assertBadRequestGraceError
+                    $"No DirectoryVersion matched Blake3Hash1 prefix '{upload.Blake3Hash}' in repository scope."
+                    byBlake
+
+            use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch upload.DirectoryVersionId upload.Sha256Hash
+            do! BranchServerTestHelpers.assertOk saved
+            let parameters = DiffServerTestHelpers.getDiffParameters repositoryId visible.DirectoryVersionId upload.DirectoryVersionId
+            use! response = Client.PostAsync("/diff/getDiff", createJsonContent parameters)
+            do! BranchServerTestHelpers.assertOk response
+        }
+
     /// Verifies the get diff by BLAKE3 hash full hash matches SHA256 diff scenario.
     [<Test>]
     member _.GetDiffByBlake3HashFullHashMatchesSha256Diff() =
         task {
-            let repositoryId = repositoryIds[0]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DiffHashes"
             let child = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/src/{Guid.NewGuid():N}/" []
             let rootWithChild = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ child ]
             let emptyRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/empty-{Guid.NewGuid():N}/" []
 
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync child
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync rootWithChild
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync emptyRoot
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch rootWithChild [ child; rootWithChild ]
+            let parent = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ emptyRoot ]
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch parent [ emptyRoot; parent ]
 
             let! blake3Response =
                 Client.PostAsync(
@@ -154,7 +222,7 @@ type DiffServer() =
     [<Test>]
     member _.GetDiffBySha256HashRejectsNoMatchAndAmbiguousPrefixesBeforeUsingDirectoryIds() =
         task {
-            let repositoryId = repositoryIds[1]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DiffPrefix"
             let fallbackRoot = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/fallback-{Guid.NewGuid():N}/" []
             let fallbackOther = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/fallback-other-{Guid.NewGuid():N}/" []
             /// Defines first behavior for the surrounding tests used by the server integration diff scenario.
@@ -162,8 +230,8 @@ type DiffServer() =
 
             do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync fallbackRoot
             do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync fallbackOther
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync first
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync second
+            let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ first; second ]
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ first; second; root ]
 
             let noMatch =
                 DiffServerTestHelpers.getDiffBySha256HashParameters
@@ -194,11 +262,11 @@ type DiffServer() =
     [<Test>]
     member _.GetDiffByBlake3HashRejectsMalformedZeroAndAmbiguousInputsDistinctly() =
         task {
-            let repositoryId = repositoryIds[1]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DiffPrefix"
             /// Defines first behavior for the surrounding tests used by the server integration diff scenario.
             let first, second, sharedPrefix = DiffServerTestHelpers.createSameBlake3PrefixDirectoryPair repositoryId $"ambiguous-diff-{Guid.NewGuid():N}"
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync first
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync second
+            let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ first; second ]
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ first; second; root ]
 
             let malformed = DiffServerTestHelpers.getDiffByBlake3HashParameters repositoryId (Blake3Hash "not-a-blake3") first.Blake3Hash
 
@@ -229,10 +297,11 @@ type DiffServer() =
     [<Test>]
     member _.GetDiffByBlake3HashHandlesIdenticalRootsAndRepositoryScope() =
         task {
-            let repositoryId = repositoryIds[2]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DiffIdentical"
             let otherRepositoryId = repositoryIds[0]
             let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId $"/scope-{Guid.NewGuid():N}/" []
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync root
+            let parent = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" [ root ]
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch parent [ root; parent ]
 
             let! identicalResponse =
                 Client.PostAsync(
@@ -253,4 +322,127 @@ type DiffServer() =
             let! scopedBody = scopedResponse.Content.ReadAsStringAsync()
             Assert.That(scopedResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), scopedBody)
             Assert.That((deserialize<GraceError> scopedBody).Error, Does.Contain("No DirectoryVersion matched Blake3Hash1 prefix"))
+        }
+
+    /// A file that became binary is stored as ContentBlocks, so no whole-file blob exists for the Diff to read. The Diff must
+    /// still report that file as binary, with its hashes and no text, and still show the changed lines of the text file beside it.
+    [<Test>]
+    member _.DiffReportsAChangedBinaryWithoutHidingTextChanges() =
+        task {
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "DiffBinary"
+            let correlationId = generateCorrelationId ()
+            let sessionId = Guid.NewGuid()
+            let imagePath = RelativePath "image/picture.bin"
+            let notesPath = RelativePath "notes/notes.txt"
+
+            /// Stores one text file and describes it.
+            let uploadText relativePath (text: string) =
+                task {
+                    let bytes = Text.Encoding.UTF8.GetBytes text
+
+                    let file =
+                        FileVersion.CreateWithHashes
+                            relativePath
+                            (BranchServerTestHelpers.sha256Hex bytes)
+                            (BranchServerTestHelpers.blake3Hex bytes)
+                            String.Empty
+                            false
+                            (int64 bytes.Length)
+
+                    do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId bytes file
+                    return file
+                }
+
+            /// Saves a root that holds the two files and returns its DirectoryVersionId.
+            let save image notes =
+                task {
+                    let imageDirectory = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId "image" image
+                    let notesDirectory = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId "notes" notes
+                    let children = [ imageDirectory; notesDirectory ]
+                    let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId "/" children
+                    do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root (children @ [ root ])
+                    return root.DirectoryVersionId
+                }
+
+            let! placeholder = uploadText imagePath "placeholder"
+            let! oldNotes = uploadText notesPath "first\nold line\nlast\n"
+            let! newNotes = uploadText notesPath "first\nnew line\nlast\n"
+
+            let payload = StorageManifestUploadHelpers.pseudoRandomBytes 220000
+            let block = StorageManifestUploadHelpers.encodeBlock payload
+            let scope = $"/{imagePath}"
+
+            let! started =
+                StorageManifestUploadHelpers.startManifestUploadSession
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    "start-diff-binary"
+                    (StorageManifestUploadHelpers.manifestFor payload block)
+                    "diff-binary"
+
+            let manifest = StorageManifestUploadHelpers.manifestForStoragePool started.ReturnValue.Session.StoragePoolId payload block
+
+            let! _ =
+                StorageManifestUploadHelpers.confirmUploadedBlock
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    block
+                    0L
+                    (int64 payload.Length)
+                    "register-diff-binary"
+                    "confirm-diff-binary"
+
+            let! _ = StorageManifestUploadHelpers.finalizeManifestUpload repositoryId correlationId sessionId scope "finalize-diff-binary" manifest
+            let picture = StorageManifestUploadHelpers.manifestBackedFileVersion imagePath payload manifest
+
+            let! first = save placeholder oldNotes
+            let! second = save picture newNotes
+
+            let! response = Client.PostAsync("/diff/getDiff", createJsonContent (DiffServerTestHelpers.getDiffParameters repositoryId first second))
+            let! body = response.Content.ReadAsStringAsync()
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+
+            let diff =
+                (deserialize<GraceReturnValue<DiffDto>> body)
+                    .ReturnValue
+
+            let binary =
+                diff.FileDiffs
+                |> Seq.find (fun fileDiff -> fileDiff.RelativePath = imagePath)
+
+            Assert.That(binary.IsBinary, Is.True)
+
+            Assert.That(
+                [| binary.FileSha1; binary.FileSha2 |],
+                Is.EquivalentTo [| placeholder.Sha256Hash
+                                   picture.Sha256Hash |]
+            )
+
+            Assert.That(binary.InlineDiff, Is.Empty)
+            Assert.That(binary.SideBySideOld, Is.Empty)
+            Assert.That(binary.SideBySideNew, Is.Empty)
+
+            let notes =
+                diff.FileDiffs
+                |> Seq.find (fun fileDiff -> fileDiff.RelativePath = notesPath)
+
+            let changedLines =
+                notes.InlineDiff
+                |> Seq.concat
+                |> Seq.filter (fun piece ->
+                    piece.Type = DiffPlex.DiffBuilder.Model.ChangeType.Deleted
+                    || piece.Type = DiffPlex.DiffBuilder.Model.ChangeType.Inserted)
+                |> Seq.map (fun piece -> piece.Text)
+
+            Assert.That(notes.IsBinary, Is.False)
+
+            Assert.That(
+                changedLines,
+                Is.EquivalentTo [| "old line"
+                                   "new line" |]
+            )
         }

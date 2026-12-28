@@ -3,6 +3,7 @@ namespace Grace.Types
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
+open Grace.Types.Visibility
 open NodaTime
 open Orleans
 open System
@@ -44,6 +45,10 @@ module Reference =
         | RemoveLink of link: ReferenceLinkType
         | DeleteLogical of force: bool * DeleteReason: DeleteReason
         | DeletePhysical
+        | Reveal of operationId: string * reason: string
+        /// Reveals this Reference because its Branch was revealed with its history (#1521). It stores the same Revealed
+        /// event as Reveal. It publishes nothing, because the Branch Reveal's own event is the one notification.
+        | RevealWithBranch of operationId: string * reason: string
         | Undelete
 
         /// Returns known nested union types for serializers.
@@ -71,6 +76,7 @@ module Reference =
         | LinkRemoved of link: ReferenceLinkType
         | LogicalDeleted of force: bool * DeleteReason: DeleteReason
         | PhysicalDeleted
+        | Revealed of operationId: string * revealedBy: string * reason: string * fromVisibility: ResourceVisibility * toVisibility: ResourceVisibility
         | Undeleted
 
         /// Returns known nested union types for serializers.
@@ -100,6 +106,13 @@ module Reference =
             ReferenceType: ReferenceType
             ReferenceText: ReferenceText
             Links: ReferenceLinkType seq
+            Visibility: ResourceVisibility
+            Ownership: ResourceOwnership
+            CreatorUserId: UserId option
+            LastRevealOperationId: string option
+            RevealedBy: string option
+            RevealedAt: Instant option
+            RevealReason: string option
             CreatedBy: string option
             CreatedAt: Instant
             UpdatedAt: Instant option
@@ -122,6 +135,13 @@ module Reference =
                 ReferenceType = Save
                 ReferenceText = ReferenceText String.Empty
                 Links = Seq.empty
+                Visibility = ResourceVisibility.Private
+                Ownership = ResourceOwnership.RepositoryOwned
+                CreatorUserId = None
+                LastRevealOperationId = None
+                RevealedBy = None
+                RevealedAt = None
+                RevealReason = None
                 CreatedBy = None
                 CreatedAt = Constants.DefaultTimestamp
                 UpdatedAt = None
@@ -163,6 +183,22 @@ module Reference =
                         ReferenceType = referenceType
                         ReferenceText = referenceText
                         Links = links
+                        Visibility =
+                            match referenceEvent.Metadata.Properties.TryGetValue("InheritedVisibility") with
+                            | true, value ->
+                                ResourceVisibility.TryParsePublicInput value
+                                |> Option.defaultValue ResourceVisibility.Private
+                            | _ -> ResourceVisibility.Public
+                        Ownership =
+                            match referenceEvent.Metadata.Properties.TryGetValue("InheritedOwnership") with
+                            | true, value ->
+                                ResourceOwnership.TryParsePublicInput value
+                                |> Option.defaultValue ResourceOwnership.RepositoryOwned
+                            | _ -> ResourceOwnership.RepositoryOwned
+                        CreatorUserId =
+                            match referenceEvent.Metadata.Properties.TryGetValue("InheritedCreatorUserId") with
+                            | true, value when not (String.IsNullOrWhiteSpace value) -> Some(UserId value)
+                            | _ -> None
                         CreatedBy =
                             if String.IsNullOrWhiteSpace referenceEvent.Metadata.Principal then
                                 None
@@ -183,8 +219,17 @@ module Reference =
                             currentReferenceDto.Links
                             |> Seq.except (Seq.singleton link)
                     }
-                | LogicalDeleted (force, deleteReason) -> { currentReferenceDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }
+                | LogicalDeleted (force, deleteReason) ->
+                    { currentReferenceDto with DeletedAt = Some referenceEvent.Metadata.Timestamp; DeleteReason = deleteReason }
                 | PhysicalDeleted -> currentReferenceDto // Do nothing because it's about to be deleted anyway.
+                | Revealed (operationId, revealedBy, reason, _, toVisibility) ->
+                    { currentReferenceDto with
+                        Visibility = toVisibility
+                        LastRevealOperationId = Some operationId
+                        RevealedBy = if String.IsNullOrWhiteSpace revealedBy then None else Some revealedBy
+                        RevealedAt = Some referenceEvent.Metadata.Timestamp
+                        RevealReason = if String.IsNullOrWhiteSpace reason then None else Some reason
+                    }
                 | Undeleted -> { currentReferenceDto with DeletedAt = None; DeleteReason = String.Empty }
 
             { newReferenceDto with UpdatedAt = Some referenceEvent.Metadata.Timestamp }
@@ -211,6 +256,18 @@ module Reference =
                 Blake3Hash = Blake3Hash String.Empty
                 EventCursor = String.Empty
             }
+
+    /// Connect returns either a complete root or just the visible paths and file descriptions.
+    [<CLIMutable>]
+    type ConnectReadDto =
+        {
+            BranchName: BranchName
+            ReferenceId: ReferenceId
+            Boundary: ReferenceMaterializationBoundaryDto
+            Filtered: bool
+            RelativeDirectories: RelativePath array
+            Files: FileVersion array
+        }
 
     /// Classifies why a Watch replay cursor cannot name a valid interval in the requested branch's References. A cursor
     /// newer than every Reference is valid: it replays nothing.

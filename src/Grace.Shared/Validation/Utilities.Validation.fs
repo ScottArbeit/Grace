@@ -8,16 +8,6 @@ open System
 module Utilities =
 
     /// Returns the first validation that matches the predicate, or None if none match.
-    let tryFindOld<'T> (predicate: 'T -> bool) (validations: ValueTask<'T> array) =
-        task {
-            match validations
-                  |> Seq.tryFindIndex (fun validation -> predicate validation.Result)
-                with
-            | Some index -> return Some(validations[index].Result)
-            | None -> return None
-        }
-
-    /// Returns the first validation that matches the predicate, or None if none match.
     let tryFind (predicate: 'T -> bool) (validations: ValueTask<'T> array) =
         task {
             let mutable i = 0

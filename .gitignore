@@ -5,9 +5,6 @@
 .grace/
 /.azure/
 /artifacts/
-**/.grace/objects
-**/.grace/directoryVersions
-**/.grace/gracestatus*
 /src/Grace.Server/logs/
 **/*.backup
 **/appsettings.Development.json
@@ -34,9 +31,6 @@ Orleans.secrets.fs
 **/*.Android/**/[Rr]esource.[Dd]esigner.cs
 **/Android/**/[Rr]esource.[Dd]esigner.cs
 **/Droid/**/[Rr]esource.[Dd]esigner.cs
-
-# Xamarin Components
-Components/
 
 # Build results
 [Bb]in/
@@ -160,13 +154,6 @@ packages/
 *.lock.json
 *.nuget.props
 
-## TODO: If the tool you use requires repositories.config uncomment the next line
-#!packages/repositories.config
-
-# Enable "build/" folder in the NuGet Packages folder since NuGet packages use it for MSBuild targets
-# This line needs to be after the ignore of the build folder (and the packages folder if the line above has been uncommented)
-!packages/build/
-
 # Windows Azure Build Output
 csx/
 *.build.csdef
@@ -216,7 +203,6 @@ UpgradeLog*.htm
 
 # Microsoft Fakes
 FakesAssemblies/
-.vscode/settings.json
 .fake
 .ionide
 /src/OpenAPI/Grace.OpenAPI.html

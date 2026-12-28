@@ -8,6 +8,7 @@ open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
 open Grace.Types.Repository
+open Grace.Types.Visibility
 open NodaTime
 open NUnit.Framework
 open Orleans.Runtime
@@ -113,6 +114,38 @@ type BranchServerValidationTests() =
         parameters.Blake3Hash <- blake3Hash
         parameters.Message <- "reference message"
         parameters
+
+    /// Only ContributorOwned work may request Private visibility in a Public Repository.
+    [<Test>]
+    member _.PublicRepositoryRefusesPrivateRepositoryOwnedBranch() =
+        let resolve = Grace.Server.Branch.resolveBranchVisibility
+
+        for ownership in
+            [
+                ""
+                " RepositoryOwned "
+                "repositoryowned"
+            ] do
+            Assert.That(
+                resolve RepositoryType.Public ownership " private "
+                |> Result.isError,
+                Is.True
+            )
+
+            Assert.That(
+                resolve RepositoryType.Public ownership "",
+                Is.EqualTo(Ok(ResourceVisibility.Public, ResourceOwnership.RepositoryOwned): Result<_, string>)
+            )
+
+            Assert.That(
+                resolve RepositoryType.Private ownership "Private",
+                Is.EqualTo(Ok(ResourceVisibility.Private, ResourceOwnership.RepositoryOwned): Result<_, string>)
+            )
+
+        Assert.That(
+            resolve RepositoryType.Public "ContributorOwned" "Private",
+            Is.EqualTo(Ok(ResourceVisibility.Private, ResourceOwnership.ContributorOwned): Result<_, string>)
+        )
 
     /// Verifies that reference root locator validation rejects empty locator before command resolution.
     [<Test>]
@@ -283,6 +316,7 @@ type BranchActorReferenceRetryTests() =
             Blake3Hash = blake3Hash
             ReferenceType = ReferenceType.Commit
             ReferenceText = referenceText
+            CreatedAt = timestamp
             UpdatedAt = Some timestamp
         }
 
@@ -317,9 +351,14 @@ type BranchActorReferenceRetryTests() =
     let saveAt (identity: string) timestamp =
         { persistedCommitAt (Guid.Parse(identity)) timestamp with ReferenceType = ReferenceType.Save; CreatedAt = timestamp }
 
-    /// Runs the production recomputation selection with the durable Branch, projectable Promotion, query result, and a
-    /// recording durable-Reference reader.
-    let projectWith
+    /// Fails a test whose rebuild reads a PromotionSet it has no reason to read.
+    let noPromotionSetRead (promotionSetId: PromotionSetId) : Task<Grace.Types.PromotionSet.PromotionSetStatus * ReferenceId option> =
+        failwith $"Unexpected read of PromotionSet {promotionSetId}."
+
+    /// Runs the production recomputation selection with the durable Branch, projectable Promotion, query result, a
+    /// PromotionSet reader, and a recording durable-Reference reader.
+    let projectWithOutcomes
+        readPromotionSetOutcome
         (durableBranch: BranchDto)
         (promotion: ReferenceDto option)
         (branch: BranchDto)
@@ -343,8 +382,73 @@ type BranchActorReferenceRetryTests() =
                 |> Option.defaultValue ReferenceDto.Default
                 |> Task.FromResult
 
-            let! projected = projectLatestReferences branch durableBranch referenceTypes queriedReferences promotion readReference
+            let! projected, _ =
+                projectLatestReferences branch durableBranch ReferenceId.Empty referenceTypes queriedReferences promotion readPromotionSetOutcome readReference
+
             return projected, reads
+        }
+
+    /// Runs the production recomputation selection for a Branch whose rebuild reads no PromotionSet.
+    let projectWith durableBranch promotion branch referenceTypes queried durable =
+        projectWithOutcomes noPromotionSetRead durableBranch promotion branch referenceTypes queried durable
+
+    /// The parent Branch whose Promotions the Rebase tests' Rebases name as their base.
+    let parentBranchId = Guid.Parse("4a4a4a4a-1189-4000-8000-4a4a4a4a4a4a")
+
+    /// Builds a Reference of the given type at the given number of seconds after `earlier`.
+    let referenceAt (identity: string) referenceType (seconds: int64) =
+        let at = earlier.Plus(Duration.FromSeconds seconds)
+        { persistedCommitAt (Guid.Parse(identity)) at with ReferenceType = referenceType; CreatedAt = at }
+
+    /// Builds a Promotion on the parent Branch, which a Rebase on this Branch can name as its base.
+    let parentPromotionAt identity seconds = { referenceAt identity ReferenceType.Promotion seconds with BranchId = parentBranchId }
+
+    /// Builds a Rebase on this Branch onto the given base, naming it the way the Branch actor's Rebase does.
+    let rebaseAt identity (target: ReferenceDto) seconds =
+        { referenceAt identity ReferenceType.Rebase seconds with
+            Links =
+                [
+                    ReferenceLinkType.BasedOn target.ReferenceId
+                ]
+        }
+
+    let firstBase = parentPromotionAt "b0b0b0b0-1189-4000-8000-b0b0b0b0b0b0" 1L
+    let secondBase = parentPromotionAt "b1b1b1b1-1189-4000-8000-b1b1b1b1b1b1" 3L
+    let firstRebase = rebaseAt "c0c0c0c0-1189-4000-8000-c0c0c0c0c0c0" firstBase 2L
+    let secondRebase = rebaseAt "c1c1c1c1-1189-4000-8000-c1c1c1c1c1c1" secondBase 4L
+
+    /// The Branch as created on `firstBase`, which is all its durable Branch events say about its base.
+    let createdOnFirstBase = { owningBranch with BasedOn = firstBase }
+
+    /// Recomputes a Branch that reads Rebases, with `currentRebase` the Rebase that last set its base in this activation
+    /// (only its ID is passed; the reader supplies what's stored at that ID), `queriedRebase` what the latest-Reference
+    /// query returns, and a recording reader over `durable`.
+    let projectRebase (branch: BranchDto) (currentRebase: ReferenceDto) (promotion: ReferenceDto option) (queriedRebase: ReferenceDto) durable =
+        task {
+            let queriedReferences = Dictionary<ReferenceType, ReferenceDto>()
+            queriedReferences[ReferenceType.Rebase] <- queriedRebase
+            let reads = List<ReferenceId>()
+
+            let readReference referenceId =
+                reads.Add(referenceId)
+
+                durable
+                |> List.tryFind (fun (referenceDto: ReferenceDto) -> referenceDto.ReferenceId = referenceId)
+                |> Option.defaultValue ReferenceDto.Default
+                |> Task.FromResult
+
+            let! projected, _ =
+                projectLatestReferences
+                    branch
+                    createdOnFirstBase
+                    currentRebase.ReferenceId
+                    [| ReferenceType.Rebase |]
+                    queriedReferences
+                    promotion
+                    noPromotionSetRead
+                    readReference
+
+            return projected, List.ofSeq reads
         }
 
     /// Verifies an exact retry with the original correlation repairs an absent projection without a durable Branch transition.
@@ -532,6 +636,297 @@ type BranchActorReferenceRetryTests() =
         Assert.That(recovered.LatestReference, Is.EqualTo(newerCommit))
         Assert.That(recovered.ShouldRecomputeLatestReferences, Is.False)
 
+    /// A Commit is revealed after a Save was made, so it has the later UpdatedAt. Both ways the Branch chooses its latest
+    /// Reference, an exact retry of the Commit and a rebuild, go by creation instead (#1521): the newer one wins, and the
+    /// higher ReferenceId wins when both were created at the same instant. The retry still refreshes the Commit slot.
+    [<TestCase("10000000-1521-4000-8000-000000000001", 60, false);
+      TestCase("f0000000-1521-4000-8000-000000000001", 60, false);
+      TestCase("10000000-1521-4000-8000-000000000001", 0, false);
+      TestCase("f0000000-1521-4000-8000-000000000001", 0, true)>]
+    member _.RevealingACommitDoesNotChangeWhichReferenceIsLatest(commitIdentity: string, saveSecondsLater: int, commitIsLatest: bool) =
+        task {
+            let privateCommit = persistedCommitAt (Guid.Parse commitIdentity) earlier
+            let save = saveAt "80000000-1521-4000-8000-000000000001" (earlier.Plus(Duration.FromSeconds(int64 saveSecondsLater)))
+            let revealedCommit = { privateCommit with Visibility = ResourceVisibility.Public; UpdatedAt = Some(later.Plus(Duration.FromHours 1)) }
+            let expected = if commitIsLatest then revealedCommit else save
+
+            for latestBefore in [ save; privateCommit ] do
+                let current = { branchProjection latestBefore privateCommit with LatestSave = save }
+                let afterCommitRetry, _ = reconcileReferenceProjection current revealedCommit
+                let afterBothRetries, _ = reconcileReferenceProjection afterCommitRetry save
+
+                Assert.That(afterBothRetries.LatestReference, Is.EqualTo expected, $"Retries starting from the {latestBefore.ReferenceType}.")
+                Assert.That(afterCommitRetry.LatestCommit, Is.EqualTo revealedCommit)
+                Assert.That(afterBothRetries.LatestSave, Is.EqualTo save)
+
+            for referenceTypes in
+                [
+                    [|
+                        ReferenceType.Commit
+                        ReferenceType.Save
+                    |]
+                    [|
+                        ReferenceType.Save
+                        ReferenceType.Commit
+                    |]
+                ] do
+                let! rebuilt, reads =
+                    projectWith
+                        BranchDto.Default
+                        None
+                        owningBranch
+                        referenceTypes
+                        [
+                            ReferenceType.Commit, revealedCommit
+                            ReferenceType.Save, save
+                        ]
+                        []
+
+                Assert.That(rebuilt.LatestReference, Is.EqualTo expected, $"Rebuild reading {referenceTypes[0]} first.")
+                Assert.That((rebuilt.LatestCommit, rebuilt.LatestSave), Is.EqualTo((revealedCommit, save)))
+                Assert.That(reads, Is.Empty)
+        }
+
+    /// When the Branch's latest Reference is itself revealed, an exact retry replaces the Branch's Private copy with the
+    /// stored Public one and asks for a rebuild. A Tag has no slot of its own, so only LatestReference can show this.
+    [<Test>]
+    member _.RetryRefreshesTheLatestReferencesOwnCopy() =
+        let privateTag = { persistedCommitAt referenceId earlier with ReferenceType = ReferenceType.Tag }
+        let revealedTag = { privateTag with Visibility = ResourceVisibility.Public; UpdatedAt = Some later }
+        let recovered, changed = reconcileReferenceProjection (branchProjection privateTag ReferenceDto.Default) revealedTag
+
+        Assert.That(recovered.LatestReference, Is.EqualTo revealedTag)
+        Assert.That((changed, recovered.ShouldRecomputeLatestReferences), Is.EqualTo((true, true)))
+
+        let repeated, changedAgain = reconcileReferenceProjection { recovered with ShouldRecomputeLatestReferences = false } revealedTag
+        Assert.That(repeated.LatestReference, Is.EqualTo revealedTag)
+        Assert.That(changedAgain, Is.False)
+
+    /// The latest Reference an active Branch already knows can be missing from what a rebuild reads: the query hasn't
+    /// caught up, and the slot of its type names another Reference, or its type has no slot. The rebuild reads that one
+    /// Reference and keeps it as latest, with its stored state. The slots still hold what they held before (#1521).
+    [<TestCase("slot moved to an older Commit");
+      TestCase("Tag");
+      TestCase("Tag with nothing else");
+      TestCase("Tag created with the Commit");
+      TestCase("Save created with the queried Save");
+      TestCase("ordinary Promotion");
+      TestCase("PromotionSet Promotion")>]
+    member _.RebuildKeepsTheKnownLatestReferenceTheQueryOmits(scenario: string) =
+        task {
+            let low = "10000000-1521-4000-8000-000000000001"
+            let high = "80000000-1521-4000-8000-000000000001"
+            let promotionSetId = Guid.Parse "aaaaaaaa-1521-4000-8000-000000000001"
+            let commit = persistedCommitAt (Guid.Parse low) earlier
+            let olderPromotion = { referenceAt low ReferenceType.Promotion 0L with Visibility = ResourceVisibility.Public }
+            let olderSave = saveAt low earlier
+
+            let types =
+                [
+                    ReferenceType.Commit
+                    ReferenceType.Tag
+                ]
+
+            // Each scenario gives the known latest Reference, the Branch's slots, the types read, what the query returns, and
+            // the newest projectable Promotion the rebuild found.
+            let known, slots, referenceTypes, queried, promotion =
+                match scenario with
+                | "slot moved to an older Commit" ->
+                    referenceAt high ReferenceType.Commit 60L, { owningBranch with LatestCommit = commit }, types, [ ReferenceType.Commit, commit ], None
+                | "Tag" -> referenceAt high ReferenceType.Tag 60L, { owningBranch with LatestCommit = commit }, types, [ ReferenceType.Commit, commit ], None
+                | "Tag with nothing else" -> referenceAt high ReferenceType.Tag 60L, owningBranch, types, [], None
+                | "Tag created with the Commit" ->
+                    referenceAt high ReferenceType.Tag 0L, { owningBranch with LatestCommit = commit }, types, [ ReferenceType.Commit, commit ], None
+                | "Save created with the queried Save" ->
+                    let known = saveAt high earlier
+                    known, { owningBranch with LatestSave = known }, [ ReferenceType.Save ], [ ReferenceType.Save, olderSave ], None
+                | "ordinary Promotion" ->
+                    referenceAt high ReferenceType.Promotion 60L, { owningBranch with LatestPromotion = olderPromotion }, types, [], Some olderPromotion
+                | _ ->
+                    { referenceAt high ReferenceType.Promotion 60L with
+                        Visibility = ResourceVisibility.Public
+                        Links =
+                            [
+                                ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                                ReferenceLinkType.PromotionSetTerminal promotionSetId
+                            ]
+                    },
+                    { owningBranch with LatestPromotion = olderPromotion },
+                    types,
+                    [],
+                    Some olderPromotion
+
+            let outcomeReads = List<PromotionSetId>()
+
+            let readOutcome promotionSetId =
+                outcomeReads.Add promotionSetId
+                Task.FromResult((Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some known.ReferenceId))
+
+            let stored = { known with Visibility = ResourceVisibility.Public; UpdatedAt = Some(later.Plus(Duration.FromHours 1)) }
+
+            let rebuild latest =
+                projectWithOutcomes
+                    readOutcome
+                    createdOnFirstBase
+                    promotion
+                    { slots with LatestReference = latest }
+                    (List.toArray referenceTypes)
+                    queried
+                    [ stored ]
+
+            let! rebuilt, reads = rebuild known
+            let expectedOutcomeReads = if scenario = "PromotionSet Promotion" then [ promotionSetId ] else []
+
+            Assert.That(rebuilt.LatestReference, Is.EqualTo stored)
+            Assert.That(reads, Is.EqualTo [ known.ReferenceId ], "One Reference is read once.")
+            Assert.That(outcomeReads, Is.EqualTo expectedOutcomeReads)
+
+            // Everything else is what the same rebuild gives a Branch that doesn't know this latest Reference.
+            let! withoutKnown, _ = rebuild ReferenceDto.Default
+            Assert.That({ rebuilt with LatestReference = withoutKnown.LatestReference }, Is.EqualTo withoutKnown)
+        }
+
+    /// The known latest Reference is kept only while its stored state still allows it. Otherwise the rebuild's own pick
+    /// stands: the queried Commit, or the durable base when nothing was found.
+    [<TestCase("deleted", true);
+      TestCase("no longer stored", true);
+      TestCase("another ReferenceId", true);
+      TestCase("another Branch", true);
+      TestCase("another Repository", true);
+      TestCase("another type", true);
+      TestCase("PromotionSet step", true);
+      TestCase("failed PromotionSet", true);
+      TestCase("private contributor PromotionSet Promotion", true);
+      TestCase("type no longer read", false);
+      TestCase("older than the pick", false);
+      TestCase("created with the pick and a lower ReferenceId", false);
+      TestCase("the pick itself", false);
+      TestCase("Promotion the Promotion lookup already refused", false);
+      TestCase("the parent's Promotion", false)>]
+    member _.RebuildDoesNotKeepAKnownLatestReferenceThatCannotBeLatest(scenario: string, isRead: bool) =
+        task {
+            let promotionSetId = Guid.Parse "aaaaaaaa-1521-4000-8000-000000000001"
+            let commit = referenceAt "80000000-1521-4000-8000-000000000001" ReferenceType.Commit 30L
+            let knownId = "f0000000-1521-4000-8000-000000000001"
+            let tag = referenceAt knownId ReferenceType.Tag 60L
+
+            let setPromotion links =
+                { referenceAt knownId ReferenceType.Promotion 60L with
+                    Visibility = ResourceVisibility.Public
+                    Links =
+                        ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        :: links
+                }
+
+            let terminal = setPromotion [ ReferenceLinkType.PromotionSetTerminal promotionSetId ]
+            let step = setPromotion []
+            let elsewhere = Guid.Parse "bbbbbbbb-1521-4000-8000-000000000001"
+            let privateTerminal = { terminal with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned }
+
+            let known, stored =
+                match scenario with
+                | "deleted" -> tag, { tag with DeletedAt = Some later }
+                | "no longer stored" -> tag, ReferenceDto.Default
+                | "another ReferenceId" -> tag, { tag with ReferenceId = elsewhere }
+                | "another Branch" -> tag, { tag with BranchId = elsewhere }
+                | "another Repository" -> tag, { tag with RepositoryId = elsewhere }
+                | "another type" -> tag, { tag with ReferenceType = ReferenceType.Commit }
+                | "PromotionSet step" -> step, step
+                | "failed PromotionSet"
+                | "Promotion the Promotion lookup already refused" -> terminal, terminal
+                | "private contributor PromotionSet Promotion" -> privateTerminal, privateTerminal
+                | "type no longer read" ->
+                    let external = { tag with ReferenceType = ReferenceType.External }
+                    external, external
+                | "older than the pick" ->
+                    let older = referenceAt knownId ReferenceType.Tag 0L
+                    older, older
+                | "created with the pick and a lower ReferenceId" ->
+                    let tied = referenceAt "10000000-1521-4000-8000-000000000001" ReferenceType.Tag 30L
+                    tied, tied
+                | "the pick itself" -> commit, commit
+                | _ -> secondBase, secondBase
+
+            let branch =
+                { owningBranch with
+                    LatestReference = known
+                    LatestCommit = commit
+                    LatestPromotion =
+                        if scenario = "Promotion the Promotion lookup already refused" then
+                            known
+                        else
+                            ReferenceDto.Default
+                }
+
+            // Only the failed PromotionSet refuses its Promotion. The others are refused by a rule of their own.
+            let status =
+                if scenario = "failed PromotionSet" then
+                    Grace.Types.PromotionSet.PromotionSetStatus.Failed
+                else
+                    Grace.Types.PromotionSet.PromotionSetStatus.Succeeded
+
+            let readOutcome _ = Task.FromResult((status, Some known.ReferenceId))
+
+            for picked in [ Some commit; None ] do
+                // Only the durable base is older than a known Reference that the queried Commit beats, so those need the Commit.
+                let needsTheCommit =
+                    known.ReferenceType <> ReferenceType.Promotion
+                    && not isRead
+                    && scenario <> "type no longer read"
+
+                if picked.IsSome || not needsTheCommit then
+                    let reads = List<ReferenceId>()
+
+                    let readReference referenceId =
+                        reads.Add referenceId
+                        Task.FromResult stored
+
+                    let queried = Dictionary<ReferenceType, ReferenceDto>()
+
+                    picked
+                    |> Option.iter (fun reference -> queried[ReferenceType.Commit] <- reference)
+
+                    let! rebuilt, _ =
+                        projectLatestReferences
+                            { branch with LatestCommit = picked |> Option.defaultValue ReferenceDto.Default }
+                            createdOnFirstBase
+                            ReferenceId.Empty
+                            [|
+                                ReferenceType.Commit
+                                ReferenceType.Tag
+                            |]
+                            queried
+                            None
+                            readOutcome
+                            readReference
+
+                    Assert.That(rebuilt.LatestReference, Is.EqualTo(picked |> Option.defaultValue firstBase), $"Pick: {picked.IsSome}")
+                    Assert.That(rebuilt.BasedOn, Is.EqualTo firstBase)
+                    Assert.That(reads, Is.EqualTo(if isRead then [ known.ReferenceId ] else []))
+        }
+
+    /// A latest Save that expired is judged once for its slot and once as the known latest Reference, from a single read.
+    [<Test>]
+    member _.RebuildReadsAnExpiredLatestSaveOnce() =
+        task {
+            let expired = saveAt "80000000-1521-4000-8000-000000000001" later
+            let branch = { owningBranch with LatestSave = expired; LatestReference = expired }
+
+            let! rebuilt, reads =
+                projectWith
+                    createdOnFirstBase
+                    None
+                    branch
+                    [| ReferenceType.Save |]
+                    []
+                    [
+                        { expired with DeletedAt = Some later }
+                    ]
+
+            Assert.That((rebuilt.LatestSave, rebuilt.LatestReference), Is.EqualTo((ReferenceDto.Default, firstBase)))
+            Assert.That(reads, Is.EqualTo [ expired.ReferenceId ])
+        }
+
     /// Verifies stable Reference reuse with different Commit data remains rejected.
     [<Test>]
     member _.SameReferenceIdWithDifferentCommitDataIsRejected() =
@@ -647,7 +1042,8 @@ type BranchActorReferenceRetryTests() =
                 "The paged Promotion lookup, not the latest-by-type read, finds the Promotion."
             )
 
-    /// Verifies an exact Rebase retry repairs both latest Reference and BasedOn projections.
+    /// Verifies an exact Rebase retry repairs both latest Reference and BasedOn projections, and that a later Promotion
+    /// keeps the base.
     [<Test>]
     member _.ExactRebaseRetryRecoversProjectionWithoutReplacingANewerBase() =
         let basedOnReference = { persistedCommitAt (Guid.Parse("88888888-7291-4000-8000-888888888888")) earlier with ReferenceType = ReferenceType.Promotion }
@@ -678,20 +1074,23 @@ type BranchActorReferenceRetryTests() =
             )
 
         let retryDisposition = classifyReferenceOperation retryCommand (Some rebaseReference)
-        let recovered, changed = reconcileRebaseProjection (branchProjection ReferenceDto.Default ReferenceDto.Default) rebaseReference basedOnReference
+
+        let recovered, latestRebase =
+            reconcileRebaseRetry (branchProjection ReferenceDto.Default ReferenceDto.Default) ReferenceDto.Default rebaseReference basedOnReference
 
         Assert.That(retryDisposition, Is.EqualTo(ReferenceOperationDisposition.MatchingRetry))
         Assert.That(shouldApplyReferenceEvent retryDisposition, Is.False, "An accepted-but-response-lost retry must not add another durable Rebase transition.")
-        Assert.That(changed, Is.True)
         Assert.That(recovered.LatestReference, Is.EqualTo(rebaseReference))
         Assert.That(recovered.BasedOn, Is.EqualTo(basedOnReference))
+        Assert.That(latestRebase, Is.EqualTo(rebaseReference))
 
-        let newerReference = persistedCommitAt (Guid.Parse("99999999-7291-4000-8000-999999999999")) later
-        let current = { branchProjection newerReference ReferenceDto.Default with BasedOn = newerReference }
-        let lateRecovery, lateChanged = reconcileRebaseProjection current rebaseReference basedOnReference
+        let newerPromotion =
+            { persistedCommitAt (Guid.Parse("99999999-7291-4000-8000-999999999999")) later with ReferenceType = ReferenceType.Promotion; CreatedAt = later }
 
-        Assert.That(lateChanged, Is.False)
-        Assert.That(lateRecovery.BasedOn, Is.EqualTo(newerReference))
+        let current = { branchProjection newerPromotion ReferenceDto.Default with BasedOn = newerPromotion; LatestPromotion = newerPromotion }
+        let lateRecovery, _ = reconcileRebaseRetry current ReferenceDto.Default rebaseReference basedOnReference
+
+        Assert.That(lateRecovery.BasedOn, Is.EqualTo(newerPromotion))
 
     /// Verifies failed and nonterminal PromotionSet References cannot affect the public Branch projection.
     [<Test>]
@@ -766,10 +1165,40 @@ type BranchActorReferenceRetryTests() =
                 ReferenceType.Commit
             ]
 
-        let created = BranchEventType.Created(branchId, branchName, parentBranchId, basedOn, ownerId, organizationId, repositoryId, permissions)
+        let visibility = ResourceVisibility.Public
+        let ownership = ResourceOwnership.RepositoryOwned
+        let creatorUserId = UserId "immutable-create-creator"
+
+        let created =
+            BranchEventType.Created(
+                branchId,
+                branchName,
+                parentBranchId,
+                basedOn,
+                ownerId,
+                organizationId,
+                repositoryId,
+                permissions,
+                visibility,
+                ownership,
+                creatorUserId
+            )
 
         let exact =
-            BranchCommand.Create(branchId, branchName, parentBranchId, basedOn, createReferenceId, ownerId, organizationId, repositoryId, List.rev permissions)
+            BranchCommand.Create(
+                branchId,
+                branchName,
+                parentBranchId,
+                basedOn,
+                createReferenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                List.rev permissions,
+                visibility,
+                ownership,
+                creatorUserId
+            )
 
         let conflicting =
             BranchCommand.Create(
@@ -781,7 +1210,10 @@ type BranchActorReferenceRetryTests() =
                 ownerId,
                 organizationId,
                 repositoryId,
-                permissions
+                permissions,
+                visibility,
+                ownership,
+                creatorUserId
             )
 
         let conflictingPermissions =
@@ -794,12 +1226,73 @@ type BranchActorReferenceRetryTests() =
                 ownerId,
                 organizationId,
                 repositoryId,
-                [ ReferenceType.Promotion ]
+                [ ReferenceType.Promotion ],
+                visibility,
+                ownership,
+                creatorUserId
             )
+
+        /// Builds a create command that matches the durable creation except for one visibility fact.
+        let createWithVisibilityFacts commandVisibility commandOwnership commandCreatorUserId =
+            BranchCommand.Create(
+                branchId,
+                branchName,
+                parentBranchId,
+                basedOn,
+                createReferenceId,
+                ownerId,
+                organizationId,
+                repositoryId,
+                permissions,
+                commandVisibility,
+                commandOwnership,
+                commandCreatorUserId
+            )
+
+        let conflictingVisibility = createWithVisibilityFacts ResourceVisibility.Private ownership creatorUserId
+        let conflictingOwnership = createWithVisibilityFacts visibility ResourceOwnership.ContributorOwned creatorUserId
+        let conflictingCreator = createWithVisibilityFacts visibility ownership (UserId "different-creator")
 
         Assert.That(createCommandMatchesCreationEvent created exact, Is.True)
         Assert.That(createCommandMatchesCreationEvent created conflicting, Is.False)
         Assert.That(createCommandMatchesCreationEvent created conflictingPermissions, Is.False)
+        Assert.That(createCommandMatchesCreationEvent created conflictingVisibility, Is.False)
+        Assert.That(createCommandMatchesCreationEvent created conflictingOwnership, Is.False)
+        Assert.That(createCommandMatchesCreationEvent created conflictingCreator, Is.False)
+
+    /// Hidden and deleted duplicates cannot hide an older visible Tag. Exact time ties can cross pages.
+    [<Test>]
+    member _.NamedTagSelectsNewestVisibleExactMatch() =
+        let tag = { referenceAt "11111111-7300-4000-8000-505050505050" ReferenceType.Tag 1L with ReferenceText = "Release" }
+        let winner = { tag with ReferenceId = Guid.Parse("22222222-7300-4000-8000-505050505050"); ReferenceText = "reLEASE" }
+        let hidden = { tag with ReferenceId = Guid.NewGuid(); CreatedAt = later }
+        let deleted = { hidden with ReferenceId = Guid.NewGuid(); DeletedAt = Some later }
+        let other = { hidden with ReferenceId = Guid.NewGuid(); ReferenceText = "Release-candidate" }
+        let older = { tag with ReferenceId = Guid.NewGuid(); CreatedAt = earlier }
+
+        let lookup name =
+            let pages =
+                Queue<ReferenceDto array>(
+                    [
+                        [| other; deleted; hidden |]
+                        [| tag |]
+                        [| winner; older |]
+                    ]
+                )
+
+            let source: Grace.Actors.Services.ReferencePageSource =
+                { HasMoreResults = (fun () -> pages.Count > 0); ReadNextAsync = (fun () -> Task.FromResult(pages.Dequeue())) }
+
+            let visible (reference: ReferenceDto) = Task.FromResult(reference.ReferenceId <> hidden.ReferenceId)
+
+            (Grace.Actors.Services.findNewestNamedTagAsync name visible source)
+                .GetAwaiter()
+                .GetResult()
+
+        Assert.That(lookup "Release", Is.EqualTo(Some winner))
+        Assert.That(lookup "rEleASe", Is.EqualTo(Some winner))
+        Assert.That(lookup "Rele", Is.EqualTo(None))
+        Assert.That(lookup "lease", Is.EqualTo(None))
 
     /// Verifies the newest projectable Promotion or Rebase transition exclusively chooses public BasedOn.
     [<Test>]
@@ -852,6 +1345,49 @@ type BranchActorReferenceRetryTests() =
                 .GetResult()
 
         Assert.That(rebuilt, Is.EqualTo(Some currentPromotion))
+
+    /// The Branch actor's own projection takes a succeeded PromotionSet's terminal Promotion only when it can publish
+    /// branch authority (#638), from the query or from the durable slot. Main's shared rule, which Connect selection
+    /// uses, still accepts the same Promotion.
+    [<Test>]
+    member _.ActorProjectionSkipsTerminalPromotionThatCannotPublishBranchAuthority() =
+        let promotionSetId = Guid.Parse("92929292-7300-4000-8000-929292929292")
+
+        let terminalPromotion =
+            { persistedCommitAt (Guid.Parse("93939393-7300-4000-8000-939393939393")) later with
+                ReferenceType = ReferenceType.Promotion
+                CreatedAt = later
+                Links =
+                    [
+                        ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        ReferenceLinkType.PromotionSetTerminal promotionSetId
+                    ]
+            }
+
+        let privateTerminal = { terminalPromotion with Visibility = ResourceVisibility.Private; Ownership = ResourceOwnership.ContributorOwned }
+
+        let publicTerminal = { terminalPromotion with Visibility = ResourceVisibility.Public; Ownership = ResourceOwnership.RepositoryOwned }
+
+        let succeeded (readId: PromotionSetId) =
+            Assert.That(readId, Is.EqualTo(promotionSetId))
+            Task.FromResult(Grace.Types.PromotionSet.PromotionSetStatus.Succeeded, Some terminalPromotion.ReferenceId)
+
+        /// Rebuilds through the given finder with one query page and the given durable slot.
+        let rebuild finder (queried: ReferenceDto) (durable: ReferenceDto option) =
+            let pages = Queue<ReferenceDto array>([ [| queried |] ])
+
+            let source: Grace.Actors.Services.ReferencePageSource =
+                { HasMoreResults = (fun () -> pages.Count > 0); ReadNextAsync = (fun () -> Task.FromResult(pages.Dequeue())) }
+
+            let search qualifies = Grace.Actors.Services.findNewestQualifyingReferenceWithAsync qualifies source
+
+            let rebuilt: Task<ReferenceDto option> = finder search (fun () -> Task.FromResult durable) succeeded
+            rebuilt.GetAwaiter().GetResult()
+
+        Assert.That(rebuild findAuthoritativeProjectablePromotionFromBranchReads privateTerminal None, Is.EqualTo(None))
+        Assert.That(rebuild findAuthoritativeProjectablePromotionFromBranchReads privateTerminal (Some privateTerminal), Is.EqualTo(None))
+        Assert.That(rebuild findAuthoritativeProjectablePromotionFromBranchReads publicTerminal None, Is.EqualTo(Some publicTerminal))
+        Assert.That(rebuild findProjectablePromotionFromBranchReads privateTerminal None, Is.EqualTo(Some privateTerminal))
 
     /// A Save just applied to the Branch stays its LatestSave while the latest-Reference query still returns an older
     /// Save, so a Branch read right after a save never moves LatestSave backward (#1180).
@@ -955,6 +1491,212 @@ type BranchActorReferenceRetryTests() =
             Assert.That(projected.LatestSave, Is.EqualTo(olderSave))
             Assert.That(projected.LatestReference, Is.EqualTo(olderSave))
         }
+
+    /// After a second Rebase, a query that still returns the first Rebase doesn't move BasedOn back to the first base:
+    /// the Branch's own newer Rebase is read and wins (#1189). Transition order decides, not base age, so a newer Rebase
+    /// back onto an older base also stays.
+    [<Test>]
+    member _.RecomputationKeepsNewerRebaseOverLaggingQuery() =
+        task {
+            let rebasedTwice = { createdOnFirstBase with BasedOn = secondBase }
+
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let! projected, reads = projectRebase rebasedTwice secondRebase None firstRebase durable
+
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+            Assert.That(projected.ShouldRecomputeLatestReferences, Is.False)
+
+            Assert.That(
+                reads,
+                Is.EqualTo(
+                    [
+                        secondRebase.ReferenceId
+                        secondBase.ReferenceId
+                    ]
+                )
+            )
+
+            let onSecondBase = rebaseAt "c2c2c2c2-1189-4000-8000-c2c2c2c2c2c2" secondBase 2L
+            let backOntoFirstBase = rebaseAt "c3c3c3c3-1189-4000-8000-c3c3c3c3c3c3" firstBase 4L
+            let movedBack = { createdOnFirstBase with BasedOn = firstBase }
+
+            let! projected, _ = projectRebase movedBack backOntoFirstBase None onSecondBase (durable @ [ onSecondBase; backOntoFirstBase ])
+
+            Assert.That(projected.BasedOn, Is.EqualTo(firstBase))
+        }
+
+    /// When the query returns the Rebase that set the Branch's base, recomputation reads only that Rebase's base, as it
+    /// did before #1189; an activation that hasn't rebased reads the same.
+    [<Test>]
+    member _.RecomputationReadsNoRebaseWhenQueryAgrees() =
+        task {
+            let rebasedTwice = { createdOnFirstBase with BasedOn = secondBase }
+
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let! projected, reads = projectRebase rebasedTwice secondRebase None secondRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+            Assert.That(reads, Is.EqualTo([ secondBase.ReferenceId ]))
+
+            let! projected, reads = projectRebase createdOnFirstBase ReferenceDto.Default None secondRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+            Assert.That(reads, Is.EqualTo([ secondBase.ReferenceId ]))
+        }
+
+    /// A queried Rebase newer than the activation's own wins, and so does any queried Rebase when the activation's Rebase
+    /// is deleted, missing, or belongs to another Branch or repository.
+    [<Test>]
+    member _.RecomputationTakesQueriedRebaseWhenTheActivationsRebaseCannotWin() =
+        task {
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let! projected, reads = projectRebase createdOnFirstBase firstRebase None secondRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+
+            Assert.That(
+                reads,
+                Is.EqualTo(
+                    [
+                        firstRebase.ReferenceId
+                        secondBase.ReferenceId
+                    ]
+                )
+            )
+
+            let unusable =
+                [
+                    { secondRebase with DeletedAt = Some later }
+                    { secondRebase with BranchId = Guid.NewGuid() }
+                    { secondRebase with RepositoryId = Guid.NewGuid() }
+                    { secondRebase with ReferenceType = ReferenceType.Save }
+                ]
+
+            for currentRebase in unusable do
+                let! projected, _ = projectRebase createdOnFirstBase currentRebase None firstRebase [ firstBase; secondBase; currentRebase ]
+                Assert.That(projected.BasedOn, Is.EqualTo(firstBase), $"%A{currentRebase}")
+
+            let! projected, _ = projectRebase createdOnFirstBase secondRebase None firstRebase [ firstBase; secondBase ]
+            Assert.That(projected.BasedOn, Is.EqualTo(firstBase), "A Rebase that no longer exists yields to the query.")
+        }
+
+    /// The Rebase the activation keeps over a lagging query still competes with the Branch's newest projectable Promotion
+    /// by transition time: a Promotion between the two Rebases loses to the second, and a Promotion after it wins.
+    [<Test>]
+    member _.KeptRebaseCompetesWithPublicPromotionByTransitionTime() =
+        task {
+            let rebasedTwice = { createdOnFirstBase with BasedOn = secondBase }
+            let promotionBetween = referenceAt "d0d0d0d0-1189-4000-8000-d0d0d0d0d0d0" ReferenceType.Promotion 3L
+            let promotionAfter = referenceAt "d1d1d1d1-1189-4000-8000-d1d1d1d1d1d1" ReferenceType.Promotion 5L
+
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let! projected, _ = projectRebase rebasedTwice secondRebase (Some promotionBetween) firstRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+            Assert.That(projected.LatestPromotion, Is.EqualTo(promotionBetween))
+
+            let! projected, _ = projectRebase rebasedTwice secondRebase (Some promotionAfter) firstRebase durable
+            Assert.That(projected.BasedOn, Is.EqualTo(promotionAfter))
+            Assert.That(projected.LatestPromotion, Is.EqualTo(promotionAfter))
+        }
+
+    /// Two Rebases, then an exact retry of the first after its response was lost: the retry neither becomes the
+    /// activation's latest known Rebase nor reconciles, so BasedOn stays on the second base, and so does a later recompute
+    /// whose query still returns the first Rebase (#1189).
+    [<Test>]
+    member _.ExactRetryOfAnOlderRebaseKeepsTheNewerBase() =
+        task {
+            let durable =
+                [
+                    firstBase
+                    secondBase
+                    firstRebase
+                    secondRebase
+                ]
+
+            let afterFirst = currentRebaseAfterRebaseWrite ReferenceDto.Default firstRebase (Some ReferenceOperationDisposition.NewReference)
+            let afterSecond = currentRebaseAfterRebaseWrite afterFirst secondRebase (Some ReferenceOperationDisposition.NewReference)
+            let afterRetry = currentRebaseAfterRebaseWrite afterSecond firstRebase (Some ReferenceOperationDisposition.MatchingRetry)
+
+            Assert.That(afterRetry, Is.EqualTo(secondRebase))
+
+            // Rebased never advances LatestReference, so the Branch still names its creation base there.
+            let rebasedTwice = { createdOnFirstBase with BasedOn = secondBase; LatestReference = firstBase }
+            let reconciled, latestRebase = reconcileRebaseRetry rebasedTwice afterRetry firstRebase firstBase
+
+            Assert.That(reconciled, Is.EqualTo(rebasedTwice))
+            Assert.That(latestRebase, Is.EqualTo(secondRebase))
+
+            let! projected, _ = projectRebase reconciled latestRebase None firstRebase durable
+
+            Assert.That(projected.BasedOn, Is.EqualTo(secondBase))
+        }
+
+    /// Decision 33A for an exact Rebase retry. Only a new Rebase Reference becomes the activation's latest known Rebase
+    /// on write. A retry that isn't older than that Rebase becomes it and competes for BasedOn with the latest Promotion
+    /// by transition time; a newer Save doesn't decide the base and stays LatestReference.
+    [<Test>]
+    member _.RebaseRetryComparesWithTheLatestKnownRebaseAndALaterPromotion() =
+        for disposition in
+            [
+                Some ReferenceOperationDisposition.MatchingRetry
+                Some ReferenceOperationDisposition.ConflictingReference
+                None
+            ] do
+            Assert.That(currentRebaseAfterRebaseWrite firstRebase secondRebase disposition, Is.EqualTo(firstRebase))
+
+        Assert.That(currentRebaseAfterRebaseWrite firstRebase secondRebase (Some ReferenceOperationDisposition.NewReference), Is.EqualTo(secondRebase))
+
+        let onFirstBase = { createdOnFirstBase with LatestReference = firstBase }
+
+        for known, description in
+            [
+                ReferenceDto.Default, "No Rebase in this activation."
+                secondRebase, "The retried Rebase is the activation's."
+                firstRebase, "The activation's Rebase is older."
+            ] do
+            let reconciled, latestRebase = reconcileRebaseRetry onFirstBase known secondRebase secondBase
+            Assert.That((reconciled.BasedOn, latestRebase), Is.EqualTo((secondBase, secondRebase)), description)
+
+        let newerSave = saveAt "a9a9a9a9-1189-4000-8000-a9a9a9a9a9a9" (secondRebase.CreatedAt.Plus(Duration.FromSeconds 1L))
+        let reconciled, _ = reconcileRebaseRetry { onFirstBase with LatestReference = newerSave; LatestSave = newerSave } firstRebase secondRebase secondBase
+        Assert.That((reconciled.BasedOn, reconciled.LatestReference), Is.EqualTo((secondBase, newerSave)), "A newer Save doesn't decide the base.")
+
+        let laterPromotion = parentPromotionAt "e9e9e9e9-1189-4000-8000-e9e9e9e9e9e9" 5L
+        let promoted = { onFirstBase with BasedOn = laterPromotion; LatestPromotion = laterPromotion }
+        let reconciled, latestRebase = reconcileRebaseRetry promoted firstRebase secondRebase secondBase
+        Assert.That((reconciled.BasedOn, latestRebase), Is.EqualTo((laterPromotion, secondRebase)), "A later Promotion keeps the base.")
+
+        let earlierPromotion = parentPromotionAt "e8e8e8e8-1189-4000-8000-e8e8e8e8e8e8" 3L
+
+        let reconciled, _ =
+            reconcileRebaseRetry { promoted with BasedOn = earlierPromotion; LatestPromotion = earlierPromotion } firstRebase secondRebase secondBase
+
+        Assert.That(reconciled.BasedOn, Is.EqualTo(secondBase), "The retried Rebase is newer than the Promotion.")
 
     /// When the query already returns each slot's own Reference, or a type wasn't queried, recomputation reads no durable
     /// Reference and projects the query result.
@@ -2660,6 +3402,7 @@ type ReferenceLibraryAnchorProofTests() =
 
     /// (iii) The `/branch/getReference` body, written by the result writer that route uses, has exactly the Reference
     /// fields it had before anchors, even for a Reference whose Created event recorded an anchor.
+    /// Those fields include the visibility fields #638 adds to ReferenceDto.
     [<Test>]
     member _.GetReferenceBodyCarriesNoLibraryAnchor() =
         task {
@@ -2732,6 +3475,13 @@ type ReferenceLibraryAnchorProofTests() =
                                 "ReferenceType"
                                 "ReferenceText"
                                 "Links"
+                                "Visibility"
+                                "Ownership"
+                                "CreatorUserId"
+                                "LastRevealOperationId"
+                                "RevealedBy"
+                                "RevealedAt"
+                                "RevealReason"
                                 "CreatedBy"
                                 "CreatedAt"
                                 "UpdatedAt"
@@ -3005,7 +3755,8 @@ type ReferenceLibraryAnchorProofTests() =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
                     match methodInfo.Name with
                     | "Get" -> box (Task.FromResult { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root })
-                    | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto>))
+                    | "GetRecursiveDirectoryVersions" ->
+                        box (Task.FromResult(Orleans.Concurrency.Immutable Array.empty<Grace.Types.DirectoryVersion.DirectoryVersionDto>))
                     | name -> failwith $"Unexpected DirectoryVersion call {name}.")
 
             let sentCommands = List<BranchCommand>()
@@ -3205,10 +3956,23 @@ type ReferenceLibraryAnchorProofTests() =
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
+            // #638's branch and Reference visibility checks ask whether the caller administers the branch; this caller does
+            // not. The Reference carries no inherited visibility, so it stays public and the route still returns it.
+            let evaluator =
+                { new Grace.Server.Security.IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
+
+                    member _.CheckAsync(_, _, _, _) =
+                        Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no branch administration."))
+                }
+
             use services =
                 ServiceCollection()
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
                     .BuildServiceProvider()
 
             let context = DefaultHttpContext()
@@ -3314,7 +4078,8 @@ type ReferenceLibraryAnchorProofTests() =
 module RecordedReferenceStorage =
 
     /// One Reference document's c.State projection, serialized and read back with Grace's JsonSerializerOptions, the
-    /// options the Cosmos client uses. Its Created event is recorded at the Reference's CreatedAt.
+    /// options the Cosmos client uses. Its Created event is recorded at the Reference's CreatedAt, and a deleted Reference
+    /// has its deletion event too.
     let storedRow (referenceDto: ReferenceDto) =
         let created: ReferenceEvent =
             {
@@ -3343,7 +4108,13 @@ module RecordedReferenceStorage =
                     }
             }
 
-        let json = System.Text.Json.JsonSerializer.Serialize({| State = [| created |] |}, JsonSerializerOptions)
+        let deleted =
+            referenceDto.DeletedAt
+            |> Option.map (fun deletedAt ->
+                ({ Event = ReferenceEventType.LogicalDeleted(false, "recorded-reference-storage"); Metadata = { created.Metadata with Timestamp = deletedAt } }: ReferenceEvent))
+            |> Option.toArray
+
+        let json = System.Text.Json.JsonSerializer.Serialize({| State = Array.append [| created |] deleted |}, JsonSerializerOptions)
         System.Text.Json.JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, JsonSerializerOptions)
 
     /// The Reference types a query asks for, in parameter order: its @referenceType, or its @referenceType0, 1, and so on.
@@ -3356,8 +4127,9 @@ module RecordedReferenceStorage =
                 None)
         |> Seq.toArray
 
-    /// Answers a Reference query with the stored References of its types, newest first, in pages of the query's
-    /// MaxItemCount (100 when it sets none). Every stored Reference is on the queried branch. This evaluates no query text.
+    /// Answers a Reference query with the stored References of its types, in descending order of their stored timestamp text
+    /// as Cosmos sorts them, up to its @maxCount when it has one, in pages of the query's MaxItemCount (100 when it sets
+    /// none). Every stored Reference is on the queried branch. This evaluates no query text.
     let answer
         (references: ReferenceDto array)
         (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition)
@@ -3373,12 +4145,26 @@ module RecordedReferenceStorage =
             else
                 100
 
+        let maxCount =
+            queryDefinition.GetQueryParameters()
+            |> Seq.tryPick (fun struct (name, value) -> if name = "@maxCount" then Some(unbox<int> value) else None)
+            |> Option.defaultValue Int32.MaxValue
+
+        let storedTimestamp (referenceDto: ReferenceDto) =
+            System
+                .Text
+                .Json
+                .JsonSerializer
+                .Serialize(referenceDto.CreatedAt, JsonSerializerOptions)
+                .Trim('"')
+
         let rows =
             references
             |> Array.filter (fun referenceDto ->
                 referenceTypes
                 |> Array.contains (Grace.Shared.Utilities.getDiscriminatedUnionCaseName referenceDto.ReferenceType))
-            |> Array.sortByDescending (fun referenceDto -> referenceDto.CreatedAt)
+            |> Array.sortWith (fun left right -> String.CompareOrdinal(storedTimestamp right, storedTimestamp left))
+            |> Array.truncate maxCount
             |> Array.map (fun referenceDto -> box (storedRow referenceDto))
 
         if rows.Length = 0 then
@@ -3453,6 +4239,11 @@ type ReferenceReplayQueryProjectionTests() =
             Assert.That(referenceDto.ReferenceId, Is.EqualTo(save.ReferenceId))
             Assert.That(createdCorrelationId, Is.EqualTo("save-request"))
         }
+
+/// A Reference grain reference that Orleans can identify, for a turn-simulating test double.
+type IGatedReferenceActor =
+    inherit Grace.Actors.Interfaces.IReferenceActor
+    inherit Orleans.IGrainBase
 
 /// A PromotionSet grain reference that Orleans can identify, for a turn-simulating test double.
 type IGatedPromotionSetActor =
@@ -3529,7 +4320,10 @@ type BranchProjectionRebuildTests() =
                      ownerId,
                      organizationId,
                      repositoryId,
-                     permissions
+                     permissions,
+                     ResourceVisibility.Public,
+                     ResourceOwnership.RepositoryOwned,
+                     UserId String.Empty
                  )
              Metadata = metadata
          }: BranchEvent)
@@ -3566,23 +4360,33 @@ type BranchProjectionRebuildTests() =
                     promotionSetCalls.Value <- promotionSetCalls.Value + 1
 
                     match methodInfo.Name with
-                    | "Get" -> box (Task.FromResult dto)
-                    | "GetEvents" ->
-                        let events =
-                            match terminalReferenceId with
-                            | Some referenceId ->
-                                [
-                                    ({
-                                         Event = Grace.Types.PromotionSet.PromotionSetEventType.Applied referenceId
-                                         Metadata = EventMetadata.New correlationId GraceSystemUser
-                                     }: Grace.Types.PromotionSet.PromotionSetEvent)
-                                ]
-                            | None -> []
-
-                        box (Task.FromResult(List<Grace.Types.PromotionSet.PromotionSetEvent>(events) :> IReadOnlyList<_>))
+                    | "GetOutcome" ->
+                        box (
+                            Task.FromResult(
+                                Some
+                                    {
+                                        Grace.Actors.Interfaces.PromotionSetOutcome.CommittedStatus = dto.Status
+                                        Grace.Actors.Interfaces.PromotionSetOutcome.AppliedReferenceId = terminalReferenceId
+                                        Grace.Actors.Interfaces.PromotionSetOutcome.CommitPending = false
+                                    }
+                            )
+                        )
                     | name -> failwith $"Unexpected PromotionSet call {name}.")
 
             let promotionSetTurns = SimulatedGrainTurns("promotionset", TimeSpan.FromSeconds 30.0)
+            let referenceTurns = SimulatedGrainTurns("referenceactor", TimeSpan.FromSeconds 30.0)
+
+            /// A Reference grain. One that isn't stored on this branch answers as a live Promotion elsewhere, as a Rebase's base is.
+            let referenceGrain (referenceId: ReferenceId) =
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo _ ->
+                    match methodInfo.Name with
+                    | "Get" ->
+                        references
+                        |> Array.tryFind (fun referenceDto -> referenceDto.ReferenceId = referenceId)
+                        |> Option.defaultValue { promotion 0L [] with ReferenceId = referenceId; BranchId = Guid.NewGuid() }
+                        |> Task.FromResult
+                        |> box
+                    | name -> failwith $"Unexpected Reference call {name}.")
 
             let factory =
                 ActorTestHarness.grainFactory (fun grainInterface key ->
@@ -3590,6 +4394,10 @@ type BranchProjectionRebuildTests() =
                         let promotionSetId = unbox<Guid> key
                         let grainId = GrainId.Create(GrainType.Create("promotionset"), GrainIdKeyExtensions.CreateGuidKey(promotionSetId))
                         box (ActorTestHarness.turnGated<IGatedPromotionSetActor> promotionSetTurns grainId (promotionSetGrain promotionSetId))
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                        let referenceId = unbox<Guid> key
+                        let grainId = GrainId.Create(GrainType.Create("referenceactor"), GrainIdKeyExtensions.CreateGuidKey(referenceId))
+                        box (ActorTestHarness.turnGated<IGatedReferenceActor> referenceTurns grainId (referenceGrain referenceId))
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
@@ -3691,6 +4499,49 @@ type BranchProjectionRebuildTests() =
             Assert.That(promotionSetCalls, Is.EqualTo(0))
         }
 
+    /// A latest-Promotion read returns the newest Promotion that qualifies wherever it sits: on the first page, on either
+    /// side of the first page's end, or many pages on, including when a whole second of Promotions spans that end.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LatestReadFindsTheNewestQualifyingPromotionOnAnyPage() =
+        task {
+            // Three Promotions in each second, a tenth of a second apart, newest first.
+            let newestFirst =
+                [|
+                    for index in 0..149 ->
+                        let created = promotion (int64 (index / 3)) []
+                        { created with CreatedAt = created.CreatedAt.Plus(Duration.FromMilliseconds(int64 (index % 3) * 100L)) }
+                |]
+                |> Array.rev
+
+            let positions =
+                [|
+                    yield! [| 0..32 |]
+                    yield! [| 98..102 |]
+                    149
+                |]
+
+            for position in positions do
+                let expected = newestFirst[position]
+
+                let! latest, _ =
+                    RecordedReferenceStorage.withStoredReferences newestFirst (fun () ->
+                        Grace.Actors.Services.getLatestPromotionByPredicate repositoryId branchId (fun referenceDto ->
+                            referenceDto.CreatedAt <= expected.CreatedAt))
+
+                Assert.That(
+                    latest
+                    |> Option.map (fun referenceDto -> referenceDto.ReferenceId),
+                    Is.EqualTo(Some expected.ReferenceId),
+                    $"Newest qualifying Promotion at position {position}"
+                )
+
+            let! none, _ =
+                RecordedReferenceStorage.withStoredReferences newestFirst (fun () ->
+                    Grace.Actors.Services.getLatestPromotionByPredicate repositoryId branchId (fun _ -> false))
+
+            Assert.That(none.IsNone, Is.True, "No Promotion qualifies.")
+        }
+
     /// A main branch whose permissions are all off, with auto-rebase disabled and empty Commit, Checkpoint and Save slots,
     /// still has historical Promotions. Its latest-by-type read has no type to read, so it opens no query; Get after
     /// reactivation finds the newest Promotion through the paged Promotion query, which runs whatever the permissions.
@@ -3781,6 +4632,156 @@ type BranchProjectionRebuildTests() =
             Assert.That(queries.Length, Is.EqualTo(2), $"%A{queries}")
         }
 
+    /// Get after reactivation answers with the newest live Reference of each type, whatever order the types were created in
+    /// and however many newer References hide one of them. Each history mixes types unevenly, puts several References in the
+    /// same second with fractions whose stored text sorts out of time order, and deletes some, including long newest runs.
+    /// The expected answer comes from the whole history, not from any query.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildNamesTheNewestLiveReferenceOfEachTypeInAnyHistory() =
+        task {
+            let types =
+                [|
+                    ReferenceType.Save
+                    ReferenceType.Commit
+                    ReferenceType.Checkpoint
+                    ReferenceType.Tag
+                    ReferenceType.External
+                    ReferenceType.Rebase
+                |]
+
+            for seed in 1..150 do
+                let random = Random(seed)
+                let count = random.Next(0, 90)
+                // A low exponent spreads the types evenly. A high one leaves some with a single old Reference or none.
+                let skew = 1.0 + random.NextDouble() * 5.0
+                let perSecond = random.Next(1, 8)
+                let deletedNewest = if random.Next 3 = 0 then random.Next(0, count + 1) else 0
+                let basePromotion = promotion 0L []
+
+                let history =
+                    [|
+                        for index in 1..count do
+                            let referenceType =
+                                types[int (
+                                    Math.Pow(random.NextDouble(), skew)
+                                    * float types.Length
+                                )]
+
+                            let created = promotion (int64 (1 + index / perSecond)) []
+
+                            let deleted = index > count - deletedNewest || random.Next 6 = 0
+
+                            { created with
+                                ReferenceType = referenceType
+                                CreatedAt = created.CreatedAt.Plus(Duration.FromMilliseconds(int64 (random.Next 10) * 100L))
+                                DeletedAt = if deleted then Some created.CreatedAt else None
+                                Links =
+                                    if referenceType = ReferenceType.Rebase then
+                                        [
+                                            ReferenceLinkType.BasedOn(Guid.NewGuid())
+                                        ]
+                                    else
+                                        []
+                            }
+                    |]
+
+                /// The newest live Reference among these, by creation time and then ReferenceId.
+                let newest references =
+                    references
+                    |> Array.filter (fun (referenceDto: ReferenceDto) -> referenceDto.DeletedAt.IsNone)
+                    |> Array.sortBy (fun referenceDto -> referenceDto.CreatedAt, referenceDto.ReferenceId)
+                    |> Array.tryLast
+
+                let newestId references =
+                    newest references
+                    |> Option.map (fun referenceDto -> referenceDto.ReferenceId)
+                    |> Option.defaultValue ReferenceId.Empty
+
+                let ofType referenceType =
+                    history
+                    |> Array.filter (fun referenceDto -> referenceDto.ReferenceType = referenceType)
+
+                let expectedBase =
+                    match newest (ofType ReferenceType.Rebase) with
+                    | Some rebase ->
+                        rebase.Links
+                        |> Seq.pick (fun link ->
+                            match link with
+                            | ReferenceLinkType.BasedOn referenceId -> Some referenceId
+                            | _ -> None)
+                    | None -> basePromotion.ReferenceId
+
+                let! outcome, queries, _, _ =
+                    getAfterReactivationWith
+                        [|
+                            ReferenceType.Promotion
+                            ReferenceType.Commit
+                            ReferenceType.Checkpoint
+                            ReferenceType.Save
+                            ReferenceType.Tag
+                            ReferenceType.External
+                        |]
+                        []
+                        (Array.append [| basePromotion |] history)
+                        (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+                match outcome with
+                | Error ex -> Assert.Fail($"Seed {seed}: Branch.Get failed after reactivation: {ex}. Queries read: %A{queries}")
+                | Ok branchDto ->
+                    let answered =
+                        [
+                            branchDto.LatestSave.ReferenceId
+                            branchDto.LatestCommit.ReferenceId
+                            branchDto.LatestCheckpoint.ReferenceId
+                            branchDto.LatestPromotion.ReferenceId
+                            branchDto.LatestReference.ReferenceId
+                            branchDto.BasedOn.ReferenceId
+                        ]
+
+                    let expected =
+                        [
+                            newestId (ofType ReferenceType.Save)
+                            newestId (ofType ReferenceType.Commit)
+                            newestId (ofType ReferenceType.Checkpoint)
+                            basePromotion.ReferenceId
+                            newestId (Array.append [| basePromotion |] history)
+                            expectedBase
+                        ]
+
+                    Assert.That(
+                        answered,
+                        Is.EqualTo expected,
+                        $"Seed {seed}, {count} References: Save, Commit, Checkpoint, Promotion, latest, base. Queries read: %A{queries}"
+                    )
+        }
+
+    /// A Branch with few References answers Get after reactivation from two queries: one for its newest References of
+    /// every type, and one for its Promotions. Types with no Reference add none, because the first query returned everything.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RebuildOfAShortHistoryOpensTwoQueries() =
+        task {
+            let save = { promotion 1L [] with ReferenceType = ReferenceType.Save }
+
+            let! outcome, queries, _, _ =
+                getAfterReactivationWith
+                    [|
+                        ReferenceType.Promotion
+                        ReferenceType.Commit
+                        ReferenceType.Checkpoint
+                        ReferenceType.Save
+                        ReferenceType.Tag
+                    |]
+                    []
+                    [| promotion 0L []; save |]
+                    (fun _ -> failwith "Ordinary Promotions belong to no PromotionSet.")
+
+            match outcome with
+            | Ok branchDto -> Assert.That(branchDto.LatestReference.ReferenceId, Is.EqualTo(save.ReferenceId))
+            | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex}.")
+
+            Assert.That(queries.Length, Is.EqualTo(2), $"%A{queries}")
+        }
+
     /// A PromotionSet succeeded and recorded its terminal step, the branch's newest Promotion, over older ordinary
     /// Promotions. Get after reactivation projects the terminal step, reading the set once (Get and GetEvents).
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -3809,7 +4810,7 @@ type BranchProjectionRebuildTests() =
             | Error ex -> Assert.Fail($"Branch.Get failed after reactivation: {ex.Message}. Queries read: %A{queries}")
 
             Assert.That(promotionQueries queries, Is.EqualTo(onlyThePagedPromotionQuery 1), $"%A{queries}")
-            Assert.That(promotionSetCalls, Is.EqualTo(2), "One PromotionSet read: Get and GetEvents.")
+            Assert.That(promotionSetCalls, Is.EqualTo(1), "Read status and terminal together.")
         }
 
 /// #1191 through the real connect boundary route. A new repository's main branch keeps only Created in its durable
@@ -3845,7 +4846,13 @@ type FreshRepositoryDefaultConnectTests() =
 
     let oneFile (name: string) =
         [
-            FileVersion.CreateWithHashes (RelativePath name) (Sha256Hash $"{name}-sha256") (Blake3Hash $"{name}-blake3") String.Empty false 1L
+            FileVersion.CreateWithHashes
+                (RelativePath name)
+                (Sha256Hash $"{name}-sha256")
+                (Grace.Shared.ContentAddress.computeBlake3Hex (Encoding.UTF8.GetBytes name))
+                String.Empty
+                false
+                1L
         ]
 
     let emptyRoot = root emptyRootId "empty-root-sha256" "empty-root-blake3" []
@@ -3886,7 +4893,10 @@ type FreshRepositoryDefaultConnectTests() =
                 ReferenceType.Promotion
                 ReferenceType.Tag
                 ReferenceType.External
-            |]
+            |],
+            ResourceVisibility.Private,
+            ResourceOwnership.RepositoryOwned,
+            UserId String.Empty
         )
 
     let promoted (referenceDto: ReferenceDto) =
@@ -3912,9 +4922,15 @@ type FreshRepositoryDefaultConnectTests() =
 
     let defaultParameters () = GetReferenceMaterializationBoundaryParameters()
 
-    /// Runs the real GetReferenceMaterializationBoundary handler over these Branch and DirectoryVersion grains and returns
-    /// the status, the body, and how many times the route read the Branch. Reading the Branch's events fails the test.
-    let runRoute (parameters: GetReferenceMaterializationBoundaryParameters) (branchGet: unit -> Task<BranchDto>) (roots: DirectoryVersion list) =
+    /// Runs the real GetReferenceMaterializationBoundary handler over these Branch and DirectoryVersion grains, as the
+    /// signed-in caller when one is given, and returns the status, the body, and how many times the route read the
+    /// Branch. Reading the Branch's events fails the test. The caller holds no RepositoryAdmin and no Branch-scope role.
+    let runRouteAs
+        (caller: string option)
+        (parameters: GetReferenceMaterializationBoundaryParameters)
+        (branchGet: unit -> Task<BranchDto>)
+        (roots: DirectoryVersion list)
+        =
         task {
             let branchGets = ref 0
 
@@ -3955,15 +4971,44 @@ type FreshRepositoryDefaultConnectTests() =
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
+            let evaluator =
+                { new Grace.Server.Security.IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in the direct handler."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in the direct handler."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
+
+                    member _.CheckAsync(_, _, _, _) =
+                        Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no Repository administration."))
+                }
+
             use services =
                 ServiceCollection()
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
+                    .AddSingleton<Grace.Server.Security.IBranchScopeRoleReader>(
+                        { new Grace.Server.Security.IBranchScopeRoleReader with
+                            member _.ReadCandidatesAsync(_, _, _) = Task.FromResult Set.empty
+                            member _.ReadAssignmentsAsync(_, _) = Task.FromResult []
+                        }
+                    )
                     .BuildServiceProvider()
 
             let context = DefaultHttpContext()
             context.RequestServices <- services
             context.Items[ Grace.Shared.Constants.CorrelationId ] <- "fresh-connect-1191"
+
+            caller
+            |> Option.iter (fun userId ->
+                context.User <-
+                    System.Security.Claims.ClaimsPrincipal(
+                        System.Security.Claims.ClaimsIdentity(
+                            [
+                                System.Security.Claims.Claim(Grace.Server.Security.PrincipalMapper.GraceUserIdClaim, userId)
+                            ],
+                            "test"
+                        )
+                    ))
 
             context.Items[ nameof GraceIds ] <-
                 { GraceIds.Default with
@@ -4005,6 +5050,9 @@ type FreshRepositoryDefaultConnectTests() =
 
             return context.Response.StatusCode, Encoding.UTF8.GetString(response.ToArray()), branchGets.Value
         }
+
+    /// Runs the route with no signed-in caller.
+    let runRoute parameters branchGet roots = runRouteAs None parameters branchGet roots
 
     let decodeBoundary body =
         (Grace.Shared.Utilities.deserialize<GraceReturnValue<ReferenceMaterializationBoundaryDto>> body)
@@ -4063,9 +5111,18 @@ type FreshRepositoryDefaultConnectTests() =
             |> Option.defaultValue ReferenceDto.Default
             |> Task.FromResult
 
-        (Grace.Actors.Branch.projectLatestReferences durable durable referenceTypes queried (Some latestPromotion) readReference)
+        (Grace.Actors.Branch.projectLatestReferences
+            durable
+            durable
+            ReferenceId.Empty
+            referenceTypes
+            queried
+            (Some latestPromotion)
+            (fun promotionSetId -> failwith $"Unexpected read of PromotionSet {promotionSetId}.")
+            readReference)
             .GetAwaiter()
             .GetResult()
+        |> fst
 
     /// Default Connect through the real route after real Branch transitions: the Branch projection the transitions
     /// leave, over stored References. Default Connect reads the Branch once and opens one Rebase query, then offers the
@@ -4275,7 +5332,7 @@ type FreshRepositoryDefaultConnectTests() =
                         queries,
                         Is.EqualTo(
                             [|
-                                ({ ReferenceType = "Rebase"; PageSize = 0; Pages = 1 }: RecordedReferenceStorage.QueryRead)
+                                ({ ReferenceType = "Rebase"; PageSize = 10; Pages = 1 }: RecordedReferenceStorage.QueryRead)
                             |]
                         ),
                         "Default Connect opens exactly one Rebase query and no other query."
@@ -4359,15 +5416,16 @@ type FreshRepositoryDefaultConnectTests() =
 
             Assert.That(
                 queries
-                |> Array.filter (fun query -> query.ReferenceType = "Rebase")
-                |> Array.length,
-                Is.EqualTo(2),
-                $"The rebuild's latest-Rebase read and default Connect's Rebase query: %A{queries}"
+                |> Array.map (fun query -> query.ReferenceType)
+                |> Array.filter (fun referenceType -> referenceType <> "Promotion"),
+                Is.EqualTo([| "Tag+External+Rebase"; "Rebase" |]),
+                $"The rebuild's one read of its other types, then default Connect's Rebase query: %A{queries}"
             )
         }
 
     /// The explicit Promotion selector is unchanged by the default's precedence: with a Rebase newer than every
-    /// Promotion, it still offers the newest Promotion, reads no Branch and opens no Rebase query.
+    /// Promotion, it still offers the newest Promotion, reads the Branch once to authorize the caller (decision 37A),
+    /// and opens no Rebase query.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ExplicitPromotionSelectionIgnoresANewerRebase() =
         task {
@@ -4375,7 +5433,10 @@ type FreshRepositoryDefaultConnectTests() =
             let parameters = GetReferenceMaterializationBoundaryParameters()
             parameters.ReferenceType <- "Promotion"
 
-            let noBranchRead () = Task.FromException<BranchDto>(InvalidOperationException("The explicit Promotion selector reads no Branch."))
+            let live =
+                projection [ created
+                             promoted initialPromotion
+                             promoted laterPromotion ]
 
             let! (status, body, branchGets), container =
                 RecordedReferenceStorage.withStoredReferences
@@ -4384,13 +5445,13 @@ type FreshRepositoryDefaultConnectTests() =
                         laterPromotion
                         rebase
                     |]
-                    (fun () -> runRoute parameters noBranchRead [ emptyRoot; laterRoot; savedRoot ])
+                    (fun () -> runRoute parameters (fun () -> Task.FromResult live) [ emptyRoot; laterRoot; savedRoot ])
 
             Assert.That(status, Is.EqualTo(200), body)
             let boundary = decodeBoundary body
             Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
             Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
-            Assert.That(branchGets, Is.EqualTo(0))
+            Assert.That(branchGets, Is.EqualTo(1))
 
             Assert.That(
                 RecordedReferenceStorage.queriesRead container
@@ -4467,7 +5528,7 @@ type FreshRepositoryDefaultConnectTests() =
     /// The explicit Promotion selector through the real route, over stored rows: the initial Promotion, then 500 steps of
     /// a PromotionSet that failed before writing a terminal. The route opens one Promotion query, newest first, in
     /// 100-row pages from the Repository and Reference prefix, with no TOP; it reads all six pages to reach the initial Promotion
-    /// and offers it, without reading the Branch.
+    /// and offers it, after one Branch read that authorizes the caller (decision 37A).
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.ExplicitPromotionRoutePagesOneBoundedPartitionQuery() =
         task {
@@ -4487,16 +5548,18 @@ type FreshRepositoryDefaultConnectTests() =
             let parameters = GetReferenceMaterializationBoundaryParameters()
             parameters.ReferenceType <- "Promotion"
 
-            let noBranchRead () = Task.FromException<BranchDto>(InvalidOperationException("The explicit Promotion selector reads no Branch."))
+            let live =
+                projection [ created
+                             promoted initialPromotion ]
 
             let! (status, body, branchGets), container =
                 RecordedReferenceStorage.withStoredReferences (Array.append [| initialPromotion |] steps) (fun () ->
-                    runRoute parameters noBranchRead [ emptyRoot ])
+                    runRoute parameters (fun () -> Task.FromResult live) [ emptyRoot ])
 
             let queries = RecordedReferenceStorage.queriesRead container
 
             Assert.That(status, Is.EqualTo(200), body)
-            Assert.That(branchGets, Is.EqualTo(0))
+            Assert.That(branchGets, Is.EqualTo(1))
             let boundary = decodeBoundary body
             Assert.That(boundary.DirectoryId, Is.EqualTo(emptyRootId))
             Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor initialPromotion.CreatedAt))
@@ -4521,6 +5584,70 @@ type FreshRepositoryDefaultConnectTests() =
             Assert.That(parameters["@grainType"], Is.EqualTo(Grace.Actors.Constants.StateName.Reference))
         }
 
+    /// An explicit selector on a contributor-owned private Branch (decision 37A). An outside reader with no Repository
+    /// administration and no Branch-scope role gets the answer a missing Branch gets, after one Branch read and before
+    /// any Reference query. The Branch's creator gets the newest Promotion, as an authorized selection always has.
+    [<TestCase("outside-reader")>]
+    [<TestCase("creator")>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ExplicitSelectorAuthorizesTheCallerAgainstTheBranchBeforeSelecting(caller: string) =
+        task {
+            let creatorUserId = "creator-1313"
+
+            let contributorCreated =
+                BranchEventType.Created(
+                    branchId,
+                    BranchName "contributor-1313",
+                    DefaultParentBranchId,
+                    ReferenceId.Empty,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    [| ReferenceType.Promotion |],
+                    ResourceVisibility.Private,
+                    ResourceOwnership.ContributorOwned,
+                    UserId creatorUserId
+                )
+
+            let live =
+                projection [ contributorCreated
+                             promoted initialPromotion
+                             promoted laterPromotion ]
+
+            let parameters = GetReferenceMaterializationBoundaryParameters()
+            parameters.ReferenceType <- "Promotion"
+            let callerUserId = if caller = "creator" then creatorUserId else "outsider-1313"
+
+            let! (status, body, branchGets), container =
+                RecordedReferenceStorage.withStoredReferences [| initialPromotion; laterPromotion |] (fun () ->
+                    runRouteAs (Some callerUserId) parameters (fun () -> Task.FromResult live) [ emptyRoot; laterRoot ])
+
+            let queries = RecordedReferenceStorage.queriesRead container
+            Assert.That(branchGets, Is.EqualTo(1))
+
+            if caller = "creator" then
+                Assert.That(status, Is.EqualTo(200), body)
+                let boundary = decodeBoundary body
+                Assert.That(boundary.DirectoryId, Is.EqualTo(laterRootId))
+                Assert.That(boundary.EventCursor, Is.EqualTo(Grace.Server.Branch.referenceEventCursor laterPromotion.CreatedAt))
+
+                Assert.That(
+                    queries
+                    |> Array.map (fun query -> query.ReferenceType),
+                    Is.EqualTo([| "Promotion" |])
+                )
+            else
+                Assert.That(status, Is.EqualTo(404), body)
+
+                Assert.That(
+                    (Grace.Shared.Utilities.deserialize<GraceError> body)
+                        .Error,
+                    Is.EqualTo(Grace.Server.Security.EntityNotFound.Message)
+                )
+
+                Assert.That(queries, Is.Empty, "No Reference is selected for a caller who can't observe the Branch.")
+        }
+
     /// A reactivated main branch whose Promotion query found nothing folds to a projection Branch.Get refuses to return.
     /// The route answers "no boundary", not a server error.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
@@ -4538,11 +5665,6 @@ type FreshRepositoryDefaultConnectTests() =
             Assert.That(body, Does.Contain(noOrderedBoundary))
             Assert.That(branchGets, Is.EqualTo(1))
         }
-
-/// A Reference grain reference that Orleans can identify, for a turn-simulating test double.
-type IGatedReferenceActor =
-    inherit Grace.Actors.Interfaces.IReferenceActor
-    inherit Orleans.IGrainBase
 
 /// Drives the real Branch grain through its normal command entry point with an exact Save retry.
 [<NonParallelizable>]
@@ -4587,7 +5709,10 @@ type BranchExactSaveRetryTests() =
                      ownerId,
                      organizationId,
                      repositoryId,
-                     [| ReferenceType.Save |]
+                     [| ReferenceType.Save |],
+                     ResourceVisibility.Public,
+                     ResourceOwnership.RepositoryOwned,
+                     UserId String.Empty
                  )
              Metadata = metadata
          }: BranchEvent)
@@ -4753,6 +5878,382 @@ type BranchExactSaveRetryTests() =
             )
         }
 
+/// One Branch's stored history, Reference grains and latest-Reference query for driving the real Branch grain across
+/// turns and activations (#1189). The Branch was created on `creationBase` with Save and Promotion enabled and then
+/// enabled auto-rebase, so recomputation reads Rebases. Each Reference the grain creates is one second newer than the
+/// last. A Rebase named in `LoseResponseOf` is stored but its caller sees a failure, as when a response is lost. The
+/// query returns every stored Reference except those `HiddenFromQuery` names, as when it hasn't caught up.
+type RebaseRetryWorld(repositoryId: RepositoryId, branchId: BranchId, creationBase: ReferenceDto, parentReferences: ReferenceDto list) =
+    let references = Dictionary<ReferenceId, ReferenceDto>()
+    let loseResponseOf = HashSet<ReferenceId>()
+    let hiddenFromQuery = HashSet<ReferenceId>()
+    let mutable clock = creationBase.CreatedAt.Plus(Duration.FromMinutes 1L)
+
+    let branchDocument =
+        StoredGrainDocument<List<BranchEvent>>(
+            (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
+            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<BranchEvent>> (unbox<string> document)),
+            (fun () -> List<BranchEvent>())
+        )
+
+    do
+        for referenceDto in creationBase :: parentReferences do
+            references[referenceDto.ReferenceId] <- referenceDto
+
+        let createdMetadata = EventMetadata.New "rebase-retry-created" GraceSystemUser
+        createdMetadata.Properties[ "basedOnReferenceDto" ] <- Grace.Shared.Utilities.serialize creationBase
+
+        let created: BranchEvent =
+            {
+                Event =
+                    BranchEventType.Created(
+                        branchId,
+                        BranchName "rebase-retry",
+                        creationBase.BranchId,
+                        creationBase.ReferenceId,
+                        creationBase.OwnerId,
+                        creationBase.OrganizationId,
+                        repositoryId,
+                        [|
+                            ReferenceType.Promotion
+                            ReferenceType.Save
+                        |],
+                        ResourceVisibility.Public,
+                        ResourceOwnership.RepositoryOwned,
+                        UserId String.Empty
+                    )
+                Metadata = createdMetadata
+            }
+
+        let autoRebase: BranchEvent =
+            { Event = BranchEventType.EnabledAutoRebase true; Metadata = EventMetadata.New "rebase-retry-auto-rebase" GraceSystemUser }
+
+        branchDocument.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ created; autoRebase ]))))
+
+    /// Stores a Create the first time, one second after the previous one, and answers a repeat with what it stored.
+    let create referenceCommand =
+        match referenceCommand with
+        | ReferenceCommand.Create (createdId,
+                                   createdOwnerId,
+                                   createdOrganizationId,
+                                   createdRepositoryId,
+                                   createdBranchId,
+                                   directoryId,
+                                   createdSha256Hash,
+                                   createdBlake3Hash,
+                                   referenceType,
+                                   referenceText,
+                                   links,
+                                   _) ->
+            if not (references.ContainsKey createdId) then
+                clock <- clock.Plus(Duration.FromSeconds 1L)
+
+                references[createdId] <- { ReferenceDto.Default with
+                                             ReferenceId = createdId
+                                             OwnerId = createdOwnerId
+                                             OrganizationId = createdOrganizationId
+                                             RepositoryId = createdRepositoryId
+                                             BranchId = createdBranchId
+                                             DirectoryId = directoryId
+                                             Sha256Hash = createdSha256Hash
+                                             Blake3Hash = createdBlake3Hash
+                                             ReferenceType = referenceType
+                                             ReferenceText = referenceText
+                                             Links = links
+                                             CreatedAt = clock
+                                             UpdatedAt = Some clock
+                                         }
+
+                createdId, true
+            else
+                createdId, false
+        | other -> failwith $"Unexpected Reference command {other}."
+
+    let referenceTurns = SimulatedGrainTurns("referenceactor", TimeSpan.FromSeconds 30.0)
+
+    /// A recording Reference grain over the stored References. Reference publication needs Service Bus, which the grain
+    /// test process doesn't have.
+    let referenceGrain (referenceId: ReferenceId) =
+        ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo arguments ->
+            match methodInfo.Name with
+            | "Exists" -> box (Task.FromResult(references.ContainsKey referenceId))
+            | "Get" ->
+                match references.TryGetValue referenceId with
+                | true, referenceDto -> box (Task.FromResult referenceDto)
+                | _ -> box (Task.FromResult ReferenceDto.Default)
+            | "Handle" ->
+                let createdId, isNew = create (arguments[0] :?> ReferenceCommand)
+
+                if isNew && loseResponseOf.Contains createdId then
+                    box (Task.FromException<GraceResult<ReferenceDto>>(TimeoutException "The Reference was stored but its response was lost."))
+                else
+                    box (Task.FromResult(Ok(GraceReturnValue.Create references[createdId] "rebase-retry"): GraceResult<ReferenceDto>))
+            | name -> failwith $"Unexpected Reference call {name}.")
+
+    let grainFactory =
+        ActorTestHarness.grainFactory (fun grainInterface key ->
+            if grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
+                let referenceId = unbox<Guid> key
+                let grainId = GrainId.Create(GrainType.Create("referenceactor"), GrainIdKeyExtensions.CreateGuidKey(referenceId))
+                box (ActorTestHarness.turnGated<IGatedReferenceActor> referenceTurns grainId (referenceGrain referenceId))
+            else
+                failwith $"Unexpected grain {grainInterface.Name}.")
+
+    /// Rebases whose Create is stored but whose caller sees a failure.
+    member _.LoseResponseOf = loseResponseOf
+
+    /// References the latest-Reference query doesn't return yet.
+    member _.HiddenFromQuery = hiddenFromQuery
+
+    /// The Reference stored under an ID.
+    member _.Reference referenceId = references[referenceId]
+
+    /// How many times the Branch's stored history was written.
+    member _.BranchWrites = branchDocument.Writes
+
+    /// Runs `body` with the actor context and the latest-Reference query pointed at this world. `activate` starts a
+    /// new activation of the real Branch grain over its stored history, as Orleans does after deactivation.
+    member _.Run(body: (unit -> Grace.Actors.Interfaces.IBranchActor) -> Task) =
+        task {
+
+            let activate () =
+                let grain = Grace.Actors.Branch.BranchActor(branchDocument.Activate())
+
+                ActorTestHarness.attachGrain
+                    grain
+                    (GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId)))
+                    grainFactory
+                    ignore
+
+                (grain.OnActivateAsync CancellationToken.None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                grain :> Grace.Actors.Interfaces.IBranchActor
+
+            let container =
+                Grace.Server.Unit.Tests.RecordingReferenceContainer (fun queryDefinition options ->
+                    let visible =
+                        references.Values
+                        |> Seq.filter (fun referenceDto ->
+                            referenceDto.BranchId = branchId
+                            && not (hiddenFromQuery.Contains referenceDto.ReferenceId))
+                        |> Seq.toArray
+
+                    RecordedReferenceStorage.answer visible queryDefinition options)
+
+            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+            let previousContainer = Grace.Actors.Context.cosmosContainer
+
+            try
+                Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                Grace.Actors.Context.setCosmosContainer container
+                do! ActorTestHarness.withActorContext grainFactory (fun () -> body activate)
+            finally
+                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                Grace.Actors.Context.setCosmosContainer previousContainer
+        }
+
+/// Drives the real Branch grain's Handle and Get through Rebases, exact Rebase retries, a Save and a Promotion, across
+/// turns and activations, while the latest-Reference query lags (#1189, Decision 33A). A retried Rebase is compared with
+/// the latest Rebase the activation knows; a later Promotion keeps the base; a newer Save doesn't decide it.
+[<NonParallelizable>]
+type BranchRebaseRetryAcrossTurnsTests() =
+    let repositoryId = Guid.Parse("11111111-1189-4000-8000-0000000033a0")
+    let ownerId = Guid.Parse("22222222-1189-4000-8000-0000000033a0")
+    let organizationId = Guid.Parse("33333333-1189-4000-8000-0000000033a0")
+    let branchId = Guid.Parse("44444444-1189-4000-8000-0000000033a0")
+    let parentBranchId = Guid.Parse("55555555-1189-4000-8000-0000000033a0")
+    let start = Instant.FromUtc(2026, 12, 20, 12, 0, 0)
+
+    let firstRebaseId = Guid.Parse("c1c1c1c1-1189-4000-8000-0000000033a0")
+    let secondRebaseId = Guid.Parse("c2c2c2c2-1189-4000-8000-0000000033a0")
+    let saveId = Guid.Parse("d1d1d1d1-1189-4000-8000-0000000033a0")
+    let promotionId = Guid.Parse("e1e1e1e1-1189-4000-8000-0000000033a0")
+
+    /// A Promotion on the parent Branch that this Branch can be created or rebased on.
+    let parentPromotion (identity: string) (seconds: int64) =
+        let at = start.Plus(Duration.FromSeconds seconds)
+
+        { ReferenceDto.Default with
+            ReferenceId = Guid.Parse identity
+            OwnerId = ownerId
+            OrganizationId = organizationId
+            RepositoryId = repositoryId
+            BranchId = parentBranchId
+            DirectoryId = Guid.Parse identity
+            Sha256Hash = Sha256Hash $"parent-sha256-{seconds}"
+            Blake3Hash = Blake3Hash $"parent-blake3-{seconds}"
+            ReferenceType = ReferenceType.Promotion
+            ReferenceText = ReferenceText $"parent promotion {seconds}"
+            CreatedAt = at
+            UpdatedAt = Some at
+        }
+
+    let creationBase = parentPromotion "b0b0b0b0-1189-4000-8000-0000000033a0" 0L
+    let firstBase = parentPromotion "b1b1b1b1-1189-4000-8000-0000000033a0" 1L
+    let secondBase = parentPromotion "b2b2b2b2-1189-4000-8000-0000000033a0" 2L
+
+    let newWorld () = RebaseRetryWorld(repositoryId, branchId, creationBase, [ firstBase; secondBase ])
+
+    let metadata (correlationId: string) = EventMetadata.New correlationId "user:test"
+
+    let rebase referenceId (target: ReferenceDto) = BranchCommand.Rebase(referenceId, target.ReferenceId)
+
+    let save () =
+        BranchCommand.Save(
+            saveId,
+            Guid.Parse("d2d2d2d2-1189-4000-8000-0000000033a0"),
+            Sha256Hash "save-sha256",
+            Blake3Hash "save-blake3",
+            ReferenceText "save",
+            None
+        )
+
+    let promote () =
+        BranchCommand.Promote(
+            promotionId,
+            Guid.Parse("e2e2e2e2-1189-4000-8000-0000000033a0"),
+            Sha256Hash "promotion-sha256",
+            Blake3Hash "promotion-blake3",
+            ReferenceText "promotion",
+            None,
+            ReferenceId.Empty
+        )
+
+    /// Handles a command and fails the test unless the outcome is the expected one.
+    let handle (branch: Grace.Actors.Interfaces.IBranchActor) command (correlationId: string) (expectOk: bool) =
+        task {
+            let! result = branch.Handle command (metadata correlationId)
+            Assert.That(Result.isOk result, Is.EqualTo(expectOk), $"{correlationId}: {result}")
+        }
+
+    /// Rebases onto the first base, then onto the second, whose Rebase is stored but whose response is lost, so this
+    /// activation still has the first Rebase's base. Then `between` runs and a Get recomputes, so the next Get returns
+    /// what the exact retry of the second Rebase decided rather than another recomputation. Returns the Get before the
+    /// retry and the Get after it.
+    let rebaseLoseSecondThenRetry (world: RebaseRetryWorld) (branch: Grace.Actors.Interfaces.IBranchActor) (between: unit -> Task) =
+        task {
+            world.LoseResponseOf.Add secondRebaseId |> ignore
+            do! handle branch (rebase firstRebaseId firstBase) "rebase-first" true
+            do! handle branch (rebase secondRebaseId secondBase) "rebase-second" false
+            do! between ()
+            let! beforeRetry = branch.Get "get-before-retry"
+            do! handle branch (rebase secondRebaseId secondBase) "rebase-second-retry" true
+            let! afterRetry = branch.Get "get-after-retry"
+            return beforeRetry, afterRetry
+        }
+
+    /// A Save made after the second Rebase records work and doesn't decide the base: the exact retry of the second
+    /// Rebase, newer than the first Rebase the Branch knows, moves BasedOn to the second base while the query still
+    /// returns the first Rebase.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.NewerSaveDoesNotStopTheRetriedRebaseFromSettingTheBase() =
+        task {
+            let world = newWorld ()
+            world.HiddenFromQuery.Add secondRebaseId |> ignore
+            let observed = ref (BranchDto.Default, BranchDto.Default)
+
+            do!
+                world.Run (fun activate ->
+                    task {
+                        let branch = activate ()
+                        let! observedGets = rebaseLoseSecondThenRetry world branch (fun () -> handle branch (save ()) "save-after-second-rebase" true)
+                        observed.Value <- observedGets
+                    })
+
+            let beforeRetry, afterRetry = observed.Value
+            Assert.That(beforeRetry.BasedOn.ReferenceId, Is.EqualTo(firstBase.ReferenceId))
+            Assert.That(beforeRetry.LatestReference.ReferenceId, Is.EqualTo(saveId))
+            Assert.That(world.Reference(saveId).CreatedAt, Is.GreaterThan(world.Reference(secondRebaseId).CreatedAt))
+            Assert.That(afterRetry.LatestSave.ReferenceId, Is.EqualTo(saveId))
+            Assert.That(afterRetry.BasedOn.ReferenceId, Is.EqualTo(secondBase.ReferenceId), "The newer Save decided the Branch base.")
+            Assert.That(world.BranchWrites, Is.EqualTo(0), "Rebase, Save and the retry write no Branch history.")
+        }
+
+    /// Control: a Promotion made after the second Rebase takes precedence, so the exact retry of the second Rebase leaves
+    /// BasedOn on the Promotion.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.LaterPromotionKeepsTheBaseOverTheRetriedRebase() =
+        task {
+            let world = newWorld ()
+            world.HiddenFromQuery.Add secondRebaseId |> ignore
+            let observed = ref (BranchDto.Default, BranchDto.Default)
+
+            do!
+                world.Run (fun activate ->
+                    task {
+                        let branch = activate ()
+                        let! observedGets = rebaseLoseSecondThenRetry world branch (fun () -> handle branch (promote ()) "promote-after-second-rebase" true)
+                        observed.Value <- observedGets
+                    })
+
+            let beforeRetry, afterRetry = observed.Value
+            Assert.That(beforeRetry.BasedOn.ReferenceId, Is.EqualTo(promotionId))
+            Assert.That(world.Reference(promotionId).CreatedAt, Is.GreaterThan(world.Reference(secondRebaseId).CreatedAt))
+            Assert.That(afterRetry.LatestPromotion.ReferenceId, Is.EqualTo(promotionId))
+            Assert.That(afterRetry.BasedOn.ReferenceId, Is.EqualTo(promotionId), "The retried Rebase replaced a later Promotion as the base.")
+        }
+
+    /// After reactivation, the first Get learns the second Rebase from the query, so an exact retry of the older first
+    /// Rebase doesn't move BasedOn back. The Get after the retry doesn't recompute, so it shows what the retry decided.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetryOfAnOlderRebaseAfterReactivationKeepsTheBaseTheQueryRestored() =
+        task {
+            let world = newWorld ()
+            let observed = ref (BranchDto.Default, BranchDto.Default)
+
+            do!
+                world.Run (fun activate ->
+                    task {
+                        let first = activate ()
+                        do! handle first (rebase firstRebaseId firstBase) "rebase-first" true
+                        do! handle first (rebase secondRebaseId secondBase) "rebase-second" true
+
+                        let reactivated = activate ()
+                        let! restored = reactivated.Get "get-after-reactivation"
+                        do! handle reactivated (rebase firstRebaseId firstBase) "rebase-first-retry" true
+                        let! afterRetry = reactivated.Get "get-after-retry"
+                        observed.Value <- (restored, afterRetry)
+                    })
+
+            let restored, afterRetry = observed.Value
+            Assert.That(restored.BasedOn.ReferenceId, Is.EqualTo(secondBase.ReferenceId))
+            Assert.That(afterRetry.BasedOn.ReferenceId, Is.EqualTo(secondBase.ReferenceId), "The older Rebase's retry moved BasedOn back.")
+        }
+
+    /// The limit of what survives reactivation. A new activation knows no Rebase until a Get reads the query. When an
+    /// exact retry of the older first Rebase arrives before that, and the query hasn't caught up with the second Rebase,
+    /// nothing the activation holds names the second Rebase, so BasedOn is the first base. A Get after the query catches
+    /// up restores the second base. Closing that window needs saved state, which Decision 33A rules out.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RetryOfAnOlderRebaseBeforeAnyGetAfterReactivationWaitsForTheQuery() =
+        task {
+            let world = newWorld ()
+            let observed = ref (BranchDto.Default, BranchDto.Default)
+
+            do!
+                world.Run (fun activate ->
+                    task {
+                        let first = activate ()
+                        do! handle first (rebase firstRebaseId firstBase) "rebase-first" true
+                        do! handle first (rebase secondRebaseId secondBase) "rebase-second" true
+
+                        let reactivated = activate ()
+                        world.HiddenFromQuery.Add secondRebaseId |> ignore
+                        do! handle reactivated (rebase firstRebaseId firstBase) "rebase-first-retry" true
+                        let! whileLagging = reactivated.Get "get-while-query-lags"
+                        world.HiddenFromQuery.Clear()
+                        do! reactivated.MarkForRecompute "mark-after-query-catches-up"
+                        let! caughtUp = reactivated.Get "get-after-query-catches-up"
+                        observed.Value <- (whileLagging, caughtUp)
+                    })
+
+            let whileLagging, caughtUp = observed.Value
+            Assert.That(whileLagging.BasedOn.ReferenceId, Is.EqualTo(firstBase.ReferenceId), "The documented limit changed; update this test and the PR.")
+            Assert.That(caughtUp.BasedOn.ReferenceId, Is.EqualTo(secondBase.ReferenceId))
+        }
+
 /// Covers the `/branch/getReference` route: an authorized request answers the documented `GraceReturnValue` holding one
 /// completed `ReferenceDto` that the SDK decodes.
 [<NonParallelizable>]
@@ -4795,8 +6296,21 @@ type BranchGetReferenceRouteTests() =
                     | "Get" -> box (Task.FromResult stored)
                     | name -> failwith $"Unexpected Reference call {name}.")
 
+            let branchCalls = List<string>()
+
+            // #638 reads the requested branch to check it is observable, then the Reference's own branch to check the
+            // Reference is.
             let branch =
-                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ -> failwith $"Unexpected Branch call {methodInfo.Name}.")
+                ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
+                    branchCalls.Add methodInfo.Name
+
+                    match methodInfo.Name with
+                    | "Get" ->
+                        box (
+                            Task.FromResult
+                                { BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
+                        )
+                    | name -> failwith $"Unexpected Branch call {name}.")
 
             let turns = SimulatedGrainTurns("get-reference", TimeSpan.FromSeconds 30.0)
             let branchGrainId = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey(branchId))
@@ -4811,10 +6325,23 @@ type BranchGetReferenceRouteTests() =
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
+            // #638's branch and Reference visibility checks ask whether the caller administers the branch; this caller does
+            // not. The branch is repository-owned and the Reference carries no inherited visibility, so the route still returns it.
+            let evaluator =
+                { new Grace.Server.Security.IGracePermissionEvaluator with
+                    member _.CheckForRouteAsync(_, _, _, _) = failwith "Unexpected route check in direct handler."
+                    member _.CheckWithCallerVisibilityAsync(_, _, _, _, _) = failwith "Unexpected caller visibility check in direct handler."
+                    member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
+
+                    member _.CheckAsync(_, _, _, _) =
+                        Task.FromResult(Grace.Server.Security.Decided(Grace.Types.Authorization.Denied "The test caller has no branch administration."))
+                }
+
             use services =
                 ServiceCollection()
                     .AddGiraffe()
                     .AddSingleton<Json.ISerializer>(Json.Serializer(Grace.Shared.Constants.JsonSerializerOptions))
+                    .AddSingleton<Grace.Server.Security.IGracePermissionEvaluator>(evaluator)
                     .BuildServiceProvider()
 
             let context = DefaultHttpContext()
@@ -4879,6 +6406,12 @@ type BranchGetReferenceRouteTests() =
                     Assert.That(decodeError, Is.Empty, $"The body decodes as GraceReturnValue<ReferenceDto>. Body: {body}")
                     Assert.That(List.toArray (List.ofSeq referenceCalls), Is.EqualTo([| "Get" |]), "The route makes one Reference actor call.")
 
+                    Assert.That(
+                        List.toArray (List.ofSeq branchCalls),
+                        Is.EqualTo([| "Get"; "Get" |]),
+                        "#638 reads the requested branch, then the Reference's branch."
+                    )
+
                     match decoded with
                     | Some returnValue ->
                         let returned = returnValue.ReturnValue
@@ -4939,6 +6472,8 @@ module BranchDeleteCascadeStorage =
     type CascadeStep =
         /// Sends a command to the Branch grain's Handle, as the Branch routes do, with the given CorrelationId.
         | Command of BranchId * BranchCommand * CorrelationId
+        /// Sends a command to the Reference grain's Handle with the given CorrelationId, independently of its Branch.
+        | CommandReference of ReferenceId * ReferenceCommand * CorrelationId
         /// Hands the Branch's last stored LogicalDeleted event to the subscriber, as Service Bus delivers what it published.
         | Deliver of BranchId
         /// Hands the Branch's last stored Undeleted event to the subscriber, as Service Bus delivers what it published.
@@ -4950,25 +6485,20 @@ module BranchDeleteCascadeStorage =
         /// Delivers a physical-deletion reminder to the given Reference, as the reminder service does.
         | RemindReference of ReferenceId * Grace.Types.Reminder.ReminderDto
 
-    /// What a cascade run answered and cost.
+    /// What a cascade run answered.
     type CascadeRun =
         {
             /// Each step's answer, in order. A delivery that throws answers Error, so Service Bus would redeliver it.
             Answers: Result<string, string> array
             /// The reminders the grains stored.
             Reminders: Grace.Types.Reminder.ReminderDto array
-            /// The Cosmos queries the grains and the subscriber ran.
-            Queries: int
-            /// The Repository reads the grains and the subscriber made.
-            RepositoryReads: int
-            /// The Branch activations a delivery made: the subscriber reads the Branch's history before and after.
-            BranchActivationsWhileDelivering: int
+            /// Physical deletion reaches name release before clearing the Branch document.
+            BranchNameLookups: int
         }
 
 /// Drives the real Branch grain's logical delete through its child-branch cascade, and the subscriber's Reference
 /// cascade that its LogicalDeleted event starts (#1405). Branches and References are real grains over stored documents.
-/// The Branch grain and the subscriber list children and References through a recording Cosmos container that reads
-/// those same documents, so a delete that committed shows in the next listing.
+/// The coordinator reads the same Branch documents the actors write. A recording container lists References.
 [<NonParallelizable>]
 type BranchDeleteReferenceCascadeTests() =
     let repositoryId = Guid.Parse("11111111-1158-4000-8000-0000000000c1")
@@ -5026,7 +6556,10 @@ type BranchDeleteReferenceCascadeTests() =
                      ownerId,
                      organizationId,
                      repositoryId,
-                     [| ReferenceType.Save |]
+                     [| ReferenceType.Save |],
+                     ResourceVisibility.Public,
+                     ResourceOwnership.RepositoryOwned,
+                     UserId String.Empty
                  )
              Metadata = metadata
          }: BranchEvent)
@@ -5039,7 +6572,7 @@ type BranchDeleteReferenceCascadeTests() =
                     .State[0]
             ]
 
-    /// Whether a stored history has more logical deletes than undeletes, as the child-branch query's filter counts them.
+    /// Whether a stored history has more logical deletes than undeletes.
     let isLogicallyDeleted (branchEvents: BranchEvent list) =
         let count predicate =
             branchEvents
@@ -5068,11 +6601,8 @@ type BranchDeleteReferenceCascadeTests() =
 
         System.Text.Json.JsonSerializer.Deserialize<Grace.Actors.Services.ReferenceEventValue>(json, JsonSerializerOptions)
 
-    /// Answers the queries a Branch grain or the subscriber sends, from the stored documents. A Reference query returns
-    /// the queried branch's References of the queried types, newest first, each as `listed` gives its row. The
-    /// child-branch query returns the children that aren't logically deleted. Every other query returns nothing.
+    /// Return the stored References matching this Branch and the requested types, newest first.
     let answer
-        (branches: (BranchId * StoredGrainDocument<List<BranchEvent>>) list)
         (references: (ReferenceDto * StoredGrainDocument<List<ReferenceEvent>>) list)
         (listed: ReferenceDto -> StoredGrainDocument<List<ReferenceEvent>> -> obj)
         (queryDefinition: Microsoft.Azure.Cosmos.QueryDefinition)
@@ -5106,24 +6636,6 @@ type BranchDeleteReferenceCascadeTests() =
                 |> List.map (fun (referenceDto, document) -> listed referenceDto document)
                 |> List.toArray
             ]
-        | Some grainType when grainType = Grace.Actors.Constants.StateName.Branch ->
-            [
-                branches
-                |> List.filter (fun (_, document) ->
-                    let events = BranchDeleteCascadeStorage.storedEvents document
-
-                    let parentBranchId =
-                        events
-                        |> List.tryPick (fun branchEvent ->
-                            match branchEvent.Event with
-                            | BranchEventType.Created (_, _, parentBranchId, _, _, _, _, _) -> Some $"{parentBranchId}"
-                            | _ -> None)
-
-                    parentBranchId = parameter "@parentBranchId"
-                    && not (isLogicallyDeleted events))
-                |> List.map (fun (branchId, _) -> box (Grace.Actors.Services.BranchIdValue(branchId = branchId)))
-                |> List.toArray
-            ]
         | _ -> [ Array.empty<obj> ]
 
 
@@ -5141,9 +6653,7 @@ type BranchDeleteReferenceCascadeTests() =
             let gate = obj ()
             let reminders = List<Grace.Types.Reminder.ReminderDto>()
             let factory = ref Unchecked.defaultof<Orleans.IGrainFactory>
-            let repositoryReads = ref 0
-            let delivering = ref false
-            let branchActivationsWhileDelivering = ref 0
+            let branchNameLookups = ref 0
 
             let exactRelationships =
                 ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
@@ -5160,9 +6670,7 @@ type BranchDeleteReferenceCascadeTests() =
             let repositoryGrain =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun methodInfo _ ->
                     match methodInfo.Name with
-                    | "Get" ->
-                        lock gate (fun () -> repositoryReads.Value <- repositoryReads.Value + 1)
-                        box (Task.FromResult { RepositoryDto.Default with RepositoryId = repositoryId; LogicalDeleteDays = 1.0f })
+                    | "Get" -> box (Task.FromResult { RepositoryDto.Default with RepositoryId = repositoryId; LogicalDeleteDays = 1.0f })
                     | name -> failwith $"Unexpected Repository call {name}.")
 
             let reminderTurns = SimulatedGrainTurns("reminder", TimeSpan.FromSeconds 30.0)
@@ -5170,9 +6678,6 @@ type BranchDeleteReferenceCascadeTests() =
 
             /// Activates the real Branch grain over its stored document.
             let activateBranch (branchId: BranchId) =
-                if delivering.Value then
-                    lock gate (fun () -> branchActivationsWhileDelivering.Value <- branchActivationsWhileDelivering.Value + 1)
-
                 let _, document =
                     branches
                     |> List.find (fun (id, _) -> id = branchId)
@@ -5211,10 +6716,32 @@ type BranchDeleteReferenceCascadeTests() =
 
                 grain
 
+            let root =
+                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
+                    [
+                        branchCreated mainBranchId "main" DefaultParentBranchId
+                    ]
+
+            let find id = if id = mainBranchId then root else branches |> List.find (fst >> (=) id) |> snd
+            let store = BranchTestStore.create find (List.map fst branches)
+
+            let coordinator =
+                lazy
+                    (let grain = Grace.Actors.BranchRelationships.Coordinator(store)
+                     let id = GrainId.Create(GrainType.Create("coordinator"), GrainIdKeyExtensions.CreateGuidKey(repositoryId))
+                     ActorTestHarness.attachGrain grain id factory.Value ignore
+                     grain)
+
             factory.Value <-
                 ActorTestHarness.grainFactory (fun grainInterface key ->
-                    if grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor> then
+                    if grainInterface = typeof<Grace.Actors.BranchRelationships.ICoordinator> then
+                        box coordinator.Value
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchActor>
+                         || grainInterface = typeof<Grace.Actors.BranchRelationships.IStep> then
                         box (activateBranch (unbox<Guid> key))
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchNameActor> then
+                        lock gate (fun () -> branchNameLookups.Value <- branchNameLookups.Value + 1)
+                        failwith "Branch name release unavailable."
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IReferenceActor> then
                         box (activateReference (unbox<Guid> key))
                     elif grainInterface = typeof<Grace.Actors.Interfaces.IReminderActor> then
@@ -5234,7 +6761,7 @@ type BranchDeleteReferenceCascadeTests() =
                 | Some (_, row) -> row
                 | None -> box (referenceRow document)
 
-            let container = Grace.Server.Unit.Tests.RecordingReferenceContainer(answer branches references listed)
+            let container = Grace.Server.Unit.Tests.RecordingReferenceContainer(answer references listed)
             let previousProvider = Grace.Actors.Context.actorStateStorageProvider
             let previousContainer = Grace.Actors.Context.cosmosContainer
             let answers = List<Result<string, string>>()
@@ -5247,16 +6774,11 @@ type BranchDeleteReferenceCascadeTests() =
 
                     match System.Text.Json.JsonSerializer.Deserialize<Grace.Types.Events.GraceEvent>(ReadOnlySpan<byte>(payload), JsonSerializerOptions) with
                     | Grace.Types.Events.GraceEvent.BranchEvent delivered ->
-                        delivering.Value <- true
-
                         try
-                            try
-                                do! Grace.Server.Notification.Subscriber.reconcileReferencesOfBranch delivered
-                                return Ok "Ok"
-                            with
-                            | ex -> return Error ex.Message
-                        finally
-                            delivering.Value <- false
+                            do! Grace.Server.Notification.Subscriber.reconcileReferencesOfBranch delivered
+                            return Ok "Ok"
+                        with
+                        | ex -> return Error ex.Message
                     | other -> return Error $"The payload read back as {other}."
                 }
 
@@ -5279,6 +6801,8 @@ type BranchDeleteReferenceCascadeTests() =
                     ActorTestHarness.withActorContext factory.Value (fun () ->
                         task {
                             for step in steps do
+                                RequestContext.Set(nameof RepositoryId, repositoryId)
+
                                 match step with
                                 | BranchDeleteCascadeStorage.Command (branchId, command, correlationId) ->
                                     let grain = activateBranch branchId
@@ -5290,6 +6814,20 @@ type BranchDeleteReferenceCascadeTests() =
                                             .Handle
                                             command
                                             metadata
+
+                                    answers.Add(
+                                        match answered with
+                                        | Ok _ -> Ok "Ok"
+                                        | Error graceError -> Error $"{graceError}"
+                                    )
+                                | BranchDeleteCascadeStorage.CommandReference (referenceId, command, correlationId) ->
+                                    let grain = activateReference referenceId
+
+                                    let! answered =
+                                        (grain :> Grace.Actors.Interfaces.IReferenceActor)
+                                            .Handle
+                                            command
+                                            (EventMetadata.New correlationId "user:test")
 
                                     answers.Add(
                                         match answered with
@@ -5342,13 +6880,7 @@ type BranchDeleteReferenceCascadeTests() =
                 Grace.Actors.Context.setCosmosContainer previousContainer
 
             let run: BranchDeleteCascadeStorage.CascadeRun =
-                {
-                    Answers = answers.ToArray()
-                    Reminders = lock gate (fun () -> reminders.ToArray())
-                    Queries = container.Received.Length
-                    RepositoryReads = repositoryReads.Value
-                    BranchActivationsWhileDelivering = branchActivationsWhileDelivering.Value
-                }
+                { Answers = answers.ToArray(); Reminders = lock gate (fun () -> reminders.ToArray()); BranchNameLookups = branchNameLookups.Value }
 
             return run
         }
@@ -5363,6 +6895,16 @@ type BranchDeleteReferenceCascadeTests() =
 
     /// What a step that succeeded answers.
     let answeredOk: Result<string, string> = Ok "Ok"
+
+    /// The coordinator asks for redelivery without exposing the name release exception.
+    let assertBranchEraseBlocked (run: BranchDeleteCascadeStorage.CascadeRun) index =
+        Assert.That(run.BranchNameLookups, Is.EqualTo(1))
+
+        match run.Answers[index] with
+        | Error message ->
+            Assert.That(message, Does.Contain "IsRetryable: true")
+            Assert.That(message, Does.Not.Contain "Branch name release unavailable.")
+        | Ok _ -> Assert.Fail("The reminder succeeded despite the failed name release.")
 
     /// How many logical deletes a stored Reference document holds.
     let referenceDeletes (document: StoredGrainDocument<List<ReferenceEvent>>) =
@@ -5413,18 +6955,6 @@ type BranchDeleteReferenceCascadeTests() =
             match branchEvent.Event with
             | BranchEventType.LogicalDeleted _ -> true
             | _ -> false)
-
-    /// Writes one measurement line for the PR's I/O table.
-    let report (label: string) (run: BranchDeleteCascadeStorage.CascadeRun) (referenceWrites: int) =
-        let answered =
-            run.Answers
-            |> Array.map (fun answer -> if Result.isOk answer then "Ok" else "Error")
-
-        TestContext.Out.WriteLine(
-            $"MEASURE {label}: queries={run.Queries} repositoryReads={run.RepositoryReads} referenceWrites={referenceWrites} "
-            + $"remindersStored={run.Reminders.Length} branchActivationsWhileDelivering={run.BranchActivationsWhileDelivering} "
-            + $"answers={String.Join('|', answered)}"
-        )
 
     /// The physical-deletion reminder a Branch delete with the given CorrelationId stored.
     let branchReminder (reminders: Grace.Types.Reminder.ReminderDto array) (correlationId: CorrelationId) =
@@ -5507,8 +7037,6 @@ type BranchDeleteReferenceCascadeTests() =
                         BranchDeleteCascadeStorage.Command(featureBranchId, delete, "branch-delete-order")
                     ]
 
-            report $"delete days={days}" deleted (firstDocument.Writes + secondDocument.Writes)
-
             // What the caller sees when the delete answers: the Branch is deleted, and its References are still live.
             Assert.Multiple(
                 Action (fun () ->
@@ -5539,7 +7067,6 @@ type BranchDeleteReferenceCascadeTests() =
                         BranchDeleteCascadeStorage.Deliver featureBranchId
                     ]
 
-            report $"delivery days={days}" delivered (firstDocument.Writes + secondDocument.Writes)
             let delay = Duration.FromDays(float expectedDays)
             let scheduled = referenceDeletionsScheduled delivered.Reminders
 
@@ -5596,8 +7123,6 @@ type BranchDeleteReferenceCascadeTests() =
                         BranchDeleteCascadeStorage.Deliver featureBranchId
                     ]
 
-            let writesAfterFailure = failingDocument.Writes + deletingDocument.Writes
-
             let! redelivered =
                 runSteps
                     "1.00"
@@ -5607,14 +7132,6 @@ type BranchDeleteReferenceCascadeTests() =
                     [
                         BranchDeleteCascadeStorage.Deliver featureBranchId
                     ]
-
-            report "failed delivery" failed writesAfterFailure
-
-            report
-                "redelivery"
-                redelivered
-                (failingDocument.Writes + deletingDocument.Writes
-                 - writesAfterFailure)
 
             Assert.Multiple(
                 Action (fun () ->
@@ -5632,6 +7149,79 @@ type BranchDeleteReferenceCascadeTests() =
                     )
 
                     Assert.That(referenceDeletionsScheduled redelivered.Reminders, Has.Length.EqualTo(1), "Only the Reference that failed is deleted again."))
+            )
+        }
+
+    /// #1401 partial delete: the Branch is stored as deleted, then one Reference's delete fails while another's commits.
+    /// This checks what is stored right after that failure, before the event is redelivered and with no caller retry: the
+    /// Branch stays deleted, only the failed Reference is live, and the delivery fails so that it is redelivered. The
+    /// Branch's physical-deletion reminder then keeps the Branch while that Reference still needs the delete. With no
+    /// failed write, the same steps delete both References and the reminder starts to erase the Branch.
+    [<TestCase(0); TestCase(2); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AFailedReferenceDeleteLeavesTheBranchDeletedAndOnlyThatReferenceLive(failedWrites: int) =
+        task {
+            let failing = save featureBranchId 1L
+            let healthy = save featureBranchId 2L
+            let failingDocument = referenceDocument failing
+            let healthyDocument = referenceDocument healthy
+
+            // Two failures stop the Reference's write and its own single rewrite. A third attempt would succeed and leave
+            // the Reference deleted, so finding it live also shows that one delivery tries no more than that.
+            failWrites failedWrites failingDocument
+            let branch = featureBranchDocument ()
+            let cascadeFails = failedWrites > 0
+
+            /// Runs steps over the same stored documents, with no recovery period, so the Branch's reminder is due at once.
+            let run =
+                runSteps
+                    "0"
+                    [ featureBranchId, branch ]
+                    [
+                        failing, failingDocument
+                        healthy, healthyDocument
+                    ]
+                    []
+
+            let! deleted =
+                run [ BranchDeleteCascadeStorage.Command(
+                          featureBranchId,
+                          BranchCommand.DeleteLogical(false, "test delete", false, None),
+                          "branch-delete-partial"
+                      ) ]
+
+            let! delivered = run [ BranchDeleteCascadeStorage.Deliver featureBranchId ]
+
+            // What is stored as soon as the delivery ends, before anything else runs.
+            let branchDeleted = isLogicallyDeleted (BranchDeleteCascadeStorage.storedEvents branch)
+            let branchDeletedBy = (lastDeletion branch).Metadata.CorrelationId
+            let failingHistory = referenceDeletionHistory failingDocument
+            let healthyHistory = referenceDeletionHistory healthyDocument
+
+            let! reminded = run [ BranchDeleteCascadeStorage.RemindBranch(featureBranchId, branchReminder deleted.Reminders "branch-delete-partial") ]
+
+            let deletedOnce = [ "deleted", "branch-delete-partial" ]
+            let expectedFailing = if cascadeFails then [] else deletedOnce
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(deleted.Answers, Is.EqualTo([| answeredOk |]), "The Branch delete answers before any Reference is deleted.")
+                    Assert.That(Result.isError delivered.Answers[0], Is.EqualTo cascadeFails, "Only a delivery that left a Reference live fails.")
+                    Assert.That(branchDeleted, Is.True, "The Branch is stored as deleted when the delivery ends.")
+                    Assert.That(branchDeletedBy, Is.EqualTo "branch-delete-partial")
+                    Assert.That(failingHistory, Is.EqualTo expectedFailing, "The failed Reference stays live.")
+                    Assert.That(healthyHistory, Is.EqualTo deletedOnce, "The other Reference's delete isn't rolled back.")
+                    Assert.That(branch.ClearAttempts, Is.Zero)
+                    Assert.That(referenceDeletionHistory failingDocument, Is.EqualTo expectedFailing, "The reminder doesn't delete the Reference itself.")
+                    Assert.That(referenceDeletionHistory healthyDocument, Is.EqualTo deletedOnce)
+
+                    if cascadeFails then
+                        Assert.That(reminded.BranchNameLookups, Is.Zero)
+
+                        match reminded.Answers[0] with
+                        | Error message -> Assert.That(message, Does.Contain "1 of its References still need its delete", "The reminder keeps the Branch.")
+                        | Ok _ -> Assert.Fail("The reminder succeeded with a pending Reference.")
+                    else
+                        assertBranchEraseBlocked reminded 0)
             )
         }
 
@@ -5724,9 +7314,6 @@ type BranchDeleteReferenceCascadeTests() =
                     [
                         BranchDeleteCascadeStorage.Deliver featureBranchId
                     ]
-
-            report "duplicate delivery, listing caught up" caughtUp 0
-            report "duplicate delivery, stale listing" stale 0
 
             Assert.Multiple(
                 Action (fun () ->
@@ -5864,6 +7451,106 @@ type BranchDeleteReferenceCascadeTests() =
             Assert.That(document.Writes, Is.EqualTo(writes), "An Undeleted event for an erased Branch restores nothing.")
         }
 
+    /// A refused move leaves independent siblings free to move in either order. A forced delete must stop instead.
+    [<TestCase(true, false)>]
+    [<TestCase(false, false)>]
+    [<TestCase(true, true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ChildRefusalKeepsParentLiveAndAllowsOnlySiblingMoves(refusalFirst: bool, force: bool) =
+        task {
+            let parent = featureBranchDocument ()
+            let siblingId = Guid.NewGuid()
+            let correlation = "refused-child"
+            let created = branchCreated childBranchId "child" featureBranchId
+
+            // Only this child has more than three events including the delete's CorrelationId.
+            let refusing =
+                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
+                    [
+                        created
+                        { Event = BranchEventType.EnabledCheckpoint true; Metadata = EventMetadata.New "checkpoint" GraceSystemUser }
+                        { Event = BranchEventType.EnabledTag true; Metadata = EventMetadata.New "tag" GraceSystemUser }
+                        { Event = BranchEventType.EnabledTag false; Metadata = EventMetadata.New correlation GraceSystemUser }
+                    ]
+
+            let sibling =
+                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
+                    [
+                        branchCreated siblingId "sibling" featureBranchId
+                    ]
+
+            let children =
+                [
+                    childBranchId, refusing
+                    siblingId, sibling
+                ]
+
+            let ordered = if refusalFirst then children else List.rev children
+            let command = BranchCommand.DeleteLogical(force, "delete", true, Some mainBranchId)
+
+            let! result =
+                runSteps
+                    "1.00"
+                    ((featureBranchId, parent) :: ordered)
+                    []
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, command, correlation)
+                    ]
+
+            match result.Answers[0] with
+            | Error message -> Assert.That(message, Does.Contain(BranchError.getErrorMessage BranchError.DuplicateCorrelationId))
+            | Ok _ -> Assert.Fail("The parent delete succeeded despite the child's refusal.")
+
+            Assert.That(parent.Writes, Is.Zero)
+            Assert.That(refusing.Writes, Is.Zero)
+            Assert.That(result.Reminders, Is.Empty)
+
+            if force then
+                Assert.That(sibling.Writes, Is.Zero)
+            else
+                Assert.That(sibling.Writes, Is.EqualTo(1))
+
+                let moved =
+                    BranchDeleteCascadeStorage.storedEvents sibling
+                    |> List.last
+
+                Assert.That(moved.Event, Is.EqualTo(BranchEventType.ParentBranchUpdated mainBranchId))
+        }
+
+    /// Reject the parent command before dispatching any child delete.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.InvalidForceDeleteLeavesChildrenUntouched() =
+        task {
+            let parent = featureBranchDocument ()
+
+            let child =
+                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
+                    [
+                        branchCreated childBranchId "child" featureBranchId
+                    ]
+
+            let command = BranchCommand.DeleteLogical(true, null, false, None)
+
+            let! result =
+                runSteps
+                    "1.00"
+                    [
+                        featureBranchId, parent
+                        childBranchId, child
+                    ]
+                    []
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, command, "invalid-force")
+                    ]
+
+            Assert.That(Result.isError result.Answers[0], Is.True)
+            Assert.That(child.Writes, Is.Zero)
+            Assert.That(parent.Writes, Is.Zero)
+            Assert.That(result.Reminders, Is.Empty)
+        }
+
     /// #1405 forced children: a forced parent delete fails while a child's LogicalDeleted write fails, and the parent
     /// records nothing. Retrying the same request deletes the child and then the parent. Neither delete touches a
     /// Reference; each Branch's own event deletes only that Branch's References.
@@ -5911,7 +7598,7 @@ type BranchDeleteReferenceCascadeTests() =
             Assert.Multiple(
                 Action (fun () ->
                     match deletes.Answers[0] with
-                    | Error message -> Assert.That(message, Does.Contain($"{childBranchId}"))
+                    | Error message -> Assert.That(message, Does.Not.Contain($"{childBranchId}"))
                     | Ok _ -> Assert.Fail("The forced parent delete succeeded while its child's delete failed.")
 
                     Assert.That(deletes.Answers[1], Is.EqualTo(answeredOk))
@@ -6043,17 +7730,6 @@ type BranchDeleteReferenceCascadeTests() =
                         BranchDeleteCascadeStorage.Deliver featureBranchId
                     ]
 
-            report "undelete delivery" restored restoreWrites
-
-            report
-                "duplicate undelete and delete deliveries"
-                duplicates
-                (cascadedDocument.Writes
-                 + deletedBeforeDocument.Writes
-                 + deletedAfterDocument.Writes
-                 - writesBefore
-                 - restoreWrites)
-
             Assert.Multiple(
                 Action (fun () ->
                     Assert.That(restored.Answers, Is.EqualTo([| answeredOk |]))
@@ -6074,6 +7750,172 @@ type BranchDeleteReferenceCascadeTests() =
                     Assert.That(deletedAfterDocument.Writes, Is.Zero, "A Reference deleted again on its own stays deleted.")
                     Assert.That(restoreWrites, Is.EqualTo(1))
                     Assert.That(duplicates.Reminders, Is.Empty))
+            )
+        }
+
+    /// #1442 recovery: an Undeleted delivery restores one Reference and fails on another, and the restored one is then
+    /// deleted on its own. The redelivery restores only the Reference that failed. Later duplicates write and schedule
+    /// nothing, even when the listing still shows the Branch's delete as current. The undone Branch delete's reminders
+    /// erase nothing, and each independent delete's reminder still goes on to erase.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnUndeleteRedeliveryRestoresOnlyWhatFailedAndKeepsIndependentDeletes() =
+        task {
+            let failing = save featureBranchId 1L
+            let deletedAfterRestore = save featureBranchId 2L
+            let deletedBefore = save featureBranchId 3L
+            let failingDocument = referenceDocument failing
+            let deletedAfterRestoreDocument = referenceDocument deletedAfterRestore
+            let deletedBeforeDocument = referenceDocument deletedBefore
+            let branch = featureBranchDocument ()
+            let deleteAlone = ReferenceCommand.DeleteLogical(false, "own")
+
+            let references =
+                [
+                    failing, failingDocument
+                    deletedAfterRestore, deletedAfterRestoreDocument
+                    deletedBefore, deletedBeforeDocument
+                ]
+
+            let run = runSteps "1.00" [ featureBranchId, branch ] references
+
+            let writes () =
+                failingDocument.Writes
+                + deletedAfterRestoreDocument.Writes
+                + deletedBeforeDocument.Writes
+
+            let! deleted =
+                run [] [
+                    BranchDeleteCascadeStorage.CommandReference(deletedBefore.ReferenceId, deleteAlone, "reference-delete-before-branch")
+                    BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.DeleteLogical(false, "test delete", false, None), "branch-delete-partial")
+                    BranchDeleteCascadeStorage.Deliver featureBranchId
+                    BranchDeleteCascadeStorage.Command(featureBranchId, BranchCommand.Undelete, "branch-undelete-partial")
+                ]
+
+            // What a listing that hasn't caught up shows later: the Branch's delete is still this Reference's latest one.
+            let staleRow = box (referenceRow deletedAfterRestoreDocument)
+
+            // The restore's write fails, and so does the Reference's own rewrite when the subscriber asks about it.
+            failWrites 2 failingDocument
+
+            let! failed =
+                run [] [
+                    BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                ]
+
+            let afterFailure = referenceDeletionHistory failingDocument, referenceDeletionHistory deletedAfterRestoreDocument
+
+            let! deletedAgain =
+                run [] [
+                    BranchDeleteCascadeStorage.CommandReference(deletedAfterRestore.ReferenceId, deleteAlone, "reference-delete-after-restore")
+                ]
+
+            let writesBeforeRedelivery = writes ()
+
+            let! redelivered =
+                run [] [
+                    BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                ]
+
+            let redeliveryWrites = writes () - writesBeforeRedelivery
+
+            let! stale =
+                run [
+                        deletedAfterRestore.ReferenceId, staleRow
+                    ] [
+                    BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                ]
+
+            let! duplicate =
+                run [] [
+                    BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
+                ]
+
+            let duplicateWrites =
+                writes ()
+                - writesBeforeRedelivery
+                - redeliveryWrites
+
+            let reminders = Array.append deleted.Reminders deletedAgain.Reminders
+
+            /// Delivers the reminder that the delete with the given CorrelationId stored for the Reference.
+            let remind (reference: ReferenceDto) correlationId =
+                BranchDeleteCascadeStorage.RemindReference(reference.ReferenceId, referenceReminder reminders reference correlationId)
+
+            let! undoneReminders =
+                run [] [
+                    remind failing "branch-delete-partial"
+                    remind deletedAfterRestore "branch-delete-partial"
+                ]
+
+            let! independentReminders =
+                run [] [
+                    remind deletedAfterRestore "reference-delete-after-restore"
+                    remind deletedBefore "reference-delete-before-branch"
+                ]
+
+            let restored =
+                [
+                    "deleted", "branch-delete-partial"
+                    "undeleted", "branch-undelete-partial"
+                ]
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(deleted.Answers, Is.All.EqualTo(answeredOk))
+                    Assert.That(deletedAgain.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(Result.isError failed.Answers[0], Is.True, "A delivery that left a Reference deleted fails, so it is redelivered.")
+
+                    Assert.That(
+                        afterFailure,
+                        Is.EqualTo(([ "deleted", "branch-delete-partial" ], restored)),
+                        "The failed delivery restored only one of the two."
+                    )
+
+                    Assert.That(redelivered.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(redeliveryWrites, Is.EqualTo(1), "Only the Reference that failed is written again.")
+                    Assert.That(duplicate.Answers, Is.EqualTo([| answeredOk |]))
+                    Assert.That(duplicateWrites, Is.Zero, "Duplicates store no event, so they publish none.")
+
+                    Assert.That(
+                        Array.concat [ failed.Reminders
+                                       redelivered.Reminders
+                                       stale.Reminders
+                                       duplicate.Reminders ],
+                        Is.Empty,
+                        "No Undeleted delivery schedules a reminder."
+                    )
+
+                    Assert.That(referenceDeletionHistory failingDocument, Is.EqualTo(restored))
+
+                    Assert.That(
+                        referenceDeletionHistory deletedAfterRestoreDocument,
+                        Is.EqualTo(
+                            restored
+                            @ [
+                                "deleted", "reference-delete-after-restore"
+                            ]
+                        ),
+                        "A Reference deleted on its own after its restore stays deleted."
+                    )
+
+                    Assert.That(
+                        referenceDeletionHistory deletedBeforeDocument,
+                        Is.EqualTo(
+                            [
+                                "deleted", "reference-delete-before-branch"
+                            ]
+                        ),
+                        "A Reference deleted on its own before the Branch delete stays deleted."
+                    )
+
+                    Assert.That(undoneReminders.Answers, Is.EqualTo([| answeredOk; answeredOk |]), "The undone Branch delete's reminders are cleared.")
+
+                    // An independent delete's reminder isn't skipped: it goes on to erase, and reaches an erase
+                    // dependency this harness doesn't provide.
+                    Assert.That(
+                        independentReminders.Answers,
+                        Is.All.EqualTo(Result<string, string>.Error "Unexpected exact relationship call EnsureAbsentAsync.")
+                    ))
             )
         }
 
@@ -6112,8 +7954,6 @@ type BranchDeleteReferenceCascadeTests() =
                         BranchDeleteCascadeStorage.Deliver featureBranchId
                         BranchDeleteCascadeStorage.RemindBranch(featureBranchId, branchReminder commands.Reminders "branch-delete-late")
                     ]
-
-            report "delete delivered after its undelete" run document.Writes
 
             Assert.Multiple(
                 Action (fun () ->
@@ -6192,8 +8032,6 @@ type BranchDeleteReferenceCascadeTests() =
                         BranchDeleteCascadeStorage.RemindBranch(featureBranchId, branchReminder reminders "branch-delete-second")
                     ]
 
-            report "second delete delivery, undelete undelivered" second (writesAfterSecond - 1)
-            report "late undelete delivery and first delete's reminders" late lateWrites
             let secondReminder = referenceReminder reminders reference "branch-delete-second"
 
             Assert.Multiple(
@@ -6232,11 +8070,12 @@ type BranchDeleteReferenceCascadeTests() =
                     Assert.That(late.Answers, Is.EqualTo([| answeredOk; answeredOk; answeredOk |]))
                     Assert.That(lateWrites, Is.Zero, "The late undelete restores nothing while the second delete is current.")
                     Assert.That(lateClears, Is.Zero, "The first delete's reminders erase nothing.")
+                    Assert.That(late.BranchNameLookups, Is.Zero)
 
                     // The second delete's reminders aren't kept: each goes on to erase, and reaches an erase dependency
                     // this harness doesn't provide.
                     Assert.That(current.Answers[0], Is.EqualTo(Result<string, string>.Error "Unexpected exact relationship call EnsureAbsentAsync."))
-                    Assert.That(current.Answers[1], Is.EqualTo(Result<string, string>.Error "Unexpected grain IBranchNameActor.")))
+                    assertBranchEraseBlocked current 1)
             )
         }
 
@@ -6308,10 +8147,6 @@ type BranchDeleteReferenceCascadeTests() =
                         BranchDeleteCascadeStorage.DeliverUndeleted featureBranchId
                         BranchDeleteCascadeStorage.Deliver featureBranchId
                     ]
-
-            report "second delete delivery that the stale restore races" second document.Writes
-            report "stale restore delivery" stale 0
-            report "redeliveries after the stale restore" redelivered 0
 
             Assert.Multiple(
                 Action (fun () ->
@@ -6450,8 +8285,6 @@ type BranchDeleteReferenceCascadeTests() =
                         BranchDeleteCascadeStorage.Deliver featureBranchId
                         BranchDeleteCascadeStorage.Deliver featureBranchId
                     ]
-
-            report "delivery raced by an undelete, then its redelivery" run (firstDocument.Writes + secondDocument.Writes)
 
             let raced =
                 [

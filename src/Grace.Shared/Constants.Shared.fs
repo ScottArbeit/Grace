@@ -135,14 +135,6 @@ module Constants =
     [<Literal>]
     let GraceDiffStorage = "gracediffstorage"
 
-    /// The name of the service for Grace event pub/sub.
-    [<Literal>]
-    let GracePubSubService = "graceevents"
-
-    /// The name of the Orleans stream provider to publish to.
-    [<Literal>]
-    let GraceEventStreamProvider = "graceeventstreamprovider"
-
     /// The name of the event topic to publish to.
     [<Literal>]
     let GraceEventStreamTopic = "graceeventstream"
@@ -174,10 +166,6 @@ module Constants =
     /// The name of the file that holds the current local index for Grace.
     [<Literal>]
     let GraceLocalStateDbFileName = "grace-local.db"
-
-    /// The name of the file that holds the current local index for Grace.
-    [<Literal>]
-    let GraceObjectCacheFile = GraceLocalStateDbFileName
 
     /// The default branch name for new repositories.
     [<Literal>]
@@ -384,9 +372,18 @@ module Constants =
         [<Literal>]
         let GraceReminderIntervalSeconds = "grace__reminder__interval__seconds"
 
+        /// The most steps (one file or child link handled or verified) one DirectoryVersion reclaim delivery takes; positive.
+        [<Literal>]
+        let GraceReclaimBatchSize = "grace__reclaim__batch_size"
+
         /// Limits Unicode scalar values accepted for one immutable work-item text object.
         [<Literal>]
         let GraceTextContentMaxCharacters = "grace__text_content__max_characters"
+
+        /// Lets Grace.Server create contributor-owned Branches and private PromotionSets. Read once at startup; off unless
+        /// `true`. Temporary: the change that opens Visibility after the Issue #655 audit deletes it.
+        [<Literal>]
+        let GraceContributorOwnedWorkEnabled = "grace__visibility__contributor_owned_work_enabled"
 
         /// The environment variable that contains the name of the Orleans cluster to use.
         [<Literal>]
@@ -437,10 +434,6 @@ module Constants =
         /// The environment variable that selects the pub-sub provider.
         [<Literal>]
         let GracePubSubSystem = "grace__pubsub__system"
-
-        /// Allows anonymous access to the Prometheus scraping endpoint when set to true.
-        [<Literal>]
-        let GraceMetricsAllowAnonymous = "grace__metrics__allow_anonymous"
 
         /// Azure Service Bus connection string
         [<Literal>]
@@ -518,6 +511,10 @@ module Constants =
         [<Literal>]
         let OperationsSqlConnectionString = "grace__operations__sql__connectionstring"
 
+        /// Set to "true" to run a local development server without Operations SQL. It then keeps no storage history.
+        [<Literal>]
+        let OperationsSqlLocalOnly = "grace__operations__sql__local_only"
+
     /// The default CacheControl header for object storage.
     [<Literal>]
     let BlobCacheControl = "public,max-age=86400,no-transform"
@@ -560,15 +557,17 @@ module Constants =
     /// <summary>
     /// Validates that a string is a valid Grace object name.
     ///
-    /// Regex: ^[A-Za-z][A-Za-z0-9\-]{1,63}$
+    /// Regex: ^[A-Za-z][A-Za-z0-9\-]{1,63}\z
     ///
     /// A valid object name in Grace has between 2 and 64 characters, has a letter for the first character ([A-Za-z]), and letters, numbers, or a dash (-) for the rest ([A-Za-z0-9\-_]{1,63}).
+    ///
+    /// It ends with \z because $ also matches just before a final newline in .NET.
     ///
     /// See https://regexper.com for a diagram.
     /// </summary>
     let GraceNameRegex =
         new Regex(
-            "^[A-Za-z][A-Za-z0-9\-]{1,63}$",
+            "^[A-Za-z][A-Za-z0-9\-]{1,63}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)
@@ -577,10 +576,10 @@ module Constants =
 
     /// Validates that a string is a full or partial valid SHA-256 hash value, between 2 and 64 hexadecimal characters.
     ///
-    /// Regex: ^[0-9a-fA-F]{2,64}$
+    /// Regex: ^[0-9a-fA-F]{2,64}\z
     let Sha256Regex =
         new Regex(
-            "^[0-9a-fA-F]{2,64}$",
+            "^[0-9a-fA-F]{2,64}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)
@@ -588,10 +587,10 @@ module Constants =
 
     /// Validates that a string is a lowercase full SHA-256 hash value.
     ///
-    /// Regex: ^[0-9a-f]{64}$
+    /// Regex: ^[0-9a-f]{64}\z
     let Sha256FullHashRegex =
         new Regex(
-            "^[0-9a-f]{64}$",
+            "^[0-9a-f]{64}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)
@@ -599,10 +598,10 @@ module Constants =
 
     /// Validates that a string is a full or partial valid BLAKE3 hash value, between 2 and 64 hexadecimal characters.
     ///
-    /// Regex: ^[0-9a-fA-F]{2,64}$
+    /// Regex: ^[0-9a-fA-F]{2,64}\z
     let Blake3HashPrefixRegex =
         new Regex(
-            "^[0-9a-fA-F]{2,64}$",
+            "^[0-9a-fA-F]{2,64}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)
@@ -610,17 +609,17 @@ module Constants =
 
     /// Validates that a string is a lowercase full BLAKE3 hash value.
     ///
-    /// Regex: ^[0-9a-f]{64}$
+    /// Regex: ^[0-9a-f]{64}\z
     let Blake3FullHashRegex =
         new Regex(
-            "^[0-9a-f]{64}$",
+            "^[0-9a-f]{64}\z",
             RegexOptions.CultureInvariant
             ||| RegexOptions.Compiled,
             TimeSpan.FromSeconds(1.0)
         )
 
     /// The backoff policy used by Grace for server requests.
-    let private backoffWithJitter = Backoff.DecorrelatedJitterBackoffV2(medianFirstRetryDelay = (TimeSpan.FromSeconds(0.25)), retryCount = 7, fastFirst = false)
+    let backoffWithJitter = Backoff.DecorrelatedJitterBackoffV2(medianFirstRetryDelay = (TimeSpan.FromSeconds(0.25)), retryCount = 7, fastFirst = false)
 
     /// An exponential retry policy, with backoffs starting at 0.25s, and retrying 8 times.
     let DefaultRetryPolicy =
@@ -649,18 +648,30 @@ module Constants =
     //   and disk traffic - and therefore Task<'T> - and we can run lots of them simultaneously.
     let ParallelOptions = ParallelOptions(MaxDegreeOfParallelism = Environment.ProcessorCount * 1)
 
+    /// Limits how many items a Grace Server loop processes at once when each item mostly waits on Azure Storage.
+    // The number is fixed because the server's container has less than one CPU, which .NET reports as one processor, and
+    //   ProcessorCount would then run these loops one item at a time. Loops that mostly use CPU, or hold a lot of memory for
+    //   each item, use ParallelOptions instead.
+    let ServerStorageParallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 16)
+
+    /// Limits how many child DirectoryVersions the recursive read processes at once. Each child runs the same loop on its own children.
+    // The limit multiplies at every level, so it stays small on every machine: four at a time in a tree five levels deep would
+    //   allow 1,024 DirectoryVersions at once, enough to use up a small Cosmos DB database's throughput and the SDK's retries.
+    let NestedServerStorageParallelOptions = System.Threading.Tasks.ParallelOptions(MaxDegreeOfParallelism = 2)
+
     /// Default directory size magic value.
     let InitialDirectorySize = int64 -1
 
     /// The default root branch Id for a repository. Value: 38EC9A98-00B0-4FA3-8CC5-ACFB04E445A7.
     let DefaultParentBranchId = Guid("38EC9A98-00B0-4FA3-8CC5-ACFB04E445A7") // There's nothing special about this Guid. I just generated it one day.
 
-    /// A special Grace Event Actor Id used for publishing events in Grace.Server. Value: 63097EF4-9D67-4CFB-8010-938484668E4A.
-    let GraceEventActorId = Guid("63097EF4-9D67-4CFB-8010-938484668E4A") // There's nothing special about this Guid. I just generated it one day.
-
     /// The name of the inter-process communication file used by grace watch to share status with other invocations of Grace.
     [<Literal>]
     let IpcFileName = "graceWatchStatus.json"
+
+    /// The name of the file that a running `grace watch` holds open.
+    [<Literal>]
+    let WatchLockFileName = "graceWatch.lock"
 
     /// The name of the file to let `grace watch` know that `grace rebase` or `grace switch` is underway.
     [<Literal>]
@@ -717,14 +728,3 @@ module Constants =
 #endif
 
 //let DefaultMemoryCacheEntryOptions = MemoryCacheEntryOptions().SetAbsoluteExpiration(DefaultExpirationTime)
-
-/// Contains results helpers.
-module Results =
-    let Ok = 0
-    let Exception = -1
-    let FileNotFound = -2
-    let ConfigurationFileNotFound = -3
-    let InvalidConfigurationFile = -4
-    let NotParsed = -98
-    let CommandNotFound = -99
-    let ThisShouldNeverHappen = -999

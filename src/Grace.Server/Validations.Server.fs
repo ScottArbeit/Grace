@@ -22,7 +22,6 @@ open System.Collections.Generic
 open System.Diagnostics
 open System.Threading.Tasks
 open Services
-open Microsoft.Extensions.Caching.Memory
 
 /// Contains Grace Server validations behavior and supporting helpers.
 module Validations =
@@ -39,33 +38,6 @@ module Validations =
 
     /// Contains Grace Server owner behavior and supporting helpers.
     module Owner =
-
-        /// Implements owner id exists for the server request pipeline.
-        let ownerIdExists<'T> (ownerId: string) correlationId (error: 'T) =
-            task {
-                let mutable ownerGuid = Guid.Empty
-
-                if
-                    (not <| String.IsNullOrEmpty(ownerId))
-                    && Guid.TryParse(ownerId, &ownerGuid)
-                then
-                    match memoryCache.GetOwnerIdEntry ownerGuid with
-                    | Some value ->
-                        match value with
-                        | MemoryCache.Exists -> return Ok()
-                        | MemoryCache.DoesNotExist -> return Error error
-                        | _ ->
-                            return!
-                                ownerExists ownerId correlationId
-                                |> optionToResult error
-                    | None ->
-                        return!
-                            ownerExists ownerId correlationId
-                            |> optionToResult error
-                else
-                    return Error error
-            }
-            |> ValidationResult
 
         /// Implements owner id does not exist for the server request pipeline.
         let ownerIdDoesNotExist<'T> (ownerId: string) correlationId (error: 'T) =
@@ -85,19 +57,11 @@ module Validations =
             }
             |> ValidationResult
 
-        /// Implements owner exists for the server request pipeline.
-        let ownerExists<'T> ownerId ownerName (context: HttpContext) (error: 'T) =
-            let result =
-                let graceIds = getGraceIds context
-                if graceIds.HasOwner then Ok() else Error error
-
-            ValueTask.FromResult(result)
-
-        /// Implements owner name does not exist for the server request pipeline.
-        let ownerNameDoesNotExist<'T> (ownerName: string) correlationId (error: 'T) =
+        /// Reject a current holder other than the Owner being renamed.
+        let ownerNameDoesNotExist<'T> excludedOwnerId (ownerName: string) correlationId (error: 'T) =
             task {
-                let! ownerNameExists = ownerNameExists ownerName false correlationId
-                if ownerNameExists then return Error error else return Ok()
+                let! taken = ownerNameExists excludedOwnerId ownerName correlationId
+                if taken then return Error error else return Ok()
             }
             |> ValidationResult
 
@@ -132,65 +96,12 @@ module Validations =
             }
             |> ValidationResult
 
-        /// Implements owner does not exist for the server request pipeline.
-        let ownerDoesNotExist<'T> ownerId ownerName correlationId (error: 'T) =
-            task {
-                if not <| String.IsNullOrEmpty(ownerId)
-                   && not <| String.IsNullOrEmpty(ownerName) then
-                    match! ownerExists ownerId ownerName correlationId error with
-                    | Ok _ -> return Error error
-                    | Error _ -> return Ok()
-                else
-                    return Ok()
-            }
-            |> ValidationResult
-
     /// Contains Grace Server organization behavior and supporting helpers.
     module Organization =
 
-        /// Implements organization id exists for the server request pipeline.
-        let organizationIdExists<'T> (organizationId: string) correlationId (error: 'T) =
-            task {
-                let mutable organizationGuid = Guid.Empty
-
-                if
-                    (not <| String.IsNullOrEmpty(organizationId))
-                    && Guid.TryParse(organizationId, &organizationGuid)
-                then
-                    match memoryCache.GetOrganizationIdEntry organizationGuid with
-                    | Some value ->
-                        match value with
-                        | MemoryCache.Exists -> return Ok()
-                        | MemoryCache.DoesNotExist -> return Error error
-                        | _ ->
-                            return!
-                                organizationExists organizationId correlationId
-                                |> optionToResult error
-                    | None ->
-                        return!
-                            organizationExists organizationId correlationId
-                            |> optionToResult error
-                else
-                    return Ok()
-            }
-            |> ValidationResult
-
-        /// Implements organization id does not exist for the server request pipeline.
-        let organizationIdDoesNotExist<'T> (organizationId: string) correlationId (error: 'T) =
-            task {
-                if not <| String.IsNullOrEmpty(organizationId) then
-                    match! organizationIdExists organizationId correlationId error with
-                    | Ok _ -> return Error error
-                    | Error _ -> return Ok()
-                else
-                    return Ok()
-            }
-            |> ValidationResult
-
-        /// Implements organization name is unique within owner for the server request pipeline.
+        /// Only the Organization being renamed may keep its own current name.
         let organizationNameIsUniqueWithinOwner<'T>
-            (ownerId: string)
-            (ownerName: string)
+            (renamingId: OrganizationId option)
             (organizationName: string)
             (context: HttpContext)
             correlationId
@@ -200,12 +111,8 @@ module Validations =
                 if not <| String.IsNullOrEmpty(organizationName) then
                     let graceIds = getGraceIds context
 
-                    match! organizationNameIsUnique graceIds.OwnerIdString organizationName correlationId with
-                    | Ok isUnique ->
-                        //logToConsole
-                        //    $"In organizationNameIsUnique: correlationId: {correlationId}; ownerId: {ownerId}; ownerName: {ownerName}; organizationName: {organizationName}; isUnique: {isUnique}"
-
-                        if isUnique then return Ok() else return Error error
+                    match! organizationNameIsUnique graceIds.OwnerIdString organizationName renamingId correlationId with
+                    | Ok isUnique -> if isUnique then return Ok() else return Error error
                     | Error internalError ->
                         logToConsole internalError
                         return Error error
@@ -396,51 +303,6 @@ module Validations =
     /// Contains Grace Server branch behavior and supporting helpers.
     module Branch =
 
-        /// Implements branch id exists for the server request pipeline.
-        let branchIdExists<'T> (branchId: string) repositoryId correlationId (error: 'T) =
-            task {
-                let mutable branchGuid = Guid.Empty
-
-                if
-                    (not <| String.IsNullOrEmpty(branchId))
-                    && Guid.TryParse(branchId, &branchGuid)
-                then
-                    match memoryCache.GetBranchIdEntry branchGuid with
-                    | Some value ->
-                        match value with
-                        | MemoryCache.Exists -> return Ok()
-                        | MemoryCache.DoesNotExist -> return Error error
-                        | _ ->
-                            return!
-                                branchExists branchGuid repositoryId correlationId
-                                |> optionToResult error
-                    | None ->
-                        return!
-                            branchExists branchGuid repositoryId correlationId
-                            |> optionToResult error
-                else
-                    return Ok()
-            }
-            |> ValidationResult
-
-        /// Implements branch id does not exist for the server request pipeline.
-        let branchIdDoesNotExist<'T> (branchId: string) repositoryId correlationId (error: 'T) =
-            task {
-                let mutable branchGuid = Guid.Empty
-
-                if
-                    (not <| String.IsNullOrEmpty(branchId))
-                    && Guid.TryParse(branchId, &branchGuid)
-                then
-                    let branchActorProxy = Branch.CreateActorProxy branchGuid repositoryId correlationId
-
-                    let! exists = branchActorProxy.Exists correlationId
-                    if exists then return Error error else return Ok()
-                else
-                    return Ok()
-            }
-            |> ValidationResult
-
         /// Implements branch exists for the server request pipeline.
         let branchExists<'T> ownerId organizationId repositoryId branchId branchName correlationId (error: 'T) =
             task {
@@ -474,8 +336,6 @@ module Validations =
         /// Implements branch allows reference type for the server request pipeline.
         let branchAllowsReferenceType<'T> ownerId organizationId repositoryId branchId branchName (referenceType: ReferenceType) correlationId (error: 'T) =
             task {
-                let mutable guid = Guid.Empty
-
                 match! resolveBranchId ownerId organizationId repositoryId branchId branchName correlationId with
                 | Some branchId ->
                     let mutable allowed = new obj ()
@@ -514,8 +374,6 @@ module Validations =
         /// Implements branch allows assign for the server request pipeline.
         let branchAllowsAssign<'T> ownerId organizationId repositoryId branchId branchName correlationId (error: 'T) =
             task {
-                let mutable guid = Guid.Empty
-
                 match! resolveBranchId ownerId organizationId repositoryId branchId branchName correlationId with
                 | Some branchId ->
                     let mutable allowed = new obj ()
@@ -578,19 +436,6 @@ module Validations =
             }
             |> ValidationResult
 
-        /// Implements reference id exists for the server request pipeline.
-        let referenceIdExists<'T> (referenceId: ReferenceId) repositoryId correlationId (error: 'T) =
-            task {
-                if not <| (referenceId = Guid.Empty) then
-                    let referenceActorProxy = Reference.CreateActorProxy referenceId repositoryId correlationId
-
-                    let! exists = referenceActorProxy.Exists correlationId
-                    if exists then return Ok() else return Error error
-                else
-                    return Ok()
-            }
-            |> ValidationResult
-
     /// Contains Grace Server directory version behavior and supporting helpers.
     module DirectoryVersion =
         /// Implements directory id exists for the server request pipeline.
@@ -629,24 +474,24 @@ module Validations =
             directoryVersionDto.DirectoryVersion.DirectoryVersionId = directoryId
             && directoryVersionDto.DirectoryVersion.RepositoryId = repositoryId
 
-        /// Loads only the requested Repository's root for Direct ZIP and Cache access.
-        let loadZipRoot repositoryId directoryId correlationId =
+        /// Reports whether the requested Repository has this root for Direct ZIP and Cache access.
+        let isZipRoot repositoryId directoryId correlationId =
             task {
                 let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
                 let! dto = proxy.Get correlationId
                 let path = dto.DirectoryVersion.RelativePath
 
-                if isDirectoryVersionInRepository repositoryId directoryId dto
-                   && (path = RootDirectoryPath || path = "/") then
-                    return Some proxy
-                else
-                    return None
+                return
+                    isDirectoryVersionInRepository repositoryId directoryId dto
+                    && (path = RootDirectoryPath || path = "/")
             }
 
         /// Refuses a missing, foreign or non-root DirectoryVersion before Direct ZIP creation.
         let zipRootExists directoryId repositoryId correlationId error =
-            loadZipRoot repositoryId directoryId correlationId
-            |> optionToResult error
+            task {
+                let! exists = isZipRoot repositoryId directoryId correlationId
+                return if exists then Ok() else Error error
+            }
             |> ValidationResult
 
         /// Passes only when the DirectoryVersion exists and belongs to the given Repository. It reads the actor every time,
@@ -677,14 +522,5 @@ module Validations =
                     allExist <- exists
 
                 if allExist then return Ok() else return Error error
-            }
-            |> ValidationResult
-
-        /// Computes sha256 hash exists data used by Grace Server.
-        let sha256HashExists<'T> repositoryId sha256Hash correlationId (error: 'T) =
-            task {
-                match! getDirectoryVersionBySha256Hash repositoryId sha256Hash correlationId with
-                | Some directoryVersion -> return Ok()
-                | None -> return Error error
             }
             |> ValidationResult

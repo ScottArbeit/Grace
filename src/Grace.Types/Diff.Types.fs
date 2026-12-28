@@ -1,12 +1,9 @@
 namespace Grace.Types
 
 open Grace.Shared
-open Grace.Shared.Utilities
 open Grace.Types.Common
 open NodaTime
-open Orleans
 open System.Collections.Generic
-open System.Runtime.Serialization
 
 /// Contains diff helpers.
 module Diff =
@@ -14,7 +11,6 @@ module Diff =
     /// The state held in the database when creating a physical deletion reminder for a cached state.
     type DeleteCachedStateReminderState = { DeleteReason: DeleteReason; CorrelationId: CorrelationId }
 
-    //[<GenerateSerializer>]
     /// Represents diff dto.
     type DiffDto =
         {

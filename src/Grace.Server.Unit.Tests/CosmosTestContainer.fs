@@ -46,10 +46,14 @@ type RecordingCosmosContainer(answer: QueryDefinition -> Result<obj array, exn> 
     inherit Container()
     let received = List<QueryDefinition>()
     let iterators = List<obj>()
+    let pageRequests = List<string * Nullable<int>>()
     let notUsed () : 'a = raise (NotSupportedException("Not used by these tests."))
 
     /// The query definitions received, in order: one per query iterator opened.
     member _.Received = received
+
+    /// The continuation token and page size each query iterator was opened with, in order.
+    member _.PageRequests = pageRequests
 
     /// The pages read across every query iterator opened.
     member _.PagesRead =
@@ -61,8 +65,10 @@ type RecordingCosmosContainer(answer: QueryDefinition -> Result<obj array, exn> 
                 .GetValue(iterator)
             :?> int)
 
-    override _.GetItemQueryIterator<'T>(queryDefinition: QueryDefinition, _continuationToken: string, _requestOptions: QueryRequestOptions) : FeedIterator<'T> =
+    override _.GetItemQueryIterator<'T>(queryDefinition: QueryDefinition, continuationToken: string, requestOptions: QueryRequestOptions) : FeedIterator<'T> =
         received.Add(queryDefinition)
+
+        pageRequests.Add((continuationToken, (if isNull requestOptions then Nullable() else requestOptions.MaxItemCount)))
 
         let pages =
             answer queryDefinition

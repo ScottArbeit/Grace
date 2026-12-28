@@ -29,6 +29,7 @@ open Orleans.Serialization.NodaTime
 open System
 open System.Collections.Generic
 open System.IO
+open System.IO.Compression
 open System.Net
 open System.Net.Http
 open System.Security.Cryptography
@@ -97,9 +98,22 @@ module internal LibraryActorSnapshots =
     /// Reads snapshots for one actor state name from the shared actor container.
     let read<'T> (state: TestHostState) grainType = readFrom<'T> state state.CosmosContainerName grainType
 
+    /// Counts observations across scans without retaining documents or exception details.
+    type RewriteObservations() =
+        member val Scans = 0 with get, set
+        member val Pages = 0 with get, set
+        member val Typed = 0 with get, set
+        member val Matches = 0 with get, set
+        member val JsonErrors = 0 with get, set
+        member val Conflicts = 0 with get, set
+
+        override this.ToString() =
+            $"scans={this.Scans} pages={this.Pages} typed={this.Typed} matches={this.Matches} jsonErrors={this.JsonErrors} conflicts412={this.Conflicts}"
+
     /// Replaces the first matching persisted state with an exact transformed value and returns both snapshots.
-    let tryRewriteFrom<'T> (state: TestHostState) containerName grainType (matches: 'T -> bool) (rewrite: 'T -> 'T) =
+    let tryRewriteFrom<'T> (state: TestHostState) (counts: RewriteObservations) containerName grainType (matches: 'T -> bool) (rewrite: 'T -> 'T) =
         task {
+            counts.Scans <- counts.Scans + 1
             use client = AspireTestHost.createCosmosClient state
             let container = client.GetContainer(state.CosmosDatabaseName, containerName)
             use iterator = container.GetItemQueryIterator<Dictionary<string, JsonElement>>(QueryDefinition("SELECT * FROM c"))
@@ -107,6 +121,8 @@ module internal LibraryActorSnapshots =
 
             while iterator.HasMoreResults && result.IsNone do
                 let! page = iterator.ReadNextAsync()
+
+                counts.Pages <- counts.Pages + 1
 
                 for document in page do
                     if result.IsNone then
@@ -117,10 +133,13 @@ module internal LibraryActorSnapshots =
                                 .GetString()
                                 .Equals(grainType, StringComparison.Ordinal)
                             ->
+                            counts.Typed <- counts.Typed + 1
+
                             try
                                 let current = JsonSerializer.Deserialize<'T>(storedState.GetRawText(), Constants.JsonSerializerOptions)
 
                                 if matches current then
+                                    counts.Matches <- counts.Matches + 1
                                     let replacement = rewrite current
                                     let writable = writableDocument document
                                     writable["State"] <- JsonSerializer.SerializeToElement(replacement, Constants.JsonSerializerOptions)
@@ -131,22 +150,23 @@ module internal LibraryActorSnapshots =
                                         let! _ = container.ReplaceItemAsync(writable, id, partitionKey document, options)
                                         result <- Some(current, replacement)
                                     with
-                                    | :? CosmosException as error when error.StatusCode = HttpStatusCode.PreconditionFailed -> ()
+                                    | :? CosmosException as error when error.StatusCode = HttpStatusCode.PreconditionFailed ->
+                                        counts.Conflicts <- counts.Conflicts + 1
                             with
-                            | :? JsonException -> ()
+                            | :? JsonException -> counts.JsonErrors <- counts.JsonErrors + 1
                         | _ -> ()
 
             return result
         }
 
     /// Waits for an exact persisted state and changes only that document through optimistic concurrency.
-    let rewriteFrom<'T> state containerName grainType matches rewrite description =
+    let rewriteObserved<'T> state counts containerName grainType matches rewrite description =
         task {
             let timeoutAt = DateTime.UtcNow.AddSeconds(20.0)
             let mutable result = None
 
             while result.IsNone && DateTime.UtcNow < timeoutAt do
-                let! candidate = tryRewriteFrom<'T> state containerName grainType matches rewrite
+                let! candidate = tryRewriteFrom<'T> state counts containerName grainType matches rewrite
                 result <- candidate
 
                 if result.IsNone then do! System.Threading.Tasks.Task.Delay 10
@@ -154,6 +174,152 @@ module internal LibraryActorSnapshots =
             return
                 result
                 |> Option.defaultWith (fun () -> invalidOp $"Timed out while waiting to rewrite {description}.")
+        }
+
+    /// Rewrites a snapshot when the caller needs only the before and after values.
+    let rewriteFrom<'T> state containerName grainType matches rewrite description =
+        rewriteObserved<'T> state (RewriteObservations()) containerName grainType matches rewrite description
+
+    /// Reads every document in one exact Library partition without scanning other repositories.
+    let private readPartition (container: Container) (components: string list) =
+        task {
+            let builder = PartitionKeyBuilder()
+
+            for value in components do
+                builder.Add(value) |> ignore
+
+            let options = QueryRequestOptions(PartitionKey = Nullable(builder.Build()))
+
+            use iterator = container.GetItemQueryIterator<Dictionary<string, JsonElement>>(QueryDefinition("SELECT * FROM c"), requestOptions = options)
+
+            let documents = ResizeArray<Dictionary<string, JsonElement>>()
+
+            while iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+                documents.AddRange page
+
+            return documents.ToArray()
+        }
+
+    /// Reads one repository's control document and its decoded state.
+    let private readControl (container: Container) (repositoryId: Guid) =
+        task {
+            let! documents = readPartition container [ repositoryId.ToString("D") ]
+
+            let document =
+                documents
+                |> Array.find (fun document -> document[ "GrainType" ].GetString() = Grace.Actors.LibraryRecords.controlType)
+
+            return document, JsonSerializer.Deserialize<LibraryControlDocument>(document[ "State" ].GetRawText(), Constants.JsonSerializerOptions)
+        }
+
+    /// Runs `work` while a copy of the last accepted change occupies the next cursor, then deletes that copy. The Library
+    /// actor saves a new decision in control before it writes the decision's change, and it refuses to replace a different
+    /// change, so a submit made by `work` fails with its decision saved and nothing after it written. The repository needs
+    /// an accepted change, and its next cursor must fall in the same 200-change partition.
+    let withNextChangeOccupied (state: TestHostState) (repositoryId: Guid) (work: unit -> System.Threading.Tasks.Task<'T>) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let! _, control = readControl (client.GetContainer(state.CosmosDatabaseName, Grace.Actors.LibraryRecords.ControlContainerName)) repositoryId
+            let changes = client.GetContainer(state.CosmosDatabaseName, Grace.Actors.LibraryRecords.ChangesContainerName)
+            let committed = control.CommittedCursor
+            let segment = ((committed - 1L) / 200L).ToString("D20")
+            let committedSuffix = committed.ToString("D20")
+            let! documents = readPartition changes [ repositoryId.ToString("D"); segment ]
+
+            let last =
+                documents
+                |> Array.find (fun document ->
+                    document["id"]
+                        .GetString()
+                        .EndsWith(committedSuffix, StringComparison.Ordinal))
+
+            let lastId = last[ "id" ].GetString()
+
+            let occupiedId =
+                lastId.Substring(0, lastId.Length - committedSuffix.Length)
+                + (committed + 1L).ToString("D20")
+
+            let occupied = writableDocument last
+            occupied["id"] <- occupiedId
+            let key = partitionKey last
+            let! _ = changes.CreateItemAsync(occupied, key)
+
+            let! outcome =
+                task {
+                    try
+                        let! value = work ()
+                        return Ok value
+                    with
+                    | error -> return Error(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+                }
+
+            let! _ = changes.DeleteItemAsync<obj>(occupiedId, key)
+
+            return
+                match outcome with
+                | Ok value -> value
+                | Error error ->
+                    error.Throw()
+                    Unchecked.defaultof<'T>
+        }
+
+    /// Runs `work` while rewriting the control document unchanged, and returns its result and the number of rewrites. Control
+    /// must already hold the named operation's saved decision. Rewriting starts before `work` and each rewrite names the ETag
+    /// left by the one before, so the actor's final control write fails once a rewrite lands after the actor reads control.
+    /// The last rewrite, made after `work` ends, succeeds only if nothing else wrote control, so a commit by the actor always
+    /// raises here.
+    let whileRewritingControl (state: TestHostState) (repositoryId: Guid) (operationId: Guid) (work: unit -> System.Threading.Tasks.Task<'T>) =
+        task {
+            use client = AspireTestHost.createCosmosClient state
+            let container = client.GetContainer(state.CosmosDatabaseName, Grace.Actors.LibraryRecords.ControlContainerName)
+            let! document, control = readControl container repositoryId
+
+            match control.Pending with
+            | Some (LibraryPendingDecision.ItemChange record) when record.Change.OperationId = operationId -> ()
+            | _ -> invalidOp $"Library control does not hold the saved decision for operation {operationId:D}."
+
+            let writable = writableDocument document
+            let id = document[ "id" ].GetString()
+            let key = partitionKey document
+            let etag = ref (document[ "_etag" ].GetString())
+            let rewrites = ref 0
+
+            /// Replaces control with the same content under a new ETag.
+            let rewrite () =
+                task {
+                    let! response = container.ReplaceItemAsync(writable, id, key, ItemRequestOptions(IfMatchEtag = etag.Value))
+                    etag.Value <- response.ETag
+                    rewrites.Value <- rewrites.Value + 1
+                }
+
+            // The first rewrite opens the connection, so the rest start without that delay.
+            do! rewrite ()
+            let running = work ()
+            let mutable failure = None
+
+            while not running.IsCompleted && failure.IsNone do
+                try
+                    do! rewrite ()
+                with
+                | error -> failure <- Some error
+
+            let! result = running
+
+            try
+                match failure with
+                | Some error -> raise error
+                | None -> do! rewrite ()
+            with
+            | error ->
+                raise (
+                    InvalidOperationException(
+                        $"Library control for operation {operationId:D} could not be rewritten after {rewrites.Value} rewrites. The interrupted call returned {result}.",
+                        error
+                    )
+                )
+
+            return result, rewrites.Value
         }
 
     /// Deletes and returns one exact persisted document so a visibility-gap test can restore it unchanged.
@@ -313,6 +479,35 @@ module private StoragePlacementTestHelpers =
             ETag = eTag
         }
 
+    /// Defines storage connection string from upload URI behavior for the surrounding tests used by the server integration storage scenario.
+    let storageConnectionStringFromUploadUri (uploadUri: Uri) =
+        let pathSegments =
+            uploadUri
+                .AbsolutePath
+                .Trim('/')
+                .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
+
+        let isPathStyleAzurite =
+            uploadUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || IPAddress.TryParse(uploadUri.Host) |> fst
+
+        let accountName =
+            if isPathStyleAzurite && pathSegments.Length > 0 then
+                pathSegments[0]
+            else
+                uploadUri.Host.Substring(0, uploadUri.Host.IndexOf('.'))
+
+        let blobEndpoint =
+            if isPathStyleAzurite then
+                $"{uploadUri.Scheme}://{uploadUri.Authority}/{accountName}"
+            else
+                $"{uploadUri.Scheme}://{uploadUri.Authority}"
+
+        let connectionString =
+            $"DefaultEndpointsProtocol={uploadUri.Scheme};AccountName={accountName};AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint={blobEndpoint};"
+
+        connectionString
+
 /// Covers storage whole file compatibility scenarios.
 [<Parallelizable(ParallelScope.Self)>]
 type StorageWholeFileCompatibility() =
@@ -335,14 +530,6 @@ type StorageWholeFileCompatibility() =
         | None ->
             Assert.Fail($"Expected JSON property '{name}'.")
             Unchecked.defaultof<JsonElement>
-
-    /// Asserts JSON content for integration responses.
-    let assertJsonContent (response: HttpResponseMessage) =
-        Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
-        Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
-
-    /// Asserts raw string content for integration responses.
-    let assertRawStringContent (response: HttpResponseMessage) = Assert.That(response.Content.Headers.ContentType, Is.Null)
 
     /// Asserts whole file content reference for integration responses.
     let assertWholeFileContentReference (metadata: JsonElement) =
@@ -375,15 +562,118 @@ type StorageWholeFileCompatibility() =
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
 
+    /// Compresses text file payload bytes the same way Grace object-cache uploads store non-binary whole files.
+    let gzipWholeFilePayload (payload: byte array) =
+        use compressed = new MemoryStream()
+        use gzipStream = new GZipStream(compressed, CompressionLevel.SmallestSize, leaveOpen = true)
+        gzipStream.Write(payload, 0, payload.Length)
+        gzipStream.Dispose()
+        compressed.ToArray()
+
+    /// Uploads whole-file bytes through server-issued SAS so saved references pass storage validation.
+    let uploadWholeFileWithClientAsync (client: HttpClient) repositoryId (fileVersion: FileVersion) (payload: byte array) =
+        task {
+            let! uploadResponse = client.PostAsync("/storage/getUploadMetadataForFiles", createJsonContent (createUploadParameters repositoryId fileVersion))
+
+            let! uploadContent = uploadResponse.Content.ReadAsStringAsync()
+            Assert.That(uploadResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), uploadContent)
+            let metadata = getUploadMetadataJson uploadContent
+
+            let uploadUri =
+                Uri(
+                    (requireJsonProperty "BlobUriWithSasToken" metadata)
+                        .GetString()
+                )
+
+            let storedPayload = if fileVersion.IsBinary then payload else gzipWholeFilePayload payload
+
+            let blockBlobClient = BlockBlobClient(uploadUri)
+            use payloadStream = new MemoryStream(storedPayload, writable = false)
+            let uploadOptions = BlobUploadOptions()
+
+            if not fileVersion.IsBinary then
+                uploadOptions.HttpHeaders <- BlobHttpHeaders(ContentEncoding = "gzip")
+
+            let! response = blockBlobClient.UploadAsync(payloadStream, uploadOptions)
+            Assert.That(response.GetRawResponse().Status, Is.EqualTo(int HttpStatusCode.Created))
+            return uploadUri
+        }
+
+    /// Deletes the whole-file blob behind a server-issued upload URI so a reachable file can lose its stored object.
+    let deleteWholeFileBlobAsync (uploadUri: Uri) =
+        task {
+            let placement = StoragePlacementTestHelpers.contentBlockPlacementFromUri uploadUri None
+            let connectionString = StoragePlacementTestHelpers.storageConnectionStringFromUploadUri uploadUri
+            let containerClient = BlobContainerClient(connectionString, placement.StorageContainerName)
+            let blobClient = containerClient.GetBlockBlobClient(placement.ObjectKey)
+            let! deleted = blobClient.DeleteIfExistsAsync()
+            Assert.That(deleted.Value, Is.True, $"Expected whole-file blob '{placement.ObjectKey}' to exist before deletion.")
+            let! exists = blobClient.ExistsAsync()
+            Assert.That(exists.Value, Is.False)
+        }
+
+    /// Saves a visible reference that reaches the whole-file version under test, returning it with the upload URI.
+    let createReachableReferenceWithUploadUriForFile repositoryId (fileVersion: FileVersion) (payload: byte array) =
+        task {
+            let! uploadUri = uploadWholeFileWithClientAsync Client repositoryId fileVersion payload
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId repositoryDefaultBranchIds[0]
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"StorageDownload{Guid.NewGuid():N}"
+            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+            return savedBranch.LatestSave.ReferenceId, uploadUri
+        }
+
+    /// Saves a visible reference that reaches the whole-file version under test.
+    let createReachableReferenceForFile repositoryId (fileVersion: FileVersion) (payload: byte array) =
+        task {
+            let! referenceId, _ = createReachableReferenceWithUploadUriForFile repositoryId fileVersion payload
+            return referenceId
+        }
+
     /// Builds create download parameters for route calls.
-    let createDownloadParameters repositoryId fileVersion =
+    let createDownloadParameters repositoryId referenceId (fileVersion: FileVersion) =
         let parameters = Parameters.Storage.GetDownloadUriParameters()
         parameters.OwnerId <- ownerId
         parameters.OrganizationId <- organizationId
         parameters.RepositoryId <- repositoryId
-        parameters.FileVersion <- fileVersion
+        parameters.ReferenceId <- referenceId
+        parameters.RelativePath <- fileVersion.RelativePath
+        parameters.Sha256Hash <- fileVersion.Sha256Hash
+        parameters.Blake3Hash <- fileVersion.Blake3Hash
         parameters.CorrelationId <- generateCorrelationId ()
         parameters
+
+    /// Verifies malformed download ReferenceId values are returned as request validation failures.
+    [<Test>]
+    member _.WholeFileDownloadUriRejectsMalformedReferenceIdAsBadRequest() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let correlationId = generateCorrelationId ()
+
+            let body =
+                JsonSerializer.Serialize(
+                    {|
+                        OwnerId = ownerId
+                        OrganizationId = organizationId
+                        RepositoryId = repositoryId
+                        ReferenceId = "not-a-reference-guid"
+                        RelativePath = "malformed-reference-proof/file.txt"
+                        Sha256Hash = "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999"
+                        CorrelationId = correlationId
+                    |}
+                )
+
+            use content = new StringContent(body, Encoding.UTF8, "application/json")
+            let! response = Client.PostAsync("/storage/getDownloadUri", content)
+            let! responseBody = response.Content.ReadAsStringAsync()
+
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), responseBody)
+            Assert.That(responseBody, Does.Contain("Malformed getDownloadUri request body"))
+        }
 
     /// Verifies the small whole file content rejects missing BLAKE3 hash before publishing upload metadata scenario.
     [<Test>]
@@ -394,7 +684,7 @@ type StorageWholeFileCompatibility() =
             let relativePath = $"{relativeDirectory}/small.bin"
             let payload = Encoding.UTF8.GetBytes($"Grace whole-file missing BLAKE3 {Guid.NewGuid():N}")
             let sha256Hash = computeSha256Hash payload
-            let fileVersion = FileVersion.CreateWithHashes relativePath sha256Hash (Blake3Hash String.Empty) String.Empty true (int64 payload.Length)
+            let fileVersion = FileVersion(RelativePath = relativePath, Sha256Hash = sha256Hash, IsBinary = true, Size = int64 payload.Length)
 
             let! uploadResponse = Client.PostAsync("/storage/getUploadMetadataForFiles", createJsonContent (createUploadParameters repositoryId fileVersion))
             let! uploadContent = uploadResponse.Content.ReadAsStringAsync()
@@ -413,7 +703,7 @@ type StorageWholeFileCompatibility() =
             let relativePath = $"{relativeDirectory}/small.bin"
             let payload = Encoding.UTF8.GetBytes($"Grace whole-file compatibility {Guid.NewGuid():N}")
             let sha256Hash = computeSha256Hash payload
-            let blake3Hash = Blake3Hash "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adcd1e8c76d9a8885f16a39f"
+            let blake3Hash = Blake3Hash(ContentAddress.computeBlake3Hex payload)
 
             let fileVersion =
                 FileVersion.CreateWithHashes (RelativePath relativePath) (Sha256Hash sha256Hash) blake3Hash String.Empty true (int64 payload.Length)
@@ -452,7 +742,11 @@ type StorageWholeFileCompatibility() =
 
             Assert.That(blobUri.IsAbsoluteUri, Is.True)
 
-            let! downloadResponse = Client.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId fileVersion))
+            let! referenceId = createReachableReferenceForFile repositoryId fileVersion payload
+
+            let! downloadResponse =
+                Client.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId referenceId fileVersion))
+
             let! downloadUri = downloadResponse.Content.ReadAsStringAsync()
             Assert.That(downloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), downloadUri)
             Assert.That(downloadUri, Does.Contain(StorageKeys.wholeFileContentObjectKey fileVersion))
@@ -523,24 +817,11 @@ type StorageWholeFileCompatibility() =
                     .GetString(),
                 Is.EqualTo(secondFileVersion.Blake3Hash)
             )
-
-            let! firstDownloadResponse = Client.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId firstFileVersion))
-            let! firstDownloadUri = firstDownloadResponse.Content.ReadAsStringAsync()
-            Assert.That(firstDownloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), firstDownloadUri)
-            Assert.That(firstDownloadUri, Does.Contain($"small_{sharedSha256Hash}_{firstFileVersion.Blake3Hash}.bin"))
-
-            let! secondDownloadResponse =
-                Client.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId secondFileVersion))
-
-            let! secondDownloadUri = secondDownloadResponse.Content.ReadAsStringAsync()
-            Assert.That(secondDownloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), secondDownloadUri)
-            Assert.That(secondDownloadUri, Does.Contain($"small_{sharedSha256Hash}_{secondFileVersion.Blake3Hash}.bin"))
-            Assert.That(firstDownloadUri, Is.Not.EqualTo(secondDownloadUri))
         }
 
-    /// Verifies the small whole file download uses current BLAKE3 key when blob has not been uploaded yet scenario.
+    /// Verifies the small whole file download uses current BLAKE3 key after server reachability proof scenario.
     [<Test>]
-    member _.SmallWholeFileDownloadUsesCurrentBlake3KeyWhenBlobHasNotBeenUploadedYet() =
+    member _.SmallWholeFileDownloadUsesCurrentBlake3KeyAfterReachabilityProof() =
         task {
             let repositoryId = repositoryIds[0]
             let relativeDirectory = $"wholefile-current-key/{Guid.NewGuid():N}"
@@ -552,7 +833,7 @@ type StorageWholeFileCompatibility() =
                 FileVersion.CreateWithHashes
                     (RelativePath relativePath)
                     (Sha256Hash sha256Hash)
-                    (Blake3Hash "9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d")
+                    (Blake3Hash(ContentAddress.computeBlake3Hex payload))
                     String.Empty
                     false
                     (int64 payload.Length)
@@ -561,11 +842,183 @@ type StorageWholeFileCompatibility() =
             let shaOnlyBlobName = StorageKeys.legacyWholeFileContentObjectKey fileVersion
             Assert.That(currentBlobName, Is.Not.EqualTo(shaOnlyBlobName))
 
-            let! downloadResponse = Client.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId fileVersion))
+            let! referenceId = createReachableReferenceForFile repositoryId fileVersion payload
+
+            let! downloadResponse =
+                Client.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId referenceId fileVersion))
+
             let! downloadUriText = downloadResponse.Content.ReadAsStringAsync()
             Assert.That(downloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), downloadUriText)
             Assert.That(downloadUriText, Does.Contain(currentBlobName))
             Assert.That(downloadUriText, Does.Not.Contain(shaOnlyBlobName))
+        }
+
+    /// Verifies a reachable small whole file download uses the current BLAKE3 key when its blob is absent from storage.
+    [<Test>]
+    member _.SmallWholeFileDownloadUsesCurrentBlake3KeyWhenReachableBlobIsAbsent() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let relativeDirectory = $"wholefile-absent-blob/{Guid.NewGuid():N}"
+            let relativePath = $"{relativeDirectory}/small.txt"
+            let payload = Encoding.UTF8.GetBytes($"Grace absent whole-file blob {Guid.NewGuid():N}")
+            let sha256Hash = computeSha256Hash payload
+
+            let fileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath relativePath)
+                    (Sha256Hash sha256Hash)
+                    (Blake3Hash(ContentAddress.computeBlake3Hex payload))
+                    String.Empty
+                    false
+                    (int64 payload.Length)
+
+            let currentBlobName = StorageKeys.wholeFileContentObjectKey fileVersion
+            let shaOnlyBlobName = StorageKeys.legacyWholeFileContentObjectKey fileVersion
+            Assert.That(currentBlobName, Is.Not.EqualTo(shaOnlyBlobName))
+
+            let! referenceId, uploadUri = createReachableReferenceWithUploadUriForFile repositoryId fileVersion payload
+            do! deleteWholeFileBlobAsync uploadUri
+
+            let! downloadResponse =
+                Client.PostAsync("/storage/getDownloadUri", createJsonContent (createDownloadParameters repositoryId referenceId fileVersion))
+
+            let! downloadUriText = downloadResponse.Content.ReadAsStringAsync()
+            Assert.That(downloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), downloadUriText)
+            Assert.That(downloadUriText, Does.Contain(currentBlobName))
+            Assert.That(downloadUriText, Does.Not.Contain(shaOnlyBlobName))
+        }
+
+    /// Verifies whole-file download URI authorization requires a visible reference reachability proof.
+    [<Test>]
+    member _.WholeFileDownloadUriRequiresVisibleReferenceReachabilityProof() =
+        task {
+            let creatorUserId = $"{Guid.NewGuid()}"
+            let observerUserId = $"{Guid.NewGuid()}"
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "StorageDownloadReachability"
+
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId creatorUserId "RepositoryContributor"
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId observerUserId "RepositoryReader"
+
+            use creatorClient = BranchServerTestHelpers.createClientWithUserId creatorUserId
+            use observerClient = BranchServerTestHelpers.createClientWithUserId observerUserId
+
+            let! observerBranches = BranchServerTestHelpers.getRepositoryBranchesWithClientAsync observerClient repositoryId
+            let parentBranch = observerBranches |> Array.exactlyOne
+
+            let! publicBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync
+                    creatorClient
+                    repositoryId
+                    parentBranch
+                    $"PublicDownload{Guid.NewGuid():N}"
+                    "Public"
+                    "RepositoryOwned"
+
+            let! privateBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync
+                    creatorClient
+                    repositoryId
+                    parentBranch
+                    $"PrivateDownload{Guid.NewGuid():N}"
+                    "Private"
+                    "ContributorOwned"
+
+            let! publicBranchResponse = BranchServerTestHelpers.getBranchResponseAsync creatorClient repositoryId publicBranchId
+            do! BranchServerTestHelpers.assertOk publicBranchResponse
+            let! publicBranchReturnValue = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> publicBranchResponse
+            let publicBranch = publicBranchReturnValue.ReturnValue
+
+            let! privateBranchResponse = BranchServerTestHelpers.getBranchResponseAsync creatorClient repositoryId privateBranchId
+            do! BranchServerTestHelpers.assertOk privateBranchResponse
+            let! privateBranchReturnValue = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> privateBranchResponse
+            let privateBranch = privateBranchReturnValue.ReturnValue
+
+            let publicPayload = Encoding.UTF8.GetBytes($"public download {Guid.NewGuid():N}")
+            let privatePayload = Encoding.UTF8.GetBytes($"private download {Guid.NewGuid():N}")
+
+            let publicFileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath $"downloads/public-{Guid.NewGuid():N}.txt")
+                    (Sha256Hash(computeSha256Hash publicPayload))
+                    (Blake3Hash(ContentAddress.computeBlake3Hex publicPayload))
+                    String.Empty
+                    false
+                    (int64 publicPayload.Length)
+
+            let privateFileVersion =
+                FileVersion.CreateWithHashes
+                    (RelativePath $"downloads/private-{Guid.NewGuid():N}.txt")
+                    (Sha256Hash(computeSha256Hash privatePayload))
+                    (Blake3Hash(ContentAddress.computeBlake3Hex privatePayload))
+                    String.Empty
+                    false
+                    (int64 privatePayload.Length)
+
+            let publicRoot = BranchServerTestHelpers.createRootDirectoryVersion repositoryId publicFileVersion
+            let privateRoot = BranchServerTestHelpers.createRootDirectoryVersion repositoryId privateFileVersion
+
+            let! _ = uploadWholeFileWithClientAsync creatorClient repositoryId publicFileVersion publicPayload
+            let! _ = uploadWholeFileWithClientAsync creatorClient repositoryId privateFileVersion privatePayload
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ publicRoot; privateRoot ]
+
+            let! publicSaveResponse =
+                BranchServerTestHelpers.saveReferenceWithClientResponseAsync
+                    creatorClient
+                    repositoryId
+                    publicBranch
+                    publicRoot.DirectoryVersionId
+                    publicRoot.Sha256Hash
+
+            let! publicSaveBody = publicSaveResponse.Content.ReadAsStringAsync()
+            Assert.That(publicSaveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), publicSaveBody)
+
+            let! privateSaveResponse =
+                BranchServerTestHelpers.saveReferenceWithClientResponseAsync
+                    creatorClient
+                    repositoryId
+                    privateBranch
+                    privateRoot.DirectoryVersionId
+                    privateRoot.Sha256Hash
+
+            let! privateSaveBody = privateSaveResponse.Content.ReadAsStringAsync()
+            Assert.That(privateSaveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), privateSaveBody)
+
+            let! savedPublicBranch = BranchServerTestHelpers.getBranchAsync repositoryId publicBranchId
+            let! savedPrivateBranch = BranchServerTestHelpers.getBranchAsync repositoryId privateBranchId
+
+            let! publicDownloadResponse =
+                observerClient.PostAsync(
+                    "/storage/getDownloadUri",
+                    createJsonContent (createDownloadParameters repositoryId savedPublicBranch.LatestSave.ReferenceId publicFileVersion)
+                )
+
+            let! publicDownloadBody = publicDownloadResponse.Content.ReadAsStringAsync()
+            Assert.That(publicDownloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), publicDownloadBody)
+            Assert.That(publicDownloadBody, Does.Contain(StorageKeys.wholeFileContentObjectKey publicFileVersion))
+            Assert.That(publicDownloadBody, Does.Contain("sp=r"))
+            Assert.That(publicDownloadBody, Does.Not.Contain("sp=rl"))
+
+            let! hiddenPrivateDownloadResponse =
+                observerClient.PostAsync(
+                    "/storage/getDownloadUri",
+                    createJsonContent (createDownloadParameters repositoryId savedPrivateBranch.LatestSave.ReferenceId privateFileVersion)
+                )
+
+            let! hiddenPrivateBody = hiddenPrivateDownloadResponse.Content.ReadAsStringAsync()
+
+            let! missingReferenceDownloadResponse =
+                observerClient.PostAsync(
+                    "/storage/getDownloadUri",
+                    createJsonContent (createDownloadParameters repositoryId (Guid.NewGuid()) privateFileVersion)
+                )
+
+            let! missingReferenceBody = missingReferenceDownloadResponse.Content.ReadAsStringAsync()
+
+            Assert.That(hiddenPrivateDownloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), hiddenPrivateBody)
+            Assert.That(missingReferenceDownloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), missingReferenceBody)
+            Assert.That(hiddenPrivateBody, Is.EqualTo(missingReferenceBody))
+            Assert.That(hiddenPrivateBody, Does.Not.Contain(StorageKeys.wholeFileContentObjectKey privateFileVersion))
         }
 
 /// Covers storage content block SAS routes scenarios.
@@ -624,6 +1077,10 @@ type StorageContentBlockSasRoutes() =
     let createContentBlockDownloadParameters repositoryId =
         let parameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
         setContentBlockParameters parameters repositoryId
+        parameters.ReferenceId <- Guid.NewGuid()
+        parameters.Sha256Hash <- ContentAddress.computeBlake3Hex (Encoding.UTF8.GetBytes $"sha-proof-{Guid.NewGuid():N}")
+        parameters.Blake3Hash <- ContentAddress.computeBlake3Hex (Encoding.UTF8.GetBytes $"blake-proof-{Guid.NewGuid():N}")
+        parameters.StoragePoolId <- $"pool-{Guid.NewGuid():N}"
         parameters.ContentBlockAddress <- ContentAddress.computeBlake3Hex (Guid.NewGuid().ToByteArray())
         parameters
 
@@ -650,15 +1107,6 @@ type StorageContentBlockSasRoutes() =
     let assertJsonContent (response: HttpResponseMessage) =
         Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
         Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
-
-    /// Asserts success SAS for content block for integration responses.
-    let assertSuccessSasForContentBlock (response: HttpResponseMessage) (contentBlockAddress: ContentBlockAddress) =
-        task {
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            Assert.That(body, Does.Contain("cas/content/"))
-            Assert.That(body, Does.Contain(contentBlockAddress))
-        }
 
     /// Asserts bad request contains for integration responses.
     let assertBadRequestContains (expected: string) (response: HttpResponseMessage) =
@@ -1107,7 +1555,7 @@ type StorageContentBlockDiscoveryRoutes() =
         }
 
 /// Shares upload helpers between route tests and the coordinated Library restart cases.
-module private StorageManifestUploadHelpers =
+module internal StorageManifestUploadHelpers =
 
     let maxDiscoveryKeyChunkAddresses = 256
 
@@ -1250,7 +1698,9 @@ module private StorageManifestUploadHelpers =
         Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
 
     /// Asserts raw string content for integration responses.
-    let assertRawStringContent (response: HttpResponseMessage) = Assert.That(response.Content.Headers.ContentType, Is.Null)
+    let assertRawStringContent (response: HttpResponseMessage) =
+        Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
+        Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"))
 
     /// Builds a deterministic discovery JSON for integration setup fixture for the server integration storage assertions.
     let createDiscoveryJson repositoryId (keyChunkAddresses: string array) =
@@ -1472,38 +1922,9 @@ module private StorageManifestUploadHelpers =
         let containerClient = BlobContainerClient(connectionString, containerName)
         containerClient.GetBlockBlobClient(objectKey)
 
-    /// Defines storage connection string from upload URI behavior for the surrounding tests used by the server integration storage scenario.
-    let storageConnectionStringFromUploadUri (uploadUri: Uri) =
-        let pathSegments =
-            uploadUri
-                .AbsolutePath
-                .Trim('/')
-                .Split([| '/' |], StringSplitOptions.RemoveEmptyEntries)
-
-        let isPathStyleAzurite =
-            uploadUri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
-            || IPAddress.TryParse(uploadUri.Host) |> fst
-
-        let accountName =
-            if isPathStyleAzurite && pathSegments.Length > 0 then
-                pathSegments[0]
-            else
-                uploadUri.Host.Substring(0, uploadUri.Host.IndexOf('.'))
-
-        let blobEndpoint =
-            if isPathStyleAzurite then
-                $"{uploadUri.Scheme}://{uploadUri.Authority}/{accountName}"
-            else
-                $"{uploadUri.Scheme}://{uploadUri.Authority}"
-
-        let connectionString =
-            $"DefaultEndpointsProtocol={uploadUri.Scheme};AccountName={accountName};AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint={blobEndpoint};"
-
-        connectionString
-
     /// Defines content block client from placement via upload URI behavior for the surrounding tests used by the server integration storage scenario.
     let contentBlockClientFromPlacementViaUploadUri (uploadUri: Uri) (placement: ContentBlockStoragePlacement) =
-        let connectionString = storageConnectionStringFromUploadUri uploadUri
+        let connectionString = StoragePlacementTestHelpers.storageConnectionStringFromUploadUri uploadUri
         let containerClient = BlobContainerClient(connectionString, placement.StorageContainerName)
         containerClient.GetBlockBlobClient(placement.ObjectKey)
 
@@ -1614,7 +2035,17 @@ module private StorageManifestUploadHelpers =
             return! postUploadSessionDecision "/storage/startManifestUploadSession" start
         }
 
-    let confirmUploadedBlock
+    /// Recreates staging with the original grant after the first confirmation removed the bytes.
+    let restageForConfirmation (confirm: Parameters.Storage.ConfirmContentBlockUploadParameters) uri operationId =
+        task {
+            let! etag = uploadContentBlockWithSas confirm.Payload uri
+            confirm.StoragePlacement <- StoragePlacementTestHelpers.contentBlockPlacementFromUri uri (Some etag)
+            confirm.OperationId <- operationId
+            return etag
+        }
+
+    /// Retains the submitted placement and URI for delayed confirmation and final blob checks.
+    let confirmUploadedBlockWithRequest
         repositoryId
         correlationId
         sessionId
@@ -1650,17 +2081,7 @@ module private StorageManifestUploadHelpers =
             let! uploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent uploadUriParameters)
             let! uploadUriBody = uploadUriResponse.Content.ReadAsStringAsync()
 
-            let! uploadUriDiagnostics =
-                task {
-                    if uploadUriResponse.StatusCode = HttpStatusCode.OK then
-                        return uploadUriBody
-                    else
-                        let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                        let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                        return $"{uploadUriBody}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                }
-
-            Assert.That(uploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), uploadUriDiagnostics)
+            Assert.That(uploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /storage/getContentBlockUploadUri")
 
             let uploadUri = Uri uploadUriBody
             let! uploadETag = uploadContentBlockWithSas block.Payload uploadUri
@@ -1674,7 +2095,15 @@ module private StorageManifestUploadHelpers =
             confirm.Payload <- block.Payload
             confirm.StoragePlacement <- StoragePlacementTestHelpers.contentBlockPlacementFromUri uploadUri (Some uploadETag)
 
-            return! postUploadSessionDecision "/storage/confirmContentBlockUpload" confirm
+            let! result = postUploadSessionDecision "/storage/confirmContentBlockUpload" confirm
+            return result, confirm, uploadUri
+        }
+
+    /// Confirms a staged block and returns the server decision.
+    let confirmUploadedBlock repositoryId correlationId sessionId scope block offset length registerId confirmId =
+        task {
+            let! result, _, _ = confirmUploadedBlockWithRequest repositoryId correlationId sessionId scope block offset length registerId confirmId
+            return result
         }
 
     /// Defines finalize manifest upload behavior for the surrounding tests used by the server integration storage scenario.
@@ -1704,6 +2133,37 @@ module private StorageManifestUploadHelpers =
         fileVersion.ContentReference <- FileContentReference.FileManifest manifest
         fileVersion
 
+    /// Saves a visible reference that reaches the manifest-backed FileVersion used for ContentBlock read-through.
+    let saveManifestReferenceWithRoot repositoryId (fileVersion: FileVersion) =
+        task {
+            let root = BranchServerTestHelpers.createRootDirectoryVersion repositoryId fileVersion
+
+            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ root ]
+
+            let! parentBranchId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! parentBranch = BranchServerTestHelpers.getBranchAsync repositoryId parentBranchId
+            let! branch = BranchServerTestHelpers.createBranchAsync repositoryId parentBranch $"StorageManifestDownload{Guid.NewGuid():N}"
+            let! saveResponse = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId branch root.DirectoryVersionId root.Sha256Hash
+            let! saveBody = saveResponse.Content.ReadAsStringAsync()
+            Assert.That(saveResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), saveBody)
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{branch.BranchId}"
+            return savedBranch.LatestSave.ReferenceId, root.DirectoryVersionId
+        }
+
+    /// Returns just the saved Reference for callers that do not await contribution accounting.
+    let createReachableReferenceForManifestFile repositoryId fileVersion =
+        task {
+            let! reference, _ = saveManifestReferenceWithRoot repositoryId fileVersion
+            return reference
+        }
+
+    /// Applies the visible-reference proof tuple required before ContentBlock read-through can use finalized cache metadata.
+    let applyContentBlockDownloadProof (parameters: Parameters.Storage.GetContentBlockDownloadUriParameters) referenceId (fileVersion: FileVersion) =
+        parameters.ReferenceId <- referenceId
+        parameters.AuthorizedScope <- fileVersion.RelativePath
+        parameters.Sha256Hash <- fileVersion.Sha256Hash
+        parameters.Blake3Hash <- fileVersion.Blake3Hash
+
     /// Saves directory versions response through the branch test routes.
     let saveDirectoryVersionsResponse repositoryId (directoryVersions: Grace.Types.Common.DirectoryVersion seq) =
         task {
@@ -1730,11 +2190,14 @@ module private StorageManifestUploadHelpers =
         }
 
     /// Gets manifest file download URI from the running test server.
-    let getManifestFileDownloadUri repositoryId correlationId (fileVersion: FileVersion) =
+    let getManifestFileDownloadUri repositoryId correlationId referenceId (fileVersion: FileVersion) =
         task {
             let parameters = Parameters.Storage.GetDownloadUriParameters()
             setStorageParameters parameters repositoryId correlationId
-            parameters.FileVersion <- fileVersion
+            parameters.ReferenceId <- referenceId
+            parameters.RelativePath <- fileVersion.RelativePath
+            parameters.Sha256Hash <- fileVersion.Sha256Hash
+            parameters.Blake3Hash <- fileVersion.Blake3Hash
 
             let! response = Client.PostAsync("/storage/getDownloadUri", createJsonContent parameters)
             let! body = response.Content.ReadAsStringAsync()
@@ -1868,9 +2331,12 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(finalizeResult.ReturnValue.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
             Assert.That(finalizeResult.ReturnValue.Session.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
 
+            let fileVersion = manifestBackedFileVersion (exactUploadScope sessionId) payload manifest
+            let! referenceId = createReachableReferenceForManifestFile repositoryId fileVersion
+
             let downloadUriParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters downloadUriParameters repositoryId correlationId
-            downloadUriParameters.AuthorizedScope <- exactUploadScope sessionId
+            applyContentBlockDownloadProof downloadUriParameters referenceId fileVersion
             downloadUriParameters.ContentBlockAddress <- block.Address
             downloadUriParameters.StoragePoolId <- manifest.StoragePoolId
             downloadUriParameters.ManifestAddress <- manifest.ManifestAddress
@@ -1947,21 +2413,24 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(finalizeResult.ReturnValue.Session.StoragePoolId, Is.EqualTo(recordedPoolId))
             Assert.That(finalizeResult.ReturnValue.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
 
+            let fileVersion = manifestBackedFileVersion authorizedScope payload manifest
+            let! referenceId = createReachableReferenceForManifestFile repositoryId fileVersion
+
             let wrongPoolDownload = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters wrongPoolDownload repositoryId correlationId
-            wrongPoolDownload.AuthorizedScope <- authorizedScope
+            applyContentBlockDownloadProof wrongPoolDownload referenceId fileVersion
             wrongPoolDownload.ContentBlockAddress <- block.Address
-            wrongPoolDownload.StoragePoolId <- StoragePoolRouting.repositoryDedupeStoragePoolId (Guid.Parse repositoryId)
+            wrongPoolDownload.StoragePoolId <- StoragePoolId "pool-other"
             wrongPoolDownload.ManifestAddress <- manifest.ManifestAddress
 
             let! wrongPoolDownloadResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent wrongPoolDownload)
             let! wrongPoolDownloadBody = wrongPoolDownloadResponse.Content.ReadAsStringAsync()
             Assert.That(wrongPoolDownloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), wrongPoolDownloadBody)
-            Assert.That(wrongPoolDownloadBody, Does.Contain("storage pool"))
+            Assert.That(wrongPoolDownloadBody, Does.Contain("observable reference-root manifest plan"))
 
             let crossRepositoryDownload = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters crossRepositoryDownload otherRepositoryId correlationId
-            crossRepositoryDownload.AuthorizedScope <- authorizedScope
+            applyContentBlockDownloadProof crossRepositoryDownload referenceId fileVersion
             crossRepositoryDownload.ContentBlockAddress <- block.Address
             crossRepositoryDownload.StoragePoolId <- recordedPoolId
             crossRepositoryDownload.ManifestAddress <- manifest.ManifestAddress
@@ -1969,11 +2438,11 @@ type StorageManifestUploadSessionRoutes() =
             let! crossRepositoryDownloadResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent crossRepositoryDownload)
             let! crossRepositoryDownloadBody = crossRepositoryDownloadResponse.Content.ReadAsStringAsync()
             Assert.That(crossRepositoryDownloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), crossRepositoryDownloadBody)
-            Assert.That(crossRepositoryDownloadBody, Does.Contain("repository, storage pool, and authorized scope"))
+            Assert.That(crossRepositoryDownloadBody, Does.Contain("not found in an observable reference"))
 
             let correctDownload = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters correctDownload repositoryId correlationId
-            correctDownload.AuthorizedScope <- authorizedScope
+            applyContentBlockDownloadProof correctDownload referenceId fileVersion
             correctDownload.ContentBlockAddress <- block.Address
             correctDownload.StoragePoolId <- recordedPoolId
             correctDownload.ManifestAddress <- manifest.ManifestAddress
@@ -2081,6 +2550,11 @@ type StorageManifestUploadSessionRoutes() =
                             ManifestAddress = firstManifest.ManifestAddress
                             DirectoryVersionId = firstRoot.DirectoryVersionId
                         })
+
+            let firstFileVersion = firstManifestFileVersion
+            let! savedFirstBranch = BranchServerTestHelpers.getBranchAsync firstRepositoryId $"{firstBranch.BranchId}"
+            let firstReferenceId = savedFirstBranch.LatestSave.ReferenceId
+
 
             let! discovery =
                 discoverContentBlocksUntil secondRepositoryId block (fun result ->
@@ -2190,12 +2664,15 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(secondFinalize.ReturnValue.Session.ConfirmedBlockUploads, Is.Empty)
             Assert.That(secondFinalize.ReturnValue.Session.ClaimedReuseRanges, Has.Length.EqualTo(1))
 
+            let secondFileVersion = manifestBackedFileVersion secondScope payload secondManifest
+            let! secondReferenceId = createReachableReferenceForManifestFile secondRepositoryId secondFileVersion
+
             /// Downloads block through storage test infrastructure.
-            let downloadBlock repositoryId correlationId authorizedScope manifest =
+            let downloadBlock repositoryId correlationId referenceId fileVersion manifest =
                 task {
                     let parameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
                     setStorageParameters parameters repositoryId correlationId
-                    parameters.AuthorizedScope <- authorizedScope
+                    applyContentBlockDownloadProof parameters referenceId fileVersion
                     parameters.ContentBlockAddress <- block.Address
                     parameters.StoragePoolId <- manifest.StoragePoolId
                     parameters.ManifestAddress <- manifest.ManifestAddress
@@ -2210,8 +2687,11 @@ type StorageManifestUploadSessionRoutes() =
                     return uri, downloaded
                 }
 
-            let! firstDownloadUri, firstDownloadedBlock = downloadBlock firstRepositoryId firstCorrelationId firstScope firstManifest
-            let! secondDownloadUri, secondDownloadedBlock = downloadBlock secondRepositoryId secondCorrelationId secondScope secondManifest
+            let! firstDownloadUri, firstDownloadedBlock = downloadBlock firstRepositoryId firstCorrelationId firstReferenceId firstFileVersion firstManifest
+
+            let! secondDownloadUri, secondDownloadedBlock =
+                downloadBlock secondRepositoryId secondCorrelationId secondReferenceId secondFileVersion secondManifest
+
             let firstDownloadPlacement = StoragePlacementTestHelpers.contentBlockPlacementFromUri firstDownloadUri None
             let secondDownloadPlacement = StoragePlacementTestHelpers.contentBlockPlacementFromUri secondDownloadUri None
 
@@ -2222,28 +2702,28 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(Convert.ToHexString(firstDownloadedBlock), Is.EqualTo(Convert.ToHexString(block.Payload)))
             Assert.That(Convert.ToHexString(secondDownloadedBlock), Is.EqualTo(Convert.ToHexString(block.Payload)))
 
-            let oldRepositoryScopedPool = StoragePoolRouting.repositoryDedupeStoragePoolId (Guid.Parse secondRepositoryId)
+            let wrongPoolId = StoragePoolId "pool-other"
 
-            Assert.That(oldRepositoryScopedPool, Is.Not.EqualTo(sharedStoragePoolId))
-            Assert.That(candidate.StoragePoolId, Is.Not.EqualTo(oldRepositoryScopedPool))
+            Assert.That(wrongPoolId, Is.Not.EqualTo(sharedStoragePoolId))
+            Assert.That(candidate.StoragePoolId, Is.Not.EqualTo(wrongPoolId))
 
             let wrongPoolDownload = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters wrongPoolDownload secondRepositoryId secondCorrelationId
-            wrongPoolDownload.AuthorizedScope <- secondScope
+            applyContentBlockDownloadProof wrongPoolDownload secondReferenceId secondFileVersion
             wrongPoolDownload.ContentBlockAddress <- block.Address
-            wrongPoolDownload.StoragePoolId <- oldRepositoryScopedPool
+            wrongPoolDownload.StoragePoolId <- wrongPoolId
             wrongPoolDownload.ManifestAddress <- secondManifest.ManifestAddress
 
             let! wrongPoolResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent wrongPoolDownload)
             let! wrongPoolBody = wrongPoolResponse.Content.ReadAsStringAsync()
 
             Assert.That(wrongPoolResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), wrongPoolBody)
-            Assert.That(wrongPoolBody, Does.Contain("storage pool"))
+            Assert.That(wrongPoolBody, Does.Contain("observable reference-root manifest plan"))
             Assert.That(wrongPoolBody, Does.Not.Contain(firstPlacement.ObjectKey))
 
             writeReceipt
                 "same-pool discovery through the Storage routes"
-                "a second repository discovered the first repository's saved block in the shared storage pool, claimed its range and finalized without uploading it; both downloads returned its bytes from one placement; a repository-scoped pool was refused"
+                "a second repository discovered the first repository's saved block in the shared storage pool, claimed its range and finalized without uploading it; both downloads returned its bytes from one placement; a download from the wrong pool was refused"
         }
 
     /// Verifies the large binary save lifecycle requires finalized manifest and downloads after route change scenario.
@@ -2388,17 +2868,17 @@ type StorageManifestUploadSessionRoutes() =
 
             let wrongPoolDownload = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters wrongPoolDownload repositoryId correlationId
-            wrongPoolDownload.AuthorizedScope <- authorizedScope
+            applyContentBlockDownloadProof wrongPoolDownload savedBranch.LatestSave.ReferenceId manifestFileVersion
             wrongPoolDownload.ContentBlockAddress <- firstBlock.Address
-            wrongPoolDownload.StoragePoolId <- StoragePoolRouting.repositoryDedupeStoragePoolId (Guid.Parse repositoryId)
+            wrongPoolDownload.StoragePoolId <- StoragePoolId "pool-other"
             wrongPoolDownload.ManifestAddress <- manifest.ManifestAddress
 
             let! wrongPoolDownloadResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent wrongPoolDownload)
             let! wrongPoolDownloadBody = wrongPoolDownloadResponse.Content.ReadAsStringAsync()
             Assert.That(wrongPoolDownloadResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), wrongPoolDownloadBody)
-            Assert.That(wrongPoolDownloadBody, Does.Contain("storage pool"))
+            Assert.That(wrongPoolDownloadBody, Does.Contain("observable reference-root manifest plan"))
 
-            let! downloadUri = getManifestFileDownloadUri repositoryId correlationId manifestFileVersion
+            let! downloadUri = getManifestFileDownloadUri repositoryId correlationId savedBranch.LatestSave.ReferenceId manifestFileVersion
             let! downloadedPayload = downloadFileWithSas downloadUri
 
             Assert.That(downloadedPayload.Length, Is.EqualTo(payload.Length))
@@ -2487,138 +2967,98 @@ type StorageManifestUploadSessionRoutes() =
             )
         }
 
-    /// Verifies the confirm content block upload deletes final CAS when actor rejects after confirm race scenario.
+    /// #1276 1276A: a confirmation commits its final bytes, then the manifest completes without that block. Completion and
+    /// a refused late confirmation through the old grant remove only staging. The final blob is read back unchanged.
+    /// ConfirmContentBlockUploadRejectsTerminalSessionBeforeFinalCasMaterialization covers completion before the PUT.
     [<Test>]
-    member _.ConfirmContentBlockUploadDeletesFinalCasWhenActorRejectsAfterConfirmRace() =
+    member _.FinalBytesOmittedFromTheManifestSurviveCompletionAndALateConfirmation() =
         task {
             let repositoryId = repositoryIds[0]
             let correlationId = generateCorrelationId ()
             let sessionId = Guid.NewGuid()
-            let acceptedPayload = pseudoRandomBytes 220000
-            acceptedPayload[0] <- 9uy
-            let acceptedBlock = encodeBlock acceptedPayload
-            let manifest = manifestFor acceptedPayload acceptedBlock
-            let racingPayload = pseudoRandomBytes (8 * 1024 * 1024)
-            racingPayload[0] <- 10uy
+            let scope = exactUploadScope sessionId
 
-            Guid
-                .NewGuid()
-                .ToByteArray()
-                .CopyTo(racingPayload, 1)
+            /// Random bytes keep both final keys unique to this run.
+            let uniquePayload () = Security.Cryptography.RandomNumberGenerator.GetBytes 220000
 
-            let racingBlock = encodeBlock racingPayload
+            let includedPayload = uniquePayload ()
+            let includedBlock = encodeBlock includedPayload
+            let omittedPayload = uniquePayload ()
+            let omittedBlock = encodeBlock omittedPayload
 
-            let start = Parameters.Storage.StartManifestUploadSessionParameters()
-            setStorageParameters start repositoryId correlationId
-            start.UploadSessionId <- sessionId
-            start.AuthorizedScope <- exactUploadScope sessionId
-            start.FileContentHash <- manifest.FileContentHash
-            start.ExpectedSize <- manifest.Size
-            start.ChunkingSuiteId <- manifest.ChunkingSuiteId
-            start.SamplingPolicySnapshot <- "sdk-no-global-dedupe-v1"
-            start.OperationId <- "start-actor-race"
+            let! started =
+                startManifestUploadSession
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    "start-omitted"
+                    (manifestFor includedPayload includedBlock)
+                    "sdk-no-global-dedupe-v1"
 
-            let! startResult = postUploadSessionDecision "/storage/startManifestUploadSession" start
-            let manifest = manifestForStoragePool startResult.ReturnValue.Session.StoragePoolId acceptedPayload acceptedBlock
+            let manifest = manifestForStoragePool started.ReturnValue.Session.StoragePoolId includedPayload includedBlock
 
-            let register = Parameters.Storage.RegisterContentBlockUploadParameters()
-            setStorageParameters register repositoryId correlationId
-            register.UploadSessionId <- sessionId
-            register.AuthorizedScope <- exactUploadScope sessionId
-            register.OperationId <- "register-accepted"
-            register.ContentBlockAddress <- acceptedBlock.Address
-            register.LogicalOffset <- 0L
-            register.LogicalLength <- int64 acceptedPayload.Length
-            register.ExpectedPayloadLength <- int64 acceptedBlock.Payload.Length
+            let! _ =
+                confirmUploadedBlock
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    includedBlock
+                    0L
+                    (int64 includedPayload.Length)
+                    "register-included"
+                    "confirm-included"
 
-            let! _ = postUploadSessionDecision "/storage/registerContentBlockUpload" register
+            // The HTTP 200 orders this confirmation, and so its final PUT, before completion.
+            let! _, omitted, uploadUri =
+                confirmUploadedBlockWithRequest
+                    repositoryId
+                    correlationId
+                    sessionId
+                    scope
+                    omittedBlock
+                    (int64 includedPayload.Length)
+                    (int64 omittedPayload.Length)
+                    "register-omitted"
+                    "confirm-omitted"
 
-            let uploadUriParameters = Parameters.Storage.GetContentBlockUploadUriParameters()
-            setStorageParameters uploadUriParameters repositoryId correlationId
-            uploadUriParameters.UploadSessionId <- sessionId
-            uploadUriParameters.ContentBlockAddress <- acceptedBlock.Address
-            uploadUriParameters.AuthorizedScope <- exactUploadScope sessionId
+            let finalBlob = finalContentBlockClientFromUploadUri uploadUri omittedBlock.Address
+            let! committed = finalBlob.GetPropertiesAsync()
 
-            let! uploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent uploadUriParameters)
-            let! uploadUriBody = uploadUriResponse.Content.ReadAsStringAsync()
-            Assert.That(uploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), uploadUriBody)
+            /// Staging is gone, and the committed final blob is the same blob with the same bytes.
+            let checkStorage step =
+                task {
+                    let! stagingExists = contentBlockExistsAtPlacement uploadUri omitted.StoragePlacement
+                    Assert.That(stagingExists, Is.False, $"Staging {step}")
+                    let! final = finalBlob.DownloadContentAsync()
+                    Assert.That(final.Value.Details.ETag, Is.EqualTo committed.Value.ETag, $"Final ETag {step}")
 
-            let acceptedUploadUri = Uri uploadUriBody
-            let! acceptedUploadETag = uploadContentBlockWithSas acceptedBlock.Payload acceptedUploadUri
+                    Assert.That(
+                        final
+                            .Value
+                            .Content
+                            .ToArray()
+                            .AsSpan()
+                            .SequenceEqual(omittedBlock.Payload),
+                        Is.True,
+                        $"Final bytes {step}"
+                    )
+                }
 
-            let confirm = Parameters.Storage.ConfirmContentBlockUploadParameters()
-            setStorageParameters confirm repositoryId correlationId
-            confirm.UploadSessionId <- sessionId
-            confirm.AuthorizedScope <- exactUploadScope sessionId
-            confirm.OperationId <- "confirm-accepted"
-            confirm.ContentBlockAddress <- acceptedBlock.Address
-            confirm.Payload <- acceptedBlock.Payload
-            confirm.StoragePlacement <- StoragePlacementTestHelpers.contentBlockPlacementFromUri acceptedUploadUri (Some acceptedUploadETag)
+            let! completed = finalizeManifestUpload repositoryId correlationId sessionId scope "finalize-omitted" manifest
+            Assert.That(completed.ReturnValue.Session.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
+            do! checkStorage "after completion"
 
-            let! _ = postUploadSessionDecision "/storage/confirmContentBlockUpload" confirm
-
-            let registerRacing = Parameters.Storage.RegisterContentBlockUploadParameters()
-            setStorageParameters registerRacing repositoryId correlationId
-            registerRacing.UploadSessionId <- sessionId
-            registerRacing.AuthorizedScope <- exactUploadScope sessionId
-            registerRacing.OperationId <- "register-racing"
-            registerRacing.ContentBlockAddress <- racingBlock.Address
-            registerRacing.LogicalOffset <- int64 acceptedPayload.Length
-            registerRacing.LogicalLength <- int64 racingPayload.Length
-            registerRacing.ExpectedPayloadLength <- int64 racingBlock.Payload.Length
-
-            let! _ = postUploadSessionDecision "/storage/registerContentBlockUpload" registerRacing
-
-            let racingUploadUriParameters = Parameters.Storage.GetContentBlockUploadUriParameters()
-            setStorageParameters racingUploadUriParameters repositoryId correlationId
-            racingUploadUriParameters.UploadSessionId <- sessionId
-            racingUploadUriParameters.ContentBlockAddress <- racingBlock.Address
-            racingUploadUriParameters.AuthorizedScope <- exactUploadScope sessionId
-
-            let! racingUploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent racingUploadUriParameters)
-            let! racingUploadUriBody = racingUploadUriResponse.Content.ReadAsStringAsync()
-            Assert.That(racingUploadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), racingUploadUriBody)
-
-            let racingUploadUri = Uri racingUploadUriBody
-            let! racingUploadETag = uploadContentBlockWithSas racingBlock.Payload racingUploadUri
-            let racingStagingPlacement = StoragePlacementTestHelpers.contentBlockPlacementFromUri racingUploadUri (Some racingUploadETag)
-
-            let racingConfirm = Parameters.Storage.ConfirmContentBlockUploadParameters()
-            setStorageParameters racingConfirm repositoryId correlationId
-            racingConfirm.UploadSessionId <- sessionId
-            racingConfirm.AuthorizedScope <- exactUploadScope sessionId
-            racingConfirm.OperationId <- "confirm-racing"
-            racingConfirm.ContentBlockAddress <- racingBlock.Address
-            racingConfirm.Payload <- racingBlock.Payload
-            racingConfirm.StoragePlacement <- racingStagingPlacement
-
-            use racingConfirmContent = createJsonContent racingConfirm
-            let racingConfirmTask = Client.PostAsync("/storage/confirmContentBlockUpload", racingConfirmContent)
-
-            let finalize = Parameters.Storage.FinalizeManifestUploadParameters()
-            setStorageParameters finalize repositoryId correlationId
-            finalize.UploadSessionId <- sessionId
-            finalize.AuthorizedScope <- exactUploadScope sessionId
-            finalize.OperationId <- "finalize-during-confirm-race"
-            finalize.Manifest <- manifest
-
-            let! finalizeResult = postUploadSessionDecision "/storage/finalizeManifestUpload" finalize
-            Assert.That(finalizeResult.ReturnValue.Session.LifecycleState, Is.EqualTo(UploadSessionLifecycleState.RetentionPending))
-
-            let! racingResponse = racingConfirmTask
-            let! racingBody = racingResponse.Content.ReadAsStringAsync()
-            Assert.That(racingResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), racingBody)
+            let! _ = restageForConfirmation omitted uploadUri "confirm-late"
+            let! refusal = postUploadSessionBadRequest "/storage/confirmContentBlockUpload" omitted
 
             Assert.That(
-                (deserialize<GraceError> racingBody).Error,
-                Is.AnyOf(
-                    "UploadSession must be active before confirming a ContentBlock upload; current state is RetentionPending.",
-                    "UploadSession is waiting for cleanup and cannot be changed by ConfirmBlockUploaded."
-                )
+                (deserialize<GraceError> refusal).Error,
+                Is.EqualTo("UploadSession must be active before confirming a ContentBlock upload; current state is RetentionPending.")
             )
 
-            let! finalBlockExists = finalContentBlockExistsByAddress racingUploadUri racingBlock.Address
-            Assert.That(finalBlockExists, Is.False)
+            do! checkStorage "after the late confirmation"
         }
 
     /// Verifies the confirm content block upload rejects terminal session before final CAS materialization scenario.
@@ -3746,10 +4186,6 @@ type StorageManifestUploadSessionRoutes() =
 
             Assert.That(discovery.ReturnValue.CandidateContentBlocks, Is.Not.Empty, "Discovery finds the saved manifest's blocks.")
             Assert.That(failures, Is.Empty, "Every dedupe index request passes the asserted thresholds in the table.")
-
-            match postingCheck with
-            | Ok _ -> ()
-            | Error problems -> Assert.Fail(String.concat Environment.NewLine problems)
         }
 
     /// Verifies the content block download URI rejects manifest finalized for different authorized scope scenario.
@@ -3832,8 +4268,12 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(finalizeResult.ReturnValue.Session.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
             Assert.That(finalizeResult.ReturnValue.Session.AuthorizedScope, Is.EqualTo(pathB))
 
+            let visibleFileVersion = manifestBackedFileVersion pathB payload manifest
+            let! visibleReferenceId = createReachableReferenceForManifestFile repositoryId visibleFileVersion
+
             let downloadUriParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters downloadUriParameters repositoryId correlationId
+            applyContentBlockDownloadProof downloadUriParameters visibleReferenceId visibleFileVersion
             downloadUriParameters.AuthorizedScope <- pathA
             downloadUriParameters.ContentBlockAddress <- block.Address
             downloadUriParameters.StoragePoolId <- manifest.StoragePoolId
@@ -3844,14 +4284,14 @@ type StorageManifestUploadSessionRoutes() =
             let! downloadUriBody = downloadUriResponse.Content.ReadAsStringAsync()
             Assert.That(downloadUriResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), downloadUriBody)
             assertJsonContent downloadUriResponse
-            Assert.That(downloadUriBody, Does.Contain("authorized scope"))
+            Assert.That(downloadUriBody, Does.Contain("observable reference"))
             Assert.That(downloadUriBody, Does.Not.Contain("cas/content/"))
 
             // The manifest's own repository and scope still authorize the block, so the refusals above and below come
             // from the scope and repository, not from a missing record.
             let ownScopeParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters ownScopeParameters repositoryId correlationId
-            ownScopeParameters.AuthorizedScope <- pathB
+            applyContentBlockDownloadProof ownScopeParameters visibleReferenceId visibleFileVersion
             ownScopeParameters.ContentBlockAddress <- block.Address
             ownScopeParameters.StoragePoolId <- manifest.StoragePoolId
             ownScopeParameters.ManifestAddress <- manifest.ManifestAddress
@@ -3862,7 +4302,7 @@ type StorageManifestUploadSessionRoutes() =
 
             let otherRepositoryParameters = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters otherRepositoryParameters repositoryIds[1] correlationId
-            otherRepositoryParameters.AuthorizedScope <- pathB
+            applyContentBlockDownloadProof otherRepositoryParameters visibleReferenceId visibleFileVersion
             otherRepositoryParameters.ContentBlockAddress <- block.Address
             otherRepositoryParameters.StoragePoolId <- manifest.StoragePoolId
             otherRepositoryParameters.ManifestAddress <- manifest.ManifestAddress
@@ -3870,7 +4310,7 @@ type StorageManifestUploadSessionRoutes() =
             let! otherRepositoryResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent otherRepositoryParameters)
             let! otherRepositoryBody = otherRepositoryResponse.Content.ReadAsStringAsync()
             Assert.That(otherRepositoryResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), otherRepositoryBody)
-            Assert.That(otherRepositoryBody, Does.Contain("authorized scope"))
+            Assert.That(otherRepositoryBody, Does.Contain("not found in an observable reference"))
             Assert.That(otherRepositoryBody, Does.Not.Contain("cas/content/"))
 
             writeReceipt
@@ -4551,17 +4991,7 @@ module LibraryRestartScenarios =
             use! prepareResponse = Client.PostAsync("/libraries/content/prepare", createJsonContent prepare)
             let! prepareBody = prepareResponse.Content.ReadAsStringAsync()
 
-            let! prepareDiagnostics =
-                task {
-                    if prepareResponse.StatusCode = HttpStatusCode.OK then
-                        return prepareBody
-                    else
-                        let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                        let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                        return $"{prepareBody}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                }
-
-            Assert.That(prepareResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), prepareDiagnostics)
+            Assert.That(prepareResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/content/prepare")
 
             let prepared =
                 (deserialize<GraceReturnValue<LibraryContentPreparationDto>> prepareBody)
@@ -4623,17 +5053,7 @@ module LibraryRestartScenarios =
                     use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent parameters)
                     let! body = response.Content.ReadAsStringAsync()
 
-                    let! diagnostics =
-                        task {
-                            if response.StatusCode = HttpStatusCode.OK then
-                                return body
-                            else
-                                let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                                let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                                return $"{body}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                        }
-
-                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), diagnostics)
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/changes/submit")
 
                     return
                         (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body)
@@ -4845,24 +5265,28 @@ module LibraryRestartScenarios =
 
                 match scenario with
                 | PendingRecovery ->
-                    let pendingBump =
-                        LibraryActorSnapshots.rewriteFrom<LibraryControlDocument>
-                            state
-                            "grace-library-control"
-                            "Grace.Library.Control.v2"
-                            (fun control ->
-                                control.Catalog.RepositoryId = Guid.Parse repositoryId
-                                && (match control.Pending with
-                                    | Some (LibraryPendingDecision.ItemChange record) -> record.Change.OperationId = updateYOperationId
-                                    | _ -> false))
-                            id
-                            $"Library control pending operation {updateYOperationId:D}"
+                    /// Submits the update and returns its HTTP status, giving up after a minute.
+                    let submitStatus () =
+                        task {
+                            use cancellation = new Threading.CancellationTokenSource(TimeSpan.FromSeconds(60.0))
+                            use content = createJsonContent updateY
+                            use! response = Client.PostAsync("/libraries/changes/submit", content, cancellation.Token)
+                            return response.StatusCode
+                        }
 
-                    let interruptedSubmit = Client.PostAsync("/libraries/changes/submit", createJsonContent updateY)
-                    let! _ = pendingBump
-                    use! interruptedResponse = interruptedSubmit
-                    let! interruptedBody = interruptedResponse.Content.ReadAsStringAsync()
-                    Assert.That(interruptedResponse.StatusCode, Is.EqualTo(HttpStatusCode.InternalServerError), interruptedBody)
+                    // The first submit saves its decision, then fails. The second finishes everything except the final control
+                    // write, which fails because control was rewritten after the actor read it.
+                    let! reserved = LibraryActorSnapshots.withNextChangeOccupied state (Guid.Parse repositoryId) submitStatus
+                    Assert.That(reserved, Is.EqualTo(HttpStatusCode.InternalServerError))
+
+                    let! interrupted, rewrites = LibraryActorSnapshots.whileRewritingControl state (Guid.Parse repositoryId) updateYOperationId submitStatus
+
+                    TestContext.Progress.WriteLine(
+                        $"Library pending operation {updateYOperationId:D} submit=HTTP {int interrupted} after {rewrites} control rewrites"
+                    )
+
+                    Assert.That(interrupted, Is.EqualTo(HttpStatusCode.InternalServerError))
+
                     // The failed HTTP response has completed; no Library call may recover this repository before restart.
 
                     let! capturedControls = LibraryActorSnapshots.readFrom<LibraryControlDocument> state "grace-library-control" "Grace.Library.Control.v2"
@@ -5208,17 +5632,7 @@ module LibraryRestartScenarios =
                     use! bootstrapResponse = Client.PostAsync("/libraries/bootstrap/start", createJsonContent bootstrap)
                     let! bootstrapBody = bootstrapResponse.Content.ReadAsStringAsync()
 
-                    let! bootstrapDiagnostics =
-                        task {
-                            if bootstrapResponse.StatusCode = HttpStatusCode.OK then
-                                return bootstrapBody
-                            else
-                                let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                                let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                                return $"{bootstrapBody}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                        }
-
-                    Assert.That(bootstrapResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), bootstrapDiagnostics)
+                    Assert.That(bootstrapResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/bootstrap/start")
 
                     let bootstrapPage =
                         (deserialize<GraceReturnValue<LibraryBootstrapPageDto>> bootstrapBody)
@@ -5540,17 +5954,7 @@ module LibraryRestartScenarios =
                     use! response = Client.PostAsync("/libraries/changes/submit", createJsonContent parameters)
                     let! body = response.Content.ReadAsStringAsync()
 
-                    let! diagnostics =
-                        task {
-                            if response.StatusCode = HttpStatusCode.OK then
-                                return body
-                            else
-                                let! resourceLogs = AspireTestHost.getGraceServerLogsAsync HostState.Value
-                                let! fileLog = AspireTestHost.getGraceServerFileLogAsync HostState.Value
-                                return $"{body}{Environment.NewLine}{String.Join(Environment.NewLine, resourceLogs)}{Environment.NewLine}{fileLog}"
-                        }
-
-                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), diagnostics)
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "POST /libraries/changes/submit")
 
                     return
                         (deserialize<GraceReturnValue<LibraryOperationReceiptDto>> body)

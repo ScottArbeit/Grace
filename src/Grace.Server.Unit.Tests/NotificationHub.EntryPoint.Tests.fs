@@ -44,8 +44,10 @@ type InMemoryNotificationGroups() =
             member _.RegisterCurrentBranch _ _ = Task.CompletedTask
             member _.RegisterLibraryContent _ = Task.CompletedTask
             member _.NotifyRepository(_, _) = deliver groupName "NotifyRepository"
+            member _.NotifyLibraryCatalogChanged id = deliver groupName $"NotifyLibraryCatalogChanged/{id}"
             member _.NotifyLibraryContentAvailable _ = deliver groupName "NotifyLibraryContentAvailable"
             member _.NotifyCurrentBranchReference _ = deliver groupName "NotifyCurrentBranchReference"
+            member _.NotifyParentBranchUpdated(_, _) = deliver groupName "NotifyParentBranchUpdated"
             member _.NotifyOnCommit(_, _, _, _) = deliver groupName "NotifyOnCommit"
             member _.NotifyOnCheckpoint(_, _, _, _) = deliver groupName "NotifyOnCheckpoint"
             member _.NotifyOnSave(_, _, _, _) = deliver groupName "NotifyOnSave"
@@ -182,10 +184,12 @@ type NotificationHubEntryPointTests() =
             member _.CheckWithCallerVisibilityAsync(principals, claims, operation, resource, callerPrincipals) =
                 asked.Add operation
                 evaluator.CheckWithCallerVisibilityAsync(principals, claims, operation, resource, callerPrincipals)
+
+            member _.ReadScopeAssignmentsAsync(resource, correlationId) = evaluator.ReadScopeAssignmentsAsync(resource, correlationId)
         }
 
     /// The grain factory the hub reaches through `Repository.CreateActorProxy` and `Branch.CreateActorProxy`, over the
-    /// stored test repository, its current branch, and that branch's parent.
+    /// stored test repository, its current branch, and that branch's parent. Each stored Branch exists.
     let storedGrains () =
         let branchTurns = SimulatedGrainTurns("branch", TimeSpan.FromSeconds 30.0)
 
@@ -205,6 +209,7 @@ type NotificationHubEntryPointTests() =
             let grain =
                 ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IBranchActor> (fun methodInfo _ ->
                     match methodInfo.Name with
+                    | "Exists" -> box (Task.FromResult true)
                     | "Get" -> box (Task.FromResult stored)
                     | name -> failwith $"Unexpected Branch call {name}.")
 
@@ -268,7 +273,7 @@ type NotificationHubEntryPointTests() =
         }
 
     /// A signed-in caller with repository read joins the repository group through `RegisterRepository` and receives the
-    /// repository's automation events; a signed-in caller with no grant is refused, joins nothing, and receives nothing.
+    /// repository's automation events and catalog changes. A caller with no grant receives neither.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RegisterRepositoryAddsOnlyAReaderAndOnlyTheReaderReceivesRepositoryEvents() =
         task {
@@ -300,6 +305,10 @@ type NotificationHubEntryPointTests() =
                     "{}"
 
             do! publisher.NotifyAutomationEvent envelope
+            let clients () = server.Clients :> IHubClients<IGraceClientConnection>
+            do! notifyLibraryCatalogChanged clients repositoryId Grace.Types.Library.OutcomeKind.Rejected
+            do! notifyLibraryCatalogChanged clients (Guid.NewGuid()) Grace.Types.Library.OutcomeKind.Accepted
+            do! notifyLibraryCatalogChanged clients repositoryId Grace.Types.Library.OutcomeKind.Accepted
             let readerRefusal, noGrantRefusal = observed.Value
 
             Assert.Multiple(
@@ -307,7 +316,17 @@ type NotificationHubEntryPointTests() =
                     Assert.That(readerRefusal, Is.EqualTo(None))
                     Assert.That(noGrantRefusal, Is.EqualTo(Some repositorySubscriptionRefusedMessage))
                     Assert.That(server.Members(repositoryGroupKey repositoryId), Is.EqualTo([ "reader" ]))
-                    Assert.That(server.Received "reader", Is.EqualTo([ "NotifyAutomationEvent" ]))
+
+                    Assert.That(
+                        server.Received "reader",
+                        Is.EqualTo(
+                            [
+                                "NotifyAutomationEvent"
+                                $"NotifyLibraryCatalogChanged/{repositoryId}"
+                            ]
+                        )
+                    )
+
                     Assert.That(server.Received "no-grant", Is.Empty))
             )
         }

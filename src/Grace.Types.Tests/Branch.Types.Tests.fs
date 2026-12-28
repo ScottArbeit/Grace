@@ -1,10 +1,13 @@
 namespace Grace.Types.Tests
 
 open Grace.Shared
+open Grace.Shared.Utilities
 open Grace.Shared.Parameters.Branch
+open Grace.Shared.Validation.Errors
 open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
+open Grace.Types.Visibility
 open NodaTime
 open NUnit.Framework
 open System
@@ -22,6 +25,9 @@ type BranchDtoHashTests() =
     let sha256Hash = Sha256Hash "root-sha256"
     let blake3Hash = Blake3Hash "root-blake3"
     let referenceText = ReferenceText "root reference"
+    let ownerId = Guid.Parse("44444444-aaaa-4444-8888-444444444444")
+    let organizationId = Guid.Parse("55555555-aaaa-4444-8888-555555555555")
+    let repositoryId = Guid.Parse("66666666-aaaa-4444-8888-666666666666")
 
     let metadata =
         {
@@ -46,7 +52,31 @@ type BranchDtoHashTests() =
         }
 
     /// Exercises branch event coverage for the types branch contract.
-    let branchEvent (eventType: BranchEventType) : BranchEvent = { Event = eventType; Metadata = metadata }
+    let branchEvent (eventType: Grace.Types.Branch.BranchEventType) : Grace.Types.Branch.BranchEvent = { Event = eventType; Metadata = metadata }
+
+    /// Exercises created branch event coverage with based-on reference projection metadata.
+    let createdBranchEvent visibility ownership creatorUserId : Grace.Types.Branch.BranchEvent =
+        let createdMetadata = { metadata with Properties = Dictionary<string, string>() }
+
+        createdMetadata.Properties[ "basedOnReferenceDto" ] <- serialize ReferenceDto.Default
+
+        {
+            Event =
+                BranchEventType.Created(
+                    branchId,
+                    BranchName "private-contributor",
+                    Guid.Parse("77777777-aaaa-4444-8888-777777777777"),
+                    ReferenceId.Empty,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    [ ReferenceType.Commit ],
+                    visibility,
+                    ownership,
+                    creatorUserId
+                )
+            Metadata = createdMetadata
+        }
 
     /// Builds isolated branch-event metadata carrying the Reference used by creation replay.
     let branchEventWithBasedOn (eventType: BranchEventType) (basedOnReference: ReferenceDto) : BranchEvent =
@@ -70,7 +100,10 @@ type BranchDtoHashTests() =
                         OwnerId.NewGuid(),
                         OrganizationId.NewGuid(),
                         RepositoryId.NewGuid(),
-                        [| ReferenceType.Promotion |]
+                        [| ReferenceType.Promotion |],
+                        ResourceVisibility.Public,
+                        ResourceOwnership.RepositoryOwned,
+                        UserId String.Empty
                     ))
                     initialReference)
                 BranchDto.Default
@@ -106,7 +139,10 @@ type BranchDtoHashTests() =
                         OwnerId.NewGuid(),
                         OrganizationId.NewGuid(),
                         RepositoryId.NewGuid(),
-                        [| ReferenceType.Promotion |]
+                        [| ReferenceType.Promotion |],
+                        ResourceVisibility.Public,
+                        ResourceOwnership.RepositoryOwned,
+                        UserId String.Empty
                     ))
                     ReferenceDto.Default)
                 BranchDto.Default
@@ -221,6 +257,23 @@ type BranchDtoHashTests() =
             )
 
             Assert.That(serializedReferenceId.GetGuid(), Is.EqualTo(referenceId))
+
+    /// Verifies that branch creation replay reconstructs visibility ownership and creator state.
+    [<Test>]
+    member _.ReplayProjectionKeepsVisibilityOwnershipAndCreatorState() =
+        let creatorUserId = UserId "creator-user"
+
+        let branch = BranchDto.UpdateDto (createdBranchEvent ResourceVisibility.Private ResourceOwnership.ContributorOwned creatorUserId) BranchDto.Default
+
+        Assert.That(branch.Visibility, Is.EqualTo(ResourceVisibility.Private))
+        Assert.That(branch.Ownership, Is.EqualTo(ResourceOwnership.ContributorOwned))
+        Assert.That(branch.UserId, Is.EqualTo(creatorUserId))
+
+    /// Verifies that the branch DTO default fails closed before repository policy is applied.
+    [<Test>]
+    member _.BranchDtoDefaultVisibilityFailsClosed() =
+        Assert.That(BranchDto.Default.Visibility, Is.EqualTo(ResourceVisibility.Private))
+        Assert.That(BranchDto.Default.Ownership, Is.EqualTo(ResourceOwnership.RepositoryOwned))
 
     /// #1198: each Reference-creating Branch command keeps its Branch event case, built here with the real constructors
     /// and named by literal, and each event still round-trips as a `BranchEvent` through Grace's serializer.
@@ -357,3 +410,88 @@ type BranchDtoHashTests() =
                     "Rebased with a recompute pending"
                 ))
         )
+
+/// Covers how a requested promotion mode name becomes the BranchPromotionMode a Branch stores (Issue #1705).
+[<Parallelizable(ParallelScope.All)>]
+type BranchPromotionModeParsingTests() =
+
+    /// Every accepted spelling is one of the three case names, in any letter case.
+    static member AcceptedNames: obj array list =
+        [
+            [|
+                "IndividualOnly"
+                BranchPromotionMode.IndividualOnly
+            |]
+            [|
+                "individualonly"
+                BranchPromotionMode.IndividualOnly
+            |]
+            [|
+                "INDIVIDUALONLY"
+                BranchPromotionMode.IndividualOnly
+            |]
+            [|
+                "GroupOnly"
+                BranchPromotionMode.GroupOnly
+            |]
+            [|
+                "grouponly"
+                BranchPromotionMode.GroupOnly
+            |]
+            [|
+                "gROUPoNLY"
+                BranchPromotionMode.GroupOnly
+            |]
+            [|
+                "Hybrid"
+                BranchPromotionMode.Hybrid
+            |]
+            [|
+                "hybrid"
+                BranchPromotionMode.Hybrid
+            |]
+            [|
+                "HYBRID"
+                BranchPromotionMode.Hybrid
+            |]
+        ]
+
+    /// Verifies the three mode names keep working in any letter case.
+    [<TestCaseSource(nameof BranchPromotionModeParsingTests.AcceptedNames)>]
+    member _.``a mode name in any letter case gives that mode`` (name: string) (expected: BranchPromotionMode) =
+        let expected: Result<BranchPromotionMode, BranchError> = Ok expected
+        Assert.That(Validation.Branch.toPromotionMode name, Is.EqualTo(expected))
+
+    /// Verifies the server's culture doesn't change which names are accepted. Turkish pairs "i" with a dotted capital.
+    [<Test; SetCulture("tr-TR")>]
+    member _.``mode names are accepted under a Turkish culture``() =
+        let expected: Result<BranchPromotionMode, BranchError> = Ok BranchPromotionMode.IndividualOnly
+        Assert.That(Validation.Branch.toPromotionMode "individualonly", Is.EqualTo(expected))
+        Assert.That(Validation.Branch.toPromotionMode "IndividualOnly", Is.EqualTo(expected))
+
+    /// Verifies anything other than a mode name is refused, so it can't become IndividualOnly.
+    [<TestCase(null)>]
+    [<TestCase("")>]
+    [<TestCase(" ")>]
+    [<TestCase("Group")>]
+    [<TestCase("GroupOnly ")>]
+    [<TestCase("Group\u200DOnly")>]
+    [<TestCase("GroupOnly,Hybrid")>]
+    [<TestCase("BranchPromotionMode.GroupOnly")>]
+    [<TestCase("1")>]
+    member _.``an unrecognized, empty or null mode is refused``(name: string) =
+        let expected: Result<BranchPromotionMode, BranchError> = Error BranchError.InvalidPromotionMode
+        Assert.That(Validation.Branch.toPromotionMode name, Is.EqualTo(expected))
+
+    /// Verifies the refusal tells the caller which modes they can send.
+    [<Test>]
+    member _.``the refusal names all three allowed modes``() =
+        let message = BranchError.getErrorMessage BranchError.InvalidPromotionMode
+
+        for name in
+            [
+                "IndividualOnly"
+                "GroupOnly"
+                "Hybrid"
+            ] do
+            Assert.That(message, Does.Contain(name))

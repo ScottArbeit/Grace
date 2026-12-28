@@ -10,7 +10,6 @@ open Grace.Types.Events
 open Grace.Types.ManifestContributionAccounting
 open Grace.Types.Reference
 open Grace.Types.RepositoryContentCounter
-open Grace.Types.Validation
 open Microsoft.Azure.Cosmos
 open NUnit.Framework
 open System
@@ -216,10 +215,17 @@ type ManifestContributionAccountingAspireTests() =
 
             Assert.That(finalizedSession.FinalizedManifestAddress, Is.EqualTo(Some manifest.ManifestAddress))
 
+            let payload = RestartDurabilityHelpers.pseudoRandomBytes 220000
+            payload[0] <- 11uy
+
+            let sha256 =
+                System.Security.Cryptography.SHA256.HashData(payload)
+                |> Convert.ToHexStringLower
+
             let fileVersion =
                 FileVersion.CreateWithHashes
                     (RelativePath(RestartDurabilityHelpers.exactUploadScope uploadSessionId))
-                    (Sha256Hash(String.replicate 64 "d"))
+                    (Sha256Hash sha256)
                     (Blake3Hash manifest.FileContentHash)
                     String.Empty
                     true
@@ -265,21 +271,14 @@ type ManifestContributionAccountingAspireTests() =
             Assert.That(envelope.MessageId, Is.EqualTo($"Reference/{referenceId}/Created"))
             Assert.That(envelope.Subject, Is.EqualTo("GraceEvent"))
 
-            let persistedCreatedAt =
-                match graceEvent with
-                | GraceEvent.ReferenceEvent referenceEvent ->
-                    Assert.That(envelope.CorrelationId, Is.EqualTo(referenceEvent.Metadata.CorrelationId))
+            match graceEvent with
+            | GraceEvent.ReferenceEvent referenceEvent ->
+                Assert.That(envelope.CorrelationId, Is.EqualTo(referenceEvent.Metadata.CorrelationId))
 
-                    match referenceEvent.Event with
-                    | ReferenceEventType.Created (_, _, _, _, _, _, _, _, referenceType, _, _, _) ->
-                        Assert.That(referenceType, Is.EqualTo(ReferenceType.Commit))
-                        referenceEvent.Metadata.Timestamp
-                    | _ ->
-                        Assert.Fail("Expected Reference Created.")
-                        Constants.DefaultTimestamp
-                | _ ->
-                    Assert.Fail("Expected Reference event.")
-                    Constants.DefaultTimestamp
+                match referenceEvent.Event with
+                | ReferenceEventType.Created (_, _, _, _, _, _, _, _, referenceType, _, _, _) -> Assert.That(referenceType, Is.EqualTo(ReferenceType.Commit))
+                | _ -> Assert.Fail("Expected Reference Created.")
+            | _ -> Assert.Fail("Expected Reference event.")
 
             do!
                 AspireTestHost.waitForExactRelationshipAsync
@@ -334,33 +333,6 @@ type ManifestContributionAccountingAspireTests() =
             Assert.That(recoveredBranch.LatestCommit.ReferenceId, Is.EqualTo(referenceId))
             Assert.That(recoveredBranch.LatestReference.ReferenceId, Is.EqualTo(referenceId))
 
-            let! validationResultEventStreams =
-                ManifestContributionAccountingAspireTestHelpers.readActorEventStreamsAsync<ValidationResultEvent> state "ValidationResult"
-
-            let expectedValidationResultId = Grace.Server.DerivedComputation.buildQuickScanValidationResultId (Guid.Parse repositoryId) referenceId
-
-            let matchingValidationResultEvents =
-                validationResultEventStreams
-                |> Seq.collect id
-                |> Seq.filter (fun validationResultEvent ->
-                    match validationResultEvent.Event with
-                    | ValidationResultEventType.Recorded validationResult -> validationResult.ValidationResultId = expectedValidationResultId)
-                |> Seq.toArray
-
-            Assert.That(
-                matchingValidationResultEvents.Length,
-                Is.EqualTo(1),
-                "Duplicate Reference delivery through the Commit witness must retain one durable quick-scan result."
-            )
-
-            let validationResult =
-                matchingValidationResultEvents
-                |> Seq.fold (fun current validationResultEvent -> ValidationResultDto.UpdateDto validationResultEvent current) ValidationResultDto.Default
-
-            Assert.That(validationResult.CreatedAt, Is.EqualTo(persistedCreatedAt))
-            Assert.That(validationResult.ValidationName, Is.EqualTo("quick-scan"))
-            Assert.That(validationResult.ValidationVersion, Is.EqualTo("1.0"))
-
             let! counterSnapshots =
                 ManifestContributionAccountingAspireTestHelpers.readActorSnapshotsAsync<RepositoryContentCounterDto> state "RepoContentCounter"
 
@@ -373,6 +345,7 @@ type ManifestContributionAccountingAspireTests() =
                 |> Option.defaultWith (fun () -> failwith "The tracer RepositoryContentCounter state was not found.")
 
             Assert.That(counter.ReferenceCount, Is.EqualTo(1L), "The first exact manifest relationship must contribute exactly once.")
+            Assert.That(counter.Revision, Is.EqualTo(1L), "Repeating the Commit must not change the saved manifest count again.")
 
             let! metadataEvents =
                 ManifestContributionAccountingAspireTestHelpers.readActorEventStreamsAsync<ContentBlockMetadataEvent> state "ContentBlockMetadata"
@@ -404,7 +377,8 @@ type ManifestContributionAccountingAspireTests() =
             )
 
             let! subscription = AspireTestHost.describeGraceServerSubscriptionAsync state
-            Assert.That(subscription, Does.Not.Contain($"Reference/{referenceId}/Created delivery="))
+            let pending = subscription.Contains($"Reference/{referenceId}/Created delivery=", StringComparison.Ordinal)
+            Assert.That(pending, Is.False, "Reference Created delivery remains in the active or dead-letter subscription peek.")
         }
 
 /// #1157 hosted checks of one manifest counter whose pending-removal list is full. The fixtures hold confirmations back
@@ -491,80 +465,6 @@ type ManifestCounterCapacityAspireTests() =
         readContent.ContentRevision <- contentRevision
         readContent.CorrelationId <- generateCorrelationId ()
         readContent
-
-    /// Reports one emulator sample through the fixture receipt log. Samples are reported, never asserted.
-    let reportSample (sample: string) (value: string) (measures: string) =
-        ManifestCounterFixtures.writeReceipt $"emulator sample (reported, not a bound) [{sample}] {value}. Measures: {measures}"
-
-    /// Formats an elapsed time for a sample.
-    let milliseconds (elapsed: TimeSpan) = $"{elapsed.TotalMilliseconds:F1} ms"
-
-    /// Runs one sample's probe, which returns what later samples need plus the reported value and what it measures. A
-    /// failure is reported as an unavailable sample and never raised, and later samples that need its result are skipped.
-    let trySampleAsync (sample: string) (probe: unit -> Task<'T * string * string>) =
-        task {
-            try
-                let! result, value, measures = probe ()
-                reportSample sample value measures
-                return Some result
-            with
-            | ex ->
-                reportSample sample $"sample unavailable: {ex.GetType().Name}: {ex.Message}" "nothing; the probe failed"
-                return None
-        }
-
-    /// Posts one Library request for a sample without asserting: a non-success status raises an ordinary exception that
-    /// names it, so the sample reports itself unavailable instead of failing a test.
-    let postForSampleAsync (path: string) (parameters: obj) : Task<'T> =
-        task {
-            use! response = Client.PostAsync(path, createJsonContent parameters)
-            let! body = response.Content.ReadAsStringAsync()
-
-            if not response.IsSuccessStatusCode then
-                invalidOp $"{path} answered {int response.StatusCode} {response.StatusCode}"
-
-            return
-                (deserialize<GraceReturnValue<'T>> body)
-                    .ReturnValue
-        }
-
-    /// Reads one manifest counter's stored item from its own partition (the repository, keyed `{repositoryId:N}`) and
-    /// returns the UTF-8 byte counts of the item's JSON as the emulator returned it and of its `State` field alone.
-    let counterDocumentBytesAsync (state: TestHostState) (repositoryId: RepositoryId) (manifestAddress: ManifestAddress) =
-        task {
-            use client = AspireTestHost.createCosmosClient state
-            let container = client.GetContainer(state.CosmosDatabaseName, state.CosmosContainerName)
-
-            let query =
-                QueryDefinition("SELECT * FROM c WHERE c.PartitionKey = @scope AND c.PartitionKey2 = @grainType AND c.State.ManifestAddress = @manifestAddress")
-                    .WithParameter("@scope", $"{repositoryId:N}")
-                    .WithParameter("@grainType", "RepoContentCounter")
-                    .WithParameter("@manifestAddress", manifestAddress)
-
-            use iterator = container.GetItemQueryStreamIterator(query)
-            let sizes = ResizeArray<int * int>()
-
-            while iterator.HasMoreResults do
-                use! response =
-                    iterator
-                        .ReadNextAsync()
-                        .WaitAsync(TimeSpan.FromSeconds(30.0))
-
-                response.EnsureSuccessStatusCode() |> ignore
-                use page = JsonDocument.Parse(response.Content)
-
-                page
-                    .RootElement
-                    .GetProperty("Documents")
-                    .EnumerateArray()
-                |> Seq.map (fun item -> Encoding.UTF8.GetByteCount(item.GetRawText()), Encoding.UTF8.GetByteCount(item.GetProperty("State").GetRawText()))
-                |> sizes.AddRange
-
-            if sizes.Count <> 1 then
-                invalidOp $"Expected one stored counter item, found {sizes.Count}."
-
-            return sizes[0]
-        }
 
     /// A saved manifest's counter refuses the next release once 128 removals wait for confirmation: the refusal uses the
     /// exact operation id a DirectoryVersion's physical deletion sends, changes nothing, and keeps the saved edge. Adds,
@@ -871,184 +771,4 @@ type ManifestCounterCapacityAspireTests() =
                 }
 
             ManifestCounterFixtures.writeReceipt "Library add on full pending-removal list passed"
-        }
-
-    /// #1157 emulator samples, reported and never asserted: one Library add on a manifest counter with no pending
-    /// removal and one on a counter holding 128. Each timing is one round trip from the test process to the hosted
-    /// Grace.Server or its silo, stored in the Aspire test host's Cosmos emulator. 0 against 128 is backlog occupancy, not
-    /// concurrent contention; no sample is CLI Save, end-to-end Library sync, Save under contention, Azure RU, or
-    /// production latency.
-    [<Test; Explicit("Run only through the focused #1157 emulator sample selector.")>]
-    member _.``emulator samples for a Library add at 0 and at 128 pending removals``() =
-        task {
-            let! state = AspireTestHost.startAsync testUserId
-            let! repositoryId = RestartDurabilityHelpers.createRepositoryAsync "library-emulator-samples"
-            let repositoryGuid = Guid.Parse repositoryId
-            let! libraryPath = addLibraryAsync repositoryId
-
-            let documentMeasures =
-                "UTF-8 bytes of the counter's stored Cosmos item as the emulator's query returned it (item: with Cosmos system properties; State: the counter snapshot alone); shows document growth, and only partly storage cost"
-
-            /// Times one Library add of fresh bytes; `fill` first fills the manifest's pending-removal list to 128.
-            let sampleAddAsync (label: string) (fill: bool) =
-                task {
-                    let payload = RestartDurabilityHelpers.pseudoRandomBytes 65536
-                    Guid.NewGuid().ToByteArray().CopyTo(payload, 0)
-                    let operationId = Guid.NewGuid()
-                    let! prepared = LibraryHttp.prepare repositoryId operationId payload
-                    let manifest = RestartDurabilityHelpers.manifestForStoragePool prepared.StoragePoolId payload (RestartDurabilityHelpers.encodeBlock payload)
-
-                    let! saturation =
-                        if fill then
-                            task {
-                                let! saturation =
-                                    ManifestCounterFixtures.saturateAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress manifest.Size
-
-                                return Some saturation
-                            }
-                        else
-                            Task.FromResult None
-
-                    let sinceSaturated = Diagnostics.Stopwatch.StartNew()
-                    let! boundary = startBootstrapAsync repositoryId
-                    let submit = createFileSubmit repositoryId libraryPath operationId prepared.UploadSessionId $"{label}.bin"
-
-                    if fill then
-                        reportSample
-                            $"{label}: elapsed since the saturation helper completed"
-                            (milliseconds sinceSaturated.Elapsed)
-                            "test-clock time from the saturation helper's return (after it verified the full list and closed its Orleans client) to the submit, including one bootstrap request; not entry age or backlog age"
-
-                    let clock = Diagnostics.Stopwatch.StartNew()
-
-                    let! submitted =
-                        trySampleAsync $"{label}: submit" (fun () ->
-                            task {
-                                let! (receipt: Grace.Types.Library.LibraryOperationReceiptDto) = postForSampleAsync "/libraries/changes/submit" submit
-                                let elapsed = clock.Elapsed
-                                let item = receipt.Change.Value.Item
-                                return (item, item.Content.Value), milliseconds elapsed, "one POST /libraries/changes/submit round trip"
-                            })
-
-                    match submitted with
-                    | None -> ()
-                    | Some (item, content) ->
-                        let counterOperationId = Grace.Actors.LibraryTransfer.counterOperationId operationId content.ContentVersionId
-
-                        let isComplete (counter: RepositoryContentCounterDto) =
-                            counter.PendingTrackedAdd.IsNone
-                            && counter.LastCompletedChange
-                               |> Option.exists (fun change -> change.OperationId = counterOperationId)
-
-                        let! observed =
-                            trySampleAsync $"{label}: counter add observed" (fun () ->
-                                task {
-                                    let deadline = DateTime.UtcNow.AddMinutes(1.0)
-                                    let! first = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
-                                    let mutable counter = first
-
-                                    while not (isComplete counter)
-                                          && DateTime.UtcNow < deadline do
-                                        do! Task.Delay(TimeSpan.FromMilliseconds(500.0))
-                                        let! next = ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
-                                        counter <- next
-
-                                    if not (isComplete counter) then
-                                        invalidOp "the add was not observed within one minute"
-
-                                    return
-                                        counter,
-                                        $"{milliseconds clock.Elapsed}, {counter.PendingRemovals.Length} pending removals",
-                                        "from the submit's start until a 500 ms poll of the counter grain saw this add completed and its tracked add cleared; each poll read opens and closes its own Orleans client connection, so the resolution is the poll interval plus one connection and one grain read"
-                                })
-
-                        let! _ =
-                            trySampleAsync $"{label}: change-feed read" (fun () ->
-                                task {
-                                    let feedClock = Diagnostics.Stopwatch.StartNew()
-
-                                    let! (page: Grace.Types.Library.LibraryChangePageDto) =
-                                        postForSampleAsync "/libraries/changes/get" (changesAfter repositoryId boundary.BoundaryCursor)
-
-                                    return
-                                        (),
-                                        $"{milliseconds feedClock.Elapsed}, {page.Changes.Length} changes",
-                                        "one POST /libraries/changes/get round trip from the cursor issued before the submit"
-                                })
-
-                        let! _ =
-                            trySampleAsync $"{label}: content read" (fun () ->
-                                task {
-                                    let readClock = Diagnostics.Stopwatch.StartNew()
-
-                                    let! (descriptor: Grace.Types.Library.LibraryContentReadDto) =
-                                        postForSampleAsync
-                                            "/libraries/content/read"
-                                            (contentRead repositoryId item.ItemId content.ContentVersionId item.ContentRevision.Value)
-
-                                    use! download = Client.GetAsync(descriptor.DownloadPath)
-
-                                    if not download.IsSuccessStatusCode then
-                                        invalidOp $"the download answered {int download.StatusCode} {download.StatusCode}"
-
-                                    let! downloaded = download.Content.ReadAsByteArrayAsync()
-
-                                    return
-                                        (),
-                                        $"{milliseconds readClock.Elapsed}, {downloaded.Length} bytes",
-                                        "POST /libraries/content/read, then a successful GET of its download path, read to the end"
-                                })
-
-                        let pendingText =
-                            observed
-                            |> Option.map (fun counter -> string counter.PendingRemovals.Length)
-                            |> Option.defaultValue "unknown"
-
-                        let! _ =
-                            trySampleAsync $"{label}: counter document" (fun () ->
-                                task {
-                                    let! itemBytes, stateBytes = counterDocumentBytesAsync state repositoryGuid manifest.ManifestAddress
-                                    return (), $"{itemBytes} item bytes, {stateBytes} State bytes, {pendingText} pending removals", documentMeasures
-                                })
-
-                        match saturation with
-                        | None -> ()
-                        | Some saturation ->
-                            let! _ =
-                                trySampleAsync $"{label}: one confirmation" (fun () ->
-                                    task {
-                                        let confirmClock = Diagnostics.Stopwatch.StartNew()
-
-                                        let! confirmed =
-                                            (ManifestCounterFixtures.withCounterAsync
-                                                state
-                                                repositoryGuid
-                                                manifest.StoragePoolId
-                                                manifest.ManifestAddress
-                                                (fun counter ->
-                                                    counter.CompleteRelationshipChange saturation.WithheldRemovals.Head (ManifestCounterFixtures.metadata ())))
-                                                .WaitAsync(TimeSpan.FromSeconds(30.0))
-
-                                        let elapsed = confirmClock.Elapsed
-                                        let reply = if Result.isOk confirmed then "Ok" else "Error"
-
-                                        let! after =
-                                            ManifestCounterFixtures.getCounterAsync state repositoryGuid manifest.StoragePoolId manifest.ManifestAddress
-
-                                        return
-                                            (),
-                                            $"{milliseconds elapsed}, {reply}, pending removals {pendingText} -> {after.PendingRemovals.Length}",
-                                            "one CompleteRelationshipChange round trip from a test Orleans client to the counter grain, including the client's connection"
-                                    })
-
-                            ()
-                }
-
-            reportSample
-                "context"
-                "one local hosted run"
-                "Library operations at 0 and at 128 pending entries through the Aspire test host's Cosmos emulator and Azurite, with no fake store in the path; not CLI Save, end-to-end Library sync, Save under concurrent contention, Azure RU, or production latency"
-
-            do! sampleAddAsync "baseline (0 pending)" false
-            do! sampleAddAsync "hot (128 pending)" true
         }

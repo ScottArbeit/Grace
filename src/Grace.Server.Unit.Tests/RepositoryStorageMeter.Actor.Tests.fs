@@ -3,6 +3,8 @@ namespace Grace.Server.Tests
 open Grace.Types.Common
 open Grace.Types.RepositoryContentCounter
 open Grace.Types.Usage
+open Microsoft.Extensions.Configuration
+open Microsoft.Extensions.Logging
 open Microsoft.Extensions.Logging.Abstractions
 open NodaTime
 open NUnit.Framework
@@ -12,6 +14,17 @@ open System.Threading.Tasks
 
 module MeterCounter = Grace.Actors.RepositoryContentCounter
 module Meter = Grace.Actors.RepositoryStorageMeter
+
+/// Records the messages one component logs.
+type internal MeterTestLogger() =
+    let messages = List<string>()
+
+    member _.Messages = messages
+
+    interface ILogger with
+        member _.BeginScope _ = null
+        member _.IsEnabled _ = true
+        member _.Log(level, _, state, error, formatter) = messages.Add($"{level}: {formatter.Invoke(state, error)}")
 
 /// Durable counter snapshots for one repository, changed only through the counter's own decision and release functions.
 type internal MeterTestCounters(repositoryId: RepositoryId) =
@@ -179,6 +192,29 @@ type RepositoryStorageMeterTests() =
             ReportUnreached = fun _ _ -> ()
         }
 
+    /// Selects the server's writer from synthetic settings, never the developer's own.
+    let selectWriter (localOnly: string) (connectionString: string) isDevelopment isTesting (logger: ILogger) =
+        let settings =
+            [
+                Grace.Shared.Constants.EnvironmentVariables.OperationsSqlLocalOnly, localOnly
+                Grace.Shared.Constants.EnvironmentVariables.OperationsSqlConnectionString, connectionString
+            ]
+            |> List.map (fun (name, value) -> KeyValuePair(Grace.Shared.Utilities.getConfigKey name, value))
+
+        let configuration =
+            ConfigurationBuilder()
+                .AddInMemoryCollection(settings)
+                .Build()
+
+        let loggerFactory =
+            { new ILoggerFactory with
+                member _.AddProvider _ = ()
+                member _.CreateLogger _ = logger
+                member _.Dispose() = ()
+            }
+
+        Grace.Server.Application.selectRecordChanges configuration isDevelopment isTesting loggerFactory
+
     /// A removal just before midnight keeps its sign and full counter time in the SQL parameter.
     [<Test>]
     member _.``the SQL batch preserves a removal at the UTC day boundary``() =
@@ -238,6 +274,82 @@ type RepositoryStorageMeterTests() =
             do! quiesce counters persisted
             Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 100L)
             Assert.That(counters.PendingCount, Is.Zero)
+        }
+
+    // The ways local-only mode without Operations SQL could fail (Issue #1939), listed before it was written:
+    //   1. The sweep still needs SQL, so counters keep their pending changes and permanent deletion can never clear them.
+    //   2. Skipping history also skips the current total.
+    //   3. The server logs the skip for every batch, or never.
+    //   4. Leaving out the connection string turns the mode on by itself.
+    //   5. A deployed server accepts the setting.
+    //   6. A server with a connection string silently drops history because the setting is also on.
+
+    /// Failures 1, 2 and 3. Two sweeps drain their counters and keep the total, and only the first logs.
+    [<Test>]
+    member _.``local-only mode drains counters without SQL and logs the missing history once``() =
+        task {
+            let counters = MeterTestCounters(repositoryId)
+            let persisted = ref { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId }
+            let logger = MeterTestLogger()
+            let record = selectWriter "true" null true true logger
+
+            let deps = { dependencies counters persisted (HashSet()) with Record = record Threading.CancellationToken.None }
+
+            for operationId, size in [ "first", 100L; "second", 40L ] do
+                let target = if operationId = "first" then manifestA else manifestB
+                counters.Add target operationId size |> ignore
+                let! _ = Meter.sweepWith deps persisted.Value [ target ]
+                Assert.That(counters.PendingCount, Is.Zero)
+
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 140L)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+            Assert.That(logger.Messages, Has.Count.EqualTo 1)
+            Assert.That(logger.Messages[0], Does.StartWith "Warning:")
+            Assert.That(logger.Messages[0], Does.Contain "Unknown")
+        }
+
+    /// Failures 5 and 6. Only a local development server without a connection string may skip history.
+    [<TestCase(true, true, null, true)>]
+    [<TestCase(true, true, " ", true)>]
+    [<TestCase(true, false, null, false)>]
+    [<TestCase(false, true, null, false)>]
+    [<TestCase(false, false, null, false)>]
+    [<TestCase(true, true, "Server=dev.invalid;Database=dev", false)>]
+    member _.``only a local development server without a connection string accepts local-only mode``
+        (
+            isDevelopment: bool,
+            isTesting: bool,
+            connectionString: string,
+            accepted: bool
+        ) =
+        let select () =
+            selectWriter "true" connectionString isDevelopment isTesting NullLogger.Instance
+            |> ignore
+
+        if accepted then
+            Assert.DoesNotThrow(fun () -> select ())
+        else
+            let error = Assert.Throws<InvalidOperationException>(fun () -> select ())
+            Assert.That(error.Message, Does.Contain Grace.Shared.Constants.EnvironmentVariables.OperationsSqlLocalOnly)
+            Assert.That(error.Message, Does.Not.Contain "dev.invalid")
+
+    /// Failure 4. Without the explicit setting, the server selects the SQL writer, which refuses a missing connection string.
+    [<TestCase(null)>]
+    [<TestCase("false")>]
+    member _.``a missing connection string selects the SQL writer unless local-only mode is explicit``(localOnly: string) =
+        task {
+            let logger = MeterTestLogger()
+            let record = selectWriter localOnly null true true logger
+            let change = { Revision = 1L; LogicalBytesDelta = 100L; RecordedAt = Instant.FromUtc(2026, 12, 12, 0, 0) }
+
+            let batch =
+                [
+                    Meter.changeId manifestA change, change
+                ]
+
+            let! error = Assert.ThrowsAsync<InvalidOperationException>(fun () -> record Threading.CancellationToken.None repositoryId batch)
+            Assert.That(error.Message, Does.Contain "Operations SQL")
+            Assert.That(logger.Messages, Is.Empty)
         }
 
     /// SQL failure, lost acknowledgement and a failed meter write all leave the counter batch replayable.
@@ -314,6 +426,256 @@ type RepositoryStorageMeterTests() =
             Assert.That(persisted.Value.RetainedManifestBytes, Is.EqualTo 200L)
             Assert.That(persisted.Value.AppliedChanges, Is.Empty)
             Assert.That(counters.PendingCount, Is.Zero)
+        }
+
+    /// #1361: 40 bytes kept for ten seconds leave the total at zero, so only the two delivered rows show they were ever
+    /// held. Delivery fails before the ledger commits, after it commits, or at the meter's own write. The next sweep reads
+    /// the counter's stored document again and must send both signed changes with their original instants. The in-memory
+    /// ledger follows the SQL insert's rule: an exact replay adds nothing and a different payload for a stored key fails.
+    [<TestCase("sql")>]
+    [<TestCase("lost")>]
+    [<TestCase("persist")>]
+    member _.``opposite changes ten seconds apart are redelivered with their original instants``(failure: string) =
+        task {
+            let retainedAt =
+                Instant
+                    .FromUtc(2026, 12, 12, 10, 0)
+                    .PlusNanoseconds(123_456_700L)
+
+            let releasedAt = retainedAt + Duration.FromSeconds 10L
+            let storagePoolId, manifestAddress = manifestA
+
+            let metadata =
+                {
+                    Timestamp = Instant.FromUtc(2001, 1, 1, 0, 0)
+                    CorrelationId = "offline-delivery-test"
+                    Principal = "tester"
+                    ClientType = None
+                    Properties = Dictionary<string, string>()
+                }
+
+            // The counter reads the system clock when it decides. Applying its own events at a chosen instant through the
+            // same UpdateDto call gives the ten-second interval without waiting for it.
+            let applyAt instant command counter =
+                match MeterCounter.decideCommand Seq.empty counter command metadata with
+                | Ok decision ->
+                    decision.Events
+                    |> List.fold (fun current event -> RepositoryContentCounterDto.UpdateDto instant event current) counter
+                | Error error -> failwith error.Error
+
+            let store counter = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState counter)
+
+            let document =
+                RepositoryContentCounterDto.Default
+                |> applyAt retainedAt (RepositoryContentCounterCommand.AddReference("keep", repositoryId, storagePoolId, manifestAddress, 40L))
+                |> applyAt releasedAt (RepositoryContentCounterCommand.RemoveReference("release", repositoryId, storagePoolId, manifestAddress))
+                |> store
+                |> ref
+
+            let load () =
+                (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> document.Value)
+                    .Counter
+
+            let stored = document.Value
+            let persisted = ref { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId }
+            let faults = HashSet [ failure ]
+            let deliveries = List<string>()
+            let ledger = Dictionary<string * string * int64, int64 * Instant>()
+
+            /// Commits one encoded batch as the SQL statement does, or changes nothing.
+            let commit (payload: string) =
+                use json = System.Text.Json.JsonDocument.Parse payload
+
+                let rows =
+                    [
+                        for row in json.RootElement.EnumerateArray() ->
+                            (row.GetProperty("StoragePoolId").GetString(),
+                             row.GetProperty("ManifestAddress").GetString(),
+                             row.GetProperty("Revision").GetInt64()),
+                            (row.GetProperty("LogicalBytesDelta").GetInt64(),
+                             Instant
+                                 .FromUnixTimeSeconds(row.GetProperty("RecordedAtSeconds").GetInt64())
+                                 .PlusNanoseconds(
+                                     row
+                                         .GetProperty("RecordedAtNanoseconds")
+                                         .GetInt64()
+                                 ))
+                    ]
+
+                for key, value in rows do
+                    match ledger.TryGetValue key with
+                    | true, existing when existing <> value -> invalidOp $"Conflicting payload for {key}."
+                    | _ -> ()
+
+                rows
+                |> List.iter (fun (key, value) -> ledger[key] <- value)
+
+            let deps: Meter.SweepDependencies =
+                {
+                    Collect = fun _ -> Task.FromResult (load ()).PendingMeterChanges
+                    Release =
+                        fun _ revisions ->
+                            document.Value <-
+                                load ()
+                                |> MeterCounter.releaseMeterChanges revisions
+                                |> store
+
+                            Task.CompletedTask
+                    Record =
+                        fun _ batch ->
+                            task {
+                                let payload = Grace.Server.Application.storageChangeJson batch
+                                deliveries.Add payload
+                                use encoded = System.Text.Json.JsonDocument.Parse payload
+                                Assert.That(encoded.RootElement.GetArrayLength(), Is.EqualTo 2, "Each payload must hold exactly two rows.")
+                                if faults.Remove "sql" then raise (TimeoutException "SQL unavailable")
+                                commit payload
+                                if faults.Remove "lost" then raise (TimeoutException "SQL acknowledgement lost")
+                            }
+                    Persist =
+                        fun next ->
+                            task {
+                                if faults.Remove "persist" then
+                                    raise (TimeoutException "meter storage unavailable")
+
+                                persisted.Value <- next
+                            }
+                    ReportUnreached = fun _ ex -> raise ex
+                }
+
+            let sweep () = Meter.sweepWith deps persisted.Value [ manifestA ]
+
+            let! _ = Assert.ThrowsAsync<TimeoutException>(fun () -> sweep () :> Task)
+            Assert.That(ledger.Count, Is.EqualTo(if failure = "sql" then 0 else 2))
+            Assert.That(document.Value, Is.EqualTo stored, "A failed delivery must leave the stored counter unchanged.")
+            Assert.That((load ()).PendingMeterChangeCount, Is.EqualTo 2, "The pending query must still find a pair that sums to zero.")
+
+            let! recovered = sweep ()
+            Assert.That(recovered.Unreached, Is.Empty)
+            Assert.That(deliveries.Count, Is.EqualTo 2)
+            Assert.That(deliveries[1], Is.EqualTo deliveries[0], "The retry must send the original payload.")
+            Assert.That(ledger.Count, Is.EqualTo 2)
+            Assert.That(ledger[(storagePoolId, manifestAddress, 1L)], Is.EqualTo((40L, retainedAt)))
+            Assert.That(ledger[(storagePoolId, manifestAddress, 2L)], Is.EqualTo((-40L, releasedAt)))
+            Assert.That(persisted.Value.RetainedManifestBytes, Is.Zero)
+            Assert.That(persisted.Value.AppliedChanges, Is.Empty)
+            Assert.That((load ()).PendingMeterChanges, Is.Empty)
+        }
+
+    /// #1362: a change recorded on the last clock tick of a UTC day stays in that day when its release and its replay
+    /// happen after midnight. The first sweep delivers and saves the change, then the release fails. Both documents are
+    /// read back from their stored JSON before the caller replays the add and the next sweep retries the release. The
+    /// change must be delivered once, with its original id and instant.
+    [<Test>]
+    member _.``a replay after midnight keeps the change recorded on the previous day's last tick``() =
+        task {
+            let midnight = Instant.FromUtc(2026, 12, 12, 0, 0)
+            let recordedAt = midnight - Duration.FromTicks 1L
+            let storagePoolId, manifestAddress = manifestA
+            let expected = { Revision = 1L; LogicalBytesDelta = 40L; RecordedAt = recordedAt }
+            let expectedId = { StoragePoolId = storagePoolId; ManifestAddress = manifestAddress; Revision = 1L }
+            let expectedBatch: Meter.ChangeBatch = [ expectedId, expected ]
+
+            /// Runs the same add through the counter's own decision, which reads the system clock.
+            let decideAdd counter =
+                let metadata =
+                    {
+                        Timestamp = Instant.FromUtc(2001, 1, 1, 0, 0)
+                        CorrelationId = "midnight-replay-test"
+                        Principal = "tester"
+                        ClientType = None
+                        Properties = Dictionary<string, string>()
+                    }
+
+                let command = RepositoryContentCounterCommand.AddReference("keep", repositoryId, storagePoolId, manifestAddress, 40L)
+
+                match MeterCounter.decideCommand Seq.empty counter command metadata with
+                | Ok decision -> decision
+                | Error error -> failwith error.Error
+
+            let storeCounter counter = ActorTestHarness.toCosmosGrainDocument (RepositoryContentCounterState counter)
+
+            // Applying the add's own events through UpdateDto records it at the chosen tick without waiting for midnight.
+            let counterDocument =
+                (decideAdd RepositoryContentCounterDto.Default)
+                    .Events
+                |> List.fold (fun current event -> RepositoryContentCounterDto.UpdateDto recordedAt event current) RepositoryContentCounterDto.Default
+                |> storeCounter
+                |> ref
+
+            let meterDocument = ref (ActorTestHarness.toCosmosGrainDocument { RepositoryStorageMeterDto.Default with RepositoryId = repositoryId })
+
+            let loadCounter () =
+                (ActorTestHarness.fromCosmosGrainDocument<RepositoryContentCounterState> counterDocument.Value)
+                    .Counter
+
+            let loadMeter () = ActorTestHarness.fromCosmosGrainDocument<RepositoryStorageMeterDto> meterDocument.Value
+            let deliveries = List<Meter.ChangeBatch>()
+            let steps = List<string>()
+            let mutable releaseFails = true
+
+            let deps: Meter.SweepDependencies =
+                {
+                    Collect = fun _ -> Task.FromResult (loadCounter ()).PendingMeterChanges
+                    Record =
+                        fun _ batch ->
+                            steps.Add "deliver"
+                            deliveries.Add batch
+                            Task.CompletedTask
+                    Persist =
+                        fun next ->
+                            steps.Add "save"
+                            meterDocument.Value <- ActorTestHarness.toCosmosGrainDocument next
+                            Task.CompletedTask
+                    Release =
+                        fun _ revisions ->
+                            steps.Add "release"
+
+                            if releaseFails then
+                                Task.FromException(TimeoutException "counter unavailable")
+                            else
+                                counterDocument.Value <-
+                                    loadCounter ()
+                                    |> MeterCounter.releaseMeterChanges revisions
+                                    |> storeCounter
+
+                                Task.CompletedTask
+                    ReportUnreached = fun _ ex -> raise ex
+                }
+
+            /// Sweeps from the stored meter document, as a new activation would.
+            let sweep () = Meter.sweepWith deps (loadMeter ()) [ manifestA ]
+
+            let! _ = sweep ()
+
+            Assert.That(
+                steps,
+                Is.EqualTo [ "deliver"
+                             "save"
+                             "release" ],
+                "The release must fail after the delivery and the save."
+            )
+
+            Assert.That((loadMeter ()).RetainedManifestBytes, Is.EqualTo 40L)
+            Assert.That((loadMeter ()).AppliedChanges, Is.EqualTo [ expectedId ])
+            Assert.That((loadCounter ()).PendingMeterChanges, Is.EqualTo [ expected ])
+
+            // The chosen midnight has passed, so the clock the counter reads during this replay is after it.
+            Assert.That(SystemClock.Instance.GetCurrentInstant(), Is.GreaterThan midnight)
+            let beforeReplay = counterDocument.Value
+            let replay = decideAdd (loadCounter ())
+            counterDocument.Value <- storeCounter replay.Counter
+            Assert.That(replay.WasIdempotentReplay, Is.True)
+            Assert.That(counterDocument.Value, Is.EqualTo beforeReplay, "The replay must not change the count, the change id or its instant.")
+
+            releaseFails <- false
+            let! recovered = sweep ()
+            Assert.That(recovered.Unreached, Is.Empty)
+            Assert.That(deliveries, Is.EqualTo [ expectedBatch ], "The change must be delivered once, with its original id and instant.")
+            Assert.That((loadMeter ()).RetainedManifestBytes, Is.EqualTo 40L)
+            Assert.That((loadMeter ()).AppliedChanges, Is.Empty)
+            Assert.That((loadCounter ()).PendingMeterChanges, Is.Empty)
+            Assert.That((loadCounter ()).PendingMeterChangeCount, Is.Zero)
         }
 
     /// Done-when check: a replayed counter intent plus a meter restart must not double count.

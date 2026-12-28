@@ -21,6 +21,7 @@ open Grace.Types.Reference
 open Grace.Types.Reminder
 open Grace.Types.Common
 open Grace.Types.Validation
+open Grace.Types.Visibility
 open Grace.Types.Webhooks
 open Microsoft.Extensions.Logging
 open NodaTime
@@ -39,11 +40,145 @@ open System.Threading.Tasks
 /// Groups Orleans actor helpers for promotion set keys, proxies, state, or workflow transitions.
 module PromotionSet =
 
+    /// A delayed query can still return an earlier Assign. Compute and Apply need both values from the same visible Promotion.
+    let internal selectCurrentPromotion
+        (workflow: PromotionSetDto)
+        (found: ReferenceDto)
+        (slot: ReferenceDto)
+        (readReference: ReferenceId -> Task<ReferenceDto>)
+        =
+        task {
+            if slot.ReferenceId <> ReferenceId.Empty
+               && (found.ReferenceId = ReferenceId.Empty
+                   || isNewerReference slot found) then
+                // The Branch copy can predate a deletion or a change in visibility.
+                let! current = readReference slot.ReferenceId
+
+                if current.ReferenceId = slot.ReferenceId
+                   && current.RepositoryId = workflow.RepositoryId
+                   && current.BranchId = workflow.TargetBranchId
+                   && current.ReferenceType = ReferenceType.Promotion
+                   && isNotDeletedReference current
+                   && terminalPromotionVisibleToPromotionSet workflow current then
+                    return Some(current.ReferenceId, current.DirectoryId, current.CreatedAt)
+                else
+                    return Option.None
+            else
+                return Some(found.ReferenceId, found.DirectoryId, found.CreatedAt)
+        }
+
+    /// Immutable inputs to the failed comparison. Earlier successful steps may have advanced the accumulated root.
+    type BlockedInputs = { Base: DirectoryVersionId; Accumulated: DirectoryVersionId; Incoming: DirectoryVersionId }
+
+    /// The total includes every detected conflict, even when no path fits in the stored sample.
+    type BlockedDetails =
+        {
+            StepId: PromotionSetStepId
+            Paths: RelativePath list
+            TotalCount: int
+            Inputs: System.Text.Json.Serialization.Skippable<BlockedInputs>
+        }
+
+    /// Keep a prefix of the detection order. Cosmos stores compact UTF-8 JSON, including array delimiters,
+    /// quotes, escapes and commas. Stop at the first path that would exceed either budget.
+    let private blockedPaths (paths: seq<RelativePath>) =
+        let mutable remaining = 16 * 1024 - 2
+
+        paths
+        |> Seq.truncate 100
+        |> Seq.takeWhile (fun path ->
+            let overhead = if remaining = 16 * 1024 - 2 then 2 else 3
+
+            if path.Length + overhead > remaining then
+                false
+            else
+                let encoded = System.Text.Json.JsonEncodedText.Encode(path, Grace.Shared.Constants.JsonSerializerOptions.Encoder)
+
+                remaining <-
+                    remaining
+                    - overhead
+                    - encoded.EncodedUtf8Bytes.Length
+
+                remaining >= 0)
+        |> Seq.toList
+
+    /// Keep the existing event fields at the document root so histories without details still replay.
+    [<RequireQualifiedAccess>]
+    type StoredPromotionSetEvent =
+        {
+            Event: PromotionSetEventType
+            Metadata: EventMetadata
+            BlockedDetails: System.Text.Json.Serialization.Skippable<BlockedDetails>
+        }
+
+        /// Only the original event crosses the actor boundary, including publication and history reads.
+        member this.ToEvent() : PromotionSetEvent = { Event = this.Event; Metadata = this.Metadata }
+
     type private RecomputeFailure =
-        | Blocked of reason: string * artifactId: ArtifactId option
+        | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option * details: BlockedDetails
         | Failed of reason: string
 
     type private DirectorySnapshot = { DirectoriesByPath: Dictionary<RelativePath, DirectoryVersion>; FilesByPath: Dictionary<RelativePath, FileVersion> }
+
+    /// Indexes one tree's DirectoryVersions and their files by RelativePath. A later DirectoryVersion replaces an earlier one
+    /// at the same path.
+    let private snapshotOf (directoryVersions: seq<DirectoryVersion>) =
+        let directoriesByPath = Dictionary<RelativePath, DirectoryVersion>(StringComparer.OrdinalIgnoreCase)
+        let filesByPath = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
+
+        for directoryVersion in directoryVersions do
+            directoriesByPath[directoryVersion.RelativePath] <- directoryVersion
+
+            for fileVersion in directoryVersion.Files do
+                filesByPath[fileVersion.RelativePath] <- fileVersion
+
+        { DirectoriesByPath = directoriesByPath; FilesByPath = filesByPath }
+
+    /// Builds the snapshot that loading `rootDirectoryVersionId` would return, following child IDs through DirectoryVersions
+    /// already in memory. Returns None when any of them is missing, so an incomplete tree is loaded again instead of reused.
+    let private tryBuildSnapshot (known: Dictionary<DirectoryVersionId, DirectoryVersion>) (rootDirectoryVersionId: DirectoryVersionId) =
+        let tree = ResizeArray<DirectoryVersion>()
+        let pending = Stack<DirectoryVersionId>([ rootDirectoryVersionId ])
+        let mutable complete = true
+
+        while complete && pending.Count > 0 do
+            match known.TryGetValue(pending.Pop()) with
+            | true, directoryVersion ->
+                tree.Add directoryVersion
+
+                for childDirectoryVersionId in directoryVersion.Directories do
+                    pending.Push childDirectoryVersionId
+            | _ -> complete <- false
+
+        if complete then
+            // GetRecursiveDirectoryVersions answers in this order, which decides between paths that differ only in case.
+            tree
+            |> Seq.sortWith (fun left right -> Comparer<RelativePath>.Default.Compare (left.RelativePath, right.RelativePath))
+            |> snapshotOf
+            |> Some
+        else
+            Option.None
+
+    /// Replaces everything in `treesInMemory` with the trees under `roots`, built from the `known` DirectoryVersions.
+    let private keepTrees (treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>) (known: seq<DirectoryVersion>) roots =
+        let knownById = Dictionary<DirectoryVersionId, DirectoryVersion>()
+
+        for directoryVersion in known do
+            knownById[directoryVersion.DirectoryVersionId] <- directoryVersion
+
+        treesInMemory.Clear()
+
+        for root in roots do
+            tryBuildSnapshot knownById root
+            |> Option.iter (fun snapshot -> treesInMemory[root] <- snapshot)
+
+    /// Check the entire assembled tree, including reused directories, before the first actor create.
+    let internal createForCheckedTree correlationId directories files (create: unit -> Task<GraceError option>) =
+        match Seq.append directories files
+              |> tryFindRepositoryPathCollision
+            with
+        | Option.Some message -> Task.FromResult(Option.Some(GraceError.Create message correlationId))
+        | Option.None -> create ()
 
     /// Defines the contract for internal.
     type internal ComputedDirectoryMetadata = { DirectoryVersionId: DirectoryVersionId; Sha256Hash: Sha256Hash; Blake3Hash: Blake3Hash; Size: int64 }
@@ -122,6 +257,26 @@ module PromotionSet =
         else
             DirectoryVersionId.Empty
 
+    /// Builds the FileVersion for override content and the payload to store for it. Both describe exactly the bytes supplied.
+    /// The bytes decide IsBinary by the same check the CLI uses, because Watch refuses a file whose flag disagrees with its bytes.
+    /// Text is stored as gzip and binary content is stored as is, which is what every reader expects.
+    let internal prepareOverrideContent (filePath: RelativePath) (content: byte array) =
+        task {
+            use contentStream = new MemoryStream(content)
+            let! sha256Hash, blake3Hash = computeHashesForFile contentStream filePath
+            let! isBinary = isBinaryFile contentStream
+            let fileVersion = FileVersion.CreateWithHashes filePath sha256Hash blake3Hash String.Empty isBinary content.LongLength
+
+            if isBinary then
+                return fileVersion, content
+            else
+                use compressed = new MemoryStream()
+                use gzipStream = new GZipStream(compressed, CompressionLevel.Optimal, leaveOpen = true)
+                gzipStream.Write(content, 0, content.Length)
+                gzipStream.Dispose()
+                return fileVersion, compressed.ToArray()
+        }
+
     type private StepConflictFile =
         {
             FilePath: RelativePath
@@ -131,14 +286,189 @@ module PromotionSet =
             IsBinary: bool
         }
 
+    /// Project version identities without loading file contents or invoking a resolution provider.
+    let private entryFor (file: StepConflictFile) : ConflictEntry =
+        let hash = Option.map (fun (version: FileVersion) -> version.Sha256Hash)
+
+        {
+            RelativePath = file.FilePath
+            Kind =
+                match file.BaseFile, file.OursFile, file.TheirsFile with
+                | Option.None, _, _ -> "add/add"
+                | _, Option.None, _ -> "delete/modify"
+                | _, _, Option.None -> "modify/delete"
+                | _ -> "modify/modify"
+            IsBinary = Some file.IsBinary
+            BaseSha256 = hash file.BaseFile
+            AccumulatedSha256 = hash file.OursFile
+            IncomingSha256 = hash file.TheirsFile
+            Proposed = Option.None
+            Accepted = Option.None
+            Analysis = Option.None
+        }
+
+    /// Traverse only ordinary reads. Recursive DirectoryVersion calls can populate a cache and schedule deletion.
+    let private readInput repositoryId correlationId (token: Threading.CancellationToken) label root =
+        task {
+            let files = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
+            let pending = Stack<DirectoryVersionId>()
+            let visited = HashSet<DirectoryVersionId>()
+            if root <> DirectoryVersionId.Empty then pending.Push root
+            let mutable failure = Option.None
+
+            try
+                while pending.Count > 0 && failure.IsNone do
+                    token.ThrowIfCancellationRequested()
+                    let id = pending.Pop()
+
+                    let! dto =
+                        ((DirectoryVersion.CreateActorProxy id repositoryId correlationId)
+                            .Get correlationId)
+                            .WaitAsync(token)
+
+                    let version = dto.DirectoryVersion
+
+                    if
+                        id = DirectoryVersionId.Empty
+                        || version.DirectoryVersionId <> id
+                        || version.RepositoryId <> repositoryId
+                        || dto.DeletedAt.IsSome
+                        || not (visited.Add id)
+                    then
+                        failure <- Some $"The {label} DirectoryVersion or a descendant is unavailable."
+                    else
+                        for child in Seq.rev version.Directories do
+                            pending.Push child
+
+                        for file in version.Files do
+                            files[file.RelativePath] <- file
+            with
+            | _ -> failure <- Some $"Could not read the {label} DirectoryVersion."
+
+            return
+                match failure with
+                | Some reason -> Error reason
+                | _ -> Ok files
+        }
+
+    /// Compare exactly the original three snapshots in the same order and with the same equivalence as computation.
+    let private reconstruct repositoryId correlationId token (inputs: BlockedInputs) =
+        task {
+            let read = readInput repositoryId correlationId token
+            let! original = read "base" inputs.Base
+            let! accumulated = read "accumulated" inputs.Accumulated
+            let! incoming = read "incoming" inputs.Incoming
+
+            match original, accumulated, incoming with
+            | Ok b, Ok o, Ok t ->
+                let paths = HashSet<RelativePath>(StringComparer.OrdinalIgnoreCase)
+
+                for snapshot in [ b; o; t ] do
+                    paths.UnionWith snapshot.Keys
+
+                let lookup (snapshot: Dictionary<RelativePath, FileVersion>) path =
+                    match snapshot.TryGetValue path with
+                    | true, f -> Some f
+                    | _ -> Option.None
+
+                return
+                    Ok [ for path in paths |> Seq.sort do
+                             let baseFile, ours, theirs = lookup b path, lookup o path, lookup t path
+
+                             if
+                                 not
+                                     (
+                                         fileVersionEquivalent baseFile ours
+                                         || fileVersionEquivalent baseFile theirs
+                                         || fileVersionEquivalent ours theirs
+                                     )
+                             then
+                                 yield
+                                     entryFor
+                                         {
+                                             FilePath = path
+                                             BaseFile = baseFile
+                                             OursFile = ours
+                                             TheirsFile = theirs
+                                             IsBinary =
+                                                 (ours
+                                                  |> Option.orElse theirs
+                                                  |> Option.exists (fun f -> f.IsBinary))
+                                         } ]
+            | _ ->
+                return
+                    Error(
+                        [ original; accumulated; incoming ]
+                        |> List.choose (function
+                            | Error message -> Some message
+                            | _ -> Option.None)
+                        |> String.concat " "
+                    )
+        }
+
+    /// The sample contains paths only. Unknown metadata must remain distinguishable from a deletion.
+    let private sampleEntry path : ConflictEntry =
+        {
+            RelativePath = path
+            Kind = "Unknown"
+            IsBinary = Option.None
+            BaseSha256 = Option.None
+            AccumulatedSha256 = Option.None
+            IncomingSha256 = Option.None
+            Proposed = Option.None
+            Accepted = Option.None
+            Analysis = Option.None
+        }
+
+    /// An old notification may have changed the status after Applied.
+    let private appliedReference (events: seq<StoredPromotionSetEvent>) =
+        events
+        |> Seq.rev
+        |> Seq.tryPick (fun item ->
+            match item.Event with
+            | PromotionSetEventType.Applied id -> Some id
+            | _ -> Option.None)
+
+    /// Only queue notifications can remove an applied set from the queue.
+    let private shouldCleanUpQueue (metadata: EventMetadata) (id: PromotionSetId) (events: seq<StoredPromotionSetEvent>) =
+        metadata.Principal = GraceSystemUser
+        && metadata.Properties.TryGetValue("ActorId") = (true, string id)
+        && (appliedReference events).IsSome
+
+    /// Accept retries even with the original correlation. Notification cleanup still takes its own path.
+    let private alreadyApplied (dto: PromotionSetDto) events command =
+        match command with
+        | PromotionSetCommand.Apply _
+        | PromotionSetCommand.RecomputeStepsIfStale _ ->
+            dto.Status = PromotionSetStatus.Succeeded
+            || (appliedReference events).IsSome
+        | _ -> false
+
+    /// Inspection and resolution must select the same Blocked event even after repeated retries.
+    let private latestBlock (events: seq<StoredPromotionSetEvent>) =
+        events
+        |> Seq.rev
+        |> Seq.tryPick (fun item ->
+            match item.Event with
+            | PromotionSetEventType.Blocked (reason, artifact) -> Some(item, reason, artifact)
+            | _ -> Option.None)
+
+    /// Match inspection requests the same way the merge matches manual decisions.
+    let private matchesPath requested actual =
+        not (String.IsNullOrEmpty requested)
+        && String.Equals(normalizeFilePath requested, normalizeFilePath actual, StringComparison.OrdinalIgnoreCase)
+
+    /// Reject stale or duplicate commands before applying any events.
     let internal validateCommandForState
-        (existingEvents: seq<PromotionSetEvent>)
+        (existingEvents: seq<StoredPromotionSetEvent>)
         (currentPromotionSetDto: PromotionSetDto)
         (promotionSetCommand: PromotionSetCommand)
         (eventMetadata: EventMetadata)
         =
-        if existingEvents
-           |> Seq.exists (fun event -> event.Metadata.CorrelationId = eventMetadata.CorrelationId) then
+        if alreadyApplied currentPromotionSetDto existingEvents promotionSetCommand then
+            Ok promotionSetCommand
+        elif existingEvents
+             |> Seq.exists (fun event -> event.Metadata.CorrelationId = eventMetadata.CorrelationId) then
             Error(GraceError.Create "Duplicate correlation ID for PromotionSet command." eventMetadata.CorrelationId)
         else
             match promotionSetCommand with
@@ -150,17 +480,32 @@ module PromotionSet =
             | PromotionSetCommand.CreatePromotionSet _ -> Ok promotionSetCommand
             | _ when currentPromotionSetDto.PromotionSetId = PromotionSetId.Empty ->
                 Error(GraceError.Create "PromotionSet does not exist." eventMetadata.CorrelationId)
-            | PromotionSetCommand.Apply _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
-                Error(GraceError.Create "PromotionSet has already been applied successfully." eventMetadata.CorrelationId)
             | PromotionSetCommand.Apply _ when currentPromotionSetDto.Status = PromotionSetStatus.Running ->
                 Error(GraceError.Create "PromotionSet is already running." eventMetadata.CorrelationId)
-            | PromotionSetCommand.RecomputeStepsIfStale _ when currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing ->
+            | PromotionSetCommand.RecomputeStepsIfStale _ when
+                currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing
+                && not (shouldCleanUpQueue eventMetadata currentPromotionSetDto.PromotionSetId existingEvents)
+                ->
                 Error(GraceError.Create "PromotionSet steps are already computing." eventMetadata.CorrelationId)
             | PromotionSetCommand.ResolveConflicts _ when
                 currentPromotionSetDto.Status
                 <> PromotionSetStatus.Blocked
                 ->
                 Error(GraceError.Create "PromotionSet is not blocked for conflict review." eventMetadata.CorrelationId)
+            | PromotionSetCommand.ResolveConflicts (stepId, blockedId, _) ->
+                let matches =
+                    latestBlock existingEvents
+                    |> Option.exists (fun (item, _, _) ->
+                        not (String.IsNullOrWhiteSpace blockedId)
+                        && item.Metadata.CorrelationId = blockedId
+                        && (item.BlockedDetails
+                            |> System.Text.Json.Serialization.Skippable.toOption
+                            |> Option.exists (fun details -> details.StepId = stepId)))
+
+                if matches then
+                    Ok promotionSetCommand
+                else
+                    Error(GraceError.Create "Decisions do not match the current blocked step. Inspect conflicts again." eventMetadata.CorrelationId)
             | PromotionSetCommand.UpdateInputPromotions _ when currentPromotionSetDto.Status = PromotionSetStatus.Succeeded ->
                 Error(GraceError.Create "PromotionSet has already succeeded and cannot be edited." eventMetadata.CorrelationId)
             | _ -> Ok promotionSetCommand
@@ -198,10 +543,36 @@ module PromotionSet =
         guidBytes[8] <- (guidBytes[8] &&& 0x3Fuy) ||| 0x80uy
         Guid(guidBytes)
 
+    /// Until StepsUpdated saves the computed steps, the input command identifies the generation.
+    /// Commands on this set reject duplicate correlation IDs. Order distinguishes repeated References.
+    let private projectEvent (dto: PromotionSetDto) (stored: StoredPromotionSetEvent) =
+        let projected = PromotionSetDto.UpdateDto (stored.ToEvent()) dto
+
+        match stored.Event with
+        | InputPromotionsUpdated _ ->
+            let identify (step: PromotionSetStep) =
+                let stepId =
+                    [|
+                        "grace.promotion-set.step.v1"
+                        canonicalGuid dto.PromotionSetId
+                        stored.Metadata.CorrelationId
+                        step.Order.ToString(CultureInfo.InvariantCulture)
+                        canonicalGuid step.OriginalPromotion.ReferenceId
+                    |]
+                    |> Array.map canonicalSegment
+                    |> String.concat "|"
+                    |> createDeterministicGuid
+
+                { step with StepId = stepId }
+
+            { projected with Steps = projected.Steps |> List.map identify }
+        | _ -> projected
+
     /// Derives one stable promotion Reference identity from every varying immutable input owned by a PromotionSet step.
-    let internal buildPromotionReferenceId (promotionSetId: PromotionSetId) (step: PromotionSetStep) (isTerminal: bool) =
+    let internal buildPromotionReferenceId (promotionSetId: PromotionSetId) (basedOn: Guid) (step: PromotionSetStep) (isTerminal: bool) =
         [|
-            "grace.promotion-set.reference.v2"
+            "grace.promotion-set.reference.v3"
+            canonicalGuid basedOn
             canonicalGuid promotionSetId
             canonicalGuid step.StepId
             canonicalGuid step.AppliedDirectoryVersionId
@@ -359,14 +730,19 @@ module PromotionSet =
         }
 
     /// Implements the Orleans grain for promotion set actor.
-    type PromotionSetActor([<PersistentState(StateName.PromotionSet, Constants.GraceActorStorage)>] state: IPersistentState<List<PromotionSetEvent>>) =
+    type PromotionSetActor([<PersistentState(StateName.PromotionSet, Constants.GraceActorStorage)>] state: IPersistentState<List<StoredPromotionSetEvent>>) =
         inherit Grain()
 
         static let actorName = ActorName.PromotionSet
         let log = loggerFactory.CreateLogger("PromotionSet.Actor")
 
-        let mutable currentCommand = String.Empty
         let mutable promotionSetDto = PromotionSetDto.Default
+        // Never inspect the event list from an interleaved read. It includes the in-flight append.
+        let mutable committedTerminal: ReferenceId option = Option.None
+        let mutable outcomeUnknown = false
+        // A timeout can outlive the Branch call while the callback is still awaiting storage.
+        let mutable committing = false
+        let mutable pendingCommit: (Guid * ReferenceId * (unit -> Task<bool>)) option = Option.None
 
         /// Returns int environment setting data from the PromotionSet actor state or related storage.
         let getIntEnvironmentSetting (name: string) (defaultValue: int) =
@@ -400,6 +776,15 @@ module PromotionSet =
 
             if promotionSetDto.RepositoryId <> RepositoryId.Empty then
                 properties[nameof RepositoryId] <- $"{promotionSetDto.RepositoryId}"
+                properties[nameof OwnerId] <- $"{promotionSetDto.OwnerId}"
+                properties[nameof OrganizationId] <- $"{promotionSetDto.OrganizationId}"
+                properties[nameof BranchId] <- $"{promotionSetDto.TargetBranchId}"
+                properties["TargetBranchId"] <- $"{promotionSetDto.TargetBranchId}"
+                properties["Visibility"] <- $"{promotionSetDto.Visibility}"
+                properties["Ownership"] <- $"{promotionSetDto.Ownership}"
+
+                promotionSetDto.CreatorUserId
+                |> Option.iter (fun creatorUserId -> properties["CreatorUserId"] <- $"{creatorUserId}")
 
             let actorId =
                 if promotionSetDto.PromotionSetId
@@ -419,12 +804,12 @@ module PromotionSet =
             { metadata with Principal = principal; Properties = properties }
 
         /// Builds build success data returned by the PromotionSet actor workflow.
-        member private this.BuildSuccess(message: string, correlationId: CorrelationId) =
+        member private this.BuildSuccess(message: string, correlationId: CorrelationId, ?status: PromotionSetStatus) =
             let graceReturnValue: GraceReturnValue<string> =
                 (GraceReturnValue.Create message correlationId)
                     .enhance(nameof RepositoryId, promotionSetDto.RepositoryId)
                     .enhance(nameof PromotionSetId, promotionSetDto.PromotionSetId)
-                    .enhance ("Status", getDiscriminatedUnionCaseName promotionSetDto.Status)
+                    .enhance ("Status", getDiscriminatedUnionCaseName (defaultArg status promotionSetDto.Status))
 
             Ok graceReturnValue
 
@@ -436,29 +821,51 @@ module PromotionSet =
                     .enhance (nameof PromotionSetId, promotionSetDto.PromotionSetId)
             )
 
-        /// Compute and Apply must compare the same visible Promotion, including ordinary Assign and Promote writes.
-        member private this.GetTargetPromotion() =
+        /// Returns current terminal promotion data from the PromotionSet actor state or related storage.
+        member private this.GetCurrentTerminalPromotion() =
             task {
-                // An interrupted attempt can leave our own unpublished terminal in the query. Never call back into this turn.
-                let readOutcome setId =
-                    if setId = promotionSetDto.PromotionSetId then
-                        Task.FromResult(promotionSetDto.Status, Branch.appliedTerminalReferenceId state.State)
-                    else
-                        Branch.readPromotionSetOutcome promotionSetDto.RepositoryId this.correlationId setId
+                let repositoryId = promotionSetDto.RepositoryId
+                let branchId = promotionSetDto.TargetBranchId
+                let outcome = Grace.Actors.Branch.readPromotionSetOutcome repositoryId this.correlationId
 
-                let repositoryId, branchId = promotionSetDto.RepositoryId, promotionSetDto.TargetBranchId
+                let usable reference =
+                    if isNotDeletedReference reference
+                       && terminalPromotionVisibleToPromotionSet promotionSetDto reference then
+                        Grace.Actors.Branch.isProjectablePromotion outcome reference
+                    else
+                        Task.FromResult false
+
+                let! queried = findLatestPromotion (findNewestQualifyingReferenceWithAsync usable) repositoryId branchId
                 let branch = Branch.CreateActorProxy branchId repositoryId this.correlationId
                 let! slot = branch.GetLatestPromotion this.correlationId
-                let! latestPromotion = Branch.findLatestPromotionWithSlot repositoryId branchId slot this.correlationId readOutcome
 
-                match latestPromotion with
-                | Option.Some promotion -> return promotion.ReferenceId, promotion.DirectoryId
-                | Option.None ->
-                    let! events = branch.GetEvents this.correlationId
+                if queried.IsNone
+                   && slot.ReferenceId = ReferenceId.Empty then
+                    let! dto = branch.Get this.correlationId
 
-                    let! root = Branch.getUnpromotedBase events this.correlationId
-                    return ReferenceId.Empty, root
+                    if dto.LatestPromotion.ReferenceId = ReferenceId.Empty then
+                        let root =
+                            if dto.BasedOn.ReferenceId <> ReferenceId.Empty then
+                                dto.BasedOn.DirectoryId
+                            else
+                                dto.LatestReference.DirectoryId
+
+                        return Some(ReferenceId.Empty, root, Instant.MinValue)
+                    else
+                        return! this.SelectInstalledPromotion(ReferenceDto.Default, dto.LatestPromotion, usable)
+                else
+                    return! this.SelectInstalledPromotion(Option.defaultValue ReferenceDto.Default queried, slot, usable)
             }
+
+        /// Re-read a newer installed Promotion and verify its set committed before using its root.
+        member private this.SelectInstalledPromotion(found, slot, usable: ReferenceDto -> Task<bool>) =
+            selectCurrentPromotion promotionSetDto found slot (fun id ->
+                task {
+                    let reference = Reference.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId
+                    let! current = reference.Get this.correlationId
+                    let! confirmed = usable current
+                    return if confirmed then current else ReferenceDto.Default
+                })
 
         /// Returns conflict resolution policy data from the PromotionSet actor state or related storage.
         member private this.GetConflictResolutionPolicy() =
@@ -517,8 +924,160 @@ module PromotionSet =
                     return Error(graceError)
             }
 
-        /// Returns artifact text data from the PromotionSet actor state or related storage.
-        member private this.GetArtifactText(artifactId: ArtifactId, metadata: EventMetadata) =
+        /// Bound the payload read by the same deadline as the metadata and retained inputs.
+        member private this.DownloadReport (artifact: ArtifactMetadata) (token: Threading.CancellationToken) =
+            task {
+                let! repo = this.GetRepositoryDto().WaitAsync(token)
+
+                let! uri =
+                    (getUriWithReadSharedAccessSignature repo artifact.BlobPath this.correlationId)
+                        .WaitAsync(token)
+
+                let! blob = BlobClient(uri).DownloadContentAsync(token)
+                return blob.Value.Content.ToString()
+            }
+
+        /// Only a scoped, live report for this block can supply proposals or file contents.
+        member private this.TryReadReport
+            (
+                id,
+                details: BlockedDetails,
+                blockedId,
+                path,
+                download: ArtifactMetadata -> Threading.CancellationToken -> Task<string>,
+                token: Threading.CancellationToken
+            ) =
+            task {
+                try
+                    token.ThrowIfCancellationRequested()
+
+                    let! metadata =
+                        ((Artifact.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId)
+                            .Get this.correlationId)
+                            .WaitAsync(token)
+
+                    match metadata with
+                    | Some artifact when
+                        artifact.ArtifactId = id
+                        && artifact.OwnerId = promotionSetDto.OwnerId
+                        && artifact.OrganizationId = promotionSetDto.OrganizationId
+                        && artifact.RepositoryId = promotionSetDto.RepositoryId
+                        && not artifact.IsDeleted
+                        && artifact.ArtifactType = ArtifactType.ConflictReport
+                        ->
+                        let! payload = (download artifact token).WaitAsync(token)
+
+                        let report =
+                            deserialize<{| promotionSetId: Guid
+                                           stepId: Guid
+                                           blockedCorrelationId: string
+                                           inventory: ConflictEntry list
+                                           conflicts: ConflictAnalysis list |}> (
+                                payload
+                            )
+
+                        if report.promotionSetId
+                           <> promotionSetDto.PromotionSetId
+                           || report.stepId <> details.StepId
+                           || report.blockedCorrelationId <> blockedId
+                           || report.inventory.Length <> details.TotalCount
+                           || (report.inventory
+                               |> List.map (fun e -> e.RelativePath)
+                               |> List.truncate details.Paths.Length)
+                              <> details.Paths
+                           || (report.inventory
+                               |> List.pairwise
+                               |> List.exists (fun (a, b) ->
+                                   String.CompareOrdinal(a.RelativePath, b.RelativePath)
+                                   >= 0)) then
+                            return Option.None
+                        else
+                            let entries =
+                                List.map2
+                                    (fun (entry: ConflictEntry) (analysis: ConflictAnalysis) ->
+                                        if entry.RelativePath <> analysis.FilePath then
+                                            invalidOp "Mismatched conflict analysis."
+
+                                        { entry with
+                                            Proposed = Some analysis.ProposedResolution.IsSome
+                                            Accepted =
+                                                analysis.ProposedResolution
+                                                |> Option.bind (fun outcome -> outcome.Accepted)
+                                            Analysis = if matchesPath path entry.RelativePath then Some analysis else Option.None
+                                        })
+                                    report.inventory
+                                    report.conflicts
+
+                            return Some entries
+                    | _ -> return Option.None
+                with
+                | _ -> return Option.None
+            }
+
+        /// A missing report never initiates a recomputation. The saved prefix remains available on read failures.
+        member internal this.ReadInventory
+            (
+                request: ConflictInspectionRequest,
+                details: BlockedDetails,
+                blockedId,
+                artifactId: ArtifactId option,
+                download,
+                token: Threading.CancellationToken
+            ) =
+            task {
+                let summary =
+                    request.PageSize = 0
+                    && String.IsNullOrEmpty request.Path
+
+                let sample = details.Paths |> List.map sampleEntry
+                let status = if artifactId.IsSome then "Saved" else "Not saved"
+
+                if summary then
+                    return sample, status, Option.None
+                else
+                    let! report =
+                        match artifactId with
+                        | Some id -> this.TryReadReport(id, details, blockedId, request.Path, download, token)
+                        | _ -> Task.FromResult Option.None
+
+                    match report with
+                    | Some entries -> return entries, "Available", Option.None
+                    | _ ->
+                        let status = if artifactId.IsSome then "Unavailable" else status
+
+                        let! result =
+                            match System.Text.Json.Serialization.Skippable.toOption details.Inputs with
+                            | Some inputs -> reconstruct promotionSetDto.RepositoryId this.correlationId token inputs
+                            | _ -> Task.FromResult(Error "The original inputs were not recorded.")
+
+                        match result with
+                        | Ok entries when
+                            entries.Length = details.TotalCount
+                            && (List.truncate details.Paths.Length entries
+                                |> List.map (fun e -> e.RelativePath)) = details.Paths
+                            ->
+                            return entries, status, Option.None
+                        | _ ->
+                            let reason =
+                                if token.IsCancellationRequested then
+                                    "Conflict inspection reached its time limit."
+                                else
+                                    match result with
+                                    | Error message -> message
+                                    | _ -> "The retained inputs no longer match the saved conflicts."
+
+                            let recovery =
+                                match details.Inputs with
+                                | System.Text.Json.Serialization.Skippable.Skip -> reason
+                                | _ ->
+                                    reason
+                                    + $" Retry grace promotion-set conflicts show --promotion-set {promotionSetDto.PromotionSetId} --all."
+
+                            return sample, status, Some recovery
+            }
+
+        /// Downloads the bytes of a manual override Artifact without decoding them.
+        member private this.GetArtifactContent(artifactId: ArtifactId, metadata: EventMetadata) =
             task {
                 let artifactActorProxy = Artifact.CreateActorProxy artifactId promotionSetDto.RepositoryId this.correlationId
                 let! artifact = artifactActorProxy.Get this.correlationId
@@ -540,7 +1099,7 @@ module PromotionSet =
                         let! downloadUri = getUriWithReadSharedAccessSignature repositoryDto artifactMetadata.BlobPath metadata.CorrelationId
                         let blobClient = BlobClient(downloadUri)
                         let! downloadResult = blobClient.DownloadContentAsync()
-                        return Ok(downloadResult.Value.Content.ToString())
+                        return Ok(downloadResult.Value.Content.ToArray())
                     with
                     | ex ->
                         let graceError = GraceError.CreateWithException ex "Failed while downloading manual override artifact payload." metadata.CorrelationId
@@ -568,12 +1127,13 @@ module PromotionSet =
                 while index < overrideArtifactIds.Length
                       && validationError.IsNone do
                     let artifactId = overrideArtifactIds[index]
-                    let! artifactTextResult = this.GetArtifactText(artifactId, metadata)
+                    let! artifactContentResult = this.GetArtifactContent(artifactId, metadata)
 
-                    match artifactTextResult with
+                    match artifactContentResult with
                     | Error graceError -> validationError <- Some graceError
-                    | Ok artifactText ->
-                        if String.IsNullOrWhiteSpace artifactText then
+                    | Ok artifactContent ->
+                        // Decoding here only finds blank content. The decoded text is never saved.
+                        if String.IsNullOrWhiteSpace(Encoding.UTF8.GetString artifactContent) then
                             let graceError = GraceError.Create "Manual override artifact content is empty." metadata.CorrelationId
 
                             graceError.enhance (nameof ArtifactId, artifactId)
@@ -651,14 +1211,38 @@ module PromotionSet =
         /// Coordinates file version equivalent logic for the PromotionSet actor.
         member private this.FileVersionEquivalent(left: FileVersion option, right: FileVersion option) = fileVersionEquivalent left right
 
-        /// Loads load directory snapshot data required by the PromotionSet actor workflow.
-        member private this.LoadDirectorySnapshot(directoryVersionId: DirectoryVersionId) =
+        /// Returns the tree under a root DirectoryVersion: the one in `treesInMemory` with exactly that DirectoryVersionId, or
+        /// else the one the DirectoryVersion actors return. A tree that can't be read completely is an Error, so the recompute
+        /// fails and can be retried: a short tree would look like deleted files, and an exception would leave the steps
+        /// Computing forever.
+        member private this.LoadDirectorySnapshot
+            (
+                treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>,
+                directoryVersionId: DirectoryVersionId
+            ) : Task<Result<DirectorySnapshot, GraceError>> =
             task {
-                let directoriesByPath = Dictionary<RelativePath, DirectoryVersion>(StringComparer.OrdinalIgnoreCase)
-                let filesByPath = Dictionary<RelativePath, FileVersion>(StringComparer.OrdinalIgnoreCase)
+                try
+                    match treesInMemory.TryGetValue directoryVersionId with
+                    | true, snapshot -> return Ok snapshot
+                    | _ -> return! this.LoadCompleteDirectorySnapshot directoryVersionId
+                with
+                | ex ->
+                    log.LogError(
+                        ex,
+                        "Failed to read DirectoryVersionId {DirectoryVersionId} for PromotionSetId {PromotionSetId}; CorrelationId: {CorrelationId}.",
+                        directoryVersionId,
+                        promotionSetDto.PromotionSetId,
+                        this.correlationId
+                    )
 
+                    return Error(GraceError.Create $"DirectoryVersion {directoryVersionId} could not be read completely. Try again." this.correlationId)
+            }
+
+        /// Reads one side's tree. It raises when a DirectoryVersion can't be read, and returns an Error when one doesn't exist.
+        member private this.LoadCompleteDirectorySnapshot(directoryVersionId: DirectoryVersionId) : Task<Result<DirectorySnapshot, GraceError>> =
+            task {
                 if directoryVersionId = DirectoryVersionId.Empty then
-                    return Ok { DirectoriesByPath = directoriesByPath; FilesByPath = filesByPath }
+                    return Ok(snapshotOf Seq.empty)
                 else
                     let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryVersionId promotionSetDto.RepositoryId this.correlationId
                     let! rootDirectoryVersion = directoryVersionActorProxy.Get this.correlationId
@@ -674,26 +1258,15 @@ module PromotionSet =
 
                         return Error graceError
                     else
-                        let! recursiveDirectoryVersions = directoryVersionActorProxy.GetRecursiveDirectoryVersions false this.correlationId
-                        let mutable directoryIndex = 0
+                        let! recursiveResult = directoryVersionActorProxy.GetRecursiveDirectoryVersions false this.correlationId
 
-                        while directoryIndex < recursiveDirectoryVersions.Length do
-                            let directoryVersion =
-                                recursiveDirectoryVersions[directoryIndex]
-                                    .DirectoryVersion
-
-                            directoriesByPath[directoryVersion.RelativePath] <- directoryVersion
-                            let filesInDirectory = directoryVersion.Files
-                            let mutable fileIndex = 0
-
-                            while fileIndex < filesInDirectory.Count do
-                                let fileVersion = filesInDirectory[fileIndex]
-                                filesByPath[fileVersion.RelativePath] <- fileVersion
-                                fileIndex <- fileIndex + 1
-
-                            directoryIndex <- directoryIndex + 1
-
-                        return Ok { DirectoriesByPath = directoriesByPath; FilesByPath = filesByPath }
+                        // Check the tree before it becomes a snapshot, because a missing DirectoryVersion looks like deleted files.
+                        return
+                            Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete directoryVersionId recursiveResult.Value this.correlationId
+                            |> Result.map (
+                                Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion)
+                                >> snapshotOf
+                            )
             }
 
         /// Reads read text file version content required by the PromotionSet actor workflow.
@@ -723,26 +1296,15 @@ module PromotionSet =
                             )
             }
 
-        /// Builds text override file version data needed by the PromotionSet actor.
-        member private this.CreateTextOverrideFileVersion(filePath: RelativePath, textContent: string, repositoryDto, metadata: EventMetadata) =
+        /// Uploads override content exactly as supplied and returns its FileVersion.
+        member private this.CreateOverrideFileVersion(filePath: RelativePath, content: byte array, repositoryDto, metadata: EventMetadata) =
             task {
                 try
-                    let payloadBytes = Encoding.UTF8.GetBytes(textContent)
-                    use hashStream = new MemoryStream(payloadBytes)
-                    let! sha256Hash, blake3Hash = computeHashesForFile hashStream filePath
-
-                    let fileVersion = FileVersion.CreateWithHashes filePath sha256Hash blake3Hash String.Empty false (int64 payloadBytes.Length)
+                    let! fileVersion, payload = prepareOverrideContent filePath content
 
                     let! writeUri = getUriWithWriteSharedAccessSignatureForFileVersion repositoryDto fileVersion metadata.CorrelationId
                     let blobClient = BlobClient(writeUri)
-                    use uploadStream = new MemoryStream()
-
-                    use gzipStream = new GZipStream(uploadStream, CompressionLevel.Optimal, leaveOpen = true)
-                    gzipStream.Write(payloadBytes, 0, payloadBytes.Length)
-                    gzipStream.Flush()
-                    gzipStream.Dispose()
-
-                    uploadStream.Position <- 0L
+                    use uploadStream = new MemoryStream(payload)
                     do! blobClient.UploadAsync(uploadStream, overwrite = true) :> Task
                     return Ok fileVersion
                 with
@@ -789,24 +1351,24 @@ module PromotionSet =
                         return Ok(oursContent, theirsContent)
             }
 
-        /// Resolves resolve conflict with model data required by the PromotionSet actor workflow.
+        /// Keep file and provider diagnostics out of the Blocked reason returned to the caller.
         member private this.ResolveConflictWithModel(repositoryDto, conflictFile: StepConflictFile, metadata: EventMetadata) =
             task {
                 let modelProvider = this.GetConflictResolutionModelProvider()
                 let! baseTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.BaseFile, metadata.CorrelationId)
 
                 match baseTextResult with
-                | Error graceError -> return Error graceError.Error
+                | Error _ -> return Error()
                 | Ok baseTextOption ->
                     let! oursTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.OursFile, metadata.CorrelationId)
 
                     match oursTextResult with
-                    | Error graceError -> return Error graceError.Error
+                    | Error _ -> return Error()
                     | Ok oursTextOption ->
                         let! theirsTextResult = this.ReadTextFileVersion(repositoryDto, conflictFile.TheirsFile, metadata.CorrelationId)
 
                         match theirsTextResult with
-                        | Error graceError -> return Error graceError.Error
+                        | Error _ -> return Error()
                         | Ok theirsTextOption ->
                             let request: ConflictResolutionModelRequest =
                                 {
@@ -819,15 +1381,7 @@ module PromotionSet =
                             let! modelResponseResult = modelProvider.SuggestResolution request
 
                             match modelResponseResult with
-                            | Error errorText ->
-                                return
-                                    Error(
-                                        sprintf
-                                            "Model resolution failed for file '%s' using provider '%s': %s"
-                                            conflictFile.FilePath
-                                            modelProvider.ProviderName
-                                            errorText
-                                    )
+                            | Error _ -> return Error()
                             | Ok modelResponse ->
                                 let modelResolutionSummary =
                                     match modelResponse.Explanation with
@@ -846,14 +1400,18 @@ module PromotionSet =
                                         )
                                 else
                                     match modelResponse.ProposedContent with
-                                    | Option.None ->
-                                        return Error(sprintf "Model response for file '%s' did not include proposed content." conflictFile.FilePath)
+                                    | Option.None -> return Error()
                                     | Some proposedContent ->
                                         let! overrideFileVersionResult =
-                                            this.CreateTextOverrideFileVersion(conflictFile.FilePath, proposedContent, repositoryDto, metadata)
+                                            this.CreateOverrideFileVersion(
+                                                conflictFile.FilePath,
+                                                Encoding.UTF8.GetBytes proposedContent,
+                                                repositoryDto,
+                                                metadata
+                                            )
 
                                         match overrideFileVersionResult with
-                                        | Error graceError -> return Error graceError.Error
+                                        | Error _ -> return Error()
                                         | Ok overrideFileVersion ->
                                             return
                                                 Ok(
@@ -938,10 +1496,14 @@ module PromotionSet =
                     return Ok(conflictAnalyses |> Seq.toList)
             }
 
-        /// Coordinates materialize merged directory version logic for the PromotionSet actor.
+        /// Saves the DirectoryVersions the merged files need, reusing any with the same content, and returns the root's ID.
+        /// Then, if another step follows, leaves only this step's Promotion tree and result tree in `treesInMemory`, because the
+        /// next step usually starts from both.
         member private this.MaterializeMergedDirectoryVersion
             (
                 repositoryDto,
+                step: PromotionSetStep,
+                treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>,
                 baseSnapshot: DirectorySnapshot,
                 oursSnapshot: DirectorySnapshot,
                 theirsSnapshot: DirectorySnapshot,
@@ -1009,11 +1571,9 @@ module PromotionSet =
 
                 let computedDirectoryMetadata = Dictionary<RelativePath, ComputedDirectoryMetadata>(StringComparer.OrdinalIgnoreCase)
                 let directoryVersionsToCreate = ResizeArray<DirectoryVersion>()
-                let mutable materializationError: GraceError option = Option.None
                 let mutable buildIndex = 0
 
-                while buildIndex < orderedDirectoryPaths.Length
-                      && materializationError.IsNone do
+                while buildIndex < orderedDirectoryPaths.Length do
                     let directoryPath = orderedDirectoryPaths[buildIndex]
                     let mutable childDirectoryPaths = Unchecked.defaultof<ResizeArray<RelativePath>>
 
@@ -1126,24 +1686,39 @@ module PromotionSet =
 
                     buildIndex <- buildIndex + 1
 
-                let mutable createIndex = 0
+                /// Create only versions that could not be reused, stopping on the first actor error.
+                let createVersions () =
+                    task {
+                        let mutable createIndex = 0
+                        let mutable error = Option.None
 
-                while createIndex < directoryVersionsToCreate.Count
-                      && materializationError.IsNone do
-                    let directoryVersion = directoryVersionsToCreate[createIndex]
+                        while createIndex < directoryVersionsToCreate.Count
+                              && error.IsNone do
+                            let directoryVersion = directoryVersionsToCreate[createIndex]
 
-                    let directoryVersionActorProxy =
-                        DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId promotionSetDto.RepositoryId this.correlationId
+                            let directoryVersionActorProxy =
+                                DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId promotionSetDto.RepositoryId this.correlationId
 
-                    match!
-                        directoryVersionActorProxy.Handle
-                            (Grace.Types.DirectoryVersion.DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
-                            (this.WithActorMetadata metadata)
-                        with
-                    | Ok _ -> ()
-                    | Error graceError -> materializationError <- Option.Some graceError
+                            match!
+                                directoryVersionActorProxy.Handle
+                                    (Grace.Types.DirectoryVersion.DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
+                                    (this.WithActorMetadata metadata)
+                                with
+                            | Ok _ -> ()
+                            | Error graceError -> error <- Option.Some graceError
 
-                    createIndex <- createIndex + 1
+                            createIndex <- createIndex + 1
+
+                        return error
+                    }
+
+                let! materializationError =
+                    createForCheckedTree
+                        this.correlationId
+                        orderedDirectoryPaths
+                        (mergedFileValues
+                         |> Seq.map (fun file -> file.RelativePath))
+                        createVersions
 
                 match materializationError with
                 | Option.Some graceError -> return Error graceError
@@ -1151,6 +1726,20 @@ module PromotionSet =
                     let mutable rootDirectory = Unchecked.defaultof<ComputedDirectoryMetadata>
 
                     if computedDirectoryMetadata.TryGetValue(RootDirectoryPath, &rootDirectory) then
+                        // The last step has no next step to keep trees for.
+                        if promotionSetDto.Steps
+                           |> List.exists (fun other -> other.Order > step.Order) then
+                            keepTrees
+                                treesInMemory
+                                (Seq.concat [ baseSnapshot.DirectoriesByPath.Values :> seq<DirectoryVersion>
+                                              oursSnapshot.DirectoriesByPath.Values
+                                              theirsSnapshot.DirectoriesByPath.Values
+                                              directoryVersionsToCreate ])
+                                [
+                                    step.OriginalPromotion.DirectoryVersionId
+                                    rootDirectory.DirectoryVersionId
+                                ]
+
                         return Ok rootDirectory.DirectoryVersionId
                     else
                         return
@@ -1160,10 +1749,12 @@ module PromotionSet =
                             )
             }
 
-        /// Computes the directory version produced by applying one promotion step.
+        /// Computes the directory version produced by applying one promotion step. `treesInMemory` holds trees the step before
+        /// left, and a successful step replaces them with its own if another step follows.
         member private this.ComputeAppliedDirectoryVersionForStep
             (
                 step: PromotionSetStep,
+                treesInMemory: Dictionary<DirectoryVersionId, DirectorySnapshot>,
                 computedAgainstBaseDirectoryVersionId: DirectoryVersionId,
                 conflictResolutionPolicy: ConflictResolutionPolicy,
                 manualDecisionsForStep: ConflictResolutionDecision list option,
@@ -1171,17 +1762,17 @@ module PromotionSet =
                 metadata: EventMetadata
             ) =
             task {
-                let! baseSnapshotResult = this.LoadDirectorySnapshot step.OriginalBaseDirectoryVersionId
+                let! baseSnapshotResult = this.LoadDirectorySnapshot(treesInMemory, step.OriginalBaseDirectoryVersionId)
 
                 match baseSnapshotResult with
                 | Error graceError -> return Error(Failed graceError.Error)
                 | Ok baseSnapshot ->
-                    let! oursSnapshotResult = this.LoadDirectorySnapshot computedAgainstBaseDirectoryVersionId
+                    let! oursSnapshotResult = this.LoadDirectorySnapshot(treesInMemory, computedAgainstBaseDirectoryVersionId)
 
                     match oursSnapshotResult with
                     | Error graceError -> return Error(Failed graceError.Error)
                     | Ok oursSnapshot ->
-                        let! theirsSnapshotResult = this.LoadDirectorySnapshot step.OriginalPromotion.DirectoryVersionId
+                        let! theirsSnapshotResult = this.LoadDirectorySnapshot(treesInMemory, step.OriginalPromotion.DirectoryVersionId)
 
                         match theirsSnapshotResult with
                         | Error graceError -> return Error(Failed graceError.Error)
@@ -1255,6 +1846,8 @@ module PromotionSet =
                                     this.MaterializeMergedDirectoryVersion
                                         (
                                             repositoryDto,
+                                            step,
+                                            treesInMemory,
                                             baseSnapshot,
                                             oursSnapshot,
                                             theirsSnapshot,
@@ -1284,7 +1877,7 @@ module PromotionSet =
                                 let unresolvedConflicts = ResizeArray<StepConflictFile>()
                                 let conflictsNeedingModel = ResizeArray<StepConflictFile>()
                                 let mutable resolutionError: GraceError option = Option.None
-                                let mutable blockedReason: string option = Option.None
+                                let mutable blockedReason: PromotionSetBlockedReason option = Option.None
                                 let mutable conflictIndex = 0
 
                                 while conflictIndex < conflicts.Count
@@ -1297,13 +1890,13 @@ module PromotionSet =
                                     if acceptedDecisionsByPath.TryGetValue(normalizedFilePath, &acceptedDecision) then
                                         match acceptedDecision.OverrideContentArtifactId with
                                         | Option.Some artifactId ->
-                                            let! artifactTextResult = this.GetArtifactText(artifactId, metadata)
+                                            let! artifactContentResult = this.GetArtifactContent(artifactId, metadata)
 
-                                            match artifactTextResult with
+                                            match artifactContentResult with
                                             | Error graceError -> resolutionError <- Option.Some graceError
-                                            | Ok artifactText ->
+                                            | Ok artifactContent ->
                                                 let! overrideFileVersionResult =
-                                                    this.CreateTextOverrideFileVersion(conflictFile.FilePath, artifactText, repositoryDto, metadata)
+                                                    this.CreateOverrideFileVersion(conflictFile.FilePath, artifactContent, repositoryDto, metadata)
 
                                                 match overrideFileVersionResult with
                                                 | Error graceError -> resolutionError <- Option.Some graceError
@@ -1319,7 +1912,7 @@ module PromotionSet =
                                                     resolutionMethodByPath[conflictFile.FilePath] <- ConflictResolutionMethod.ManualOverride
                                         | Option.None ->
                                             if conflictFile.IsBinary then
-                                                blockedReason <- Option.Some "Binary file conflicts require manual override content."
+                                                blockedReason <- Option.Some BinaryConflictRequiresOverrideContent
                                             else
                                                 manualAcceptedWithoutOverride.Add(conflictFile.FilePath)
                                                 |> ignore
@@ -1347,35 +1940,25 @@ module PromotionSet =
 
                                     if blockedReason.IsNone
                                        && hasUnresolvedBinaryConflict then
-                                        blockedReason <- Option.Some "Binary file conflicts require manual override and cannot be auto-merged."
+                                        blockedReason <- Option.Some BinaryConflictRequiresManualOverride
 
                                     if blockedReason.IsNone && hasUnresolvedConflicts then
                                         match conflictResolutionPolicy with
-                                        | ConflictResolutionPolicy.NoConflicts _ ->
-                                            blockedReason <- Option.Some $"Conflict detected at step {step.StepId}, and repository policy is NoConflicts."
+                                        | ConflictResolutionPolicy.NoConflicts _ -> blockedReason <- Option.Some(ConflictsNotAllowedByPolicy step.StepId)
                                         | ConflictResolutionPolicy.ConflictsAllowed _ -> ()
 
                                     if blockedReason.IsNone
                                        && conflictsNeedingModel.Count > 0 then
-                                        let mutable modelFailure: string option = Option.None
                                         let mutable modelIndex = 0
 
                                         while modelIndex < conflictsNeedingModel.Count
-                                              && modelFailure.IsNone do
+                                              && blockedReason.IsNone do
                                             let conflictFile = conflictsNeedingModel[modelIndex]
 
                                             let! modelResolutionResult = this.ResolveConflictWithModel(repositoryDto, conflictFile, metadata)
 
                                             match modelResolutionResult with
-                                            | Error errorText ->
-                                                modelFailure <-
-                                                    Option.Some(
-                                                        sprintf
-                                                            "Model resolution failed at step %O for file '%s': %s"
-                                                            step.StepId
-                                                            conflictFile.FilePath
-                                                            errorText
-                                                    )
+                                            | Error () -> blockedReason <- Option.Some(ModelResolutionFailed step.StepId)
                                             | Ok (modelOutcome, resolvedFileVersion) ->
                                                 outcomesByPath[conflictFile.FilePath] <- modelOutcome
                                                 modelResolvedFilesByPath[conflictFile.FilePath] <- resolvedFileVersion
@@ -1394,10 +1977,6 @@ module PromotionSet =
                                                     resolutionMethodByPath[conflictFile.FilePath] <- ConflictResolutionMethod.ModelSuggested
 
                                             modelIndex <- modelIndex + 1
-
-                                        match modelFailure with
-                                        | Option.Some reason -> blockedReason <- Option.Some reason
-                                        | Option.None -> ()
 
                                     if blockedReason.IsNone && hasUnresolvedConflicts then
                                         match conflictResolutionPolicy with
@@ -1426,30 +2005,12 @@ module PromotionSet =
                                                                 mergedFilesByPath.Remove(unresolvedConflict.FilePath)
                                                                 |> ignore
                                                         else
-                                                            blockedReason <-
-                                                                Option.Some(
-                                                                    sprintf
-                                                                        "Model resolution did not return content for conflicted file '%s' at step %O."
-                                                                        unresolvedConflict.FilePath
-                                                                        step.StepId
-                                                                )
+                                                            blockedReason <- Option.Some(ModelResolutionReturnedNoContent step.StepId)
                                                     else
                                                         blockedReason <-
-                                                            Option.Some(
-                                                                sprintf
-                                                                    "Conflict confidence %.2f is below threshold %.2f at step %O."
-                                                                    modelOutcome.Confidence
-                                                                    (float threshold)
-                                                                    step.StepId
-                                                            )
+                                                            Option.Some(ConfidenceBelowThreshold(step.StepId, modelOutcome.Confidence, float threshold))
                                                 else
-                                                    blockedReason <-
-                                                        Option.Some(
-                                                            sprintf
-                                                                "Model resolution did not return a proposal for conflicted file '%s' at step %O."
-                                                                unresolvedConflict.FilePath
-                                                                step.StepId
-                                                        )
+                                                    blockedReason <- Option.Some(ModelResolutionReturnedNoProposal step.StepId)
 
                                                 unresolvedIndex <- unresolvedIndex + 1
 
@@ -1460,23 +2021,56 @@ module PromotionSet =
                                     let! conflictAnalysesResult =
                                         this.BuildConflictAnalyses(repositoryDto, conflictFilesForArtifact, outcomesByPath, resolutionMethodByPath)
 
+                                    // Report preparation is optional once the step is known to be blocked.
+                                    let blocked reason artifactId =
+                                        let details =
+                                            {
+                                                StepId = step.StepId
+                                                Paths =
+                                                    conflictFilesForArtifact
+                                                    |> Seq.map (fun file -> file.FilePath)
+                                                    |> blockedPaths
+                                                TotalCount = conflicts.Count
+                                                Inputs =
+                                                    System.Text.Json.Serialization.Skippable.Include
+                                                        {
+                                                            Base = step.OriginalBaseDirectoryVersionId
+                                                            Accumulated = computedAgainstBaseDirectoryVersionId
+                                                            Incoming = step.OriginalPromotion.DirectoryVersionId
+                                                        }
+                                            }
+
+                                        Error(Blocked(reason, artifactId, details))
+
                                     match conflictAnalysesResult with
-                                    | Error graceError -> return Error(Failed graceError.Error)
+                                    | Error graceError ->
+                                        match blockedReason with
+                                        | Option.Some reason ->
+                                            // The read error includes the private path and may carry provider diagnostics.
+                                            log.LogWarning(
+                                                "Failed to read inputs for the conflict report for PromotionSetId {PromotionSetId}; CorrelationId {CorrelationId}. Saving Blocked without an Artifact.",
+                                                promotionSetDto.PromotionSetId,
+                                                metadata.CorrelationId
+                                            )
+
+                                            return blocked reason Option.None
+                                        | Option.None -> return Error(Failed graceError.Error)
                                     | Ok conflictAnalyses ->
                                         match blockedReason with
-                                        | Option.Some reasonText ->
+                                        | Option.Some reason ->
                                             let! artifactId =
                                                 this.CreateConflictArtifact(
                                                     step,
-                                                    reasonText,
+                                                    reason.Message,
                                                     confidence,
                                                     computedAgainstBaseDirectoryVersionId,
                                                     metadata,
                                                     manualDecisionsForStep,
-                                                    Option.Some conflictAnalyses
+                                                    Option.Some conflictAnalyses,
+                                                    inventory = (conflictFilesForArtifact |> List.map entryFor)
                                                 )
 
-                                            return Error(Blocked(reasonText, artifactId))
+                                            return blocked reason artifactId
                                         | Option.None ->
                                             let resolutionReason =
                                                 if appliedByPolicy && confidence.IsSome then
@@ -1501,6 +2095,8 @@ module PromotionSet =
                                                 this.MaterializeMergedDirectoryVersion
                                                     (
                                                         repositoryDto,
+                                                        step,
+                                                        treesInMemory,
                                                         baseSnapshot,
                                                         oursSnapshot,
                                                         theirsSnapshot,
@@ -1513,7 +2109,8 @@ module PromotionSet =
                                             | Error graceError -> return Error(Failed graceError.Error)
             }
 
-        /// Builds conflict artifact data needed by the PromotionSet actor.
+        /// Stores a step's conflict report as an Artifact: its metadata, then its payload. Returns the ArtifactId only when
+        /// both writes succeed; otherwise returns None, so callers never name a report that can't be read.
         member private this.CreateConflictArtifact
             (
                 step: PromotionSetStep,
@@ -1522,7 +2119,8 @@ module PromotionSet =
                 computedAgainstBaseDirectoryVersionId: DirectoryVersionId,
                 metadata: EventMetadata,
                 manualDecisions: ConflictResolutionDecision list option,
-                conflictAnalyses: ConflictAnalysis list option
+                conflictAnalyses: ConflictAnalysis list option,
+                ?inventory: ConflictEntry list
             ) =
             task {
                 try
@@ -1553,6 +2151,10 @@ module PromotionSet =
                             computedAgainstBaseDirectoryVersionId = computedAgainstBaseDirectoryVersionId
                             originalBaseDirectoryVersionId = step.OriginalBaseDirectoryVersionId
                             originalPromotionDirectoryVersionId = step.OriginalPromotion.DirectoryVersionId
+                            inventory = inventory
+                            blockedCorrelationId =
+                                inventory
+                                |> Option.map (fun _ -> metadata.CorrelationId)
                             conflicts =
                                 conflictAnalyses
                                 |> Option.defaultValue [ defaultConflictAnalysis ]
@@ -1589,14 +2191,18 @@ module PromotionSet =
 
                     let artifactActorProxy = Artifact.CreateActorProxy artifactId promotionSetDto.RepositoryId this.correlationId
 
-                    match! artifactActorProxy.Handle (ArtifactCommand.Create(ArtifactCreated.FromMetadata artifactMetadata)) (this.WithActorMetadata metadata)
-                        with
+                    // Stamp the owning PromotionSet at creation so public fanout re-checks it without relying on ActorId.
+                    let artifactEventMetadata = this.WithActorMetadata metadata
+                    artifactEventMetadata.Properties[ nameof PromotionSetId ] <- $"{promotionSetDto.PromotionSetId}"
+
+                    match! artifactActorProxy.Handle (ArtifactCommand.Create(ArtifactCreated.FromMetadata artifactMetadata)) artifactEventMetadata with
                     | Ok _ ->
                         match! this.UploadArtifactPayload(blobPath, reportJson, metadata) with
                         | Ok () -> return Option.Some artifactId
                         | Error uploadError ->
+                            // The metadata stays, but without its payload the report can't be read, so it isn't named.
                             log.LogWarning(
-                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Conflict artifact metadata was created but payload upload failed for PromotionSetId {PromotionSetId}; ArtifactId {ArtifactId}. Error: {GraceError}.",
+                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Conflict artifact metadata was created but payload upload failed for PromotionSetId {PromotionSetId}; ArtifactId {ArtifactId} will not be recorded as the conflict report. Error: {GraceError}.",
                                 getCurrentInstantExtended (),
                                 getMachineName,
                                 metadata.CorrelationId,
@@ -1605,7 +2211,7 @@ module PromotionSet =
                                 uploadError
                             )
 
-                            return Option.Some artifactId
+                            return Option.None
                     | Error graceError ->
                         log.LogWarning(
                             "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to persist conflict artifact metadata for PromotionSetId {PromotionSetId}. Error: {GraceError}.",
@@ -1636,10 +2242,12 @@ module PromotionSet =
 
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
+            // Replay the same stored events used by the live projection.
             promotionSetDto <-
                 state.State
-                |> Seq.fold (fun dto event -> PromotionSetDto.UpdateDto event dto) promotionSetDto
+                |> Seq.fold projectEvent promotionSetDto
 
+            committedTerminal <- appliedReference state.State
             Task.CompletedTask
 
         interface IGraceReminderWithGuidKey with
@@ -1676,20 +2284,43 @@ module PromotionSet =
                         )
                 }
 
-        /// Applies one persisted PromotionSet event to this activation's in-memory state.
-        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent) =
+        /// Requests deactivation so the next call reloads the durable events and ETag together.
+        member private this.RetireActivation() = this.DeactivateOnIdle()
+
+        /// Persists a PromotionSet event before updating the projection and publishing it.
+        member private this.ApplyEvent(promotionSetEvent: PromotionSetEvent, ?details: BlockedDetails) =
             task {
                 let normalizedMetadata = this.WithActorMetadata promotionSetEvent.Metadata
                 let normalizedEvent = { promotionSetEvent with Metadata = normalizedMetadata }
                 let correlationId = normalizedMetadata.CorrelationId
 
                 try
-                    state.State.Add(normalizedEvent)
-                    do! state.WriteStateAsync()
+                    let events = state.State
+                    let index = events.Count
 
-                    promotionSetDto <-
-                        promotionSetDto
-                        |> PromotionSetDto.UpdateDto normalizedEvent
+                    events.Add(
+                        {
+                            Event = normalizedEvent.Event
+                            Metadata = normalizedMetadata
+                            BlockedDetails = System.Text.Json.Serialization.Skippable.ofOption details
+                        }
+                    )
+
+                    try
+                        do! state.WriteStateAsync()
+                    with
+                    | ex ->
+                        // The write may have committed. Discard only the local append.
+                        outcomeUnknown <- true
+                        this.RetireActivation()
+                        events.RemoveAt(index)
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(ex)
+
+                    promotionSetDto <- projectEvent promotionSetDto events[index]
+
+                    match normalizedEvent.Event with
+                    | PromotionSetEventType.Applied id -> committedTerminal <- Some id
+                    | _ -> ()
 
                     let graceEvent = GraceEvent.PromotionSetEvent normalizedEvent
                     do! publishGraceEvent graceEvent normalizedMetadata
@@ -1713,6 +2344,52 @@ module PromotionSet =
                         )
             }
 
+        /// Replaying earlier steps can create a fresh root for identical content.
+        member private this.SameRootContent(saved: DirectoryVersionId, current: DirectoryVersionId) =
+            let identity id =
+                task {
+                    let! dto =
+                        (DirectoryVersion.CreateActorProxy id promotionSetDto.RepositoryId this.correlationId)
+                            .Get this.correlationId
+
+                    let root = dto.DirectoryVersion
+
+                    if dto.DeletedAt.IsSome
+                       || root.DirectoryVersionId <> id
+                       || root.RepositoryId <> promotionSetDto.RepositoryId
+                       || String.IsNullOrWhiteSpace root.Sha256Hash
+                       || String.IsNullOrWhiteSpace root.Blake3Hash then
+                        return Option.None
+                    else
+                        return Some(root.Sha256Hash, root.Blake3Hash)
+                }
+
+            task {
+                if saved = current then
+                    return true
+                elif saved = DirectoryVersionId.Empty
+                     || current = DirectoryVersionId.Empty then
+                    return false
+                else
+                    let! previous = identity saved
+                    let! actual = identity current
+                    return previous.IsSome && previous = actual
+            }
+
+        /// Drop stale choices before validating artifacts. Normal recomputation records any remaining conflicts.
+        member private this.CurrentDecisions(inputs: BlockedInputs, step: PromotionSetStep, accumulated, decisions: ConflictResolutionDecision list) =
+            task {
+                let! sameBase = this.SameRootContent(inputs.Base, step.OriginalBaseDirectoryVersionId)
+                let! sameIncoming = this.SameRootContent(inputs.Incoming, step.OriginalPromotion.DirectoryVersionId)
+                let! sameAccumulated = this.SameRootContent(inputs.Accumulated, accumulated)
+
+                return
+                    if sameBase && sameIncoming && sameAccumulated then
+                        Some decisions
+                    else
+                        Option.None
+            }
+
         /// Coordinates recompute steps logic for the PromotionSet actor.
         member private this.RecomputeSteps
             (
@@ -1724,125 +2401,162 @@ module PromotionSet =
                 if promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing then
                     return this.BuildError("PromotionSet steps are already computing.", metadata.CorrelationId)
                 else
-                    let! targetPromotionId, targetBaseDirectoryVersionId = this.GetTargetPromotion()
+                    match! this.GetCurrentTerminalPromotion() with
+                    | Option.None -> return this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId)
+                    | Some (currentTerminalReferenceId, targetBaseDirectoryVersionId, _) ->
 
-                    if manualResolution.IsNone
-                       && promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
-                       && promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Option.Some targetPromotionId then
-                        return this.BuildSuccess("PromotionSet steps are already computed against the current terminal promotion.", metadata.CorrelationId)
-                    else
-                        match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted targetPromotionId; Metadata = metadata } with
-                        | Error graceError -> return Error graceError
-                        | Ok _ ->
-                            let! conflictResolutionPolicy = this.GetConflictResolutionPolicy()
-                            let! repositoryDto = this.GetRepositoryDto()
+                        // RecomputeStarted replaces the projected terminal, so capture the inspected inputs first.
+                        let inspectedInputs =
+                            match manualResolution with
+                            | Some (stepId, _) when promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some currentTerminalReferenceId ->
+                                latestBlock state.State
+                                |> Option.bind (fun (item, _, _) -> System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails)
+                                |> Option.filter (fun details -> details.StepId = stepId)
+                                |> Option.bind (fun details -> System.Text.Json.Serialization.Skippable.toOption details.Inputs)
+                            | _ -> Option.None
 
-                            let orderedSteps =
-                                promotionSetDto.Steps
-                                |> List.sortBy (fun step -> step.Order)
+                        if
+                            manualResolution.IsNone
+                            && promotionSetDto.StepsComputationStatus = StepsComputationStatus.Computed
+                            && this.MatchesBase(currentTerminalReferenceId, targetBaseDirectoryVersionId)
+                        then
+                            return this.BuildSuccess("PromotionSet steps are already computed against the current terminal promotion.", metadata.CorrelationId)
+                        else
+                            match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeStarted currentTerminalReferenceId; Metadata = metadata } with
+                            | Error graceError -> return Error graceError
+                            | Ok _ ->
+                                let! conflictResolutionPolicy = this.GetConflictResolutionPolicy()
+                                let! repositoryDto = this.GetRepositoryDto()
 
-                            let computedSteps = ResizeArray<PromotionSetStep>()
-                            let mutable recomputeFailure: RecomputeFailure option = Option.None
-                            let mutable currentHeadDirectoryVersionId = targetBaseDirectoryVersionId
-                            let mutable index = 0
-                            let recomputeStopwatch = Stopwatch.StartNew()
+                                let orderedSteps =
+                                    promotionSetDto.Steps
+                                    |> List.sortBy (fun step -> step.Order)
 
-                            if orderedSteps.Length > maxStepsPerRecompute then
-                                recomputeFailure <-
-                                    Option.Some(Failed($"Recompute exceeded configured step budget ({orderedSteps.Length} > {maxStepsPerRecompute})."))
+                                let computedSteps = ResizeArray<PromotionSetStep>()
+                                // Lives only for this computation, so a retry or a restart loads everything again.
+                                let treesInMemory = Dictionary<DirectoryVersionId, DirectorySnapshot>()
+                                // A successful recomputation can still have discarded the caller's decisions.
+                                let mutable staleDecisions = manualResolution.IsSome && inspectedInputs.IsNone
+                                let staleMessage = "The receiving Branch or conflict inputs changed. Your decisions were not applied."
+                                let mutable recomputeFailure: RecomputeFailure option = Option.None
+                                let mutable currentHeadDirectoryVersionId = targetBaseDirectoryVersionId
+                                let mutable index = 0
+                                let recomputeStopwatch = Stopwatch.StartNew()
 
-                            while index < orderedSteps.Length
-                                  && recomputeFailure.IsNone do
-                                if recomputeStopwatch.ElapsedMilliseconds > int64 maxTotalTimeMilliseconds then
+                                if orderedSteps.Length > maxStepsPerRecompute then
                                     recomputeFailure <-
-                                        Option.Some(
-                                            Failed(
-                                                $"Recompute exceeded total time budget ({recomputeStopwatch.ElapsedMilliseconds} ms > {maxTotalTimeMilliseconds} ms)."
+                                        Option.Some(Failed($"Recompute exceeded configured step budget ({orderedSteps.Length} > {maxStepsPerRecompute})."))
+
+                                while index < orderedSteps.Length
+                                      && recomputeFailure.IsNone do
+                                    if recomputeStopwatch.ElapsedMilliseconds > int64 maxTotalTimeMilliseconds then
+                                        recomputeFailure <-
+                                            Option.Some(
+                                                Failed(
+                                                    $"Recompute exceeded total time budget ({recomputeStopwatch.ElapsedMilliseconds} ms > {maxTotalTimeMilliseconds} ms)."
+                                                )
                                             )
-                                        )
 
-                                let currentStep = orderedSteps[index]
-                                let stepStopwatch = Stopwatch.StartNew()
-                                let! hydratedStepResult = this.HydrateStepProvenance currentStep
+                                    let currentStep = orderedSteps[index]
+                                    let stepStopwatch = Stopwatch.StartNew()
+                                    let! hydratedStepResult = this.HydrateStepProvenance currentStep
 
-                                match hydratedStepResult with
-                                | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)
-                                | Ok hydratedStep ->
-                                    let computedAgainstBaseDirectoryVersionId = currentHeadDirectoryVersionId
-
-                                    let manualDecisionsForStep =
-                                        match manualResolution with
-                                        | Option.Some (resolvedStepId, decisions) when resolvedStepId = hydratedStep.StepId -> Option.Some decisions
-                                        | _ -> Option.None
-
-                                    let hasManualOverride =
-                                        manualDecisionsForStep
-                                        |> Option.defaultValue []
-                                        |> List.exists (fun decision ->
-                                            decision.Accepted
-                                            && decision.OverrideContentArtifactId.IsSome)
-
-                                    let! manualOverrideValidation =
-                                        if hasManualOverride then
-                                            this.ValidateManualOverrideArtifacts(manualDecisionsForStep |> Option.defaultValue [], metadata)
-                                        else
-                                            Task.FromResult(Ok())
-
-                                    match manualOverrideValidation with
+                                    match hydratedStepResult with
                                     | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)
-                                    | Ok () ->
-                                        let! stepComputationResult =
-                                            this.ComputeAppliedDirectoryVersionForStep(
-                                                hydratedStep,
-                                                computedAgainstBaseDirectoryVersionId,
-                                                conflictResolutionPolicy,
-                                                manualDecisionsForStep,
-                                                repositoryDto,
-                                                metadata
+                                    | Ok hydratedStep ->
+                                        let computedAgainstBaseDirectoryVersionId = currentHeadDirectoryVersionId
+
+                                        let! manualDecisionsForStep =
+                                            match manualResolution, inspectedInputs with
+                                            | Some (resolvedStepId, decisions), Some inputs when resolvedStepId = hydratedStep.StepId ->
+                                                this.CurrentDecisions(inputs, hydratedStep, computedAgainstBaseDirectoryVersionId, decisions)
+                                            | _ -> Task.FromResult Option.None
+
+                                        match manualResolution with
+                                        | Some (stepId, _) when stepId = hydratedStep.StepId -> staleDecisions <- manualDecisionsForStep.IsNone
+                                        | _ -> ()
+
+                                        let hasManualOverride =
+                                            manualDecisionsForStep
+                                            |> Option.defaultValue []
+                                            |> List.exists (fun decision ->
+                                                decision.Accepted
+                                                && decision.OverrideContentArtifactId.IsSome)
+
+                                        let! manualOverrideValidation =
+                                            if hasManualOverride then
+                                                this.ValidateManualOverrideArtifacts(manualDecisionsForStep |> Option.defaultValue [], metadata)
+                                            else
+                                                Task.FromResult(Ok())
+
+                                        match manualOverrideValidation with
+                                        | Error graceError -> recomputeFailure <- Option.Some(Failed graceError.Error)
+                                        | Ok () ->
+                                            let! stepComputationResult =
+                                                this.ComputeAppliedDirectoryVersionForStep(
+                                                    hydratedStep,
+                                                    treesInMemory,
+                                                    computedAgainstBaseDirectoryVersionId,
+                                                    conflictResolutionPolicy,
+                                                    manualDecisionsForStep,
+                                                    repositoryDto,
+                                                    metadata
+                                                )
+
+                                            match stepComputationResult with
+                                            | Ok (appliedDirectoryVersionId, conflictStatus, conflictArtifactId) ->
+                                                let computedStep =
+                                                    { hydratedStep with
+                                                        ComputedAgainstBaseDirectoryVersionId = computedAgainstBaseDirectoryVersionId
+                                                        AppliedDirectoryVersionId = appliedDirectoryVersionId
+                                                        ConflictSummaryArtifactId = conflictArtifactId
+                                                        ConflictStatus = conflictStatus
+                                                    }
+
+                                                computedSteps.Add(computedStep)
+                                                currentHeadDirectoryVersionId <- computedStep.AppliedDirectoryVersionId
+                                            | Error stepFailure -> recomputeFailure <- Option.Some stepFailure
+
+                                    if recomputeFailure.IsNone
+                                       && stepStopwatch.ElapsedMilliseconds > int64 maxStepTimeMilliseconds then
+                                        recomputeFailure <-
+                                            Option.Some(
+                                                Failed(
+                                                    $"Step {currentStep.StepId} exceeded step time budget ({stepStopwatch.ElapsedMilliseconds} ms > {maxStepTimeMilliseconds} ms)."
+                                                )
                                             )
 
-                                        match stepComputationResult with
-                                        | Ok (appliedDirectoryVersionId, conflictStatus, conflictArtifactId) ->
-                                            let computedStep =
-                                                { hydratedStep with
-                                                    ComputedAgainstBaseDirectoryVersionId = computedAgainstBaseDirectoryVersionId
-                                                    AppliedDirectoryVersionId = appliedDirectoryVersionId
-                                                    ConflictSummaryArtifactId = conflictArtifactId
-                                                    ConflictStatus = conflictStatus
-                                                }
+                                    index <- index + 1
 
-                                            computedSteps.Add(computedStep)
-                                            currentHeadDirectoryVersionId <- computedStep.AppliedDirectoryVersionId
-                                        | Error stepFailure -> recomputeFailure <- Option.Some stepFailure
-
-                                if recomputeFailure.IsNone
-                                   && stepStopwatch.ElapsedMilliseconds > int64 maxStepTimeMilliseconds then
-                                    recomputeFailure <-
-                                        Option.Some(
-                                            Failed(
-                                                $"Step {currentStep.StepId} exceeded step time budget ({stepStopwatch.ElapsedMilliseconds} ms > {maxStepTimeMilliseconds} ms)."
+                                match recomputeFailure with
+                                | Option.None ->
+                                    match!
+                                        this.ApplyEvent
+                                            {
+                                                Event = PromotionSetEventType.StepsUpdated(computedSteps |> Seq.toList, currentTerminalReferenceId)
+                                                Metadata = metadata
+                                            }
+                                        with
+                                    | Ok _ when staleDecisions -> return this.BuildError($"{staleMessage} No conflicts remain.", metadata.CorrelationId)
+                                    | Ok graceReturnValue -> return Ok graceReturnValue
+                                    | Error graceError -> return Error graceError
+                                | Option.Some (Blocked (reason, artifactId, details)) ->
+                                    match! this.ApplyEvent({ Event = PromotionSetEventType.Blocked(reason, artifactId); Metadata = metadata }, details) with
+                                    | Ok _ when staleDecisions ->
+                                        return
+                                            this.BuildError(
+                                                $"{staleMessage} To inspect the current conflicts, run grace promotion-set conflicts show --promotion-set {promotionSetDto.PromotionSetId}",
+                                                metadata.CorrelationId
                                             )
-                                        )
-
-                                index <- index + 1
-
-                            match recomputeFailure with
-                            | Option.None ->
-                                match!
-                                    this.ApplyEvent
-                                        { Event = PromotionSetEventType.StepsUpdated(computedSteps |> Seq.toList, targetPromotionId); Metadata = metadata }
-                                    with
-                                | Ok graceReturnValue -> return Ok graceReturnValue
-                                | Error graceError -> return Error graceError
-                            | Option.Some (Blocked (reasonText, artifactId)) ->
-                                match! this.ApplyEvent { Event = PromotionSetEventType.Blocked(reasonText, artifactId); Metadata = metadata } with
-                                | Ok _ -> return this.BuildError(reasonText, metadata.CorrelationId)
-                                | Error graceError -> return Error graceError
-                            | Option.Some (Failed reasonText) ->
-                                match! this.ApplyEvent { Event = PromotionSetEventType.RecomputeFailed(reasonText, targetPromotionId); Metadata = metadata }
-                                    with
-                                | Ok _ -> return this.BuildError(reasonText, metadata.CorrelationId)
-                                | Error graceError -> return Error graceError
+                                    | Ok _ -> return this.BuildError(reason.Message, metadata.CorrelationId)
+                                    | Error graceError -> return Error graceError
+                                | Option.Some (Failed reasonText) ->
+                                    match!
+                                        this.ApplyEvent
+                                            { Event = PromotionSetEventType.RecomputeFailed(reasonText, currentTerminalReferenceId); Metadata = metadata }
+                                        with
+                                    | Ok _ -> return this.BuildError(reasonText, metadata.CorrelationId)
+                                    | Error graceError -> return Error graceError
             }
 
         /// Writes the Promotion for one applied step. Besides its membership and terminal links, it records BasedOn: the
@@ -1863,7 +2577,16 @@ module PromotionSet =
                                 .enhance (nameof DirectoryVersionId, step.AppliedDirectoryVersionId)
                         )
                 else
-                    let referenceId = buildPromotionReferenceId promotionSetDto.PromotionSetId step isTerminal
+                    let referenceId =
+                        buildPromotionReferenceId
+                            promotionSetDto.PromotionSetId
+                            (if basedOnReferenceId = ReferenceId.Empty then
+                                 step.ComputedAgainstBaseDirectoryVersionId
+                             else
+                                 basedOnReferenceId)
+                            step
+                            isTerminal
+
                     let links = ResizeArray<ReferenceLinkType>()
                     links.Add(ReferenceLinkType.IncludedInPromotionSet promotionSetDto.PromotionSetId)
 
@@ -1876,6 +2599,12 @@ module PromotionSet =
                     let referenceMetadata = this.WithActorMetadata metadata
                     referenceMetadata.Properties[ "ActorId" ] <- $"{referenceId}"
                     referenceMetadata.Properties[ nameof BranchId ] <- $"{promotionSetDto.TargetBranchId}"
+                    referenceMetadata.Properties[ "InheritedVisibility" ] <- $"{promotionSetDto.Visibility}"
+                    referenceMetadata.Properties[ "InheritedOwnership" ] <- $"{promotionSetDto.Ownership}"
+
+                    promotionSetDto.CreatorUserId
+                    |> Option.iter (fun creatorUserId -> referenceMetadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}")
+
 
                     referenceMetadata.Properties[
                         Grace.Actors.Reference.ReferenceCreatedRequiresBrokerAcceptanceProperty
@@ -1901,7 +2630,7 @@ module PromotionSet =
                         )
 
                     match! referenceActorProxy.Handle referenceCommand referenceMetadata with
-                    | Ok _ -> return Ok referenceId
+                    | Ok result -> return Ok result.ReturnValue
                     | Error graceError -> return Error graceError
             }
 
@@ -1986,8 +2715,14 @@ module PromotionSet =
                     | Ok _ -> return Ok request
             }
 
-        /// Validates approval allows apply before the operation continues.
-        member private this.EnsureApprovalAllowsApply(approvalPolicies: PromotionSetApprovalPolicySnapshot list, metadata: EventMetadata) =
+        /// Validates approval allows apply before the operation continues. An ApprovalRequest saved here records
+        /// `callerUserId` as its creator, or the metadata's Principal when there is no Grace user.
+        member private this.EnsureApprovalAllowsApply
+            (
+                approvalPolicies: PromotionSetApprovalPolicySnapshot list,
+                callerUserId: UserId option,
+                metadata: EventMetadata
+            ) =
             task {
                 let! currentApprovalPoliciesResult =
                     currentApprovalPoliciesForGate (this.GetApprovalPolicySnapshotResolver()) promotionSetDto approvalPolicies metadata.CorrelationId
@@ -2049,7 +2784,9 @@ module PromotionSet =
                                 Scope = scope
                                 RequiredResponder = policy.RequiredResponder
                                 Status = ApprovalRequestStatus.Pending
-                                CreatedBy = UserId metadata.Principal
+                                CreatedBy =
+                                    callerUserId
+                                    |> Option.defaultValue (UserId metadata.Principal)
                                 CreatedAt = metadata.Timestamp
                                 ExpiresAt =
                                     policy.TimeoutSeconds
@@ -2137,129 +2874,251 @@ module PromotionSet =
                                     )
             }
 
-        /// Applies promotion set changes to the PromotionSet actor state.
-        member private this.ApplyPromotionSet(approvalPolicies: PromotionSetApprovalPolicySnapshot list, metadata: EventMetadata) =
+        /// Compare the inherited root as well when there is no installed Promotion.
+        member private _.MatchesBase(id, root) =
+            promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId = Some id
+            && (id <> ReferenceId.Empty
+                || (promotionSetDto.Steps
+                    |> List.sortBy (fun s -> s.Order)
+                    |> List.tryHead
+                    |> Option.forall (fun step -> step.ComputedAgainstBaseDirectoryVersionId = root)))
+
+        /// Only this attempt may commit. If the Branch times out, drain an already started callback before releasing the set.
+        member private this.PublishTerminal(terminal: ReferenceDto, expected, root, metadata: EventMetadata) =
             task {
-                if promotionSetDto.Status = PromotionSetStatus.Succeeded then
-                    return this.BuildError("PromotionSet has already been applied successfully.", metadata.CorrelationId)
-                elif promotionSetDto.DeletedAt.IsSome then
-                    return this.BuildError("PromotionSet has been deleted and cannot be applied.", metadata.CorrelationId)
+                let commit () = this.ApplyEvent { Event = PromotionSetEventType.Applied terminal.ReferenceId; Metadata = metadata }
+
+                if promotionSetDto.Visibility
+                   <> ResourceVisibility.Public then
+                    return! commit ()
                 else
-                    let! targetPromotionId, _ = this.GetTargetPromotion()
+                    let branch = Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId metadata.CorrelationId
+                    let attempt = Guid.NewGuid()
+                    let mutable started: Task<GraceResult<string>> option = Option.None
 
-                    let needsRecompute =
-                        promotionSetDto.StepsComputationStatus
-                        <> StepsComputationStatus.Computed
-                        || promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId
-                           <> Option.Some targetPromotionId
+                    let callback () =
+                        task {
+                            let writing = commit ()
+                            started <- Some writing
+                            let! _ = writing
 
-                    let mutable recomputeError: GraceError option = Option.None
+                            return
+                                committedTerminal = Some terminal.ReferenceId
+                                && not outcomeUnknown
+                        }
 
-                    if needsRecompute then
-                        let! recomputeResult = this.RecomputeSteps(metadata, Option.Some "Apply requested on stale or uncomputed steps.", Option.None)
+                    pendingCommit <- Some(attempt, terminal.ReferenceId, callback)
 
-                        match recomputeResult with
-                        | Ok _ -> ()
-                        | Error graceError -> recomputeError <- Option.Some graceError
+                    let! response =
+                        task {
+                            try
+                                let! accepted =
+                                    branch.PublishPromotionSet(promotionSetDto.PromotionSetId, attempt, expected, root, terminal, metadata.CorrelationId)
 
-                    let mutable preconditionError: GraceError option = recomputeError
+                                return Ok accepted
+                            with
+                            | ex -> return Error ex
+                        }
 
-                    if preconditionError.IsNone
-                       && promotionSetDto.StepsComputationStatus
-                          <> StepsComputationStatus.Computed then
-                        preconditionError <- Option.Some(GraceError.Create "PromotionSet steps are not computed." metadata.CorrelationId)
+                    // Claim the callback in this turn before awaiting ApplyFailed. CommitApplied consumes
+                    // the same slot before starting storage, so only one path can win.
+                    let revoked =
+                        match pendingCommit with
+                        | Some (key, _, _) when key = attempt ->
+                            pendingCommit <- Option.None
+                            true
+                        | _ -> false
 
-                    if preconditionError.IsNone
-                       && promotionSetDto.Steps.IsEmpty then
-                        preconditionError <- Option.Some(GraceError.Create "PromotionSet does not have any steps to apply." metadata.CorrelationId)
+                    match response, started with
+                    | (Ok false
+                      | Error _),
+                      Option.None when revoked ->
+                        let message =
+                            match response with
+                            | Error _ -> "The receiving Branch could not confirm the base. Apply again."
+                            | _ -> "The receiving Branch changed. Apply again against its current Promotion."
 
-                    if preconditionError.IsNone then
-                        match! this.EnsureRequiredValidationsPass metadata with
-                        | Ok _ -> ()
-                        | Error graceError -> preconditionError <- Option.Some graceError
+                        match! this.ApplyEvent { Event = PromotionSetEventType.ApplyFailed message; Metadata = metadata } with
+                        | Error error -> return Error error
+                        | Ok _ -> return this.BuildError(message, metadata.CorrelationId)
+                    | Ok true, Some writing -> return! writing
+                    | _, writing ->
+                        match writing with
+                        | Some pending ->
+                            let! _ = pending
+                            ()
+                        | _ -> ()
 
-                    if preconditionError.IsNone then
-                        match! this.EnsureApprovalAllowsApply(approvalPolicies, metadata) with
-                        | Ok _ -> ()
-                        | Error graceError -> preconditionError <- Option.Some graceError
-
-                    if preconditionError.IsSome then
-                        return Error preconditionError.Value
-                    else
-                        match! this.ApplyEvent { Event = PromotionSetEventType.ApplyStarted; Metadata = metadata } with
-                        | Error graceError -> return Error graceError
-                        | Ok _ ->
-                            let createdReferenceIds = List<ReferenceId>()
-
-                            let orderedSteps =
-                                promotionSetDto.Steps
-                                |> List.sortBy (fun step -> step.Order)
-
-                            let mutable applyError: GraceError option = Option.None
-                            let mutable index = 0
-
-                            // Each step was computed against the step before it; the first against the target's terminal Promotion.
-                            let firstStepBasedOn =
-                                promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId
-                                |> Option.defaultValue ReferenceId.Empty
-
-                            while index < orderedSteps.Length && applyError.IsNone do
-                                let step = orderedSteps[index]
-                                let isTerminal = index = (orderedSteps.Length - 1)
-
-                                let basedOnReferenceId = if index = 0 then firstStepBasedOn else createdReferenceIds[index - 1]
-
-                                let! createReferenceResult = this.CreatePromotionReference(step, isTerminal, basedOnReferenceId, metadata)
-
-                                match createReferenceResult with
-                                | Ok referenceId -> createdReferenceIds.Add(referenceId)
-                                | Error graceError -> applyError <- Option.Some graceError
-
-                                index <- index + 1
-
-                            match applyError with
-                            | Option.None ->
-                                let branchActorProxy = Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
-                                do! branchActorProxy.MarkForRecompute metadata.CorrelationId
-                                let terminalReferenceId = createdReferenceIds[createdReferenceIds.Count - 1]
-
-                                match! this.ApplyEvent { Event = PromotionSetEventType.Applied terminalReferenceId; Metadata = metadata } with
-                                | Error graceError -> return Error graceError
-                                | Ok graceReturnValue ->
-                                    do! branchActorProxy.MarkForRecompute metadata.CorrelationId
-
-                                    let queueActorProxy =
-                                        PromotionQueue.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
-
-                                    let! queueExists = queueActorProxy.Exists metadata.CorrelationId
-
-                                    if queueExists then
-                                        let dequeueMetadata = this.WithActorMetadata metadata
-
-                                        match! queueActorProxy.Handle (PromotionQueueCommand.Dequeue promotionSetDto.PromotionSetId) dequeueMetadata with
-                                        | Ok _ -> ()
-                                        | Error graceError ->
-                                            log.LogWarning(
-                                                "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to dequeue PromotionSetId {PromotionSetId} after apply. Error: {GraceError}",
-                                                getCurrentInstantExtended (),
-                                                getMachineName,
-                                                metadata.CorrelationId,
-                                                promotionSetDto.PromotionSetId,
-                                                graceError
-                                            )
-
-                                    return Ok graceReturnValue
-                            | Option.Some graceError ->
-                                match! this.ApplyEvent { Event = PromotionSetEventType.ApplyFailed graceError.Error; Metadata = metadata } with
-                                | Ok _ -> return Error graceError
-                                | Error applyFailureError -> return Error applyFailureError
+                        return this.BuildError("The PromotionSet publication outcome is unknown.", metadata.CorrelationId)
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this PromotionSet actor state.
-            member this.GetRepositoryId correlationId = promotionSetDto.RepositoryId |> returnTask
+        /// Applies promotion set changes to the PromotionSet actor state.
+        member private this.ApplyPromotionSet(approvalPolicies: PromotionSetApprovalPolicySnapshot list, callerUserId: UserId option, metadata: EventMetadata) =
+            task {
+                if promotionSetDto.DeletedAt.IsSome then
+                    return this.BuildError("PromotionSet has been deleted and cannot be applied.", metadata.CorrelationId)
+                else
+                    match! this.GetCurrentTerminalPromotion() with
+                    | Option.None -> return this.BuildError("The installed Promotion cannot be used by this PromotionSet.", metadata.CorrelationId)
+                    | Some (_, _, createdAt) when
+                        promotionSetDto.Visibility = ResourceVisibility.Public
+                        && metadata.Timestamp < createdAt
+                        ->
+                        return this.BuildError("The receiving Promotion is newer than this request. Apply again.", metadata.CorrelationId)
+                    | Some (currentTerminalReferenceId, currentRoot, _) ->
+
+                        let needsRecompute =
+                            promotionSetDto.StepsComputationStatus
+                            <> StepsComputationStatus.Computed
+                            || not (this.MatchesBase(currentTerminalReferenceId, currentRoot))
+
+                        let mutable recomputeError: GraceError option = Option.None
+
+                        if needsRecompute then
+                            let! recomputeResult = this.RecomputeSteps(metadata, Option.Some "Apply requested on stale or uncomputed steps.", Option.None)
+
+                            match recomputeResult with
+                            | Ok _ -> ()
+                            | Error graceError -> recomputeError <- Option.Some graceError
+
+                        let mutable preconditionError: GraceError option = recomputeError
+
+                        if preconditionError.IsNone
+                           && promotionSetDto.StepsComputationStatus
+                              <> StepsComputationStatus.Computed then
+                            preconditionError <- Option.Some(GraceError.Create "PromotionSet steps are not computed." metadata.CorrelationId)
+
+                        if preconditionError.IsNone
+                           && promotionSetDto.Steps.IsEmpty then
+                            preconditionError <- Option.Some(GraceError.Create "PromotionSet does not have any steps to apply." metadata.CorrelationId)
+
+                        // Recompute performs its own read. A change during that read needs a fresh request timestamp.
+                        if
+                            preconditionError.IsNone
+                            && not (this.MatchesBase(currentTerminalReferenceId, currentRoot))
+                        then
+                            preconditionError <-
+                                Some(GraceError.Create "The receiving Branch changed during recomputation. Apply again." metadata.CorrelationId)
+
+                        if preconditionError.IsNone then
+                            match! this.EnsureRequiredValidationsPass metadata with
+                            | Ok _ -> ()
+                            | Error graceError -> preconditionError <- Option.Some graceError
+
+                        if preconditionError.IsNone then
+                            match! this.EnsureApprovalAllowsApply(approvalPolicies, callerUserId, metadata) with
+                            | Ok _ -> ()
+                            | Error graceError -> preconditionError <- Option.Some graceError
+
+                        if preconditionError.IsSome then
+                            return Error preconditionError.Value
+                        else
+                            match! this.ApplyEvent { Event = PromotionSetEventType.ApplyStarted; Metadata = metadata } with
+                            | Error graceError -> return Error graceError
+                            | Ok _ ->
+                                let createdReferences = List<ReferenceDto>()
+
+                                let orderedSteps =
+                                    promotionSetDto.Steps
+                                    |> List.sortBy (fun step -> step.Order)
+
+                                let mutable applyError: GraceError option = Option.None
+                                let mutable index = 0
+
+                                // Each step was computed against the step before it; the first against the target's terminal Promotion.
+                                let firstStepBasedOn =
+                                    promotionSetDto.ComputedAgainstParentTerminalPromotionReferenceId
+                                    |> Option.defaultValue ReferenceId.Empty
+
+                                while index < orderedSteps.Length && applyError.IsNone do
+                                    let step = orderedSteps[index]
+                                    let isTerminal = index = (orderedSteps.Length - 1)
+
+                                    let basedOnReferenceId = if index = 0 then firstStepBasedOn else createdReferences[index - 1].ReferenceId
+
+                                    let! createReferenceResult = this.CreatePromotionReference(step, isTerminal, basedOnReferenceId, metadata)
+
+                                    match createReferenceResult with
+                                    | Ok reference -> createdReferences.Add(reference)
+                                    | Error graceError -> applyError <- Option.Some graceError
+
+                                    index <- index + 1
+
+                                match applyError with
+                                | Option.None ->
+                                    let branchActorProxy =
+                                        Branch.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
+
+                                    if promotionSetDto.Visibility = ResourceVisibility.Public then
+                                        do! branchActorProxy.MarkForRecompute metadata.CorrelationId
+
+                                    let terminal = createdReferences[createdReferences.Count - 1]
+
+                                    match! this.PublishTerminal(terminal, firstStepBasedOn, orderedSteps.Head.ComputedAgainstBaseDirectoryVersionId, metadata)
+                                        with
+                                    | Error graceError -> return Error graceError
+                                    | Ok graceReturnValue ->
+                                        if promotionSetDto.Visibility = ResourceVisibility.Public then
+                                            do! branchActorProxy.MarkForRecompute metadata.CorrelationId
+
+                                        let queueActorProxy =
+                                            PromotionQueue.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId this.correlationId
+
+                                        let! queueExists = queueActorProxy.Exists metadata.CorrelationId
+
+                                        if queueExists then
+                                            let dequeueMetadata = this.WithActorMetadata metadata
+
+                                            match! queueActorProxy.Handle (PromotionQueueCommand.Dequeue promotionSetDto.PromotionSetId) dequeueMetadata with
+                                            | Ok _ -> ()
+                                            | Error graceError ->
+                                                log.LogWarning(
+                                                    "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Failed to dequeue PromotionSetId {PromotionSetId} after apply. Error: {GraceError}",
+                                                    getCurrentInstantExtended (),
+                                                    getMachineName,
+                                                    metadata.CorrelationId,
+                                                    promotionSetDto.PromotionSetId,
+                                                    graceError
+                                                )
+
+                                        return Ok graceReturnValue
+                                | Option.Some graceError ->
+                                    match! this.ApplyEvent { Event = PromotionSetEventType.ApplyFailed graceError.Error; Metadata = metadata } with
+                                    | Ok _ -> return Error graceError
+                                    | Error applyFailureError -> return Error applyFailureError
+            }
 
         interface IPromotionSetActor with
+            /// Consume the waiting Apply callback once. A late or duplicate call cannot append Applied.
+            member _.CommitApplied(attempt, terminal) =
+                match pendingCommit with
+                | Some (key, id, commit) when key = attempt && id = terminal ->
+                    pendingCommit <- Option.None
+
+                    task {
+                        committing <- true
+
+                        try
+                            return! commit ()
+                        finally
+                            committing <- false
+                    }
+                | _ -> Task.FromResult false
+
+            /// Both fields change in the same Orleans turn after storage acknowledges the append.
+            member _.GetOutcome _ =
+                if outcomeUnknown then
+                    returnTask Option.None
+                else
+                    returnTask (
+                        Some
+                            {
+                                CommittedStatus = promotionSetDto.Status
+                                AppliedReferenceId = committedTerminal
+                                CommitPending = pendingCommit.IsSome || committing
+                            }
+                    )
+
             /// Reports whether this PromotionSet actor has persisted state.
             member this.Exists correlationId =
                 this.correlationId <- correlationId
@@ -2268,22 +3127,159 @@ module PromotionSet =
                 <| promotionSetDto.PromotionSetId.Equals(PromotionSetId.Empty)
                 |> returnTask
 
-            /// Reports whether this PromotionSet actor state is marked logically deleted.
-            member this.IsDeleted correlationId =
-                this.correlationId <- correlationId
-                promotionSetDto.DeletedAt.IsSome |> returnTask
-
             /// Returns the current PromotionSet actor state snapshot.
             member this.Get correlationId =
                 this.correlationId <- correlationId
                 promotionSetDto |> returnTask
 
+            /// A stored stream with no usable projection is still a record. Storage failures abort activation.
+            member this.GetStored correlationId =
+                this.correlationId <- correlationId
+
+                if not state.RecordExists && state.State.Count = 0 then
+                    Option.None
+                else
+                    Some promotionSetDto
+                |> returnTask
+
+            /// Pin every page to the saved command. A retry can reuse both the step and the computation counter.
+            member this.InspectConflicts request correlationId =
+                task {
+                    this.correlationId <- correlationId
+
+                    let current = latestBlock state.State
+
+                    match current with
+                    | Some (item, reason, artifact) when
+                        promotionSetDto.Status = PromotionSetStatus.Blocked
+                        && (String.IsNullOrEmpty request.BlockedCorrelationId
+                            || request.BlockedCorrelationId = item.Metadata.CorrelationId)
+                        ->
+                        match System.Text.Json.Serialization.Skippable.toOption item.BlockedDetails with
+                        | Option.None -> return Option.None
+                        | Some details when
+                            promotionSetDto.Steps
+                            |> List.forall (fun step -> step.StepId <> details.StepId)
+                            ->
+                            return Option.None
+                        | Some details ->
+                            use deadline = new Threading.CancellationTokenSource(min 30000 maxStepTimeMilliseconds)
+
+                            let! entries, status, recovery =
+                                this.ReadInventory(request, details, item.Metadata.CorrelationId, artifact, this.DownloadReport, deadline.Token)
+
+                            let page =
+                                if not (String.IsNullOrEmpty request.Path) then
+                                    entries
+                                    |> List.filter (fun e -> matchesPath request.Path e.RelativePath)
+                                elif request.PageSize = 0 then
+                                    entries
+                                else
+                                    entries
+                                    |> List.skip (min entries.Length request.Offset)
+                                    |> List.truncate request.PageSize
+
+                            let next = request.Offset + page.Length
+
+                            let order =
+                                promotionSetDto.Steps
+                                |> List.findIndex (fun s -> s.StepId = details.StepId)
+
+                            return
+                                Some
+                                    {
+                                        PromotionSetId = promotionSetDto.PromotionSetId
+                                        StepId = details.StepId
+                                        Order = order + 1
+                                        BlockedCorrelationId = item.Metadata.CorrelationId
+                                        Reason = reason.Message
+                                        ReportStatus = status
+                                        TotalCount = details.TotalCount
+                                        AvailableCount = entries.Length
+                                        ReturnedCount = page.Length
+                                        Complete =
+                                            entries.Length = details.TotalCount
+                                            && recovery.IsNone
+                                        NextOffset =
+                                            if request.PageSize > 0
+                                               && String.IsNullOrEmpty request.Path
+                                               && next < entries.Length then
+                                                Some next
+                                            else
+                                                Option.None
+                                        Recovery = recovery
+                                        Entries = page
+                                    }
+                    | _ -> return Option.None
+                }
+
             /// Returns the persisted PromotionSet event stream for replay or audit.
             member this.GetEvents correlationId =
                 this.correlationId <- correlationId
 
-                state.State :> IReadOnlyList<PromotionSetEvent>
+                state.State.ConvertAll(fun item -> item.ToEvent()) :> IReadOnlyList<PromotionSetEvent>
                 |> returnTask
+
+            member this.CreatePromotionSet
+                (
+                    promotionSetId,
+                    ownerId,
+                    organizationId,
+                    repositoryId,
+                    targetBranchId,
+                    visibility,
+                    ownership,
+                    creatorUserId,
+                    metadata
+                ) =
+                task {
+                    let command =
+                        PromotionSetCommand.CreatePromotionSet(
+                            promotionSetId,
+                            ownerId,
+                            organizationId,
+                            repositoryId,
+                            targetBranchId,
+                            visibility,
+                            ownership,
+                            creatorUserId
+                        )
+
+                    this.correlationId <- metadata.CorrelationId
+                    RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
+
+                    match validateCommandForState state.State promotionSetDto command metadata with
+                    | Error validationError -> return Error validationError
+                    | Ok _ ->
+                        let createdMetadata = this.WithActorMetadata metadata
+                        createdMetadata.Properties[ nameof OwnerId ] <- $"{ownerId}"
+                        createdMetadata.Properties[ nameof OrganizationId ] <- $"{organizationId}"
+                        createdMetadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+                        createdMetadata.Properties[ nameof BranchId ] <- $"{targetBranchId}"
+                        createdMetadata.Properties[ "TargetBranchId" ] <- $"{targetBranchId}"
+                        createdMetadata.Properties[ "Visibility" ] <- $"{visibility}"
+                        createdMetadata.Properties[ "Ownership" ] <- $"{ownership}"
+
+                        creatorUserId
+                        |> Option.iter (fun creator -> createdMetadata.Properties[ "CreatorUserId" ] <- $"{creator}")
+
+                        return!
+                            this.ApplyEvent
+                                {
+                                    Event =
+                                        PromotionSetEventType.Created(
+                                            promotionSetId,
+                                            ownerId,
+                                            organizationId,
+                                            repositoryId,
+                                            targetBranchId,
+                                            visibility,
+                                            ownership,
+                                            creatorUserId
+                                        )
+                                    Metadata = createdMetadata
+                                }
+                }
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata =
@@ -2295,27 +3291,76 @@ module PromotionSet =
                 let processCommand (promotionSetCommand: PromotionSetCommand) (eventMetadata: EventMetadata) =
                     task {
                         match promotionSetCommand with
-                        | PromotionSetCommand.CreatePromotionSet (promotionSetId, ownerId, organizationId, repositoryId, targetBranchId) ->
+                        | PromotionSetCommand.CreatePromotionSet (promotionSetId,
+                                                                  ownerId,
+                                                                  organizationId,
+                                                                  repositoryId,
+                                                                  targetBranchId,
+                                                                  visibility,
+                                                                  ownership,
+                                                                  creatorUserId) ->
+                            let createdMetadata = this.WithActorMetadata eventMetadata
+                            createdMetadata.Properties[ nameof OwnerId ] <- $"{ownerId}"
+                            createdMetadata.Properties[ nameof OrganizationId ] <- $"{organizationId}"
+                            createdMetadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+                            createdMetadata.Properties[ nameof BranchId ] <- $"{targetBranchId}"
+                            createdMetadata.Properties[ "TargetBranchId" ] <- $"{targetBranchId}"
+                            createdMetadata.Properties[ "Visibility" ] <- $"{visibility}"
+                            createdMetadata.Properties[ "Ownership" ] <- $"{ownership}"
+
+                            creatorUserId
+                            |> Option.iter (fun creator -> createdMetadata.Properties[ "CreatorUserId" ] <- $"{creator}")
+
                             return!
                                 this.ApplyEvent
                                     {
-                                        Event = PromotionSetEventType.Created(promotionSetId, ownerId, organizationId, repositoryId, targetBranchId)
-                                        Metadata = eventMetadata
+                                        Event =
+                                            PromotionSetEventType.Created(
+                                                promotionSetId,
+                                                ownerId,
+                                                organizationId,
+                                                repositoryId,
+                                                targetBranchId,
+                                                visibility,
+                                                ownership,
+                                                creatorUserId
+                                            )
+                                        Metadata = createdMetadata
                                     }
                         | PromotionSetCommand.UpdateInputPromotions promotionPointers ->
                             match! this.ApplyEvent { Event = PromotionSetEventType.InputPromotionsUpdated promotionPointers; Metadata = eventMetadata } with
                             | Error graceError -> return Error graceError
                             | Ok _ -> return! this.RecomputeSteps(eventMetadata, Option.Some "Input promotions changed.", Option.None)
+                        | PromotionSetCommand.RecomputeStepsIfStale _ when shouldCleanUpQueue eventMetadata promotionSetDto.PromotionSetId state.State ->
+                            // A notification can outlive a successful dequeue. Only write if this set is still queued.
+                            let queue = PromotionQueue.CreateActorProxy promotionSetDto.TargetBranchId promotionSetDto.RepositoryId eventMetadata.CorrelationId
+                            let! queueJson = queue.GetForRoute eventMetadata.CorrelationId
+                            let snapshot = deserialize<PromotionQueue> queueJson
+
+                            if List.contains promotionSetDto.PromotionSetId snapshot.PromotionSetIds then
+                                return! queue.Handle (PromotionQueueCommand.Dequeue promotionSetDto.PromotionSetId) (this.WithActorMetadata eventMetadata)
+                            else
+                                return this.BuildSuccess("Applied PromotionSet is no longer queued.", eventMetadata.CorrelationId)
+                        | command when alreadyApplied promotionSetDto state.State command ->
+                            let result = this.BuildSuccess("PromotionSet was already applied.", eventMetadata.CorrelationId, PromotionSetStatus.Succeeded)
+
+                            // A caller who lost the first response learns which Promotion the first Apply created.
+                            match command, committedTerminal with
+                            | PromotionSetCommand.Apply _, Some referenceId ->
+                                return
+                                    result
+                                    |> Result.map (fun returnValue -> returnValue.enhance (nameof ReferenceId, referenceId))
+                            | _ -> return result
                         | PromotionSetCommand.RecomputeStepsIfStale reason -> return! this.RecomputeSteps(eventMetadata, reason, Option.None)
-                        | PromotionSetCommand.ResolveConflicts (stepId, resolutions) ->
+                        | PromotionSetCommand.ResolveConflicts (stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))
-                        | PromotionSetCommand.Apply approvalPolicies -> return! this.ApplyPromotionSet(approvalPolicies, eventMetadata)
+                        | PromotionSetCommand.Apply (approvalPolicies, callerUserId) ->
+                            return! this.ApplyPromotionSet(approvalPolicies, callerUserId, eventMetadata)
                         | PromotionSetCommand.DeleteLogical (force, deleteReason) ->
                             return! this.ApplyEvent { Event = PromotionSetEventType.LogicalDeleted(force, deleteReason); Metadata = eventMetadata }
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
                     this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 

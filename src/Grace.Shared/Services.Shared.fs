@@ -3,11 +3,9 @@ namespace Grace.Shared
 open Blake3
 open Grace.Types.Common
 open Grace.Shared.Utilities
-open Microsoft.Extensions.Logging
 open Microsoft.Extensions.ObjectPool
 open System
 open System.Buffers
-open System.Collections.Concurrent
 open System.Collections.Generic
 open System.IO
 open System.Linq
@@ -17,6 +15,17 @@ open System.Threading.Tasks
 
 /// Contains services helpers.
 module Services =
+
+    /// Checks one snapshot's explicit file and directory paths without changing the spelling used for storage and hashing.
+    let tryFindRepositoryPathCollision (paths: seq<RelativePath>) =
+        let slots = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+        paths
+        |> Seq.tryPick (fun path ->
+            if slots.Add(path.Replace('\\', '/')) then
+                None
+            else
+                Some $"Repository contains colliding entries at '{path}'.")
 
     /// Adds a property to a GraceResult instance.
     let enhance<'T> key value (result: GraceResult<'T>) =
@@ -173,8 +182,8 @@ module Services =
                 if not <| isNull hasher then incrementalHashPool.Return(hasher)
         }
 
-    /// Computes both file content hashes from a single pass over a stream.
-    let computeHashesForFile (stream: Stream) (relativeFilePath: RelativePath) =
+    /// Counts the bytes fed to both hashers in one pass over the decoded stream.
+    let computeHashesAndSizeForFile (stream: Stream) =
         task {
             if isNull stream then nullArg (nameof stream)
 
@@ -187,11 +196,13 @@ module Services =
 
             try
                 let mutable moreToRead = true
+                let mutable size = 0L
 
                 while moreToRead do
                     let! bytesRead = stream.ReadAsync(buffer, 0, bufferLength)
 
                     if bytesRead > 0 then
+                        size <- size + int64 bytesRead
                         sha256Hasher.AppendData(buffer, 0, bytesRead)
                         blake3Hasher.Update(buffer.AsSpan(0, bytesRead))
                     else
@@ -205,7 +216,7 @@ module Services =
                 let blake3Bytes = Array.zeroCreate<byte> Hash.Size
                 blake3Hasher.Finalize(blake3Bytes)
 
-                return Sha256Hash(byteArrayToString sha256Bytes), Blake3Hash(byteArrayToString blake3Bytes)
+                return Sha256Hash(byteArrayToString sha256Bytes), Blake3Hash(byteArrayToString blake3Bytes), size
             finally
                 if not <| isNull buffer then
                     ArrayPool<byte>.Shared.Return (buffer, clearArray = true)
@@ -214,6 +225,16 @@ module Services =
 
                 blake3Hasher.Dispose()
         }
+
+    /// Computes both file content hashes from a single pass over a stream.
+    let computeHashesForFile (stream: Stream) (relativeFilePath: RelativePath) =
+        task {
+            let! sha256, blake3, _ = computeHashesAndSizeForFile stream
+            return sha256, blake3
+        }
+
+    /// Returns a new temporary path next to a file, so that moving the finished file into place is a rename.
+    let getTemporarySiblingPath (filePath: string) = Path.Combine(Path.GetDirectoryName(filePath), $"{Guid.NewGuid():N}.tmp")
 
     /// The hash algorithm to use for a DirectoryVersion preimage.
     type DirectoryVersionHashAlgorithm =
@@ -316,21 +337,6 @@ module Services =
         let preimageBytes = Encoding.UTF8.GetBytes preimage
         let sha256Bytes = SHA256.HashData preimageBytes
         Sha256Hash(byteArrayToString sha256Bytes)
-
-    /// Computes the SHA-256 value for a given relative directory.
-    ///
-    /// Sha256Hash values for directories are computed from a versioned DirectoryVersion preimage.
-    let computeSha256ForDirectory (relativeDirectoryPath: RelativePath) (directories: List<LocalDirectoryVersion>) (files: List<LocalFileVersion>) =
-        let directoryEntries =
-            directories
-            |> Seq.map (fun directory ->
-                DirectoryVersionPreimageEntry.Directory directory.RelativePath directory.Size (Blake3Hash String.Empty) directory.Sha256Hash)
-
-        let fileEntries =
-            files
-            |> Seq.map (fun file -> DirectoryVersionPreimageEntry.File file.RelativePath file.Size (Blake3Hash String.Empty) file.Sha256Hash)
-
-        computeSha256ForDirectoryEntries relativeDirectoryPath (Seq.append directoryEntries fileEntries)
 
     /// Gets the total size of the files contained within this specific directory. This does not include the size of any subdirectories.
     let getDirectorySize (files: IList<FileVersion>) =

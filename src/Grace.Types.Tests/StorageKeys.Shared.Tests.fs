@@ -63,10 +63,22 @@ type StorageKeysSharedTests() =
     [<Test>]
     member _.WholeFileContentObjectKeySeparatesSameSha256DifferentBlake3() =
         let first =
-            FileVersion.CreateWithHashes (RelativePath "src/appsettings.json") (Sha256Hash "shared-sha256") (Blake3Hash "first-blake3") String.Empty false 512L
+            FileVersion.CreateWithHashes
+                (RelativePath "src/appsettings.json")
+                (Sha256Hash "shared-sha256")
+                (Blake3Hash(String.replicate 64 "a"))
+                String.Empty
+                false
+                512L
 
         let second =
-            FileVersion.CreateWithHashes (RelativePath "src/appsettings.json") (Sha256Hash "shared-sha256") (Blake3Hash "second-blake3") String.Empty false 512L
+            FileVersion.CreateWithHashes
+                (RelativePath "src/appsettings.json")
+                (Sha256Hash "shared-sha256")
+                (Blake3Hash(String.replicate 64 "b"))
+                String.Empty
+                false
+                512L
 
         Assert.That(StorageKeys.wholeFileContentObjectKey first, Is.Not.EqualTo(StorageKeys.wholeFileContentObjectKey second))
 

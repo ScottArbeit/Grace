@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { gzipSync } from "node:zlib";
 import {
   GraceClient,
   GraceError,
@@ -199,6 +201,88 @@ test("Tier 2 upload requests a server-issued URI and uploads local bytes without
   }
 });
 
+/**
+ * Uploads one temporary file through a fake Grace and fake storage. When replacement is given, the fake Grace rewrites
+ * the file while it answers getUploadUri. Storage returns the supplied response or a successful upload by default.
+ */
+async function uploadThroughFakes({ content, replacement, storageResponse }) {
+  const temp = await mkdtemp(join(tmpdir(), "grace-upload-integrity-"));
+  const sourcePath = join(temp, "sample.txt");
+  await writeFile(sourcePath, content);
+
+  let requestedFileVersion;
+  let uploadedBytes;
+  const client = new GraceClient({
+    fetch: async (url, init) => {
+      if (url.toString() === "http://localhost:5000/storage/getUploadUri") {
+        requestedFileVersion = JSON.parse(init.body).FileVersions[0];
+
+        if (replacement !== undefined) {
+          await writeFile(sourcePath, replacement);
+        }
+
+        return jsonResponse({ "docs/sample.txt": "https://storage.example.test/upload?sig=hidden" });
+      }
+
+      assert.equal(url.toString(), "https://storage.example.test/upload?sig=hidden");
+      uploadedBytes = Buffer.from(await init.body.arrayBuffer());
+      return storageResponse ?? new Response(undefined, { status: 201 });
+    },
+  });
+
+  try {
+    const result = await client.uploadFile({
+      filePath: sourcePath,
+      relativePath: "docs/sample.txt",
+      repositoryName: "repo",
+    });
+
+    return { requestedFileVersion, result, uploadedBytes };
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
+for (const [contentType, body, expected] of [
+  ["Application/JsOn ; charset=UTF-8", '{"Error":"MiXeD"}', { Error: "MiXeD" }],
+  ['text/plain; note="Application/JSON"', "Keep MiXeD", "Keep MiXeD"],
+  ["application/json-seq", '{"Error":"MiXeD"}', '{"Error":"MiXeD"}'],
+]) {
+  test(`Tier 2 transfer errors use the media type in ${contentType}`, async () => {
+    const storageResponse = new Response(body, { status: 400, headers: { "Content-Type": contentType } });
+    await assert.rejects(uploadThroughFakes({ content: "sample", storageResponse }), (error) => {
+      assert.ok(error instanceof GraceError, String(error));
+      assert.equal(error.status, 400);
+      assert.deepEqual(error.body, expected);
+      return true;
+    });
+  });
+}
+
+test("Tier 2 upload sends and returns the whole file's BLAKE3 hash", async () => {
+  const vectorPath = new URL("../../../../test-vectors/protocol/content-addresses.v1.json", import.meta.url);
+  const { vectors } = JSON.parse(await readFile(vectorPath, "utf8"));
+
+  for (const vector of vectors.blake3) {
+    const { requestedFileVersion, result } = await uploadThroughFakes({ content: vector.utf8 });
+
+    assert.equal(requestedFileVersion.Blake3Hash, vector.hash, vector.name);
+    assert.equal(result.fileVersion.Blake3Hash, vector.hash, vector.name);
+  }
+});
+
+test("Tier 2 upload sends the bytes it hashed when the file changes on disk during the upload", async () => {
+  const { requestedFileVersion, result, uploadedBytes } = await uploadThroughFakes({
+    content: "original bytes",
+    replacement: "different and longer bytes",
+  });
+
+  assert.equal(uploadedBytes.toString("utf8"), "original bytes");
+  assert.equal(requestedFileVersion.Sha256Hash, sha256Hex(uploadedBytes));
+  assert.equal(requestedFileVersion.Size, uploadedBytes.byteLength);
+  assert.equal(result.size, uploadedBytes.byteLength);
+});
+
 test("Tier 4 local progress for upload reports sanitized milestones only", async () => {
   const temp = await mkdtemp(join(tmpdir(), "grace-upload-progress-"));
   const sourcePath = join(temp, "secret-local-file.txt");
@@ -273,8 +357,11 @@ test("Tier 2 download requests a raw text URI and writes bytes to an existing ou
       if (url.toString() === "http://localhost:5000/storage/getDownloadUri") {
         const body = JSON.parse(init.body);
         assert.equal(init.headers.get("Accept"), "text/plain");
-        assert.equal(body.FileVersion.RelativePath, "docs/hello.txt");
-        assert.equal(body.FileVersion.Sha256Hash, "abc123");
+        assert.equal(body.FileVersion, undefined);
+        assert.equal(body.ReferenceId, "11111111-1111-4111-8111-111111111111");
+        assert.equal(body.RelativePath, "docs/hello.txt");
+        assert.equal(body.Sha256Hash, "abc123");
+        assert.equal(body.Blake3Hash, "def456");
         return textResponse("https://storage.example.test/download?sig=hidden", {
           "X-Correlation-Id": "corr-download-response",
           "X-Grace-Client-Recommended-Version": "0.0.0-s12",
@@ -292,9 +379,11 @@ test("Tier 2 download requests a raw text URI and writes bytes to an existing ou
 
   try {
     const result = await client.downloadFile({
+      referenceId: "11111111-1111-4111-8111-111111111111",
       fileVersion: {
         RelativePath: "docs/hello.txt",
         Sha256Hash: "abc123",
+        Blake3Hash: "def456",
         IsBinary: true,
         Size: 16,
       },
@@ -332,6 +421,7 @@ test("Tier 4 local progress for download reports sanitized milestones only", asy
 
   try {
     await client.downloadFile({
+      referenceId: "11111111-1111-4111-8111-111111111111",
       fileVersion: {
         RelativePath: "docs/hello.txt",
         Sha256Hash: "abc123",
@@ -434,6 +524,7 @@ test("Tier 2 transfer rejects local path problems before contacting Grace", asyn
 
   await assert.rejects(
     client.downloadFile({
+      referenceId: "11111111-1111-4111-8111-111111111111",
       fileVersion: { RelativePath: "docs/hello.txt", Sha256Hash: "abc123" },
       outputPath: join(tmpdir(), "missing-parent", "hello.txt"),
       repositoryName: "repo",
@@ -502,6 +593,7 @@ test("Tier 4 download progress callback exceptions stop before credential-bearin
   try {
     await assert.rejects(
       client.downloadFile({
+        referenceId: "11111111-1111-4111-8111-111111111111",
         fileVersion: {
           RelativePath: "docs/hello.txt",
           Sha256Hash: "abc123",
@@ -526,6 +618,114 @@ test("Tier 4 download progress callback exceptions stop before credential-bearin
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
+});
+
+/**
+ * Downloads one manifest-backed FileVersion through a fake Grace whose storage answers with the given transfer.
+ * Returns the getDownloadUri request body, the outcome, and the output file's bytes or null when none was written.
+ */
+async function downloadManifestFile({ content, isBinary, transferBody, transferHeaders, sha256Hash }) {
+  const temp = await mkdtemp(join(tmpdir(), "grace-manifest-download-"));
+  const outputPath = join(temp, "hello.txt");
+  let requestBody;
+  const client = new GraceClient({
+    fetch: async (url, init) => {
+      if (url.toString() === "http://localhost:5000/storage/getDownloadUri") {
+        requestBody = JSON.parse(init.body);
+        return textResponse("https://storage.example.test/assembled?sig=hidden");
+      }
+
+      assert.equal(url.toString(), "https://storage.example.test/assembled?sig=hidden");
+      return new Response(transferBody, { headers: transferHeaders ?? {} });
+    },
+  });
+
+  try {
+    let result;
+    let error;
+
+    try {
+      result = await client.downloadFile({
+        referenceId: "11111111-1111-4111-8111-111111111111",
+        fileVersion: {
+          Blake3Hash: "b".repeat(64),
+          // Grace's serialized shape: camelCase ReferenceType, and IsBinary omitted when false.
+          ContentReference: { ReferenceType: "fileManifest", Manifest: { ManifestAddress: "unused-by-download" } },
+          ...(isBinary ? { IsBinary: true } : {}),
+          RelativePath: "docs/hello.txt",
+          Sha256Hash: sha256Hash ?? sha256Hex(content),
+          Size: content.byteLength,
+        },
+        outputPath,
+        repositoryName: "repo",
+      });
+    } catch (caught) {
+      error = caught;
+    }
+
+    const written = await readFile(outputPath).catch(() => null);
+    return { error, requestBody, result, written };
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
+test("Tier 2 manifest-backed download sends the whole-file proof and gunzips the server-assembled text file", async () => {
+  const content = Buffer.from("assembled from content blocks\n");
+  const { error, requestBody, result, written } = await downloadManifestFile({
+    content,
+    isBinary: false,
+    transferBody: gzipSync(content),
+  });
+
+  assert.equal(error, undefined);
+  assert.deepEqual(Object.keys(requestBody).sort(), ["Blake3Hash", "ReferenceId", "RelativePath", "RepositoryName", "Sha256Hash"]);
+  assert.equal(requestBody.ReferenceId, "11111111-1111-4111-8111-111111111111");
+  assert.equal(requestBody.RelativePath, "docs/hello.txt");
+  assert.deepEqual(written, content);
+  assert.equal(result.bytesWritten, content.byteLength);
+});
+
+test("Tier 2 manifest-backed download writes a binary file's assembled bytes as stored", async () => {
+  const content = Buffer.from([0x1f, 0x8b, 0x00, 0xff, 0x10]);
+  const { error, written } = await downloadManifestFile({ content, isBinary: true, transferBody: content });
+
+  assert.equal(error, undefined);
+  assert.deepEqual(written, content);
+});
+
+test("Tier 2 manifest-backed download does not gunzip a text file the transport already decoded", async () => {
+  const content = Buffer.from("decoded by the HTTP stack\n");
+  const { error, written } = await downloadManifestFile({
+    content,
+    isBinary: false,
+    transferBody: content,
+    transferHeaders: { "Content-Encoding": "gzip" },
+  });
+
+  assert.equal(error, undefined);
+  assert.deepEqual(written, content);
+});
+
+test("Tier 2 manifest-backed download writes nothing when the assembled bytes do not match the SHA-256 hash", async () => {
+  const content = Buffer.from("expected\n");
+  const { error, written } = await downloadManifestFile({
+    content,
+    isBinary: false,
+    sha256Hash: sha256Hex(Buffer.from("something else\n")),
+    transferBody: gzipSync(content),
+  });
+
+  assert.match(error?.message ?? "", /does not match its SHA-256 hash/);
+  assert.equal(written, null);
+});
+
+test("Tier 2 manifest-backed download writes nothing when a text file's transfer is not gzip", async () => {
+  const content = Buffer.from("plain text where gzip was expected\n");
+  const { error, written } = await downloadManifestFile({ content, isBinary: false, transferBody: content });
+
+  assert.match(error?.message ?? "", /could not be decompressed/);
+  assert.equal(written, null);
 });
 
 test("Tier 2 transfer honors cancellation signals", async () => {
@@ -572,6 +772,11 @@ function jsonResponse(body, headers = {}, status = 200) {
     },
     status,
   });
+}
+
+/** Returns the lowercase hex SHA-256 of the given bytes. */
+function sha256Hex(bytes) {
+  return createHash("sha256").update(bytes).digest("hex");
 }
 
 function textResponse(body, headers = {}, status = 200) {

@@ -6,6 +6,7 @@ open Grace.Actors.Extensions.ActorProxy
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Server.ApplicationContext
+open Grace.Server.Security
 open Grace.Server.Services
 open Grace.Shared
 open Grace.Shared.Extensions
@@ -24,7 +25,6 @@ open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server review behavior and supporting helpers.
@@ -33,8 +33,6 @@ module Review =
     type Validations<'T when 'T :> ReviewParameters> = 'T -> ValueTask<Result<unit, ReviewError>> array
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Review.Server")
-
-    let activitySource = new ActivitySource("Review")
 
     /// Resolves resolve candidate promotion set with data from request or repository state.
     let private resolveCandidatePromotionSetWith
@@ -68,8 +66,8 @@ module Review =
                     return Error graceError
         }
 
-    /// Resolves resolve promotion set by id data from request or repository state.
-    let private resolvePromotionSetById (context: HttpContext) (promotionSetId: Guid) =
+    /// Resolves a PromotionSet only when the caller can observe its durable visibility scope.
+    let private resolveObservablePromotionSetById (context: HttpContext) (promotionSetId: Guid) =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
@@ -78,7 +76,13 @@ module Review =
 
             if exists then
                 let! promotionSet = actorProxy.Get correlationId
-                return Option.Some promotionSet
+
+                if promotionSet.PromotionSetId = PromotionSetId.Empty then
+                    return Option.None
+                else
+                    let! isObservable = Grace.Server.PromotionSet.canObservePromotionSet context promotionSet
+
+                    if isObservable then return Option.Some promotionSet else return Option.None
             else
                 return Option.None
         }
@@ -86,7 +90,7 @@ module Review =
     /// Resolves resolve candidate projection context data from request or repository state.
     let private resolveCandidateProjectionContext (context: HttpContext) (parameters: CandidateProjectionParameters) =
         task {
-            match! resolveCandidatePromotionSetWith (resolvePromotionSetById context) parameters with
+            match! resolveCandidatePromotionSetWith (resolveObservablePromotionSetById context) parameters with
             | Error error -> return Error error
             | Ok (_, normalizedCandidateId, promotionSet) ->
                 let identity =
@@ -100,8 +104,8 @@ module Review =
                 return Ok(identity, promotionSet)
         }
 
-    /// Gets try get queue for promotion set data needed by the server flow.
-    let private tryGetQueueForPromotionSet (context: HttpContext) (promotionSet: PromotionSetDto) =
+    /// Read the queue before filtering its entries for the current caller.
+    let internal tryGetQueueForPromotionSet (context: HttpContext) (promotionSet: PromotionSetDto) =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
@@ -109,10 +113,113 @@ module Review =
             let! exists = actorProxy.Exists correlationId
 
             if exists then
-                let! queue = actorProxy.Get correlationId
+                let! queueJson = actorProxy.GetForRoute correlationId
+                let queue = deserialize<PromotionQueue> queueJson
                 return Option.Some queue
             else
                 return Option.None
+        }
+
+    /// Copies the owning PromotionSet id and its visibility facts onto review event metadata at creation, so public
+    /// fanout re-checks that PromotionSet without inferring it from the event payload or actor id.
+    let internal inheritPromotionSetVisibilityMetadata (metadata: EventMetadata) (promotionSet: PromotionSetDto) =
+        metadata.Properties[ nameof PromotionSetId ] <- $"{promotionSet.PromotionSetId}"
+        metadata.Properties[ "InheritedVisibility" ] <- $"{promotionSet.Visibility}"
+        metadata.Properties[ "InheritedOwnership" ] <- $"{promotionSet.Ownership}"
+
+        promotionSet.CreatorUserId
+        |> Option.iter (fun creatorUserId -> metadata.Properties[ "InheritedCreatorUserId" ] <- $"{creatorUserId}")
+
+        metadata
+
+    /// Applies the queue route's caller-visible projection before review snapshots serialize queue fields.
+    let internal projectQueueForReviewSnapshot
+        (queue: PromotionQueue)
+        (observablePromotionSetIds: PromotionSetId list)
+        (observableRunningPromotionSetId: PromotionSetId option)
+        =
+        let allAffectedWorkVisible =
+            let queuedIds = if isNull (box queue.PromotionSetIds) then [] else queue.PromotionSetIds
+
+            let queuedWorkVisible =
+                queuedIds.Length = observablePromotionSetIds.Length
+                && queuedIds
+                   |> List.forall (fun promotionSetId ->
+                       observablePromotionSetIds
+                       |> List.contains promotionSetId)
+
+            let runningWorkVisible =
+                match queue.RunningPromotionSetId with
+                | Option.Some promotionSetId -> observableRunningPromotionSetId = Option.Some promotionSetId
+                | Option.None -> true
+
+            queuedWorkVisible && runningWorkVisible
+
+        let visibleState =
+            match observableRunningPromotionSetId with
+            | Option.Some _ -> QueueState.Running
+            | Option.None when observablePromotionSetIds.IsEmpty -> QueueState.Idle
+            | Option.None when allAffectedWorkVisible ->
+                match queue.State with
+                | QueueState.Paused -> QueueState.Paused
+                | QueueState.Degraded -> QueueState.Degraded
+                | _ -> QueueState.Idle
+            | Option.None -> QueueState.Idle
+
+        let visibleUpdatedAt =
+            match visibleState with
+            | QueueState.Idle when observableRunningPromotionSetId.IsNone -> Option.None
+            | QueueState.Paused
+            | QueueState.Degraded when allAffectedWorkVisible -> if isNull (box queue.UpdatedAt) then Option.None else queue.UpdatedAt
+            | QueueState.Running -> if isNull (box queue.UpdatedAt) then Option.None else queue.UpdatedAt
+            | _ -> Option.None
+
+        if observablePromotionSetIds.IsEmpty
+           && observableRunningPromotionSetId.IsNone then
+            PromotionQueue.Default
+        else
+            { queue with
+                PromotionSetIds = observablePromotionSetIds
+                RunningPromotionSetId = observableRunningPromotionSetId
+                State = visibleState
+                UpdatedAt = visibleUpdatedAt
+            }
+
+    /// Loads the target queue and removes private PromotionSet work the current caller cannot observe.
+    let private getCallerVisibleQueueForPromotionSet (context: HttpContext) (promotionSet: PromotionSetDto) =
+        task {
+            match! tryGetQueueForPromotionSet context promotionSet with
+            | Option.None -> return Option.None
+            | Option.Some queue ->
+                let queuedPromotionSetIds = if isNull (box queue.PromotionSetIds) then [] else queue.PromotionSetIds
+                let observablePromotionSetIds = ResizeArray<PromotionSetId>()
+                let queuedPromotionSetIdArray = queuedPromotionSetIds |> List.toArray
+                let mutable index = 0
+
+                while index < queuedPromotionSetIdArray.Length do
+                    let queuedPromotionSetId = queuedPromotionSetIdArray[index]
+                    let! observablePromotionSet = resolveObservablePromotionSetById context queuedPromotionSetId
+
+                    if observablePromotionSet.IsSome then
+                        observablePromotionSetIds.Add queuedPromotionSetId
+
+                    index <- index + 1
+
+                let! observableRunningPromotionSetId =
+                    match queue.RunningPromotionSetId with
+                    | Option.Some runningPromotionSetId ->
+                        task {
+                            let! observablePromotionSet = resolveObservablePromotionSetById context runningPromotionSetId
+
+                            return
+                                observablePromotionSet
+                                |> Option.map (fun _ -> runningPromotionSetId)
+                        }
+                    | Option.None -> Task.FromResult Option.None
+
+                return
+                    projectQueueForReviewSnapshot queue (observablePromotionSetIds |> Seq.toList) observableRunningPromotionSetId
+                    |> Option.Some
         }
 
     /// Loads review notes and checkpoints associated with a candidate promotion set.
@@ -648,6 +755,7 @@ module Review =
                 ]
                 reviewDiagnostics
 
+        // These describe a lookup Grace doesn't have, so nobody can act on them and they never become blockers.
         let workItemDiagnostics =
             [
                 "Work item reverse lookup is not available for candidate projections."
@@ -679,8 +787,7 @@ module Review =
 
         let diagnosticBlockers =
             (queueDiagnostics
-             @ validationDiagnostics
-               @ reviewDiagnostics @ workItemDiagnostics)
+             @ validationDiagnostics @ reviewDiagnostics)
             |> List.distinct
             |> List.sort
             |> List.map (fun diagnostic ->
@@ -819,7 +926,24 @@ module Review =
 
     /// Resolves resolve candidate identity projection data from request or repository state.
     let internal resolveCandidateIdentityProjection (context: HttpContext) (parameters: ResolveCandidateIdentityParameters) =
-        resolveCandidateIdentityProjectionWith (resolvePromotionSetById context) parameters
+        resolveCandidateIdentityProjectionWith (resolveObservablePromotionSetById context) parameters
+
+    /// Loads the PromotionSet named by review parameters before review-note reads or mutations touch private state.
+    let private requireObservableReviewPromotionSet (context: HttpContext) (parameters: #ReviewParameters) =
+        task {
+            let correlationId = getCorrelationId context
+            let promotionSetId = Guid.Parse(parameters.PromotionSetId)
+            let! promotionSet = resolveObservablePromotionSetById context promotionSetId
+
+            match promotionSet with
+            | Option.Some promotionSet -> return Ok promotionSet
+            | Option.None ->
+                return
+                    Error(
+                        (GraceError.Create "PromotionSet does not exist." correlationId)
+                            .enhance (nameof PromotionSetId, promotionSetId)
+                    )
+        }
 
     /// Coordinates process command processing for Grace Server.
     let processCommand<'T when 'T :> ReviewParameters> (context: HttpContext) (validations: Validations<'T>) (command: 'T -> ValueTask<ReviewCommand>) =
@@ -830,7 +954,6 @@ module Review =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -839,10 +962,10 @@ module Review =
                 parameters.RepositoryId <- graceIds.RepositoryIdString
 
                 /// Coordinates handle command processing for Grace Server.
-                let handleCommand promotionSetId cmd =
+                let handleCommand promotionSetId promotionSet cmd =
                     task {
                         let actorProxy = Review.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
-                        let metadata = createMetadata context
+                        let metadata = inheritPromotionSetVisibilityMetadata (createMetadata context) promotionSet
 
                         match! actorProxy.Handle cmd metadata with
                         | Ok graceReturnValue ->
@@ -877,7 +1000,20 @@ module Review =
                 if validationsPassed then
                     let! cmd = command parameters
                     let promotionSetId = Guid.Parse(parameters.PromotionSetId)
-                    return! handleCommand promotionSetId cmd
+
+                    match! requireObservableReviewPromotionSet context parameters with
+                    | Ok promotionSet -> return! handleCommand promotionSetId promotionSet cmd
+                    | Error graceError ->
+                        graceError
+                            .enhance(parameterDictionary)
+                            .enhance(nameof OwnerId, graceIds.OwnerId)
+                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                            .enhance("Command", commandName)
+                            .enhance ("Path", context.Request.Path.Value)
+                        |> ignore
+
+                        return! context |> result400BadRequest graceError
                 else
                     let! error = validationResults |> getFirstError
                     let errorMessage = ReviewError.getErrorMessage error
@@ -909,7 +1045,9 @@ module Review =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process query processing for Grace Server.
@@ -920,7 +1058,6 @@ module Review =
         (query: QueryResult<IReviewActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -931,19 +1068,32 @@ module Review =
 
                 if validationsPassed then
                     let promotionSetId = Guid.Parse(parameters.PromotionSetId)
-                    let actorProxy = Review.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
-                    let! queryResult = query context 0 actorProxy
 
-                    let graceReturnValue =
-                        (GraceReturnValue.Create queryResult correlationId)
+                    match! requireObservableReviewPromotionSet context parameters with
+                    | Error graceError ->
+                        graceError
                             .enhance(parameterDictionary)
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance(nameof PromotionSetId, promotionSetId)
                             .enhance ("Path", context.Request.Path.Value)
+                        |> ignore
 
-                    return! context |> result200Ok graceReturnValue
+                        return! context |> result400BadRequest graceError
+                    | Ok _ ->
+                        let actorProxy = Review.CreateActorProxy promotionSetId graceIds.RepositoryId correlationId
+                        let! queryResult = query context 0 actorProxy
+
+                        let graceReturnValue =
+                            (GraceReturnValue.Create queryResult correlationId)
+                                .enhance(parameterDictionary)
+                                .enhance(nameof OwnerId, graceIds.OwnerId)
+                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                .enhance(nameof PromotionSetId, promotionSetId)
+                                .enhance ("Path", context.Request.Path.Value)
+
+                        return! context |> result200Ok graceReturnValue
                 else
                     let! error = validationResults |> getFirstError
                     let errorMessage = ReviewError.getErrorMessage error
@@ -967,7 +1117,9 @@ module Review =
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Packages the outcome of a candidate action with its projection identity, applied operations, and diagnostics.
@@ -995,16 +1147,21 @@ module Review =
         result
 
     /// Implements execute candidate retry for the server request pipeline.
-    let private executeCandidateRetry (context: HttpContext) (identity: CandidateIdentityProjection) (promotionSet: PromotionSetDto) =
+    let internal executeCandidateRetry (context: HttpContext) (identity: CandidateIdentityProjection) (promotionSet: PromotionSetDto) =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
-            let metadata = createMetadata context
+            let metadata = inheritPromotionSetVisibilityMetadata (createMetadata context) promotionSet
 
             let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSet.PromotionSetId graceIds.RepositoryId correlationId
 
             match! promotionSetActorProxy.Handle (PromotionSetCommand.RecomputeStepsIfStale(Option.Some "candidate retry")) metadata with
             | Error error -> return Error error
+            | Ok result when
+                result.Properties.ContainsKey("Status")
+                && string result.Properties["Status"] = "Succeeded"
+                ->
+                return Ok(createCandidateActionResult identity "retry" [] [ result.ReturnValue ])
             | Ok _ ->
                 let queueActorProxy = PromotionQueue.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
                 let mutable appliedOperations = [ "PromotionSet.RecomputeStepsIfStale" ]
@@ -1025,7 +1182,13 @@ module Review =
                                     GraceError.Create "Candidate retry requires queue initialization, but policy snapshot context is unavailable." correlationId
                                 )
                         else
-                            match! queueActorProxy.Handle (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId)) metadata
+                            // The queue handles each CorrelationId once, so Initialize can't share the one Enqueue uses.
+                            let initializeMetadata = { metadata with CorrelationId = $"{correlationId}:initialize" }
+
+                            match!
+                                queueActorProxy.Handle
+                                    (PromotionQueueCommand.Initialize(promotionSet.TargetBranchId, snapshot.PolicySnapshotId))
+                                    initializeMetadata
                                 with
                             | Error error -> return Error error
                             | Ok _ ->
@@ -1054,7 +1217,7 @@ module Review =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
-            let metadata = createMetadata context
+            let metadata = inheritPromotionSetVisibilityMetadata (createMetadata context) promotionSet
             let queueActorProxy = PromotionQueue.CreateActorProxy promotionSet.TargetBranchId graceIds.RepositoryId correlationId
             let! queueExists = queueActorProxy.Exists correlationId
 
@@ -1073,7 +1236,7 @@ module Review =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
-            let metadata = createMetadata context
+            let metadata = inheritPromotionSetVisibilityMetadata (createMetadata context) promotionSet
             let promotionSetActorProxy = PromotionSet.CreateActorProxy promotionSet.PromotionSetId graceIds.RepositoryId correlationId
 
             let gateReason = $"candidate gate rerun ({gateName.Trim()})"
@@ -1126,7 +1289,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (ResolveCandidateIdentityParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets candidate projection details from PromotionSet, Queue, and Review sources.
@@ -1148,7 +1313,7 @@ module Review =
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
                     | Ok (identity, promotionSet) ->
-                        let! queue = tryGetQueueForPromotionSet context promotionSet
+                        let! queue = getCallerVisibleQueueForPromotionSet context promotionSet
                         let! reviewNotes, _ = getReviewStateForPromotionSet context promotionSet.PromotionSetId
                         let projection = buildCandidateProjectionSnapshot identity promotionSet queue reviewNotes
 
@@ -1163,7 +1328,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets deterministic required actions for a candidate.
@@ -1185,7 +1352,7 @@ module Review =
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
                     | Ok (identity, promotionSet) ->
-                        let! queue = tryGetQueueForPromotionSet context promotionSet
+                        let! queue = getCallerVisibleQueueForPromotionSet context promotionSet
                         let! reviewNotes, _ = getReviewStateForPromotionSet context promotionSet.PromotionSetId
                         let snapshot = buildCandidateProjectionSnapshot identity promotionSet queue reviewNotes
 
@@ -1206,7 +1373,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets candidate attestation state from policy and review checkpoint contexts.
@@ -1265,7 +1434,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets a unified review report for candidate-first reviewer workflows.
@@ -1287,7 +1458,7 @@ module Review =
                         let candidateError = enrichCandidateError context parameters error
                         return! context |> result400BadRequest candidateError
                     | Ok (identity, promotionSet) ->
-                        let! queue = tryGetQueueForPromotionSet context promotionSet
+                        let! queue = getCallerVisibleQueueForPromotionSet context promotionSet
                         let! reviewNotes, checkpoints = getReviewStateForPromotionSet context promotionSet.PromotionSetId
                         let snapshot = buildCandidateProjectionSnapshot identity promotionSet queue reviewNotes
                         let report = buildReviewReport identity promotionSet snapshot reviewNotes checkpoints
@@ -1303,7 +1474,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Retries a candidate by recomputing the PromotionSet and re-enqueueing queue work.
@@ -1341,7 +1514,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Cancels queued candidate processing through queue dequeue semantics.
@@ -1379,7 +1554,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateProjectionParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Reruns a candidate gate through deterministic backend recomputation semantics.
@@ -1424,7 +1601,9 @@ module Review =
                         GraceError.CreateWithException ex String.Empty correlationId
                         |> enrichCandidateError context (CandidateGateRerunParameters())
 
-                    return! context |> result500ServerError candidateError
+                    return!
+                        context
+                        |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex candidateError
             }
 
     /// Gets review notes.
@@ -1465,19 +1644,13 @@ module Review =
                         String.isNotEmpty parameters.PolicySnapshotId ReviewError.InvalidPolicySnapshotId
                     |]
 
-                /// Implements command for the server request pipeline.
+                /// Credit the mapped Grace user even when the authenticated identity has no display name.
                 let command (parameters: ReviewCheckpointParameters) =
                     let promotionSetId = Guid.Parse(parameters.PromotionSetId)
 
-                    let principal =
-                        if
-                            isNull context.User
-                            || isNull context.User.Identity
-                            || String.IsNullOrEmpty(context.User.Identity.Name)
-                        then
-                            Constants.GraceSystemUser
-                        else
-                            context.User.Identity.Name
+                    let reviewer =
+                        PrincipalMapper.tryGetUserId context.User
+                        |> Option.defaultValue Constants.GraceSystemUser
 
                     let checkpoint =
                         {
@@ -1485,7 +1658,7 @@ module Review =
                             PromotionSetId = Option.Some promotionSetId
                             ReviewedUpToReferenceId = Guid.Parse(parameters.ReviewedUpToReferenceId)
                             PolicySnapshotId = PolicySnapshotId parameters.PolicySnapshotId
-                            Reviewer = UserId principal
+                            Reviewer = UserId reviewer
                             Timestamp = getCurrentInstant ()
                         }
 
@@ -1537,13 +1710,4 @@ module Review =
 
                 context.Items[ "Command" ] <- nameof ResolveFinding
                 return! processCommand context validations command
-            }
-
-    /// Requests deeper analysis (placeholder).
-    let Deepen: HttpHandler =
-        fun (_next: HttpFunc) (context: HttpContext) ->
-            task {
-                let correlationId = getCorrelationId context
-                let graceError = GraceError.Create "Deepen is not implemented yet." correlationId
-                return! context |> result400BadRequest graceError
             }

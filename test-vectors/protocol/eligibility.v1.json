@@ -13,7 +13,6 @@
       "kind": "text",
       "uncompressedSize": 1048575,
       "compressedSize": 1024,
-      "containsNulWithinBinaryScanWindow": false,
       "expectedReferenceType": "WholeFileContent"
     },
     {
@@ -21,7 +20,6 @@
       "kind": "binary",
       "uncompressedSize": 1048575,
       "compressedSize": null,
-      "containsNulWithinBinaryScanWindow": true,
       "expectedReferenceType": "WholeFileContent"
     },
     {
@@ -29,7 +27,6 @@
       "kind": "binary",
       "uncompressedSize": 1048576,
       "compressedSize": null,
-      "containsNulWithinBinaryScanWindow": true,
       "expectedReferenceType": "FileManifest"
     },
     {
@@ -37,7 +34,6 @@
       "kind": "text",
       "uncompressedSize": 2097152,
       "compressedSize": 1048575,
-      "containsNulWithinBinaryScanWindow": false,
       "expectedReferenceType": "WholeFileContent"
     },
     {
@@ -45,17 +41,7 @@
       "kind": "text",
       "uncompressedSize": 2097152,
       "compressedSize": 1048576,
-      "containsNulWithinBinaryScanWindow": false,
       "expectedReferenceType": "FileManifest"
-    },
-    {
-      "name": "nul-after-scan-window-is-not-binary-by-itself",
-      "kind": "text",
-      "uncompressedSize": 2097152,
-      "compressedSize": 1024,
-      "containsNulWithinBinaryScanWindow": false,
-      "nulOffset": 8192,
-      "expectedReferenceType": "WholeFileContent"
     }
   ]
 }

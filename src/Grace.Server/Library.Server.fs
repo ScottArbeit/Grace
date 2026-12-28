@@ -15,6 +15,7 @@ open Grace.Types.UploadSession
 open Grace.Types.Usage
 open Grace.Types.Authorization
 open Microsoft.AspNetCore.Http
+open Microsoft.AspNetCore.SignalR
 open Microsoft.Extensions.DependencyInjection
 open NodaTime
 open System
@@ -265,7 +266,7 @@ module Library =
 
                     occupied <-
                         directoryVersionOwnsRoot normalizedRoot rootDirectory.DirectoryVersion
-                        || descendants
+                        || descendants.Value
                            |> Array.exists (fun directory -> directoryVersionOwnsRoot normalizedRoot directory.DirectoryVersion)
 
             return not occupied
@@ -351,7 +352,15 @@ module Library =
                            outgoingSystemEmpty
                            correlationId
                     with
-                | Ok result -> return! ok context result
+                | Ok result ->
+                    let clients () =
+                        context
+                            .RequestServices
+                            .GetRequiredService<IHubContext<Notification.NotificationHub, Notification.IGraceClientConnection>>()
+                            .Clients
+
+                    do! Notification.notifyLibraryCatalogChanged clients ids.RepositoryId result.Outcome
+                    return! ok context result
                 | Error reason -> return! refusal context reason
             }
 
@@ -591,7 +600,13 @@ module Library =
 
                         fileVersion.ContentReference <- FileContentReference.FileManifest location.Manifest
 
-                        match! NormalFileMaterialization.materializeBytes repository location.AuthorizedScope fileVersion correlationId context.RequestAborted
+                        match!
+                            Grace.Actors.NormalFileMaterialization.materializeBytes
+                                repository
+                                location.AuthorizedScope
+                                fileVersion
+                                correlationId
+                                context.RequestAborted
                             with
                         | Error _ -> return! Services.result404NotFound context
                         | Ok bytes ->

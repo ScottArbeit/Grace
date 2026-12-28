@@ -1013,7 +1013,7 @@ function New-FakeGet($Status, [string] $Content, [string] $Throw) {
 # - Auth.Me returns GraceReturnValue.Create of AuthInfo (Auth.Server.fs:92-112, Common.Types.fs:1098-1112), so the
 #   envelope is ReturnValue, EventTime, CorrelationId, and an empty Properties, and AuthInfo is GraceUserId, Claims, and
 #   RawClaims (Auth.Server.fs:25), all PascalCase: Grace sets no naming policy (Constants.Shared.fs:56).
-# - Giraffe writes it with Constants.JsonSerializerOptions (Startup.Server.fs:2266-2267, Services.Server.fs:131), which
+# - Giraffe writes it with Constants.JsonSerializerOptions (Startup.Server.fs:2266-2267, Services.returnResult), which
 #   adds FSharp.SystemTextJson's converter, writing each (string * string) tuple as a two-string array, and NodaTime's,
 #   writing EventTime as an ISO-8601 UTC Instant (Constants.Shared.fs:45-63).
 # - TestAuth adds only grace_user_id for a request with no x-grace-claims or x-grace-groups header (TestAuth.Server.fs:39-61),
@@ -1345,7 +1345,7 @@ function Test-OnlyConfigAdded($Run) {
 $realWriter = { param($Work) Initialize-GateCliConfig -Directory $Work -ServerUri $stackUri }
 
 Assert-Holds '15a: the source fixture found GraceConfiguration''s members, its derived paths, and the configuration version' {
-  $members.Count -eq 28 -and ($derived -join ',') -ceq 'RootDirectory,GraceDirectory,ObjectDirectory,GraceStatusFile,GraceObjectCacheFile,DirectoryVersionCache,ConfigurationDirectory' -and
+  $members.Count -eq [regex]::Matches($classText, '(?m)^\s*member val ').Count -and ($derived -join ',') -ceq 'RootDirectory,GraceDirectory,ObjectDirectory,GraceStatusFile,GraceObjectCacheFile,DirectoryVersionCache,ConfigurationDirectory' -and
   $configurationVersion -ceq '0.1' -and $members['Prefetch'].Initializer -ceq '[| String.Empty |]' -and
   $constantsSource.Contains('JsonSerializerOptions.DefaultIgnoreCondition <- JsonIgnoreCondition.WhenWritingDefault') -and
   $constantsSource.Contains('.WithUnionTagNamingPolicy(JsonNamingPolicy.CamelCase)') -and $constantsSource.Contains('||| JsonUnionEncoding.UnwrapFieldlessTags') -and

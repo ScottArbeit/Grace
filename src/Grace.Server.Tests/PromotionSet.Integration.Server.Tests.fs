@@ -69,9 +69,7 @@ module private PromotionSetIntegrationHelpers =
     let assertEventSequence (body: string) (promotionSetId: string) (expectedNames: string array) =
         use document = JsonDocument.Parse(body)
 
-        let returnValue =
-            document.RootElement
-            |> requireProperty "ReturnValue"
+        let returnValue = document.RootElement |> requireProperty "ReturnValue"
 
         let eventNames =
             returnValue.EnumerateArray()
@@ -87,23 +85,54 @@ module private PromotionSetIntegrationHelpers =
                 let metadata = eventEnvelope |> requireProperty "Metadata"
                 let properties = metadata |> requireProperty "Properties"
 
-                (properties |> requireProperty "ActorId")
-                    .GetString())
+                (properties |> requireProperty "ActorId").GetString())
             |> Seq.toArray
 
         Assert.That(eventNames, Is.EqualTo<string array>(expectedNames))
         Assert.That(actorIds |> Array.forall ((=) promotionSetId), Is.True)
 
+    /// Asserts a PromotionSet DTO response serialized successfully with authoritative route identity and visibility metadata.
+    let assertPromotionSetDtoPayload
+        (body: string)
+        (promotionSetId: string)
+        (ownerId: string)
+        (organizationId: string)
+        (repositoryId: string)
+        (targetBranchId: string)
+        =
+        use document = JsonDocument.Parse(body)
+
+        let returnValue = document.RootElement |> requireProperty "ReturnValue"
+
+        let className = (returnValue |> requireProperty "Class").GetString()
+
+        Assert.That(className, Is.EqualTo("PromotionSetDto"))
+
+        Assert.That((returnValue |> requireProperty "PromotionSetId").GetString(), Is.EqualTo(promotionSetId), body)
+
+        Assert.That((returnValue |> requireProperty "OwnerId").GetString(), Is.EqualTo(ownerId), body)
+
+        Assert.That((returnValue |> requireProperty "OrganizationId").GetString(), Is.EqualTo(organizationId), body)
+
+        Assert.That((returnValue |> requireProperty "RepositoryId").GetString(), Is.EqualTo(repositoryId), body)
+
+        Assert.That((returnValue |> requireProperty "TargetBranchId").GetString(), Is.EqualTo(targetBranchId), body)
+
+        returnValue |> requireProperty "Visibility" |> ignore
+
+        returnValue |> requireProperty "Ownership" |> ignore
+
+        returnValue |> requireProperty "Status" |> ignore
+
     /// Gets promotion set from the running test server.
-    let getPromotionSetAsync repositoryId promotionSetId =
+    let getPromotionSetAsync repositoryId promotionSetId targetBranchId =
         task {
             let parameters = scoped (GetPromotionSetParameters()) repositoryId promotionSetId
             let! body = postOkAsync "/promotion-set/get" parameters
 
-            let dto =
-                (deserialize<GraceReturnValue<PromotionSetDto>> body)
-                    .ReturnValue
+            let dto = (deserialize<GraceReturnValue<PromotionSetDto>> body).ReturnValue
 
+            assertPromotionSetDtoPayload body promotionSetId ownerId organizationId repositoryId targetBranchId
             Assert.That(dto.PromotionSetId, Is.EqualTo(Guid.Parse promotionSetId))
             Assert.That(dto.RepositoryId, Is.EqualTo(Guid.Parse repositoryId))
             return dto
@@ -151,11 +180,11 @@ module private PromotionSetIntegrationHelpers =
         let parameters = scoped (ApplyPromotionSetParameters()) repositoryId promotionSetId
         postBadRequestContainsAsync "/promotion-set/apply" parameters expectedText
 
-    /// Requires conflict resolution to reject a failed set before processing any decisions.
+    /// Requires conflict resolution to reject a set that is not blocked.
     let resolveConflictsBadRequestAsync repositoryId promotionSetId stepId =
         let parameters = scoped (ResolvePromotionSetConflictsParameters()) repositoryId promotionSetId
         parameters.StepId <- stepId
-        parameters.StepsComputationAttempt <- 1
+        parameters.BlockedCorrelationId <- "previous-block"
 
         parameters.Decisions <-
             [
@@ -174,46 +203,26 @@ module private PromotionSetIntegrationHelpers =
             return ()
         }
 
-    /// Compute a single-step set and return the state recorded before any competing writer runs.
-    let computeAsync repositoryId targetId input =
-        task {
-            let! id = createAsync repositoryId targetId
-            let update = scoped (UpdatePromotionSetInputPromotionsParameters()) repositoryId id
-            update.PromotionPointers <- [ input ]
-            let! _ = postOkAsync "/promotion-set/update-input-promotions" update
-            return! getPromotionSetAsync repositoryId id
-        }
-
-    /// Apply through the normal server route and read back the durable attempt and its chosen base.
-    let applyAsync repositoryId (computed: PromotionSetDto) =
-        task {
-            let id = string computed.PromotionSetId
-            let! _ = postOkAsync "/promotion-set/apply" (scoped (ApplyPromotionSetParameters()) repositoryId id)
-            return! getPromotionSetAsync repositoryId id
-        }
-
 /// Builds run-owned Branches and synthetic content for the PromotionSet input and base tests. Every Branch is new, so
 /// the fixture's shared `main` never changes.
 module private PromotionBaseHelpers =
-    /// Reads one file's bytes through `/storage/getDownloadUri`. The fixture stores files gzipped, as the CLI does.
-    let downloadFileAsync (repositoryId: string) (file: FileVersion) =
+    /// Reads one file's bytes in `referenceId` through `/storage/getDownloadUri`. The fixture stores files gzipped, as the CLI does.
+    let downloadFileAsync (repositoryId: string) (referenceId: ReferenceId) (file: FileVersion) =
         task {
             let parameters = Parameters.Storage.GetDownloadUriParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
-            parameters.FileVersion <- file
+            parameters.ReferenceId <- referenceId
+            parameters.RelativePath <- file.RelativePath
+            parameters.Sha256Hash <- file.Sha256Hash
+            parameters.Blake3Hash <- file.Blake3Hash
             parameters.CorrelationId <- generateCorrelationId ()
             use! response = Client.PostAsync("/storage/getDownloadUri", createJsonContent parameters)
             let! downloadUri = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), downloadUri)
 
-            let! content =
-                Azure
-                    .Storage
-                    .Blobs
-                    .BlobClient(Uri(downloadUri))
-                    .DownloadContentAsync()
+            let! content = Azure.Storage.Blobs.BlobClient(Uri(downloadUri)).DownloadContentAsync()
 
             use compressed = content.Value.Content.ToStream()
             use gzip = new IO.Compression.GZipStream(compressed, IO.Compression.CompressionMode.Decompress)
@@ -304,130 +313,93 @@ module private PromotionBaseHelpers =
             return promotionSetId, response.StatusCode, body
         }
 
-    /// Asserts a refused input: 400 with `expectedMessage`, the set not applied, and Apply refused with the same message.
-    let assertRefusedAsync (repositoryId: string) (promotionSetId: string) (status: HttpStatusCode) (body: string) (expectedMessage: string) =
+    /// Only an eligible, visible Promotion can reach base verification and leave a failed computation.
+    let assertRefusedAsync
+        (repositoryId: string)
+        (targetBranch: Branch.BranchDto)
+        (promotionSetId: string)
+        (status: HttpStatusCode)
+        (body: string)
+        (expectedMessage: string)
+        =
         task {
             Assert.That(status, Is.EqualTo(HttpStatusCode.BadRequest), body)
             Assert.That((deserialize<GraceError> body).Error, Is.EqualTo(expectedMessage), body)
 
-            let! promotionSet = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! promotionSet = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{targetBranch.BranchId}"
             Assert.That(promotionSet.Status, Is.Not.EqualTo(PromotionSetStatus.Succeeded))
 
-            let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId expectedMessage
-            return ()
+            if expectedMessage = Grace.Actors.PromotionSet.InputPromotionNotFoundMessage then
+                let! events = PromotionSetIntegrationHelpers.getEventsAsync repositoryId promotionSetId
+                PromotionSetIntegrationHelpers.assertEventSequence events promotionSetId [| "created" |]
+                Assert.That(promotionSet.Steps, Is.Empty)
+                Assert.That(promotionSet.Status, Is.EqualTo(PromotionSetStatus.Ready))
+                Assert.That(promotionSet.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.NotComputed))
+            else
+                Assert.That(promotionSet.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
+                let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId expectedMessage
+                return ()
         }
 
 /// Covers promotion set route scenarios.
 [<NonParallelizable>]
 type PromotionSetRouteIntegrationTests() =
 
-    /// A completed writer must survive Apply, even when it advanced the target without a PromotionSet terminal link.
-    [<TestCase("Assign")>]
-    [<TestCase("Promote")>]
-    [<TestCase("PromotionSet")>]
-    [<TestCase("Unchanged")>]
-    member _.ApplyUsesReceivingPromotionAtStart(writer: string) =
+    /// Apply recomputes on the second Assign and preserves its independent file.
+    [<Test>]
+    member _.ApplyRecomputesAfterASecondAssign() =
         task {
             let repositoryId = repositoryIds[0]
             let! target = PromotionBaseHelpers.createBranchAsync repositoryId "ApplyTarget"
             let targetId = string target.BranchId
-            let! initialFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "initial.txt" $"initial {Guid.NewGuid():N}"
-            let! initialRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ initialFile ]
-            let! initialId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" target initialRoot
-            let! before = BranchServerTestHelpers.getBranchAsync repositoryId targetId
-            let start = before.LatestPromotion
-            Assert.That(start.ReferenceId, Is.EqualTo(initialId))
-            Assert.That(start.DirectoryId, Is.EqualTo(initialRoot.DirectoryVersionId))
+            let! initial = BranchServerTestHelpers.uploadTextFileAsync repositoryId "initial.txt" $"initial {Guid.NewGuid():N}"
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ initial ]
+            let! startId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" target root
+            let! input = BranchServerTestHelpers.uploadTextFileAsync repositoryId "input.txt" $"input {Guid.NewGuid():N}"
+            let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repositoryId "Input" [ initial ] [ input ]
 
-            /// Each set carries an independent, verified addition to the original tree.
-            let computeAddition label addedFile =
-                task {
-                    let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repositoryId label [ initialFile ] [ addedFile ]
-
-                    let input =
+            let! setId, status, body =
+                PromotionBaseHelpers.submitInputsAsync
+                    repositoryId
+                    target
+                    [
                         {
                             BranchId = promotion.Receiving.BranchId
                             ReferenceId = promotion.PromotionReferenceId
                             DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
                         }
+                    ]
 
-                    let! computed = PromotionSetIntegrationHelpers.computeAsync repositoryId targetId input
-                    Assert.That(computed.Steps.Head.OriginalBasePromotionReferenceId, Is.EqualTo(promotion.BaseReferenceId))
-                    return computed
-                }
-
-            let! inputFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "input.txt" $"input {Guid.NewGuid():N}"
-            let! computed = computeAddition "Input" inputFile
-            let expected = ResizeArray<FileVersion>([ initialFile; inputFile ])
-
-            if writer <> "Unchanged" then
-                let! laterFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "target-later.txt" $"later {Guid.NewGuid():N}"
-                expected.Add laterFile
-
-                if writer = "PromotionSet" then
-                    let! other = computeAddition "Other" laterFile
-                    let! _ = PromotionSetIntegrationHelpers.applyAsync repositoryId other
-                    ()
-                else
-                    let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ initialFile; laterFile ]
-
-                    if writer = "Assign" then
-                        let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" target root
-                        ()
-                    else
-                        let! source = BranchServerTestHelpers.createBranchAsync repositoryId before $"Direct{Guid.NewGuid():N}"
-                        let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" source root
-                        let parameters = BranchServerTestHelpers.promoteParameters repositoryId before source start.ReferenceId (Guid.NewGuid()) root
-                        let! status, body = BranchServerTestHelpers.promoteAsync parameters
-                        Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
-
-                    let! advanced = BranchServerTestHelpers.getBranchAsync repositoryId targetId
-                    Assert.That(advanced.LatestPromotion.DirectoryId, Is.EqualTo(root.DirectoryVersionId))
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+            let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId targetId
+            Assert.That(computed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some startId))
+            let! later = BranchServerTestHelpers.uploadTextFileAsync repositoryId "later.txt" $"later {Guid.NewGuid():N}"
+            let! replacement = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ initial; later ]
+            let! replacementId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" target replacement
+            let expected = [ initial; input; later ]
 
             let! receiving = BranchServerTestHelpers.getBranchAsync repositoryId targetId
             let current = receiving.LatestPromotion
-            let moved = writer <> "Unchanged"
-            Assert.That(current.ReferenceId <> start.ReferenceId, Is.EqualTo(moved))
-            let! applied = PromotionSetIntegrationHelpers.applyAsync repositoryId computed
+            Assert.That(replacementId, Is.Not.EqualTo(startId))
+            Assert.That(current.ReferenceId, Is.EqualTo(replacementId))
+            Assert.That(current.DirectoryId, Is.EqualTo(replacement.DirectoryVersionId))
+            do! PromotionBaseHelpers.applyOkAsync repositoryId setId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId targetId
             let! after = BranchServerTestHelpers.getBranchAsync repositoryId targetId
             let terminal = after.LatestPromotion
             let! result = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId terminal.DirectoryId
 
-            let files =
-                result.DirectoryVersion.Files
-                |> Seq.map (fun file -> string file.RelativePath, file.Sha256Hash)
-                |> Map.ofSeq
+            /// Compare file paths and hashes independently of enumeration order.
+            let identity (file: FileVersion) = $"{file.RelativePath} {file.Sha256Hash}"
 
-            let paths = files.Keys |> String.concat ","
-
-            let expectedAttempt =
-                computed.StepsComputationAttempt
-                + (if moved then 1 else 0)
-
-            TestContext.Out.WriteLine(
-                $"writer={writer} initial={start.ReferenceId} receiving={current.ReferenceId} root={current.DirectoryId} terminal={terminal.ReferenceId} files={paths} attempts={computed.StepsComputationAttempt}/{applied.StepsComputationAttempt}"
-            )
-
-            Assert.Multiple (fun () ->
-                Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
-                Assert.That(terminal.ReferenceId, Is.Not.EqualTo(current.ReferenceId))
-                Assert.That(files.Count, Is.EqualTo(expected.Count))
-
-                for file in expected do
-                    Assert.That(files[string file.RelativePath], Is.EqualTo(file.Sha256Hash))
-
-                Assert.That(
-                    terminal.Links
-                    |> Seq.contains (ReferenceLinkType.BasedOn current.ReferenceId),
-                    Is.True
-                )
-
-                Assert.That(applied.StepsComputationAttempt, Is.EqualTo(expectedAttempt))
-                Assert.That(applied.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
-                Assert.That(applied.Steps.Head.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(current.DirectoryId))
-                Assert.That(computed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some start.ReferenceId)))
+            Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+            Assert.That(applied.StepsComputationAttempt, Is.EqualTo(computed.StepsComputationAttempt + 1))
+            Assert.That(applied.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some current.ReferenceId))
+            Assert.That(applied.Steps[0].ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(current.DirectoryId))
+            Assert.That(terminal.ReferenceId, Is.Not.EqualTo(current.ReferenceId))
+            Assert.That(terminal.Links |> Seq.contains (ReferenceLinkType.BasedOn current.ReferenceId), Is.True)
+            Assert.That(result.DirectoryVersion.Files |> Seq.map identity |> Seq.toList, Is.EquivalentTo(expected |> Seq.map identity |> Seq.toList))
         }
-
 
     /// Verifies the promotion set lifecycle preserves state events projection order and guarded mutations scenario.
     [<Test>]
@@ -437,12 +409,13 @@ type PromotionSetRouteIntegrationTests() =
             let targetBranchId = repositoryDefaultBranchIds[0]
             let! promotionSetId = PromotionSetIntegrationHelpers.createAsync repositoryId targetBranchId
 
-            let! created = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! created = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
             Assert.That(created.TargetBranchId, Is.EqualTo(Guid.Parse targetBranchId))
             Assert.That(created.Status, Is.EqualTo(PromotionSetStatus.Ready))
             Assert.That(created.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.NotComputed))
             Assert.That(created.Steps, Is.Empty)
             Assert.That(created.DeletedAt.IsNone, Is.True)
+
 
             let! recomputeBody = PromotionSetIntegrationHelpers.recomputeAsync repositoryId promotionSetId "hosted proof empty set"
 
@@ -460,40 +433,23 @@ type PromotionSetRouteIntegrationTests() =
 
             do! PromotionSetIntegrationHelpers.updateInputPromotionsAsync repositoryId promotionSetId [ firstPointer; secondPointer ]
 
-            let! updated = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
-            Assert.That(updated.Status, Is.EqualTo(PromotionSetStatus.Failed))
-            Assert.That(updated.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
-
-            Assert.That(
-                updated.Steps
-                |> List.map (fun step -> step.OriginalPromotion),
-                Is.EqualTo([ firstPointer; secondPointer ])
-            )
-
+            let! updated = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
+            Assert.That(updated.Status, Is.EqualTo(PromotionSetStatus.Ready))
+            Assert.That(updated.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.Computed))
+            Assert.That(updated.Steps, Is.Empty)
             Assert.That(updated.DeletedAt.IsNone, Is.True)
 
             let! eventsBeforeDelete = PromotionSetIntegrationHelpers.getEventsAsync repositoryId promotionSetId
 
-            PromotionSetIntegrationHelpers.assertEventSequence
-                eventsBeforeDelete
-                promotionSetId
-                [|
-                    "created"
-                    "recomputeStarted"
-                    "stepsUpdated"
-                    "inputPromotionsUpdated"
-                    "recomputeStarted"
-                    "recomputeFailed"
-                |]
+            PromotionSetIntegrationHelpers.assertEventSequence eventsBeforeDelete promotionSetId [| "created"; "recomputeStarted"; "stepsUpdated" |]
 
-            let! _ = PromotionSetIntegrationHelpers.resolveConflictsBadRequestAsync repositoryId promotionSetId (string updated.Steps[0].StepId)
-
-            let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId Grace.Actors.PromotionSet.InputPromotionNotFoundMessage
+            let! _ = PromotionSetIntegrationHelpers.resolveConflictsBadRequestAsync repositoryId promotionSetId (string (Guid.NewGuid()))
+            let! _ = PromotionSetIntegrationHelpers.applyBadRequestAsync repositoryId promotionSetId "PromotionSet does not have any steps to apply."
 
             do! PromotionSetIntegrationHelpers.deleteAsync repositoryId promotionSetId
-            let! deleted = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
-            Assert.That(deleted.Status, Is.EqualTo(PromotionSetStatus.Failed))
-            Assert.That(deleted.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.ComputeFailed))
+            let! deleted = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId targetBranchId
+            Assert.That(deleted.Status, Is.EqualTo(updated.Status))
+            Assert.That(deleted.StepsComputationStatus, Is.EqualTo(updated.StepsComputationStatus))
             Assert.That(deleted.Steps, Is.EqualTo(updated.Steps))
             Assert.That(deleted.DeletedAt.IsSome, Is.True)
             Assert.That(deleted.DeleteReason, Is.EqualTo("integration lifecycle cleanup"))
@@ -503,17 +459,148 @@ type PromotionSetRouteIntegrationTests() =
             PromotionSetIntegrationHelpers.assertEventSequence
                 eventsAfterDelete
                 promotionSetId
-                [|
-                    "created"
-                    "recomputeStarted"
-                    "stepsUpdated"
-                    "inputPromotionsUpdated"
-                    "recomputeStarted"
-                    "recomputeFailed"
-                    "recomputeStarted"
-                    "recomputeFailed"
-                    "logicalDeleted"
-                |]
+                [| "created"; "recomputeStarted"; "stepsUpdated"; "logicalDeleted" |]
+        }
+
+    /// Issue #1562: the first Apply on a Branch with an approval policy saves the whole ApprovalRequest and promotes
+    /// nothing. Once the required responder approves that request, the same Apply succeeds. The policy lives in
+    /// Grace.Server's memory and covers only the Branch made here, so it needs no cleanup.
+    [<Test>]
+    member _.ApplyAsksForApprovalAndSucceedsOnceTheRequiredResponderApproves() =
+        task {
+            let repositoryId = repositoryIds[0]
+            let! receiving, promotionSetId = EventingIntegrationHelpers.createVisiblePromotionSetAsync ()
+            let receivingId = $"{receiving.BranchId}"
+            let! before = BranchServerTestHelpers.getBranchAsync repositoryId receivingId
+
+            // Alice holds only the responder role. The test user, who applies, isn't the required responder.
+            let aliceId = $"{Guid.NewGuid()}"
+            do! BranchServerTestHelpers.grantBranchRoleAsync repositoryId receivingId aliceId "BranchApprovalResponder"
+            use alice = BranchServerTestHelpers.createClientWithUserId aliceId
+
+            let create = ApprovalTestHelpers.createPolicyParameters repositoryId receivingId
+            create.RequiredResponder <- $"user:{aliceId}"
+            create.TimeoutSeconds <- Nullable 3600
+            let! createBody = PromotionSetIntegrationHelpers.postOkAsync "/approval/policy/create" create
+
+            let policy = (deserialize<GraceReturnValue<Webhooks.ApprovalPolicy>> createBody).ReturnValue
+
+            let! _ =
+                PromotionSetIntegrationHelpers.postOkAsync
+                    "/approval/policy/enable"
+                    (ApprovalTestHelpers.showPolicyParameters repositoryId receivingId $"{policy.ApprovalPolicyId}")
+
+            let apply = ApplyPromotionSetParameters()
+            apply.OwnerId <- ownerId
+            apply.OrganizationId <- organizationId
+            apply.RepositoryId <- repositoryId
+            apply.PromotionSetId <- $"{promotionSetId}"
+            apply.CorrelationId <- generateCorrelationId ()
+            use! firstResponse = PromotionSetIntegrationHelpers.postAsync "/promotion-set/apply" (createJsonContent apply)
+            let! firstBody = firstResponse.Content.ReadAsStringAsync()
+            let firstError = (deserialize<GraceError> firstBody).Error
+
+            // Whatever the first Apply answers, it must not promote.
+            Assert.That(firstResponse.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), firstBody)
+            let! promotionSet = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId $"{promotionSetId}" receivingId
+            Assert.That(promotionSet.Status, Is.EqualTo(PromotionSetStatus.Ready), firstBody)
+            let! afterFirst = BranchServerTestHelpers.getBranchAsync repositoryId receivingId
+            Assert.That(afterFirst.LatestPromotion.ReferenceId, Is.EqualTo(before.LatestPromotion.ReferenceId), firstBody)
+
+            Assert.That(
+                firstError,
+                Is.EqualTo("Approval is required before apply can continue."),
+                $"The first Apply must save an ApprovalRequest and ask for approval. {firstBody}"
+            )
+
+            let expected =
+                { Webhooks.ApprovalRequest.Default with
+                    ApprovalPolicyId = policy.ApprovalPolicyId
+                    ApprovalPolicyVersion = policy.Version
+                    Subject = "promotion"
+                    Scope =
+                        { Webhooks.ApprovalScope.Default with
+                            OwnerId = Guid.Parse ownerId
+                            OrganizationId = Guid.Parse organizationId
+                            RepositoryId = Guid.Parse repositoryId
+                            TargetBranchId = receiving.BranchId
+                            PromotionSetId = Option.Some promotionSetId
+                            StepsComputationAttempt = Option.Some promotionSet.StepsComputationAttempt
+                            ApprovalPolicyId = Option.Some policy.ApprovalPolicyId
+                            ApprovalPolicyVersion = Option.Some policy.Version
+                        }
+                    RequiredResponder = $"user:{aliceId}"
+                    CreatedBy = UserId testUserId
+                }
+
+            let requestId = $"{Grace.Server.ApprovalStore.buildGeneratedApprovalRequestId expected}"
+            Assert.That(firstBody, Does.Contain(requestId), "Apply must name the saved ApprovalRequest.")
+
+            /// Posts one ApprovalRequest route as Alice and requires success.
+            let postAsAlice (route: string) parameters =
+                task {
+                    use! response = alice.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
+                    return body
+                }
+
+            let! shownBody =
+                postAsAlice
+                    "/approval/request/show"
+                    (ApprovalTestHelpers.requestParameters<Parameters.Approval.ShowApprovalRequestParameters> repositoryId receivingId requestId)
+
+            let saved = (deserialize<GraceReturnValue<Webhooks.ApprovalRequest>> shownBody).ReturnValue
+
+            Assert.That(
+                saved,
+                Is.EqualTo
+                    { expected with
+                        ApprovalRequestId = Guid.Parse requestId
+                        CreatedAt = saved.CreatedAt
+                        ExpiresAt = Option.Some(saved.CreatedAt.Plus(NodaTime.Duration.FromSeconds 3600.0))
+                    }
+            )
+
+            let approve = ApprovalTestHelpers.requestParameters<Parameters.Approval.ApproveApprovalRequestParameters> repositoryId receivingId requestId
+            approve.Reason <- "looks good"
+            let! approvedBody = postAsAlice "/approval/request/approve" approve
+
+            let approved = (deserialize<GraceReturnValue<Webhooks.ApprovalRequest>> approvedBody).ReturnValue
+
+            Assert.That(approved.ApprovalRequestId, Is.EqualTo(saved.ApprovalRequestId), approvedBody)
+            Assert.That(approved.Status, Is.EqualTo(Webhooks.ApprovalRequestStatus.Approved), approvedBody)
+            Assert.That(approved.Decision.IsSome, Is.True, approvedBody)
+            Assert.That(approved.Decision.Value.Decision, Is.EqualTo(Webhooks.ApprovalDecision.Approve), approvedBody)
+            Assert.That(approved.Decision.Value.DecidedBy, Is.EqualTo(UserId aliceId), approvedBody)
+
+            // This requires 200, a Succeeded PromotionSet and exactly one Applied event.
+            let! terminalReferenceId = EventingIntegrationHelpers.applyVisiblePromotionSetAsync promotionSetId
+            let! afterSecond = BranchServerTestHelpers.getBranchAsync repositoryId receivingId
+            Assert.That(afterSecond.LatestPromotion.ReferenceId, Is.EqualTo(terminalReferenceId))
+
+            let! historyBody =
+                postAsAlice
+                    "/approval/request/history"
+                    (ApprovalTestHelpers.requestParameters<Parameters.Approval.ApprovalRequestHistoryParameters> repositoryId receivingId requestId)
+
+            let history = (deserialize<GraceReturnValue<Webhooks.ApprovalRequest array>> historyBody).ReturnValue
+
+            Assert.That(
+                history |> Array.map (fun request -> request.Status),
+                Is.EqualTo(
+                    [|
+                        Webhooks.ApprovalRequestStatus.Pending
+                        Webhooks.ApprovalRequestStatus.Approved
+                    |]
+                ),
+                "The second Apply must reuse the approved request."
+            )
+
+            let decision = history[1].Decision.Value
+            Assert.That(decision.Decision, Is.EqualTo(Webhooks.ApprovalDecision.Approve))
+            Assert.That(decision.DecidedBy, Is.EqualTo(UserId aliceId))
+            Assert.That(decision.Reason, Is.EqualTo(Option.Some "looks good"))
         }
 
     /// A PromotionSet takes only a genuine Promotion whose base it can verify. A Save, a mismatched or unknown pointer,
@@ -539,7 +626,14 @@ type PromotionSetRouteIntegrationTests() =
                         { BranchId = receiving.BranchId; ReferenceId = saveId; DirectoryVersionId = root.DirectoryVersionId }
                     ]
 
-            do! PromotionBaseHelpers.assertRefusedAsync repositoryId saveSetId saveStatus saveBody Grace.Actors.PromotionSet.InputPromotionNotFoundMessage
+            do!
+                PromotionBaseHelpers.assertRefusedAsync
+                    repositoryId
+                    target
+                    saveSetId
+                    saveStatus
+                    saveBody
+                    Grace.Actors.PromotionSet.InputPromotionNotFoundMessage
 
             // An Assign Promotion records no base, so its change can't be computed.
             let! assignedId = PromotionBaseHelpers.createReferenceAsync repositoryId "/branch/assign" receiving root
@@ -555,6 +649,7 @@ type PromotionSetRouteIntegrationTests() =
             do!
                 PromotionBaseHelpers.assertRefusedAsync
                     repositoryId
+                    target
                     baselessSetId
                     baselessStatus
                     baselessBody
@@ -581,6 +676,7 @@ type PromotionSetRouteIntegrationTests() =
             do!
                 PromotionBaseHelpers.assertRefusedAsync
                     repositoryId
+                    target
                     mismatchedSetId
                     mismatchedStatus
                     mismatchedBody
@@ -589,6 +685,7 @@ type PromotionSetRouteIntegrationTests() =
             do!
                 PromotionBaseHelpers.assertRefusedAsync
                     repositoryId
+                    target
                     unknownSetId
                     unknownStatus
                     unknownBody
@@ -596,6 +693,426 @@ type PromotionSetRouteIntegrationTests() =
 
             Assert.That(mismatchedBody, Does.Not.Contain($"{receiving.BranchId}"))
             Assert.That(mismatchedBody, Does.Not.Contain($"{root.DirectoryVersionId}"))
+        }
+
+    /// A contributor can submit a visible Promotion. A private Promotion must look missing and leave the set unchanged.
+    [<Test>]
+    member _.HiddenPromotionInputsAnswerAsMissingAndStoreNothing() =
+        task {
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "PromotionInput"
+            do! BranchServerTestHelpers.setRepositoryVisibilityAsync repositoryId "Public"
+            let writerId = string (Guid.NewGuid())
+            do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId writerId "RepositoryContributor"
+            use writer = BranchServerTestHelpers.createClientWithUserId writerId
+            let! mainId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId mainId
+
+            let! privateId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync Client repositoryId main $"PrivateInput{Guid.NewGuid():N}" "Private" "ContributorOwned"
+
+            let! receiving = BranchServerTestHelpers.waitForBranchAsync repositoryId privateId
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId receiving
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId receiving
+            let! original = BranchServerTestHelpers.uploadTextFileAsync repositoryId "original.txt" $"original {Guid.NewGuid():N}"
+            let! addition = BranchServerTestHelpers.uploadTextFileAsync repositoryId "added.txt" $"added {Guid.NewGuid():N}"
+            let! baseRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ original ]
+            let! assignedId = PromotionBaseHelpers.createReferenceAsync repositoryId "/branch/assign" receiving baseRoot
+            let! withBase = BranchServerTestHelpers.getBranchAsync repositoryId privateId
+
+            let! childId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync Client repositoryId withBase $"Child{Guid.NewGuid():N}" "Private" "ContributorOwned"
+
+            let! child = BranchServerTestHelpers.waitForBranchAsync repositoryId childId
+            Assert.That(child.BasedOn.ReferenceId, Is.EqualTo(assignedId))
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ original; addition ]
+            let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" child root
+            let promotedId = Guid.NewGuid()
+
+            let! status, body =
+                BranchServerTestHelpers.promoteAsync (BranchServerTestHelpers.promoteParameters repositoryId withBase child assignedId promotedId root)
+
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+            let! stored = BranchServerTestHelpers.getBranchAsync repositoryId privateId
+            Assert.That(stored.LatestPromotion.ReferenceId, Is.EqualTo(promotedId))
+
+            for promotion in [ withBase.LatestPromotion; stored.LatestPromotion ] do
+                Assert.That(promotion.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Private))
+                Assert.That(promotion.Ownership, Is.EqualTo(Grace.Types.Visibility.ResourceOwnership.ContributorOwned))
+
+            use! outside = BranchServerTestHelpers.getBranchResponseAsync writer repositoryId privateId
+            do! BranchServerTestHelpers.assertBadRequestGraceError (BranchError.getErrorMessage BranchError.BranchIdDoesNotExist) outside
+
+            let! branch = PromotionBaseHelpers.createBranchAsync repositoryId "InputDestination"
+            let! _ = PromotionBaseHelpers.createReferenceAsync repositoryId "/branch/assign" branch baseRoot
+            let branchId = string branch.BranchId
+            let hidden = { BranchId = receiving.BranchId; ReferenceId = promotedId; DirectoryVersionId = root.DirectoryVersionId }
+            let baseless = { hidden with ReferenceId = assignedId; DirectoryVersionId = baseRoot.DirectoryVersionId }
+
+            let! visible = BranchServerTestHelpers.createBasedPromotionAsync repositoryId "VisibleInput" [ original ] [ addition ]
+
+            let publicPointer =
+                {
+                    BranchId = visible.Receiving.BranchId
+                    ReferenceId = visible.PromotionReferenceId
+                    DirectoryVersionId = visible.PromotedRoot.DirectoryVersionId
+                }
+
+            Assert.That(visible.Receiving.LatestPromotion.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Public))
+            let missing = { publicPointer with ReferenceId = Guid.NewGuid() }
+
+            /// Submit the whole replacement and read back the state and event history.
+            let submit (client: HttpClient) label setId pointers =
+                task {
+                    let parameters = UpdatePromotionSetInputPromotionsParameters()
+                    parameters.OwnerId <- ownerId
+                    parameters.OrganizationId <- organizationId
+                    parameters.RepositoryId <- repositoryId
+                    parameters.PromotionSetId <- setId
+                    parameters.PromotionPointers <- pointers
+                    parameters.CorrelationId <- generateCorrelationId ()
+                    use! response = client.PostAsync("/promotion-set/update-input-promotions", createJsonContent parameters)
+                    let! responseBody = response.Content.ReadAsStringAsync()
+                    let! events = PromotionSetIntegrationHelpers.getEventsAsync repositoryId setId
+                    let! dto = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
+
+                    TestContext.Out.WriteLine(
+                        $"{label} set={setId} status={int response.StatusCode} computation={dto.StepsComputationStatus} steps={dto.Steps.Length}"
+                    )
+
+                    return setId, response.StatusCode, responseBody, events, dto
+                }
+
+            /// Use a separate set for each initial submission.
+            let fresh client label pointer =
+                task {
+                    let! setId = PromotionSetIntegrationHelpers.createAsync repositoryId branchId
+                    return! submit client label setId [ pointer ]
+                }
+
+            let! unknown = fresh writer "unknown" missing
+            let! privateInput = fresh writer "private" hidden
+            let! privateAssign = fresh writer "private assign" baseless
+            let! publicInput = fresh writer "visible" publicPointer
+            let! ownerInput = fresh Client "same private input as creator" hidden
+
+            /// An unrelated validation error or a successful no-op cannot satisfy the control.
+            let assertComputed (pointer: PromotionPointer) (_, status: HttpStatusCode, body: string, _, dto: PromotionSetDto) =
+                Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+                Assert.That(dto.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.Computed))
+
+                Assert.That(dto.Steps |> List.map (fun step -> step.OriginalPromotion), Is.EqualTo([ pointer ]))
+
+            assertComputed publicPointer publicInput
+            assertComputed hidden ownerInput
+            let _, missingStatus, missingBody, _, _ = unknown
+            Assert.That(missingStatus, Is.EqualTo(HttpStatusCode.BadRequest), missingBody)
+            let expected = (deserialize<GraceError> missingBody).Error
+            Assert.That(expected, Is.EqualTo(Grace.Actors.PromotionSet.InputPromotionNotFoundMessage))
+
+            let existingId, _, _, _, computed = publicInput
+
+            for unavailable in [ hidden; missing ] do
+                let! _, status, body, events, dto = submit writer "replacement" existingId [ publicPointer; unavailable ]
+                Assert.That(status, Is.EqualTo(missingStatus), body)
+                Assert.That((deserialize<GraceError> body).Error, Is.EqualTo(expected), body)
+
+                PromotionSetIntegrationHelpers.assertEventSequence
+                    events
+                    existingId
+                    [| "created"; "inputPromotionsUpdated"; "recomputeStarted"; "stepsUpdated" |]
+
+                Assert.That(dto.Steps, Is.EqualTo(computed.Steps))
+                Assert.That(dto.Status, Is.EqualTo(computed.Status))
+                Assert.That(dto.StepsComputationStatus, Is.EqualTo(computed.StepsComputationStatus))
+
+            for setId, status, body, events, dto in [ unknown; privateInput; privateAssign ] do
+                Assert.That(status, Is.EqualTo(missingStatus), body)
+                Assert.That((deserialize<GraceError> body).Error, Is.EqualTo(expected), body)
+                PromotionSetIntegrationHelpers.assertEventSequence events setId [| "created" |]
+                Assert.That(dto.Status, Is.EqualTo(PromotionSetStatus.Ready))
+                Assert.That(dto.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.NotComputed))
+                Assert.That(dto.Steps, Is.Empty)
+        }
+
+    /// Computes three additions in submission order and reads the receiving Branch on either side of one Apply.
+    [<Test>]
+    member _.ThreeInputApplyPublishesTheComputedTree() =
+        task {
+            let repositoryId = repositoryIds[0]
+            // Give this fixture its own public Branch and content absent from every input base.
+            let! mainId = BranchServerTestHelpers.stagingBranchId repositoryId
+            let! main = BranchServerTestHelpers.getBranchAsync repositoryId mainId
+
+            let! branchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync Client repositoryId main $"ThreeInput{Guid.NewGuid():N}" "Public" "RepositoryOwned"
+
+            let! branch = BranchServerTestHelpers.waitForBranchAsync repositoryId branchId
+            do! BranchServerTestHelpers.enablePromotionAsync repositoryId branch
+            do! BranchServerTestHelpers.enableAssignAsync repositoryId branch
+            let! original = BranchServerTestHelpers.uploadTextFileAsync repositoryId "original.txt" $"original {Guid.NewGuid():N}"
+            let! targetFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "target.txt" $"target {Guid.NewGuid():N}"
+            let! root = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ targetFile ]
+            let! initialId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" branch root
+            let! assigned = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            let initial = assigned.LatestPromotion
+
+            TestContext.Out.WriteLine(
+                $"initial={initial.ReferenceId} repository={initial.RepositoryId} branch={initial.BranchId} visibility={initial.Visibility} ownership={initial.Ownership}"
+            )
+
+            Assert.That(initial.ReferenceId, Is.EqualTo(initialId))
+            Assert.That(initial.RepositoryId, Is.EqualTo(Guid.Parse(repositoryId)))
+            Assert.That(initial.BranchId, Is.EqualTo(Guid.Parse(branchId)))
+            Assert.That(initial.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Public))
+            Assert.That(initial.Ownership, Is.EqualTo(Grace.Types.Visibility.ResourceOwnership.RepositoryOwned))
+
+            /// Creates a verified Promotion that adds one distinct file to the shared content.
+            let input label =
+                task {
+                    let! file = BranchServerTestHelpers.uploadTextFileAsync repositoryId $"{label}.txt" $"{label} {Guid.NewGuid():N}"
+                    let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repositoryId label [ original ] [ file ]
+
+                    TestContext.Out.WriteLine(
+                        JsonSerializer.Serialize(
+                            {|
+                                Input = label
+                                Branch = promotion.Receiving.BranchId
+                                Reference = promotion.PromotionReferenceId
+                                Root = promotion.PromotedRoot.DirectoryVersionId
+                            |}
+                        )
+                    )
+
+                    return
+                        {
+                            BranchId = promotion.Receiving.BranchId
+                            ReferenceId = promotion.PromotionReferenceId
+                            DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                        },
+                        file
+                }
+
+            let! first, z = input "Zulu"
+            let! second, a = input "Alpha"
+            let! third, m = input "Mike"
+            let pointers = [ first; second; third ]
+            let files = [ targetFile; z; a; m ]
+
+            let sourceRoots = pointers |> List.map (fun pointer -> pointer.DirectoryVersionId)
+
+            let! setId, status, body = PromotionBaseHelpers.submitInputsAsync repositoryId branch pointers
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+            let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
+            Assert.That(computed.StepsComputationStatus, Is.EqualTo(StepsComputationStatus.Computed))
+            Assert.That(computed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some initialId))
+            Assert.That(computed.Steps.Length, Is.EqualTo(3))
+
+            /// Checks the entire flat tree against the uploaded files expected through this step.
+            let checkTree label rootId count =
+                task {
+                    let! result = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId rootId
+                    let tree = result.DirectoryVersion
+                    Assert.That(tree.DirectoryVersionId, Is.EqualTo(rootId))
+                    Assert.That(tree.Directories, Is.Empty)
+                    /// Compares paths and both content hashes independently of file enumeration order.
+                    let identity (file: FileVersion) = string file.RelativePath, file.Sha256Hash, file.Blake3Hash
+                    let actual = tree.Files |> Seq.map identity |> Seq.toList
+
+                    let entries =
+                        actual
+                        |> List.map (fun (path, sha, blake) -> {| Path = path; Sha256 = string sha; Blake3 = string blake |})
+
+                    TestContext.Out.WriteLine(JsonSerializer.Serialize({| Tree = label; Root = rootId; Files = entries |}))
+                    Assert.That(actual, Is.EquivalentTo(files |> List.take count |> List.map identity))
+                }
+
+            let mutable previous = root.DirectoryVersionId
+
+            for index, step in List.indexed computed.Steps do
+                TestContext.Out.WriteLine(
+                    $"computed order={step.Order} input={step.OriginalPromotion.ReferenceId} base={step.ComputedAgainstBaseDirectoryVersionId} root={step.AppliedDirectoryVersionId}"
+                )
+
+                Assert.That(step.Order, Is.EqualTo(index))
+                Assert.That(step.OriginalPromotion, Is.EqualTo(pointers[index]))
+                Assert.That(step.ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(previous))
+                Assert.That(sourceRoots, Does.Not.Contain(step.AppliedDirectoryVersionId))
+                previous <- step.AppliedDirectoryVersionId
+
+            let! before = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            TestContext.Out.WriteLine($"set={setId} branch={branchId} before={before.LatestPromotion.ReferenceId}")
+            Assert.That(before.LatestPromotion.ReferenceId, Is.EqualTo(initialId))
+            Assert.That(before.LatestPromotion.DirectoryId, Is.EqualTo(root.DirectoryVersionId))
+            do! checkTree "before" before.LatestPromotion.DirectoryId 1
+            do! PromotionBaseHelpers.applyOkAsync repositoryId setId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
+            TestContext.Out.WriteLine($"set={setId} status={applied.Status}")
+            Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+            Assert.That(applied.Steps, Is.EqualTo(computed.Steps))
+            Assert.That(applied.StepsComputationAttempt, Is.EqualTo(computed.StepsComputationAttempt))
+            Assert.That(applied.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some initialId))
+            Assert.That(applied.Steps[0].ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(root.DirectoryVersionId))
+            let! after = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+            TestContext.Out.WriteLine($"after={after.LatestPromotion.ReferenceId}")
+            Assert.That(after.LatestPromotion.ReferenceId, Is.Not.EqualTo(initialId))
+
+            // Each step links to its predecessor. Only the first links directly to the Assign.
+            let mutable published = after.LatestPromotion
+
+            for step in List.rev applied.Steps do
+                Assert.That(published.DirectoryId, Is.EqualTo(step.AppliedDirectoryVersionId))
+
+                let predecessor =
+                    published.Links
+                    |> Seq.choose (function
+                        | ReferenceLinkType.BasedOn id -> Some id
+                        | _ -> Option.None)
+                    |> Seq.exactlyOne
+
+                if step.Order = 0 then
+                    Assert.That(predecessor, Is.EqualTo(initialId))
+                else
+                    let! prior = BranchServerTestHelpers.getReferenceAsync repositoryId branch.BranchId predecessor
+                    Assert.That(prior.ReferenceId, Is.EqualTo(predecessor))
+                    published <- prior
+
+            Assert.That(
+                after.LatestPromotion.Links
+                |> Seq.contains (ReferenceLinkType.PromotionSetTerminal applied.PromotionSetId),
+                Is.True
+            )
+
+            Assert.That(after.LatestPromotion.DirectoryId, Is.EqualTo(previous))
+            do! checkTree "after" after.LatestPromotion.DirectoryId 4
+
+            // Read this fixture's cumulative roots through /directory/get after Apply.
+            for index, step in List.indexed computed.Steps do
+                do! checkTree $"step {index + 1}" step.AppliedDirectoryVersionId (index + 2)
+        }
+
+    /// A PromotionSet builds on whatever Promotion its receiving Branch has, including the Private, RepositoryOwned ones
+    /// that Assign and Promote create on a Private Branch. When one lands after a set is computed, Apply recomputes on
+    /// it, so the direct work and the set's work both survive.
+    [<Test>]
+    member _.ApplyBuildsOnPrivateRepositoryOwnedPromotions() =
+        task {
+            // Other tests make the shared repositories Public. This one needs its Branches to stay Private.
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "RepositoryOwnedBase"
+            let upload name = BranchServerTestHelpers.uploadTextFileAsync repositoryId name $"{name} {Guid.NewGuid():N}"
+
+            /// Fails unless the Reference has the label that PromotionSets used to skip.
+            let assertPrivateRepositoryOwned (reference: Reference.ReferenceDto) =
+                Assert.That(reference.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Private))
+                Assert.That(reference.Ownership, Is.EqualTo(Grace.Types.Visibility.ResourceOwnership.RepositoryOwned))
+
+            let! target = PromotionBaseHelpers.createBranchAsync repositoryId "RepositoryOwnedBase"
+            let targetId = $"{target.BranchId}"
+
+            /// Submits a set that adds `file` and checks the Promotion it was computed on.
+            let submitAsync label file expectedBase =
+                task {
+                    let! seed = upload $"seed-{label}.txt"
+                    let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repositoryId label [ seed ] [ file ]
+
+                    let! setId, status, body =
+                        PromotionBaseHelpers.submitInputsAsync
+                            repositoryId
+                            target
+                            [
+                                {
+                                    BranchId = promotion.Receiving.BranchId
+                                    ReferenceId = promotion.PromotionReferenceId
+                                    DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                                }
+                            ]
+
+                    Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+                    let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId targetId
+                    Assert.That(computed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some expectedBase), label)
+                    return setId, computed
+                }
+
+            // The Branch's only Promotion is an Assign.
+            let! existing = upload "existing.txt"
+            let! existingRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ existing ]
+            let! assignedId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" target existingRoot
+            let! assigned = BranchServerTestHelpers.getReferenceAsync repositoryId target.BranchId assignedId
+            assertPrivateRepositoryOwned assigned
+
+            let! first = upload "first.txt"
+            let! firstSetId, _ = submitAsync "FirstSet" first assignedId
+            do! PromotionBaseHelpers.applyOkAsync repositoryId firstSetId
+            let! afterFirst = BranchServerTestHelpers.getBranchAsync repositoryId targetId
+            let firstTerminal = afterFirst.LatestPromotion
+
+            // Alice's set is computed on the first set's terminal, then Bob promotes newer.txt directly.
+            let! incoming = upload "incoming.txt"
+            let! aliceSetId, beforeBob = submitAsync "AliceSet" incoming firstTerminal.ReferenceId
+            let! bobSource = BranchServerTestHelpers.createBranchAsync repositoryId afterFirst $"BobSource{Guid.NewGuid():N}"
+            let! newer = upload "newer.txt"
+            let! bobRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ existing; first; newer ]
+            let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" bobSource bobRoot
+            let bobId = Guid.NewGuid()
+
+            let! promoteStatus, promoteBody =
+                BranchServerTestHelpers.promoteAsync (
+                    BranchServerTestHelpers.promoteParameters repositoryId afterFirst bobSource firstTerminal.ReferenceId bobId bobRoot
+                )
+
+            Assert.That(promoteStatus, Is.EqualTo(HttpStatusCode.OK), promoteBody)
+            let! bobPromotion = BranchServerTestHelpers.getReferenceAsync repositoryId target.BranchId bobId
+            assertPrivateRepositoryOwned bobPromotion
+
+            // Nobody asks for a recompute. Apply notices the Branch moved.
+            do! PromotionBaseHelpers.applyOkAsync repositoryId aliceSetId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId aliceSetId targetId
+            let! final = BranchServerTestHelpers.getBranchAsync repositoryId targetId
+            let! finalRoot = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId final.LatestPromotion.DirectoryId
+
+            /// Compares paths and content independently of enumeration order.
+            let identity (file: FileVersion) = $"{file.RelativePath} {file.Sha256Hash}"
+
+            TestContext.Out.WriteLine(
+                JsonSerializer.Serialize(
+                    {|
+                        Assigned = assignedId
+                        FirstTerminal = firstTerminal.ReferenceId
+                        BobPromotion = bobId
+                        SetComputedOn = beforeBob.ComputedAgainstParentTerminalPromotionReferenceId
+                        SetAppliedOn = applied.ComputedAgainstParentTerminalPromotionReferenceId
+                        AttemptBefore = beforeBob.StepsComputationAttempt
+                        AttemptAfter = applied.StepsComputationAttempt
+                        FinalTerminal = final.LatestPromotion.ReferenceId
+                        FinalFiles =
+                            finalRoot.DirectoryVersion.Files
+                            |> Seq.map (fun file -> string file.RelativePath)
+                            |> Seq.sort
+                            |> Seq.toArray
+                    |}
+                )
+            )
+
+            Assert.Multiple(
+                Action(fun () ->
+                    Assert.That(
+                        finalRoot.DirectoryVersion.Files |> Seq.map identity |> Seq.toList,
+                        Is.EquivalentTo([ existing; first; newer; incoming ] |> List.map identity)
+                    )
+
+                    Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                    Assert.That(applied.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some bobId))
+                    // The attempt scopes validations and approvals, so results for the old tree can't approve the new one.
+                    Assert.That(applied.StepsComputationAttempt, Is.EqualTo(beforeBob.StepsComputationAttempt + 1))
+                    Assert.That(applied.Steps[0].ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(bobRoot.DirectoryVersionId))
+
+                    Assert.That(
+                        final.LatestPromotion.Links
+                        |> Seq.contains (ReferenceLinkType.PromotionSetTerminal applied.PromotionSetId),
+                        Is.True
+                    )
+
+                    Assert.That(final.LatestPromotion.Links |> Seq.contains (ReferenceLinkType.BasedOn bobId), Is.True, $"{final.LatestPromotion.Links}"))
+            )
         }
 
     /// Promote records the base the source's work started from, and a PromotionSet applies exactly that work. The new
@@ -617,18 +1134,11 @@ type PromotionSetRouteIntegrationTests() =
             let! baseReference = BranchServerTestHelpers.getReferenceAsync repositoryId promotion.Receiving.BranchId promotion.BaseReferenceId
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(promoted.ReferenceType, Is.EqualTo(ReferenceType.Promotion))
                     Assert.That(promoted.DirectoryId, Is.EqualTo(promotion.PromotedRoot.DirectoryVersionId))
 
-                    Assert.That(
-                        promoted.Links |> Seq.toList,
-                        Is.EqualTo(
-                            [
-                                ReferenceLinkType.BasedOn promotion.BaseReferenceId
-                            ]
-                        )
-                    )
+                    Assert.That(promoted.Links |> Seq.toList, Is.EqualTo([ ReferenceLinkType.BasedOn promotion.BaseReferenceId ]))
 
                     Assert.That(baseReference.DirectoryId, Is.EqualTo(promotion.BaseRoot.DirectoryVersionId))
                     Assert.That(promotion.Receiving.LatestPromotion.ReferenceId, Is.EqualTo(promotion.PromotionReferenceId)))
@@ -637,28 +1147,14 @@ type PromotionSetRouteIntegrationTests() =
             // The receiving Branch moves on. The Promotion's base stays the one its work started from.
             let! receivingLaterFile = BranchServerTestHelpers.uploadTextFileAsync repositoryId "receiving-later.txt" $"later {Guid.NewGuid():N}\n"
 
-            let! receivingLaterRoot =
-                BranchServerTestHelpers.saveRootWithFilesAsync
-                    repositoryId
-                    [
-                        receivingFile
-                        newFile
-                        receivingLaterFile
-                    ]
+            let! receivingLaterRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ receivingFile; newFile; receivingLaterFile ]
 
             let! receivingLaterId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" promotion.Receiving receivingLaterRoot
             let! receivingAfter = BranchServerTestHelpers.getBranchAsync repositoryId $"{promotion.Receiving.BranchId}"
             let! promotedAfterAdvance = BranchServerTestHelpers.getReferenceAsync repositoryId promotion.Receiving.BranchId promotion.PromotionReferenceId
             Assert.That(receivingAfter.LatestPromotion.ReferenceId, Is.EqualTo(receivingLaterId))
 
-            Assert.That(
-                promotedAfterAdvance.Links |> Seq.toList,
-                Is.EqualTo(
-                    [
-                        ReferenceLinkType.BasedOn promotion.BaseReferenceId
-                    ]
-                )
-            )
+            Assert.That(promotedAfterAdvance.Links |> Seq.toList, Is.EqualTo([ ReferenceLinkType.BasedOn promotion.BaseReferenceId ]))
 
             // A target with its own content takes the Promotion.
             let! target = PromotionBaseHelpers.createBranchAsync repositoryId "BaseTarget"
@@ -679,7 +1175,7 @@ type PromotionSetRouteIntegrationTests() =
                     ]
 
             Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
-            let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{target.BranchId}"
             Assert.That(computed.Steps[0].OriginalBasePromotionReferenceId, Is.EqualTo(promotion.BaseReferenceId))
             Assert.That(computed.Steps[0].OriginalBaseDirectoryVersionId, Is.EqualTo(promotion.BaseRoot.DirectoryVersionId))
 
@@ -709,7 +1205,7 @@ type PromotionSetRouteIntegrationTests() =
             // Apply recomputes the first set against the target's newer Promotion.
             do! PromotionBaseHelpers.applyOkAsync repositoryId promotionSetId
 
-            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId promotionSetId $"{target.BranchId}"
             let! targetAfter = BranchServerTestHelpers.getBranchAsync repositoryId $"{target.BranchId}"
             let terminal = targetAfter.LatestPromotion
             let! terminalRoot = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId terminal.DirectoryId
@@ -720,34 +1216,22 @@ type PromotionSetRouteIntegrationTests() =
                 |> Map.ofSeq
 
             Assert.Multiple(
-                Action (fun () ->
+                Action(fun () ->
                     Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
                     Assert.That(applied.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some targetLaterId))
+                    Assert.That(applied.StepsComputationAttempt, Is.EqualTo(computed.StepsComputationAttempt + 1))
+                    Assert.That(applied.Steps[0].ComputedAgainstBaseDirectoryVersionId, Is.EqualTo(targetMoved.LatestPromotion.DirectoryId))
                     Assert.That(applied.Steps[0].OriginalBasePromotionReferenceId, Is.EqualTo(promotion.BaseReferenceId))
 
-                    Assert.That(
-                        terminal.Links
-                        |> Seq.contains (ReferenceLinkType.BasedOn targetLaterId),
-                        Is.True,
-                        $"{terminal.Links}"
-                    )
+                    Assert.That(terminal.Links |> Seq.contains (ReferenceLinkType.BasedOn targetLaterId), Is.True, $"{terminal.Links}")
 
-                    Assert.That(
-                        filesByPath.Keys |> Seq.sort |> Seq.toList,
-                        Is.EqualTo(
-                            [
-                                "expected-1249.txt"
-                                "target-later.txt"
-                                "target.txt"
-                            ]
-                        )
-                    )
+                    Assert.That(filesByPath.Keys |> Seq.sort |> Seq.toList, Is.EqualTo([ "expected-1249.txt"; "target-later.txt"; "target.txt" ]))
 
                     Assert.That(filesByPath["target.txt"].Sha256Hash, Is.EqualTo(targetFile.Sha256Hash))
                     Assert.That(filesByPath["target-later.txt"].Sha256Hash, Is.EqualTo(targetLaterFile.Sha256Hash)))
             )
 
-            let! appliedBytes = PromotionBaseHelpers.downloadFileAsync repositoryId filesByPath["expected-1249.txt"]
+            let! appliedBytes = PromotionBaseHelpers.downloadFileAsync repositoryId terminal.ReferenceId filesByPath["expected-1249.txt"]
             Assert.That(Text.Encoding.UTF8.GetString(appliedBytes), Is.EqualTo(expectedContent))
         }
 

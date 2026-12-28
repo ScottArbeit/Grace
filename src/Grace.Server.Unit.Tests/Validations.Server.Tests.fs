@@ -275,6 +275,37 @@ type Validations() =
         Assert.That(Result.isError empty, Is.True)
         Assert.That(Result.isError short, Is.True)
 
+    /// Verifies that valid names and hashes are rejected once a final newline is added, which .NET's `$` would let through (#1788).
+    [<Test>]
+    member this.``final newline makes a valid name or hash invalid``() =
+        let sha256 = "67a1790dca55b8803ad024ee28f616a284df5dd7b8ba5f68b4b252a5e925af79"
+        let blake3 = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+
+        let cases =
+            [
+                "name", "acme", String.isValidGraceName
+                "64-character name", String('a', 64), String.isValidGraceName
+                "SHA-256 prefix", "67", String.isValidSha256HashPrefix
+                "optional SHA-256 prefix", "67", String.isEmptyOrValidSha256HashPrefix
+                "64-character SHA-256 prefix", sha256, String.isValidSha256HashPrefix
+                "full SHA-256", sha256, String.isValidSha256VersionHash
+                "BLAKE3 prefix", "af", String.isValidBlake3HashPrefix
+                "optional BLAKE3 prefix", "af", String.isEmptyOrValidBlake3HashPrefix
+                "64-character BLAKE3 prefix", blake3, String.isValidBlake3HashPrefix
+                "full BLAKE3", blake3, String.isValidBlake3VersionHash
+            ]
+
+        Assert.Multiple (fun () ->
+            for caseName, value, validate in cases do
+                Assert.That((validate value TestError.TestFailed).Result, Is.EqualTo(Common.okResult), caseName)
+
+                Assert.That(
+                    (validate (value + "\n") TestError.TestFailed)
+                        .Result,
+                    Is.EqualTo(Common.errorResult),
+                    $"{caseName} and a newline"
+                ))
+
     /// Verifies that string length less than max length returns Ok.
     [<Test>]
     member this.``string length less than max length returns Ok``() =
@@ -301,6 +332,30 @@ type Validations() =
                 .Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
+
+    /// Verifies that a null string returns the supplied error instead of throwing (#1762).
+    [<Test>]
+    member this.``null string for max length returns Error``() =
+        let result =
+            (String.maxLength null 10 TestError.TestFailed)
+                .Result
+
+        Assert.That(result, Is.EqualTo(Common.errorResult))
+
+    /// Verifies that a null description is reported as missing, although building the array also runs the length check (#1762).
+    [<Test>]
+    member this.``null description is reported as required``() =
+        task {
+            let validations =
+                [|
+                    String.isNotEmpty null RepositoryError.DescriptionIsRequired
+                    String.maxLength null 2048 RepositoryError.DescriptionIsTooLong
+                |]
+
+            let! firstError = Grace.Shared.Validation.Utilities.getFirstError validations
+
+            Assert.That(firstError, Is.EqualTo(Some RepositoryError.DescriptionIsRequired))
+        }
 
     /// Verifies that string is member of discriminated union returns Ok.
     [<Test>]
@@ -361,6 +416,15 @@ type Validations() =
     member this.``empty list returns Error``() =
         let result =
             (Input.listIsNonEmpty [] TestError.TestFailed)
+                .Result
+
+        Assert.That(result, Is.EqualTo(Common.errorResult))
+
+    /// Verifies that a null list returns the supplied error instead of throwing (#1762).
+    [<Test>]
+    member this.``null list returns Error``() =
+        let result =
+            (Input.listIsNonEmpty<Guid, TestError> null TestError.TestFailed)
                 .Result
 
         Assert.That(result, Is.EqualTo(Common.errorResult))
@@ -833,9 +897,41 @@ type DiffPopulateComposition() =
     /// The Diff grain's Compute result when it populated the diff for the authorized Repository.
     let populatedForAuthorizedRepository (_: CorrelationId) : Result<string, GraceError> option = Some(Ok "DiffActor.Compute: populated.")
 
+    /// Give each root a distinct live Reference. An unavailable check on the second root must stop Compute.
+    let bindRoots (context: HttpContext) unavailable =
+        let reads: Grace.Server.DirectoryVersion.ReachabilityReads =
+            {
+                CallerUserId = None
+                ReadParents = fun _ -> Task.FromResult Array.empty
+                ScanReferences =
+                    fun ids _ visit ->
+                        ids
+                        |> Array.map (fun id -> { Grace.Types.Reference.ReferenceDto.Default with ReferenceId = Guid.NewGuid(); DirectoryId = id })
+                        |> visit
+                ConfirmPath =
+                    fun row ->
+                        if unavailable
+                           && row.DirectoryId = directoryVersionId2 then
+                            Grace.Server.Security.AuthorizationMiddleware.failVisibilityCheck
+                                context
+                                Grace.Types.Authorization.Operation.BranchRead
+                                (Grace.Types.Authorization.Resource.Repository(ownerId, organizationId, repositoryId))
+                                (TimeoutException "permission store detail")
+
+                        Task.FromResult(
+                            row.DirectoryId = directoryVersionId1
+                            || row.DirectoryId = directoryVersionId2
+                        )
+                HasRepositoryAdministration = fun () -> failwith "Unexpected RepositoryAdmin check."
+                BranchScopeCandidates = fun () -> failwith "Unexpected Branch role lookup."
+            }
+
+        Grace.Server.DirectoryVersion.bindRequestReachability context repositoryId reads (Grace.Actors.Services.DirectoryVersionReachabilityWork())
+        |> ignore
+
     /// Runs POST /diff/populate through the real handler for two DirectoryVersions of the authorized Repository, with
     /// the Diff grain answering Compute as given. Returns the status code, the response body, and the grain calls made.
-    let runPopulate (compute: CorrelationId -> Result<string, GraceError> option) =
+    let runPopulate unavailable (compute: CorrelationId -> Result<string, GraceError> option) =
         task {
             let calls = List<string>()
             let turns = SimulatedGrainTurns("diff-populate", TimeSpan.FromSeconds 30.0)
@@ -899,7 +995,15 @@ type DiffPopulateComposition() =
                                 HasRepository = true
                             }
 
-                        let! _ = Grace.Server.Diff.Populate (fun ctx -> Task.FromResult(Some ctx)) context
+                        let previous = Grace.Server.ApplicationContext.loggerFactory
+
+                        try
+                            Grace.Server.ApplicationContext.loggerFactory <- Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance
+                            bindRoots context unavailable
+                            let! _ = Grace.Server.Diff.Populate (fun ctx -> Task.FromResult(Some ctx)) context
+                            ()
+                        finally
+                            Grace.Server.ApplicationContext.loggerFactory <- previous
 
                         context.Response.Body.Position <- 0L
                         use reader = new StreamReader(context.Response.Body)
@@ -917,7 +1021,7 @@ type DiffPopulateComposition() =
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.PopulateForTheAuthorizedRepositoryAnswersTheNormalEnvelope() =
         task {
-            let! statusCode, body, calls = runPopulate populatedForAuthorizedRepository
+            let! statusCode, body, calls = runPopulate false populatedForAuthorizedRepository
             use document = Text.Json.JsonDocument.Parse body
             let properties = document.RootElement.GetProperty("Properties")
 
@@ -965,7 +1069,7 @@ type DiffPopulateComposition() =
         task {
             let failed callCorrelationId = Some(Error(GraceError.Create "Exception while creating diff." callCorrelationId))
 
-            let! statusCode, body, _ = runPopulate failed
+            let! statusCode, body, _ = runPopulate false failed
 
             Assert.Multiple(
                 Action (fun () ->
@@ -981,8 +1085,21 @@ type DiffPopulateComposition() =
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RefusedDiffAnswersMissingDirectory() =
         task {
-            let! statusCode, body, _ = runPopulate (fun _ -> None)
+            let! statusCode, body, calls = runPopulate false (fun _ -> None)
+            Assert.That(calls, Does.Contain "Diff.Compute")
             Assert.That(statusCode, Is.EqualTo(StatusCodes.Status400BadRequest), body)
+        }
+
+    /// Permission evaluation failed before Compute. The caller gets the retryable error without storage details.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.UnavailableSecondRootAnswersServiceUnavailable() =
+        task {
+            let! statusCode, body, calls = runPopulate true populatedForAuthorizedRepository
+            Assert.That(statusCode, Is.EqualTo(StatusCodes.Status503ServiceUnavailable), body)
+            Assert.That(calls, Does.Not.Contain "Diff.Compute")
+            let error = Text.Json.JsonSerializer.Deserialize<GraceError>(body, Grace.Shared.Constants.JsonSerializerOptions)
+            Assert.That(error.Error, Is.EqualTo Grace.Server.Security.PermissionEvaluation.UnavailableMessage)
+            Assert.That(body, Does.Not.Contain "permission store detail")
         }
 
 /// Exercises the real Diff actor with stored state and directory reads under test control.
@@ -995,7 +1112,7 @@ type DiffOwnershipTests() =
     let correlationId = "diff-ownership"
 
     /// Run the actor without Blob storage or reminder delivery.
-    let run cached foreignId incompleteId (expectedWrites: int) verify =
+    let runWithRoots configureRoot cached foreignId incompleteId (expectedWrites: int) verify =
         let document = StoredGrainDocument<Grace.Types.Diff.DiffDto>(box, unbox, (fun () -> Grace.Types.Diff.DiffDto.Default))
 
         document.Document <-
@@ -1015,7 +1132,13 @@ type DiffOwnershipTests() =
             ActorTestHarness.grainFactory (fun grainInterface key ->
                 if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
                     ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun _ _ ->
-                        box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = repositoryId }))
+                        let repository =
+                            { Grace.Types.Repository.RepositoryDto.Default with
+                                RepositoryId = repositoryId
+                                ObjectStorageProvider = ObjectStorageProvider.Unknown
+                            }
+
+                        box (Task.FromResult repository))
                     |> box
                 elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
                     let id = unbox<Guid> key
@@ -1024,12 +1147,13 @@ type DiffOwnershipTests() =
                     root.RepositoryId <- if id = foreignId then other else repositoryId
                     root.RelativePath <- RelativePath "/"
                     if id = incompleteId then root.Directories.Add(Guid.NewGuid())
+                    configureRoot root
                     let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
 
                     let target =
                         ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IDirectoryVersionActor> (fun methodInfo _ ->
                             match methodInfo.Name with
-                            | "GetRecursiveDirectoryVersions" -> box (Task.FromResult [| dto |])
+                            | "GetRecursiveDirectoryVersions" -> box (Task.FromResult(Orleans.Concurrency.Immutable [| dto |]))
                             | name -> failwith $"Unexpected directory call {name}")
 
                     box (ActorTestHarness.turnGated<IGatedDirectoryVersionActor> turns (GrainId.Create("directoryversion", string id)) target)
@@ -1047,6 +1171,39 @@ type DiffOwnershipTests() =
                 Assert.That(attempts, Is.EqualTo(expectedWrites))
             }
             :> Task)
+
+    /// Use empty roots for ownership, completeness and persistence checks.
+    let run cached foreignId incompleteId expectedWrites verify = runWithRoots ignore cached foreignId incompleteId expectedWrites verify
+
+    /// The unknown provider cannot supply a read URI for a changed text file. No storage request leaves the process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FirstFileReadFailureReportsBothDirectoryVersionIds() =
+        /// Give each root a different version of the same text file.
+        let addFile (root: DirectoryVersion) =
+            root.RelativePath <- Grace.Shared.Constants.RootDirectoryPath
+            let hash = String((if root.DirectoryVersionId = first then 'a' else 'b'), 64)
+            root.Files.Add(FileVersion.CreateWithHashes "changed.txt" hash hash String.Empty false 1L)
+
+        runWithRoots addFile None Guid.Empty Guid.Empty 0 (fun actor ->
+            task {
+                let id1, id2 = min first second, max first second
+                use activity = (new Diagnostics.Activity("Diff.Compute")).Start()
+                use output = new StringWriter()
+                let previous = Console.Out
+
+                try
+                    Console.SetOut(output)
+                    let! result = actor.Compute repositoryId correlationId
+                    Assert.That(result |> Option.exists Result.isError, Is.True)
+                finally
+                    Console.SetOut(previous)
+
+                use scope = Assert.EnterMultipleScope()
+                Assert.That(activity.Status, Is.EqualTo(Diagnostics.ActivityStatusCode.Error))
+                Assert.That(output.ToString(), Does.Contain($"directoryVersionId1: {id1}; directoryVersionId2: {id2}"))
+                Assert.That(activity.GetTagItem("directoryVersionId1"), Is.EqualTo(string id1))
+                Assert.That(activity.GetTagItem("directoryVersionId2"), Is.EqualTo(string id2))
+            })
 
     /// Either foreign root must stop the comparison before persistence.
     [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

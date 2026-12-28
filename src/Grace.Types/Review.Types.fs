@@ -270,11 +270,17 @@ module Review =
     [<GenerateSerializer>]
     type ReviewCheckpoint =
         {
+            [<Id(0u)>]
             ReviewCheckpointId: ReviewCheckpointId
+            [<Id(1u)>]
             PromotionSetId: PromotionSetId option
+            [<Id(2u)>]
             ReviewedUpToReferenceId: ReferenceId
+            [<Id(3u)>]
             PolicySnapshotId: PolicySnapshotId
+            [<Id(4u)>]
             Reviewer: UserId
+            [<Id(5u)>]
             Timestamp: Instant
         }
 

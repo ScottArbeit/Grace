@@ -14,6 +14,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Grace.Server.Tests.Services
+open Grace.Server.Tests.ZipDownloadTests
 open Grace.Shared
 open Grace.Shared.Client.Configuration
 open Grace.Shared.Parameters.Cache
@@ -22,6 +23,7 @@ open Grace.Types.ArtifactGrant
 open Grace.Types.Common
 open Microsoft.AspNetCore.Builder
 open Microsoft.AspNetCore.Hosting
+open Microsoft.Data.Sqlite
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Logging
 open NUnit.Framework
@@ -31,9 +33,10 @@ open NUnit.Framework
 type ForwardedRequest = { Method: string; Path: string; Status: int; ResponseBytes: int64; RangeStart: int64 option }
 
 /// Forwards loopback HTTP to one upstream and records every request, so the Connect tracer can count what each hop
-/// sent. `rewrite` changes JSON response bodies; the tracer uses it to send object-storage URIs through another
+/// sent. `rewrite` changes JSON and download URI response bodies; the tracer uses it to send object-storage URIs through another
 /// counting proxy, so every ZIP byte read from object storage is counted against the process that read it.
 type CountingProxy(upstream: Uri, rewrite: string -> string) =
+    let mutable beforeRequest: string -> Task<unit> = fun _ -> Task.FromResult()
     let client = new HttpClient(new SocketsHttpHandler(AllowAutoRedirect = false, AutomaticDecompression = DecompressionMethods.None), true)
     let requests = ConcurrentQueue<ForwardedRequest>()
     let builder = WebApplication.CreateBuilder()
@@ -119,6 +122,7 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
                 request.Content <- new ByteArrayContent(buffer.ToArray())
 
             copyRequestHeaders context request
+            do! beforeRequest (string context.Request.Path)
             use! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead)
             context.Response.StatusCode <- int response.StatusCode
 
@@ -127,10 +131,16 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
                 && not (isNull response.Content.Headers.ContentType)
                 && response.Content.Headers.ContentType.MediaType.Contains("json", StringComparison.OrdinalIgnoreCase)
 
-            copyResponseHeaders response context isJson
+            // File downloads return a plain URI. Count them through the same proxy as ZIP downloads.
+            let rewriteBody =
+                isJson
+                || (response.IsSuccessStatusCode
+                    && context.Request.Path.Value.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase))
+
+            copyResponseHeaders response context rewriteBody
             let mutable total = 0L
 
-            if isJson then
+            if rewriteBody then
                 let! body = response.Content.ReadAsStringAsync()
                 let bytes = Encoding.UTF8.GetBytes(rewrite body)
                 do! context.Response.Body.WriteAsync(bytes, 0, bytes.Length)
@@ -189,6 +199,10 @@ type CountingProxy(upstream: Uri, rewrite: string -> string) =
     /// Every request forwarded since the last Clear, in arrival order.
     member _.Requests = requests.ToArray()
 
+    /// Lets a hosted test change its own permissions at a selected request.
+    member _.BeforeRequest
+        with set callback = beforeRequest <- callback
+
     /// Forgets the recorded requests, so the next measurement starts from zero.
     member _.Clear() = requests.Clear()
 
@@ -240,19 +254,6 @@ module CacheConnectTracerSummary =
 [<Parallelizable(ParallelScope.Self)>]
 [<TestFixture>]
 type CacheServerIntegrationTests() =
-
-    /// Encodes public-key coordinates using the contract's unpadded base64url alphabet.
-    let encode (bytes: byte array) =
-        Convert
-            .ToBase64String(bytes)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_')
-
-    /// Projects a generated P-256 key into the public JWK preparation contract.
-    let publicJwk (key: ECDsa) =
-        let parameters = key.ExportParameters(false)
-        { Kty = "EC"; Crv = "P-256"; X = encode parameters.Q.X; Y = encode parameters.Q.Y }
 
     /// Creates a valid P-256 public JWK for preparation-only integration cases.
     let createPublicJwk () =
@@ -394,9 +395,22 @@ type CacheServerIntegrationTests() =
         | :? IOException
         | :? UnauthorizedAccessException -> ()
 
-    /// Runs one real `grace` CLI process in a working directory with a PAT and Server address, and returns its exit
-    /// code, output, and wall-clock time.
-    let runGrace (token: string) (serverUri: string) workingDirectory (arguments: string array) =
+    /// Reads all staged and complete entries without creating a database or retaining a pooled file handle.
+    let cacheEntries root =
+        let settings = SqliteConnectionStringBuilder(DataSource = Path.Combine(root, "cache.db"), Mode = SqliteOpenMode.ReadOnly, Pooling = false)
+        use connection = new SqliteConnection(settings.ToString())
+        connection.Open()
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT artifact_key, state FROM cache_artifact_states ORDER BY artifact_key"
+        use reader = command.ExecuteReader()
+
+        [|
+            while reader.Read() do
+                yield reader.GetString(0), reader.GetString(1)
+        |]
+
+    /// Runs the real CLI with the test's PAT, Server and optional Cache address scoped to the child process.
+    let runGraceWithCache (cacheUri: Uri option) (token: string) (serverUri: string) workingDirectory (arguments: string array) =
         task {
             let info = ProcessStartInfo("dotnet")
             info.WorkingDirectory <- workingDirectory
@@ -413,8 +427,11 @@ type CacheServerIntegrationTests() =
                 Constants.EnvironmentVariables.GraceServerUri
             ] <- serverUri
 
-            info.Environment.Remove("GRACE_CACHE_URI")
-            |> ignore
+            match cacheUri with
+            | Some uri -> info.Environment[ "GRACE_CACHE_URI" ] <- string uri
+            | None ->
+                info.Environment.Remove("GRACE_CACHE_URI")
+                |> ignore
 
             info.ArgumentList.Add(graceCliAssembly ())
             arguments |> Array.iter info.ArgumentList.Add
@@ -440,10 +457,13 @@ type CacheServerIntegrationTests() =
             return cli.ExitCode, output + error, stopwatch.ElapsedMilliseconds
         }
 
+    /// Runs the CLI without inheriting the machine's Cache address.
+    let runGrace = runGraceWithCache None
+
     /// Runs one `grace` command and fails the test with its output unless it succeeds.
-    let requireGrace token serverUri workingDirectory arguments =
+    let requireGrace cacheUri token serverUri workingDirectory arguments =
         task {
-            let! exitCode, output, elapsed = runGrace token serverUri workingDirectory arguments
+            let! exitCode, output, elapsed = runGraceWithCache cacheUri token serverUri workingDirectory arguments
             Assert.That(exitCode, Is.EqualTo(0), $"""grace {String.Join(' ', (arguments: string array))}{Environment.NewLine}{output}""")
             return elapsed
         }
@@ -505,7 +525,7 @@ type CacheServerIntegrationTests() =
 
         total
 
-    /// Maps each file's relative path in a working directory to its SHA-256, leaving out Grace's own .grace folder.
+    /// Maps each file's relative path in a working directory to its BLAKE3 hash, leaving out Grace's own .grace folder.
     let workingDirectoryHashes root =
         Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
         |> Seq.map (fun path ->
@@ -514,7 +534,7 @@ type CacheServerIntegrationTests() =
                 .Replace('\\', '/'),
             path)
         |> Seq.filter (fun (relative, _) -> not (relative.StartsWith(Constants.GraceConfigDirectory + "/", StringComparison.Ordinal)))
-        |> Seq.map (fun (relative, path) -> relative, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))))
+        |> Seq.map (fun (relative, path) -> relative, BranchServerTestHelpers.blake3Hex (File.ReadAllBytes(path)))
         |> Map.ofSeq
 
     /// Counts the ZIP downloads a process started through an object-storage proxy, and the ZIP bytes it read. Only a
@@ -539,8 +559,9 @@ type CacheServerIntegrationTests() =
         zipGets
         |> Array.sumBy (fun request -> request.ResponseBytes)
 
-    /// Creates a public Repository with two separately readable files in one root. Returns the `docs` sibling's
-    /// FileVersion and bytes too, so a test can show that file stays readable when `src` is denied.
+    /// Creates a public Repository with two separately readable files in one root, saved under a visible Reference.
+    /// Returns the `docs` sibling's FileVersion, its bytes and that ReferenceId too, so a test can show that file stays
+    /// readable when `src` is denied.
     let createZipRoot () =
         task {
             let repositoryId = string (Guid.NewGuid())
@@ -581,18 +602,40 @@ type CacheServerIntegrationTests() =
             let! sibling, siblingFile, siblingPayload = upload "docs"
             let root = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ child; sibling ]
             do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; sibling; root ]
-            return repositoryId, child, root, (siblingFile, siblingPayload)
+
+            // Direct ZIP reads and per-file downloads both prove the root through a visible Reference.
+            use! initial = BranchServerTestHelpers.getBranchByNameResponseAsync Client repositoryId Constants.InitialBranchName
+            initial.EnsureSuccessStatusCode() |> ignore
+            let! initialBranch = deserializeContent<GraceReturnValue<Grace.Types.Branch.BranchDto>> initial
+
+            let! rootBranchId =
+                BranchServerTestHelpers.createBranchWithVisibilityAsync
+                    Client
+                    repositoryId
+                    initialBranch.ReturnValue
+                    $"ZipRoot{Guid.NewGuid():N}"
+                    "Public"
+                    "RepositoryOwned"
+
+            let! rootBranch = BranchServerTestHelpers.waitForBranchAsync repositoryId rootBranchId
+            use! saved = BranchServerTestHelpers.saveReferenceResponseAsync repositoryId rootBranch root.DirectoryVersionId root.Sha256Hash
+            saved.EnsureSuccessStatusCode() |> ignore
+            let! savedBranch = BranchServerTestHelpers.getBranchAsync repositoryId $"{rootBranch.BranchId}"
+            return repositoryId, child, root, rootBranch.BranchId, (siblingFile, siblingPayload, savedBranch.LatestSave.ReferenceId)
         }
 
     /// Reads one permitted file's bytes through `/storage/getDownloadUri`, the per-file route Switch and Rebase use,
     /// which checks PathRead on that one path.
-    let downloadPermittedFile (caller: HttpClient) repositoryId (file: FileVersion) =
+    let downloadPermittedFile (caller: HttpClient) repositoryId (referenceId: ReferenceId) (file: FileVersion) =
         task {
             let parameters = Parameters.Storage.GetDownloadUriParameters()
             parameters.OwnerId <- ownerId
             parameters.OrganizationId <- organizationId
             parameters.RepositoryId <- repositoryId
-            parameters.FileVersion <- file
+            parameters.ReferenceId <- referenceId
+            parameters.RelativePath <- file.RelativePath
+            parameters.Sha256Hash <- file.Sha256Hash
+            parameters.Blake3Hash <- file.Blake3Hash
             parameters.CorrelationId <- generateCorrelationId ()
             use! response = caller.PostAsync("/storage/getDownloadUri", createJsonContent parameters)
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "permitted file download URI")
@@ -761,6 +804,7 @@ type CacheServerIntegrationTests() =
 
                 let! _ =
                     requireGrace
+                        None
                         token
                         graceServerBaseAddress
                         source
@@ -779,6 +823,7 @@ type CacheServerIntegrationTests() =
 
                 let! _ =
                     requireGrace
+                        None
                         token
                         graceServerBaseAddress
                         source
@@ -828,7 +873,16 @@ type CacheServerIntegrationTests() =
                 use cacheObjectStorage = new CountingProxy(objectStorage, id)
                 do! cliObjectStorage.StartAsync()
                 do! cacheObjectStorage.StartAsync()
-                use cliServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cliObjectStorage)
+                let mutable observe = ignore<string>
+
+                use cliServer =
+                    new CountingProxy(
+                        Uri(graceServerBaseAddress),
+                        fun body ->
+                            observe body
+                            throughProxy cliObjectStorage body
+                    )
+
                 use cacheServer = new CountingProxy(Uri(graceServerBaseAddress), throughProxy cacheObjectStorage)
                 do! cliServer.StartAsync()
                 do! cacheServer.StartAsync()
@@ -850,7 +904,7 @@ type CacheServerIntegrationTests() =
                     ]
 
                 /// Runs one connect into a fresh directory and returns its measurement and the files it wrote.
-                let connect mode (cacheArguments: string array) =
+                let connectAs token cacheUri mode (cacheArguments: string array) =
                     task {
                         proxies |> List.iter (fun proxy -> proxy.Clear())
                         let workingDirectory = Path.Combine(root, mode)
@@ -875,7 +929,7 @@ type CacheServerIntegrationTests() =
                                 |]
                                 cacheArguments
 
-                        let! elapsed = requireGrace token cliServer.Authority workingDirectory arguments
+                        let! elapsed = requireGrace cacheUri token cliServer.Authority workingDirectory arguments
                         let cliZipDownloads, cliZipBytes = zipReads cliObjectStorage
                         let cacheZipDownloads, cacheZipBytes = zipReads cacheObjectStorage
 
@@ -905,9 +959,19 @@ type CacheServerIntegrationTests() =
                         string cliCache.BaseAddress
                     |]
 
+                let connect = connectAs token None
                 let! direct, directFiles = connect "direct" [||]
                 let! cold, coldFiles = connect "cold" cacheArguments
                 let! warm, warmFiles = connect "warm" cacheArguments
+
+                Assert.That(
+                    [
+                        direct.CliServerRequests
+                        cold.CliServerRequests
+                        warm.CliServerRequests
+                    ],
+                    Is.EqualTo([ 7; 7; 7 ])
+                )
 
                 let row (measurement: ConnectMeasurement) =
                     let downloads =
@@ -999,7 +1063,264 @@ type CacheServerIntegrationTests() =
                         )
 
                         Assert.That(warm.CliCacheRequests, Is.GreaterThan(0), "Warm: the CLI gets the ZIP from the Cache."))
+
                 )
+                // A separate principal has only RepositoryReader and a denied subtree, with no parent grants.
+                let user = string (Guid.NewGuid())
+                use reader = createCallerClient user
+                reader.DefaultRequestHeaders.Add("x-grace-claims", user)
+                do! changeReaderRole true user (string repositoryId)
+                do! PathPermissionTestHelpers.upsertPathPermissionAsync Client ownerId organizationId (string repositoryId) "src/App" [ user, "NoAccess" ]
+                let request = Parameters.Auth.CreatePersonalAccessTokenParameters(TokenName = $"filtered-{user}", CorrelationId = generateCorrelationId ())
+                use! issued = reader.PostAsync("/authenticate/token/create", createJsonContent request)
+                issued.EnsureSuccessStatusCode() |> ignore
+                let! credentials = deserializeContent<GraceReturnValue<Grace.Types.PersonalAccessToken.PersonalAccessTokenCreated>> issued
+                let readerToken = credentials.ReturnValue.Token
+
+                // A required Cache never falls back to direct downloads for a filtered result.
+                proxies |> List.iter (fun proxy -> proxy.Clear())
+
+                let required =
+                    Directory
+                        .CreateDirectory(
+                            Path.Combine(root, "required")
+                        )
+                        .FullName
+
+                let! refused, reason, _ =
+                    runGrace
+                        readerToken
+                        cliServer.Authority
+                        required
+                        (Array.append
+                            [|
+                                "connect"
+                                "--owner-id"
+                                ownerId
+                                "--organization-id"
+                                organizationId
+                                "--repository-id"
+                                string repositoryId
+                                "--server-address"
+                                cliServer.Authority
+                                "--reference-id"
+                                savedReferenceId
+                            |]
+                            cacheArguments)
+
+                Assert.That(refused, Is.Not.Zero)
+                Assert.That(reason, Does.Contain("--cache-required"))
+
+                for proxy in
+                    [
+                        cliCache
+                        cacheServer
+                        cliObjectStorage
+                        cacheObjectStorage
+                    ] do
+                    Assert.That(proxy.Requests, Is.Empty)
+
+                Assert.That(
+                    cliServer.Requests
+                    |> Array.exists (fun r -> r.Path.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase)),
+                    Is.False
+                )
+
+                TestContext.Progress.WriteLine($"Filtered --cache-required: {cliServer.Requests.Length} Server requests, no Cache or object storage requests.")
+
+                let visible =
+                    sourceHashes
+                    |> Map.filter (fun path _ -> not (path.StartsWith("src/App/", StringComparison.Ordinal)))
+
+                Assert.That(visible.Count, Is.LessThan(sourceHashes.Count))
+                let mutable disclosed = false
+
+                observe <-
+                    fun body ->
+                        if
+                            body.Contains("src/App", StringComparison.OrdinalIgnoreCase)
+                            || body.Contains(string rootDirectoryId)
+                        then
+                            disclosed <- true
+
+                // The warm full-reader ZIP proves we are observing the populated Cache. Direct ignores GRACE_CACHE_URI.
+                let before = cacheEntries cacheRoot
+                Assert.That(before |> Array.map snd, Is.EqualTo([| "Complete" |]))
+                let! filtered, files = connectAs readerToken (Some cliCache.BaseAddress) "filtered" [||]
+                let after = cacheEntries cacheRoot
+                Assert.That(after, Is.EqualTo(before), "Filtered Connect must leave the Cache entries unchanged.")
+
+                TestContext.Progress.WriteLine(
+                    $"Filtered Connect with GRACE_CACHE_URI: {before.Length} Cache entries before, {after.Length} after, same keys and states."
+                )
+
+                Assert.That(disclosed, Is.False, "Filtered responses must omit hidden paths and the stored root identity.")
+                Assert.That(files, Is.EqualTo(visible))
+
+                Assert.That(
+                    filtered.CliCacheRequests
+                    + filtered.CacheServerRequests
+                    + filtered.CliZipDownloads
+                    + filtered.CacheZipDownloads,
+                    Is.Zero
+                )
+
+                let fileUris =
+                    cliServer.Requests
+                    |> Array.filter (fun r -> r.Path.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase))
+
+                let storageMethods =
+                    cliObjectStorage.Requests
+                    |> Array.countBy (fun r -> r.Method)
+                    |> Array.map (fun (methodName, count) -> $"{count} {methodName}")
+                    |> String.concat ", "
+
+                TestContext.Progress.WriteLine(
+                    $"Filtered Connect: {visible.Count} files, {filtered.CliServerRequests} Server requests, {fileUris.Length} URI requests, {filtered.CliZipDownloads} ZIPs, object storage {storageMethods}."
+                )
+
+                Assert.That(
+                    cliServer.Requests
+                    |> Array.exists (fun r -> r.Path.Contains("/directory/", StringComparison.OrdinalIgnoreCase)),
+                    Is.False
+                )
+
+                let working = Path.Combine(root, "filtered")
+                let! status, report, _ = runGrace readerToken cliServer.Authority working [| "status" |]
+                Assert.That(status, Is.Zero, report)
+                Assert.That(report, Does.Contain("No differences"))
+                Assert.That(report, Does.Not.Contain("src/App"))
+                File.WriteAllText(Path.Combine(working, "change.txt"), "visible edit")
+                let! changed, changes, _ = runGrace readerToken cliServer.Authority working [| "status" |]
+                Assert.That(changed, Is.Zero, changes)
+                Assert.That(changes, Does.Contain("change.txt"))
+                cliServer.Clear()
+
+                for command in
+                    [
+                        [| "branch"; "save" |]
+                        [| "watch" |]
+                    ] do
+                    let! exitCode, message, _ = runGrace readerToken cliServer.Authority working command
+                    Assert.That(exitCode, Is.Not.Zero)
+                    Assert.That(message, Does.Contain("read-only"))
+
+                // Both Branch reads must withhold a mixed root without changing the full reader's result.
+                let readBranch (client: HttpClient) (route: string) =
+                    task {
+                        let parameters =
+                            Parameters.Branch.ListContentsParameters(
+                                OwnerId = ownerId,
+                                OrganizationId = organizationId,
+                                RepositoryId = string repositoryId,
+                                BranchId = string branchEnvelope.ReturnValue.BranchId,
+                                ReferenceId = savedReferenceId,
+                                CorrelationId = generateCorrelationId ()
+                            )
+
+                        use! response = client.PostAsync(route, createJsonContent parameters)
+                        response.EnsureSuccessStatusCode() |> ignore
+                        return! response.Content.ReadAsStringAsync()
+                    }
+
+                let! fullContents = readBranch Client "/branch/listContents"
+                let! fullSize = readBranch Client "/branch/getRecursiveSize"
+                let! hiddenContents = readBranch reader "/branch/listContents"
+                let! hiddenSize = readBranch reader "/branch/getRecursiveSize"
+
+                let contents body =
+                    (deserialize<GraceReturnValue<Grace.Types.DirectoryVersion.DirectoryVersionDto array>> body)
+                        .ReturnValue
+
+                let size body =
+                    (deserialize<GraceReturnValue<int64>> body)
+                        .ReturnValue
+
+                Assert.That(
+                    contents fullContents
+                    |> Array.exists (fun item -> item.DirectoryVersion.DirectoryVersionId = rootDirectoryId),
+                    Is.True
+                )
+
+                Assert.That(size fullSize, Is.GreaterThan(0L))
+
+                Assert.Multiple (fun () ->
+                    Assert.That(contents hiddenContents |> Array.length, Is.Zero)
+                    Assert.That(size hiddenSize, Is.EqualTo(Constants.InitialDirectorySize)))
+
+                Assert.That(
+                    cliServer.Requests
+                    |> Array.exists (fun r -> r.Path.Contains("/branch/save", StringComparison.OrdinalIgnoreCase)),
+                    Is.False
+                )
+                // First narrow access after staging. Then revoke the role before the first file request.
+                for late in [ true; false ] do
+                    let mutable changedAccess = false
+                    let mutable reads = 0
+                    let mutable uriRequests = 0
+
+                    cliServer.BeforeRequest <-
+                        fun path ->
+                            task {
+                                if path.Equals("/branch/getConnect", StringComparison.OrdinalIgnoreCase) then
+                                    reads <- reads + 1
+
+                                if path.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase) then
+                                    uriRequests <- uriRequests + 1
+
+                                if late && reads = 2 && not changedAccess then
+                                    do!
+                                        PathPermissionTestHelpers.upsertPathPermissionAsync
+                                            Client
+                                            ownerId
+                                            organizationId
+                                            (string repositoryId)
+                                            "docs"
+                                            [ user, "NoAccess" ]
+
+                                    changedAccess <- true
+                                elif not late && uriRequests = 1 && not changedAccess then
+                                    do! changeReaderRole false user (string repositoryId)
+                                    changedAccess <- true
+                            }
+
+                    let revoked = Path.Combine(root, $"revoked-{late}")
+                    Directory.CreateDirectory revoked |> ignore
+                    cliServer.Clear()
+
+                    let! result, _, _ =
+                        runGrace
+                            readerToken
+                            cliServer.Authority
+                            revoked
+                            [|
+                                "connect"
+                                "--owner-id"
+                                ownerId
+                                "--organization-id"
+                                organizationId
+                                "--repository-id"
+                                string repositoryId
+                                "--server-address"
+                                cliServer.Authority
+                                "--reference-id"
+                                savedReferenceId
+                            |]
+
+                    Assert.That(changedAccess, Is.True)
+                    Assert.That(result, Is.Not.Zero)
+                    Assert.That(workingDirectoryHashes revoked, Is.Empty)
+
+                    if late then
+                        Assert.That(uriRequests, Is.GreaterThan(0))
+                    else
+                        Assert.That(
+                            cliServer.Requests
+                            |> Array.exists (fun r ->
+                                r.Path.EndsWith("DownloadUri", StringComparison.OrdinalIgnoreCase)
+                                && r.Status = 200),
+                            Is.False
+                        )
             finally
                 stopProcess cacheProcess.Value
                 deleteTree root
@@ -1043,7 +1364,7 @@ type CacheServerIntegrationTests() =
     [<Test>]
     member _.ZipRepositoryRead() =
         task {
-            let! repositoryId, child, root, _ = createZipRoot ()
+            let! repositoryId, child, root, _, _ = createZipRoot ()
 
             let readerId = string (Guid.NewGuid())
             let groupId = string (Guid.NewGuid())
@@ -1119,7 +1440,7 @@ type CacheServerIntegrationTests() =
     [<TestCase("RevokeRole")>]
     member _.ZipAccessChangesBeforeDelivery(change: string) =
         task {
-            let! repositoryId, _, root, (siblingFile, siblingPayload) = createZipRoot ()
+            let! repositoryId, _, root, _, (siblingFile, siblingPayload, siblingReferenceId) = createZipRoot ()
             let userId = string (Guid.NewGuid())
             let groupId = string (Guid.NewGuid())
             do! changeReaderRole true userId repositoryId
@@ -1198,8 +1519,31 @@ type CacheServerIntegrationTests() =
             // The ZIP refusal must not cost the caller a file it may still read: the permitted sibling's bytes still
             // arrive, one file at a time.
             if change = "NoAccess" then
-                let! permitted = downloadPermittedFile caller repositoryId siblingFile
+                let! permitted = downloadPermittedFile caller repositoryId siblingReferenceId siblingFile
                 Assert.That(permitted, Is.EqualTo(siblingPayload), "permitted sibling bytes")
+        }
+
+    /// The creator can retrieve the private Save. A RepositoryReader gets each route's missing-root answer.
+    [<Test>]
+    member _.ZipVisibilityFollowsTheSavedReference() =
+        task {
+            let! repo, creatorId, readerId, root = PrivateDirectorySave.prepareAsync "RepositoryReader"
+            use creator = createCallerClient creatorId
+            do! ZipDownloadTests.verifyRetrievalAsync creator repo root.DirectoryVersionId
+            use reader = createCallerClient readerId
+            let read = probeZip (createPublicJwk ()) reader repo
+
+            for prepare in [ false; true ] do
+                let! missing = read (Guid.NewGuid()) prepare
+                let! hidden = read root.DirectoryVersionId prepare
+                assertZipRefusal "missing" HttpStatusCode.BadRequest missing
+                assertZipRefusal "hidden" HttpStatusCode.BadRequest hidden
+
+                let error (_, body: string) =
+                    let value = deserialize<GraceError> body
+                    value.Error, Seq.toList value.Properties.Keys
+
+                Assert.That(error hidden = error missing, Is.True, "same missing message and properties")
         }
 
     /// Changes access while a request is paused after its early check and after the server holds the URL or artifact,
@@ -1210,9 +1554,12 @@ type CacheServerIntegrationTests() =
     [<TestCase("prepare", "NoAccess")>]
     [<TestCase("prepare", "RevokeRole")>]
     [<TestCase("redeem", "NoAccess")>]
+    [<TestCase("Direct", "DeleteBranch")>]
+    [<TestCase("prepare", "DeleteBranch")>]
+    [<TestCase("redeem", "DeleteBranch")>]
     member _.ZipAccessChangesDuringIssue(route: string, change: string) =
         task {
-            let! repositoryId, _, root, _ = createZipRoot ()
+            let! repositoryId, _, root, branchId, _ = createZipRoot ()
             let userId = string (Guid.NewGuid())
             let groupId = string (Guid.NewGuid())
             do! changeReaderRole true userId repositoryId
@@ -1263,7 +1610,12 @@ type CacheServerIntegrationTests() =
                 use writer = new StreamWriter(stream, Encoding.UTF8, 1024, true)
                 let! paused = reader.ReadLineAsync(timeout.Token)
                 Assert.That(paused, Is.EqualTo(ready), "gate")
-                do! changeZipAccess change caller userId groupId repositoryId
+
+                if change = "DeleteBranch" then
+                    do! DirectoryVersionServerTestHelpers.deleteBranchReferencesAsync repositoryId branchId
+                else
+                    do! changeZipAccess change caller userId groupId repositoryId
+
                 do! writer.WriteLineAsync("release".AsMemory(), timeout.Token)
                 do! writer.FlushAsync(timeout.Token)
                 use! response = responseTask
@@ -1271,6 +1623,14 @@ type CacheServerIntegrationTests() =
                 use _checks = Assert.EnterMultipleScope()
 
                 match route, change with
+                | "redeem", "DeleteBranch" ->
+                    assertZipRefusal route HttpStatusCode.Forbidden (status, body)
+                    assertCacheDenial route "Permit binding failed." body
+                | _, "DeleteBranch" ->
+                    assertZipRefusal route HttpStatusCode.BadRequest (status, body)
+                    let! missing = probeZip jwk caller repositoryId (Guid.NewGuid()) (route = "prepare")
+                    assertZipRefusal route HttpStatusCode.BadRequest missing
+                    Assert.That((deserialize<GraceError> body).Error = (deserialize<GraceError> (snd missing)).Error, Is.True)
                 | "redeem", _ ->
                     assertZipRefusal route HttpStatusCode.Forbidden (status, body)
 
@@ -1300,7 +1660,7 @@ type CacheServerIntegrationTests() =
     [<TestCase("Group")>]
     member _.RepositoryReaderCanFillColdCache(principalType: string) =
         task {
-            let repositoryId = repositoryIds[0]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
             let payload = Encoding.UTF8.GetBytes($"zip-{Guid.NewGuid():N}")
 
             let file =
@@ -1315,7 +1675,7 @@ type CacheServerIntegrationTests() =
             let child = BranchServerTestHelpers.createDirectoryVersionWithFile repositoryId (RelativePath "src") file
             let directoryVersion = BranchServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath [ child ]
             do! BranchServerTestHelpers.uploadFileToObjectStorageAsync repositoryId payload file
-            do! BranchServerTestHelpers.saveDirectoryVersionsAsync repositoryId [ child; directoryVersion ]
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch directoryVersion [ child; directoryVersion ]
 
             let callerId = string (Guid.NewGuid())
             let principalId = if principalType = "Group" then string (Guid.NewGuid()) else callerId
@@ -1378,10 +1738,10 @@ type CacheServerIntegrationTests() =
     [<Test>]
     member _.``stale access fails before source and fresh permit fills through Cache``() =
         task {
-            let repositoryId = repositoryIds[0]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
             let directoryVersion = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath []
 
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync directoryVersion
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch directoryVersion [ directoryVersion ]
 
             let callerId = string (Guid.NewGuid())
             do! changeReaderRole true callerId repositoryId
@@ -1452,15 +1812,69 @@ type CacheServerIntegrationTests() =
                 Directory.Delete(root, true)
         }
 
+    /// A missing nested payload must block both credentials until a complete rebuild succeeds.
+    [<Test>]
+    member _.MissingZipSourceBlocksDirectAndCache() =
+        task {
+            let! repositoryId, _, root, _, (file, _, _) = createZipRoot ()
+            let! container = AspireTestHost.getAzureStorageContainerClientAsync (Option.get HostState) repositoryId
+            let source = container.GetBlobClient(StorageKeys.wholeFileContentObjectKey file)
+            let archive = container.GetBlobClient($"{Constants.GraceZipFilesFolderName}/{root.DirectoryVersionId}.zip")
+            let! original = source.DownloadContentAsync()
+            let probe = probeZip (createPublicJwk ()) Client repositoryId root.DirectoryVersionId
+            let! _ = source.DeleteAsync()
+
+            try
+                for prepare in [ false; true ] do
+                    let! answer = probe prepare
+                    assertZipRefusal "missing ZIP source" HttpStatusCode.InternalServerError answer
+                    let! exists = archive.ExistsAsync()
+                    Assert.That(exists.Value, Is.False)
+            finally
+                source.Upload(original.Value.Content) |> ignore
+
+            let! direct, _ = probe false
+            Assert.That(direct, Is.EqualTo(HttpStatusCode.OK))
+            let! first = archive.DownloadContentAsync()
+            let! _ = archive.DeleteAsync()
+            let! prepared, _ = probe true
+            Assert.That(prepared, Is.EqualTo(HttpStatusCode.OK))
+            let! rebuilt = archive.DownloadContentAsync()
+            Assert.That(rebuilt.Value.Content.ToArray(), Is.EqualTo(first.Value.Content.ToArray()))
+
+            let! _ = archive.DeleteAsync()
+
+            for child in root.Directories do
+                let! _ =
+                    container
+                        .GetBlobClient($"{Constants.GraceZipFilesFolderName}/{child}.zip")
+                        .DeleteAsync()
+
+                ()
+
+            let! restored, _ = probe false
+            Assert.That(restored, Is.EqualTo(HttpStatusCode.OK))
+            let! fresh = archive.DownloadContentAsync()
+            Assert.That(fresh.Value.Content.ToArray(), Is.EqualTo(first.Value.Content.ToArray()))
+            use stream = fresh.Value.Content.ToStream()
+            use zip = new Compression.ZipArchive(stream, Compression.ZipArchiveMode.Read)
+
+            Assert.That(
+                zip.Entries
+                |> Seq.map (fun entry -> entry.FullName),
+                Is.EquivalentTo([ "src/sample.txt"; "docs/sample.txt" ])
+            )
+        }
+
     /// Proves an existing ZIP without its exact artifact metadata has no compatibility preparation path.
     [<Test>]
     member _.``preparation rejects an existing ZIP without artifact metadata``() =
         task {
-            let repositoryId = repositoryIds[1]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
 
             let directoryVersion = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath []
 
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync directoryVersion
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch directoryVersion [ directoryVersion ]
 
             let state =
                 HostState
@@ -1508,9 +1922,10 @@ type CacheServerIntegrationTests() =
     [<TestCase("/")>]
     member _.``supported root representation prepares and redeems``(relativePath: string) =
         task {
-            let repositoryId = repositoryIds[2]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
             let root = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId relativePath []
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync root
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch root [ root ]
+
             use key = ECDsa.Create(ECCurve.NamedCurves.nistP256)
             let preparationParameters = PrepareDirectoryVersionZipParameters()
             preparationParameters.RepositoryId <- repositoryId
@@ -1538,11 +1953,12 @@ type CacheServerIntegrationTests() =
     [<Test; NonParallelizable>]
     member _.``redemption rechecks access after artifact preparation before releasing source``() =
         task {
-            let repositoryId = repositoryIds[2]
+            let! repositoryId, branch = DirectoryVersionServerTestHelpers.createPublicRepositoryBranchAsync "CacheZip"
 
             let rootDirectory = DirectoryVersionServerTestHelpers.createDirectoryVersion (Guid.NewGuid()) repositoryId Constants.RootDirectoryPath []
 
-            do! DirectoryVersionServerTestHelpers.createDirectoryVersionAsync rootDirectory
+            do! DirectoryVersionServerTestHelpers.saveDirectoryVersionsAndReferenceAsync repositoryId branch rootDirectory [ rootDirectory ]
+
             let callerId = string (Guid.NewGuid())
             do! changeReaderRole true callerId repositoryId
             use caller = createCallerClient callerId

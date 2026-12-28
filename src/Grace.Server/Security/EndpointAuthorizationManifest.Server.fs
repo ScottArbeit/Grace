@@ -55,6 +55,7 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/admin/deleteAllFromCosmosDB" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/deleteAllRemindersFromCosmosDB" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/manifest-contribution/diagnose" (Authorized(SystemAdmin, System))
+            endpoint "POST" "/admin/manifest-contribution/compare" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/directory-version-size/diagnose" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/text-content-size/diagnose" (Authorized(SystemAdmin, System))
             endpoint "POST" "/admin/artifact-size/diagnose" (Authorized(SystemAdmin, System))
@@ -141,6 +142,11 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/branch/getCommits" Authenticated
             endpoint "POST" "/branch/getDiffsForReferenceType" Authenticated
             endpoint "POST" "/branch/getEvents" Authenticated
+            endpoint
+                "POST"
+                "/branch/getConnect"
+                (AllOf [ Authorized(RepositoryRead, Repository)
+                         Authorized(BranchRead, Branch) ])
             endpoint "POST" "/branch/getReferenceMaterializationBoundary" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/resolveReferenceEventBoundary" (Authorized(BranchRead, Branch))
             endpoint "POST" "/branch/replayReferenceEvents" (Authorized(BranchRead, Branch))
@@ -193,6 +199,7 @@ module EndpointAuthorizationManifest =
                 (AnyOf [ Authorized(RepositoryAdmin, Repository)
                          Authorized(RepositoryWrite, Repository) ])
             endpoint "POST" "/validation-set/get" Authenticated
+            endpoint "POST" "/validation-set/list" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/validation-set/update" Authenticated
             endpoint "POST" "/validation-set/delete" Authenticated
             endpoint
@@ -299,21 +306,26 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/repository/getReferencesByReferenceId" (Authorized(RepositoryRead, Repository))
             endpoint "POST" "/repository/isEmpty" Authenticated
             endpoint "POST" "/repository/setAllowsLargeFiles" Authenticated
-            endpoint "POST" "/repository/setAnonymousAccess" Authenticated
-            endpoint "POST" "/repository/setCheckpointDays" Authenticated
+            endpoint "POST" "/repository/setAnonymousAccess" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/repository/setCheckpointDays" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setConflictResolutionPolicy" Authenticated
             endpoint "POST" "/repository/setDefaultServerApiVersion" Authenticated
             endpoint "POST" "/repository/setDescription" (Authorized(RepositoryAdmin, Repository))
-            endpoint "POST" "/repository/setDiffCacheDays" Authenticated
-            endpoint "POST" "/repository/setDirectoryVersionCacheDays" Authenticated
-            endpoint "POST" "/repository/setLogicalDeleteDays" Authenticated
+            endpoint "POST" "/repository/setDiffCacheDays" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/repository/setDirectoryVersionCacheDays" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/repository/setLogicalDeleteDays" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setName" Authenticated
             endpoint "POST" "/repository/setRecordSaves" Authenticated
-            endpoint "POST" "/repository/setSaveDays" Authenticated
-            endpoint "POST" "/repository/setStatus" Authenticated
+            endpoint "POST" "/repository/setSaveDays" (Authorized(RepositoryAdmin, Repository))
+            endpoint "POST" "/repository/setStatus" (Authorized(RepositoryAdmin, Repository))
             endpoint "POST" "/repository/setVisibility" (Authorized(RepositoryAdmin, Repository))
-            endpoint "POST" "/repository/undelete" Authenticated
+            endpoint "POST" "/repository/undelete" (Authorized(RepositoryAdmin, Repository))
             |> openWhenRepositoryDeleted
+            endpoint
+                "POST"
+                "/branch/revealReference"
+                (AnyOf [ Authorized(BranchAdmin, Branch)
+                         Authorized(BranchWrite, Branch) ])
             endpoint
                 "GET"
                 "/usage/storage"
@@ -327,7 +339,6 @@ module EndpointAuthorizationManifest =
             endpoint "POST" "/review/candidate/required-actions" Authenticated
             endpoint "POST" "/review/candidate/resolve" Authenticated
             endpoint "POST" "/review/candidate/retry" Authenticated
-            endpoint "POST" "/review/deepen" Authenticated
             endpoint "POST" "/review/notes" Authenticated
             endpoint "POST" "/review/report/get" Authenticated
             endpoint "POST" "/review/resolve" Authenticated

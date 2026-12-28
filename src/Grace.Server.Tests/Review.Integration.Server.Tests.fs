@@ -6,7 +6,6 @@ open Grace.Shared
 open Grace.Shared.Parameters.Review
 open Grace.Shared.Utilities
 open Grace.Types.Common
-open Grace.Types.Policy
 open Grace.Types.PromotionSet
 open Grace.Types.Review
 open NUnit.Framework
@@ -14,7 +13,6 @@ open System
 open System.Net
 open System.Net.Http
 open System.Text.Json
-open System.Threading.Tasks
 
 /// Groups shared helpers for review integration helpers.
 module private ReviewIntegrationHelpers =
@@ -137,11 +135,6 @@ module private ReviewIntegrationHelpers =
             return ()
         }
 
-    /// Gets notes from the running test server.
-    let getNotesAsync repositoryId promotionSetId =
-        let parameters = reviewScoped (GetReviewNotesParameters()) repositoryId promotionSetId
-        postOkReturnAsync<ReviewNotes option, GetReviewNotesParameters> "/review/notes" parameters
-
     /// Gets notes current no notes from the running test server.
     let getNotesCurrentNoNotesAsync repositoryId promotionSetId =
         let parameters = reviewScoped (GetReviewNotesParameters()) repositoryId promotionSetId
@@ -196,19 +189,13 @@ module private ReviewIntegrationHelpers =
         parameters.Gate <- "required-validation"
         postOkReturnAsync<CandidateActionResult, CandidateGateRerunParameters> "/review/candidate/gate-rerun" parameters
 
-    /// Defines deepen stub behavior for the surrounding tests used by the server integration review Integration scenario.
-    let deepenStubAsync repositoryId promotionSetId =
-        let parameters = reviewScoped (DeepenReviewParameters()) repositoryId promotionSetId
-        parameters.ChapterId <- "chapter-proof"
-        postBadRequestContainsAsync<DeepenReviewParameters> "/review/deepen" parameters "Deepen is not implemented yet."
-
 /// Covers review route scenarios.
 [<NonParallelizable>]
 type ReviewRouteIntegrationTests() =
 
-    /// Verifies the review candidate routes preserve projection order checkpoint and current stub contract scenario.
+    /// Verifies candidate projection order, checkpoints, and review actions.
     [<Test>]
-    member _.ReviewCandidateRoutesPreserveProjectionOrderCheckpointAndCurrentStubContract() =
+    member _.ReviewCandidateRoutesPreserveProjectionOrderAndCheckpoint() =
         task {
             let repositoryId = repositoryIds[0]
             let targetBranchId = repositoryDefaultBranchIds[0]
@@ -230,6 +217,9 @@ type ReviewRouteIntegrationTests() =
 
             let! snapshot = ReviewIntegrationHelpers.candidateGetAsync repositoryId promotionSetId
             Assert.That(snapshot.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
+            Assert.That(snapshot.QueueState, Is.EqualTo(ProjectionSourceStates.NotAvailable))
+            Assert.That(snapshot.Diagnostics, Does.Contain("Queue state is unavailable for this candidate."))
+            Assert.That(snapshot.Diagnostics, Does.Contain("Review notes are not available for this candidate."))
             Assert.That(snapshot.PromotionSetStatus, Is.EqualTo("Ready"))
             Assert.That(snapshot.StepsComputationStatus, Is.EqualTo("NotComputed"))
 
@@ -318,7 +308,6 @@ type ReviewRouteIntegrationTests() =
             Assert.That(rerun.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
             Assert.That(rerun.Action, Is.EqualTo("gate-rerun"))
             Assert.That(rerun.AppliedOperations, Is.EqualTo([ "PromotionSet.RecomputeStepsIfStale" ]))
-            let! _ = ReviewIntegrationHelpers.deepenStubAsync repositoryId promotionSetId
 
             return ()
         }

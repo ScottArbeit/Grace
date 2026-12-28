@@ -3,6 +3,7 @@ namespace Grace.Types
 open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
+open Grace.Types.Visibility
 open Microsoft.Extensions.Configuration
 open NodaTime
 open Orleans
@@ -64,25 +65,125 @@ module PromotionSet =
 
     /// Represents the conflict resolution outcome contract.
     [<GenerateSerializer>]
-    type ConflictResolutionOutcome = { ModelResolution: string; Confidence: float; Accepted: bool option }
+    type ConflictResolutionOutcome =
+        {
+            [<Id(0u)>]
+            ModelResolution: string
+            [<Id(1u)>]
+            Confidence: float
+            [<Id(2u)>]
+            Accepted: bool option
+        }
 
     /// Represents the conflict hunk contract.
     [<GenerateSerializer>]
-    type ConflictHunk = { StartLine: int; EndLine: int; OursContent: string; TheirsContent: string }
+    type ConflictHunk =
+        {
+            [<Id(0u)>]
+            StartLine: int
+            [<Id(1u)>]
+            EndLine: int
+            [<Id(2u)>]
+            OursContent: string
+            [<Id(3u)>]
+            TheirsContent: string
+        }
 
     /// Represents conflict analysis.
     [<GenerateSerializer>]
     type ConflictAnalysis =
         {
+            [<Id(0u)>]
             FilePath: string
+            [<Id(1u)>]
             OriginalHunks: ConflictHunk list
+            [<Id(2u)>]
             ProposedResolution: ConflictResolutionOutcome option
+            [<Id(3u)>]
             ResolutionMethod: ConflictResolutionMethod
+        }
+
+    /// A zero page size requests only the saved summary. Continuations name the original block.
+    [<GenerateSerializer>]
+    type ConflictInspectionRequest =
+        {
+            [<Id(0u)>]
+            BlockedCorrelationId: string
+            [<Id(1u)>]
+            Offset: int
+            [<Id(2u)>]
+            PageSize: int
+            [<Id(3u)>]
+            Path: string
+        }
+
+    /// Only a single-path request can carry the original analysis and file contents.
+    [<GenerateSerializer>]
+    type ConflictEntry =
+        {
+            [<Id(0u)>]
+            RelativePath: string
+            [<Id(1u)>]
+            Kind: string
+            [<Id(2u)>]
+            IsBinary: bool option
+            [<Id(3u)>]
+            BaseSha256: string option
+            [<Id(4u)>]
+            AccumulatedSha256: string option
+            [<Id(5u)>]
+            IncomingSha256: string option
+            [<Id(6u)>]
+            Proposed: bool option
+            [<Id(7u)>]
+            Accepted: bool option
+            [<Id(8u)>]
+            Analysis: ConflictAnalysis option
+        }
+
+    /// AvailableCount describes the source inventory. ReturnedCount describes this page.
+    [<GenerateSerializer>]
+    type ConflictInspection =
+        {
+            [<Id(0u)>]
+            PromotionSetId: PromotionSetId
+            [<Id(1u)>]
+            StepId: PromotionSetStepId
+            [<Id(2u)>]
+            Order: int
+            [<Id(3u)>]
+            BlockedCorrelationId: string
+            [<Id(4u)>]
+            Reason: string
+            [<Id(5u)>]
+            ReportStatus: string
+            [<Id(6u)>]
+            TotalCount: int
+            [<Id(7u)>]
+            AvailableCount: int
+            [<Id(8u)>]
+            ReturnedCount: int
+            [<Id(9u)>]
+            Complete: bool
+            [<Id(10u)>]
+            NextOffset: int option
+            [<Id(11u)>]
+            Recovery: string option
+            [<Id(12u)>]
+            Entries: ConflictEntry list
         }
 
     /// Represents the conflict resolution decision contract.
     [<GenerateSerializer>]
-    type ConflictResolutionDecision = { FilePath: string; Accepted: bool; OverrideContentArtifactId: ArtifactId option }
+    type ConflictResolutionDecision =
+        {
+            [<Id(0u)>]
+            FilePath: string
+            [<Id(1u)>]
+            Accepted: bool
+            [<Id(2u)>]
+            OverrideContentArtifactId: ArtifactId option
+        }
 
     // PromotionPointer, PromotionSetStep and PromotionSetDto use Grace's Orleans JSON fallback.
     // Without field IDs the generated Orleans codecs and copiers omit every record field.
@@ -93,14 +194,23 @@ module PromotionSet =
     [<CLIMutable; GenerateSerializer>]
     type PromotionSetApprovalPolicySnapshot =
         {
+            [<Id(0u)>]
             ApprovalPolicyId: Guid
+            [<Id(1u)>]
             Version: int
+            [<Id(2u)>]
             Subject: string
+            [<Id(3u)>]
             OwnerId: OwnerId
+            [<Id(4u)>]
             OrganizationId: OrganizationId
+            [<Id(5u)>]
             RepositoryId: RepositoryId
+            [<Id(6u)>]
             TargetBranchId: BranchId
+            [<Id(7u)>]
             RequiredResponder: string
+            [<Id(8u)>]
             TimeoutSeconds: int option
         }
 
@@ -121,38 +231,72 @@ module PromotionSet =
     /// Represents promotion set step.
     type PromotionSetStep =
         {
+            [<Id(0u)>]
             StepId: PromotionSetStepId
+            [<Id(1u)>]
             Order: int
+            [<Id(2u)>]
             OriginalPromotion: PromotionPointer
+            [<Id(3u)>]
             OriginalBasePromotionReferenceId: ReferenceId
+            [<Id(4u)>]
             OriginalBaseDirectoryVersionId: DirectoryVersionId
+            [<Id(5u)>]
             ComputedAgainstBaseDirectoryVersionId: DirectoryVersionId
+            [<Id(6u)>]
             AppliedDirectoryVersionId: DirectoryVersionId
+            [<Id(7u)>]
             ConflictSummaryArtifactId: ArtifactId option
+            [<Id(8u)>]
             ConflictStatus: StepConflictStatus
         }
 
     /// Represents promotion set dto.
     type PromotionSetDto =
         {
+            [<Id(0u)>]
             Class: string
+            [<Id(1u)>]
             PromotionSetId: PromotionSetId
+            [<Id(2u)>]
             OwnerId: OwnerId
+            [<Id(3u)>]
             OrganizationId: OrganizationId
+            [<Id(4u)>]
             RepositoryId: RepositoryId
+            [<Id(5u)>]
             TargetBranchId: BranchId
+            [<Id(6u)>]
+            Visibility: ResourceVisibility
+            [<Id(7u)>]
+            Ownership: ResourceOwnership
+            [<Id(8u)>]
+            CreatorUserId: UserId option
+            [<Id(9u)>]
             OnBehalfOf: UserId list
+            [<Id(10u)>]
             Steps: PromotionSetStep list
+            [<Id(11u)>]
             ComputedAgainstParentTerminalPromotionReferenceId: ReferenceId option
+            [<Id(12u)>]
             StepsComputationStatus: StepsComputationStatus
+            [<Id(13u)>]
             StepsComputationAttempt: int
+            [<Id(14u)>]
             StepsComputationError: string option
+            [<Id(15u)>]
             StepsComputationUpdatedAt: Instant option
+            [<Id(16u)>]
             Status: PromotionSetStatus
+            [<Id(17u)>]
             CreatedBy: UserId
+            [<Id(18u)>]
             CreatedAt: Instant
+            [<Id(19u)>]
             UpdatedAt: Instant option
+            [<Id(20u)>]
             DeletedAt: Instant option
+            [<Id(21u)>]
             DeleteReason: DeleteReason
         }
 
@@ -165,6 +309,9 @@ module PromotionSet =
                 OrganizationId = OrganizationId.Empty
                 RepositoryId = RepositoryId.Empty
                 TargetBranchId = BranchId.Empty
+                Visibility = ResourceVisibility.Private
+                Ownership = ResourceOwnership.RepositoryOwned
+                CreatorUserId = Option.None
                 OnBehalfOf = []
                 Steps = []
                 ComputedAgainstParentTerminalPromotionReferenceId = Option.None
@@ -188,25 +335,66 @@ module PromotionSet =
             ownerId: OwnerId *
             organizationId: OrganizationId *
             repositoryId: RepositoryId *
-            targetBranchId: BranchId
+            targetBranchId: BranchId *
+            visibility: ResourceVisibility *
+            ownership: ResourceOwnership *
+            creatorUserId: UserId option
         | UpdateInputPromotions of promotionPointers: PromotionPointer list
         | RecomputeStepsIfStale of reason: string option
-        | ResolveConflicts of stepId: PromotionSetStepId * resolutions: ConflictResolutionDecision list
-        | Apply of approvalPolicies: PromotionSetApprovalPolicySnapshot list
+        | ResolveConflicts of stepId: PromotionSetStepId * blockedCorrelationId: CorrelationId * resolutions: ConflictResolutionDecision list
+        /// `callerUserId` is the authenticated Grace user, recorded as the creator of an ApprovalRequest that Apply saves.
+        /// Without one, that ApprovalRequest records the event metadata's Principal.
+        | Apply of approvalPolicies: PromotionSetApprovalPolicySnapshot list * callerUserId: UserId option
         | DeleteLogical of force: bool * deleteReason: DeleteReason
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetCommand>()
 
+    /// Names why conflict resolution blocked a PromotionSet. Each case carries only the step and, for a confidence
+    /// failure, the two numbers compared, so a Blocked reason can't hold a file path or a model provider's error text.
+    /// Those details belong in the step's conflict report.
+    [<KnownType("GetKnownTypes")>]
+    type PromotionSetBlockedReason =
+        | BinaryConflictRequiresOverrideContent
+        | BinaryConflictRequiresManualOverride
+        | ConflictsNotAllowedByPolicy of stepId: PromotionSetStepId
+        | ConfidenceBelowThreshold of stepId: PromotionSetStepId * confidence: float * threshold: float
+        | ModelResolutionFailed of stepId: PromotionSetStepId
+        | ModelResolutionReturnedNoContent of stepId: PromotionSetStepId
+        | ModelResolutionReturnedNoProposal of stepId: PromotionSetStepId
+
+        /// Returns known nested union types for serializers.
+        static member GetKnownTypes() = GetKnownTypes<PromotionSetBlockedReason>()
+
+        /// The sentence shown to a caller for this reason.
+        member this.Message =
+            match this with
+            | BinaryConflictRequiresOverrideContent -> "Binary file conflicts require manual override content."
+            | BinaryConflictRequiresManualOverride -> "Binary file conflicts require manual override and cannot be auto-merged."
+            | ConflictsNotAllowedByPolicy stepId -> $"Conflict detected at step {stepId}, and repository policy is NoConflicts."
+            | ConfidenceBelowThreshold (stepId, confidence, threshold) ->
+                sprintf "Conflict confidence %.2f is below threshold %.2f at step %O." confidence threshold stepId
+            | ModelResolutionFailed stepId -> $"Model resolution failed at step {stepId}."
+            | ModelResolutionReturnedNoContent stepId -> $"Model resolution did not return content at step {stepId}."
+            | ModelResolutionReturnedNoProposal stepId -> $"Model resolution did not return a proposal at step {stepId}."
+
     /// Represents promotion set event type.
     [<KnownType("GetKnownTypes")>]
     type PromotionSetEventType =
-        | Created of promotionSetId: PromotionSetId * ownerId: OwnerId * organizationId: OrganizationId * repositoryId: RepositoryId * targetBranchId: BranchId
+        | Created of
+            promotionSetId: PromotionSetId *
+            ownerId: OwnerId *
+            organizationId: OrganizationId *
+            repositoryId: RepositoryId *
+            targetBranchId: BranchId *
+            visibility: ResourceVisibility *
+            ownership: ResourceOwnership *
+            creatorUserId: UserId option
         | InputPromotionsUpdated of promotionPointers: PromotionPointer list
         | RecomputeStarted of computedAgainstTerminal: ReferenceId
         | StepsUpdated of steps: PromotionSetStep list * computedAgainstTerminal: ReferenceId
         | RecomputeFailed of reason: string * computedAgainstTerminal: ReferenceId
-        | Blocked of reason: string * artifactId: ArtifactId option
+        | Blocked of reason: PromotionSetBlockedReason * artifactId: ArtifactId option
         | ApplyStarted
         | Applied of terminalPromotionReferenceId: ReferenceId
         | ApplyFailed of reason: string
@@ -220,17 +408,56 @@ module PromotionSet =
 
     /// Contains promotion set dto helpers.
     module PromotionSetDto =
+        /// Reads a non-empty Guid metadata property, falling back when the property is missing or invalid.
+        let private metadataGuidOr fallback propertyName (metadata: EventMetadata) =
+            match metadata.Properties.TryGetValue propertyName with
+            | true, value ->
+                match Guid.TryParse value with
+                | true, parsed when parsed <> Guid.Empty -> parsed
+                | _ -> fallback
+            | _ -> fallback
+
+        /// Reads resource visibility from metadata when older create payloads default the field.
+        let private metadataVisibilityOr fallback (metadata: EventMetadata) =
+            match metadata.Properties.TryGetValue "Visibility" with
+            | true, value ->
+                ResourceVisibility.TryParsePublicInput value
+                |> Option.defaultValue fallback
+            | _ -> fallback
+
+        /// Reads resource ownership from metadata when older create payloads default the field.
+        let private metadataOwnershipOr fallback (metadata: EventMetadata) =
+            match metadata.Properties.TryGetValue "Ownership" with
+            | true, value ->
+                ResourceOwnership.TryParsePublicInput value
+                |> Option.defaultValue fallback
+            | _ -> fallback
+
+        /// Reads creator identity from metadata when older create payloads default the field.
+        let private metadataCreatorOr fallback (metadata: EventMetadata) =
+            match fallback with
+            | Some _ -> fallback
+            | Option.None ->
+                match metadata.Properties.TryGetValue "CreatorUserId" with
+                | true, value when String.IsNullOrWhiteSpace value |> not -> Some(UserId value)
+                | _ -> Option.None
+
         /// Carries optional promotion-set fields that can be patched without replacing the full promotion set.
         let UpdateDto (promotionSetEvent: PromotionSetEvent) (currentDto: PromotionSetDto) =
             let updatedDto, shouldUpdateComputationTimestamp =
                 match promotionSetEvent.Event with
-                | Created (promotionSetId, ownerId, organizationId, repositoryId, targetBranchId) ->
+                | Created (promotionSetId, ownerId, organizationId, repositoryId, targetBranchId, visibility, ownership, creatorUserId) ->
+                    let metadata = promotionSetEvent.Metadata
+
                     { PromotionSetDto.Default with
-                        PromotionSetId = promotionSetId
-                        OwnerId = ownerId
-                        OrganizationId = organizationId
-                        RepositoryId = repositoryId
-                        TargetBranchId = targetBranchId
+                        PromotionSetId = metadataGuidOr promotionSetId (nameof PromotionSetId) metadata
+                        OwnerId = metadataGuidOr ownerId (nameof OwnerId) metadata
+                        OrganizationId = metadataGuidOr organizationId (nameof OrganizationId) metadata
+                        RepositoryId = metadataGuidOr repositoryId (nameof RepositoryId) metadata
+                        TargetBranchId = metadataGuidOr targetBranchId "TargetBranchId" metadata
+                        Visibility = metadataVisibilityOr visibility metadata
+                        Ownership = metadataOwnershipOr ownership metadata
+                        CreatorUserId = metadataCreatorOr creatorUserId metadata
                         CreatedBy = UserId promotionSetEvent.Metadata.Principal
                         CreatedAt = promotionSetEvent.Metadata.Timestamp
                     },
@@ -289,13 +516,14 @@ module PromotionSet =
                     { currentDto with
                         Status = PromotionSetStatus.Blocked
                         StepsComputationStatus = StepsComputationStatus.ComputeFailed
-                        StepsComputationError = Some reason
+                        StepsComputationError = Some reason.Message
                     },
                     true
                 | ApplyStarted -> { currentDto with Status = PromotionSetStatus.Running }, false
                 | Applied _ -> { currentDto with Status = PromotionSetStatus.Succeeded }, false
                 | ApplyFailed reason -> { currentDto with Status = PromotionSetStatus.Failed; StepsComputationError = Some reason }, false
-                | LogicalDeleted (_, deleteReason) -> { currentDto with DeletedAt = Some(getCurrentInstant ()); DeleteReason = deleteReason }, false
+                | LogicalDeleted (_, deleteReason) ->
+                    { currentDto with DeletedAt = Some promotionSetEvent.Metadata.Timestamp; DeleteReason = deleteReason }, false
 
             let onBehalfOf =
                 updatedDto.OnBehalfOf
@@ -337,28 +565,38 @@ module PromotionSetConflictModel =
     /// Converts option.
     let private toOption (value: string) = if String.IsNullOrWhiteSpace value then Option.None else Option.Some value
 
-    /// Caps file content included in model prompts so conflict-resolution requests stay within a bounded size.
-    let private truncateForPrompt (content: string option) =
-        let maxLength = 12000
+    /// The most characters of any one file version that Grace sends to the model.
+    let private maxPromptVersionLength = 12000
 
-        content
-        |> Option.map (fun text ->
-            if String.IsNullOrEmpty text then text
-            elif text.Length <= maxLength then text
-            else text[.. (maxLength - 1)])
+    /// Returns an error when any version of the file is too long to send whole. The model's answer replaces the whole file, so it must see every character.
+    let tryGetLengthError (request: ConflictResolutionModelRequest) =
+        [
+            "base", request.BaseContent
+            "ours", request.OursContent
+            "theirs", request.TheirsContent
+        ]
+        |> List.tryPick (fun (version, content) ->
+            match content with
+            | Option.Some text when
+                not (isNull text)
+                && text.Length > maxPromptVersionLength
+                ->
+                Option.Some
+                    $"The {version} version of '{request.FilePath}' has {text.Length} characters. Automatic conflict resolution accepts at most {maxPromptVersionLength}. Supply override content for this file."
+            | _ -> Option.None)
 
-    /// Builds prompt.
+    /// Builds the prompt from the whole of each file version. Callers check the lengths first with tryGetLengthError.
     let private buildPrompt (request: ConflictResolutionModelRequest) =
         let baseContent =
-            truncateForPrompt request.BaseContent
+            request.BaseContent
             |> Option.defaultValue "<none>"
 
         let oursContent =
-            truncateForPrompt request.OursContent
+            request.OursContent
             |> Option.defaultValue "<none>"
 
         let theirsContent =
-            truncateForPrompt request.TheirsContent
+            request.TheirsContent
             |> Option.defaultValue "<none>"
 
         String.Join(
@@ -498,71 +736,74 @@ module PromotionSetConflictModel =
             /// Identifies the conflict-resolution provider in diagnostics and result metadata.
             member _.ProviderName = "OpenRouter"
 
-            /// Requests a model-backed conflict-resolution proposal for the supplied file contents.
+            /// Requests a model-backed conflict-resolution proposal. Refuses a file version that is too long before reading the API key or calling the model.
             member _.SuggestResolution(request: ConflictResolutionModelRequest) =
-                task {
-                    let apiKey = Environment.GetEnvironmentVariable(settings.ApiKeyEnvVar)
+                match tryGetLengthError request with
+                | Option.Some errorText -> Task.FromResult(Error errorText)
+                | Option.None ->
+                    task {
+                        let apiKey = Environment.GetEnvironmentVariable(settings.ApiKeyEnvVar)
 
-                    if String.IsNullOrWhiteSpace apiKey then
-                        return Error $"Conflict resolution model API key is not configured in environment variable '{settings.ApiKeyEnvVar}'."
-                    else
-                        try
-                            let payload =
-                                {|
-                                    model = settings.Model
-                                    temperature = 0.0
-                                    messages =
-                                        [|
-                                            {|
-                                                role = "system"
-                                                content = "You are a merge-conflict resolver. Return strict JSON only and no additional text."
-                                            |}
-                                            {| role = "user"; content = buildPrompt request |}
-                                        |]
-                                |}
+                        if String.IsNullOrWhiteSpace apiKey then
+                            return Error $"Conflict resolution model API key is not configured in environment variable '{settings.ApiKeyEnvVar}'."
+                        else
+                            try
+                                let payload =
+                                    {|
+                                        model = settings.Model
+                                        temperature = 0.0
+                                        messages =
+                                            [|
+                                                {|
+                                                    role = "system"
+                                                    content = "You are a merge-conflict resolver. Return strict JSON only and no additional text."
+                                                |}
+                                                {| role = "user"; content = buildPrompt request |}
+                                            |]
+                                    |}
 
-                            let payloadJson = JsonSerializer.Serialize(payload)
-                            use requestMessage = new HttpRequestMessage(HttpMethod.Post, requestUri)
-                            requestMessage.Headers.Authorization <- AuthenticationHeaderValue("Bearer", apiKey)
+                                let payloadJson = JsonSerializer.Serialize(payload)
+                                use requestMessage = new HttpRequestMessage(HttpMethod.Post, requestUri)
+                                requestMessage.Headers.Authorization <- AuthenticationHeaderValue("Bearer", apiKey)
 
-                            settings.RequestHeaders
-                            |> Option.defaultValue (Dictionary<string, string>())
-                            |> Seq.iter (fun header ->
-                                if not <| String.IsNullOrWhiteSpace header.Key then
-                                    requestMessage.Headers.TryAddWithoutValidation(header.Key, header.Value)
-                                    |> ignore)
+                                settings.RequestHeaders
+                                |> Option.defaultValue (Dictionary<string, string>())
+                                |> Seq.iter (fun header ->
+                                    if not <| String.IsNullOrWhiteSpace header.Key then
+                                        requestMessage.Headers.TryAddWithoutValidation(header.Key, header.Value)
+                                        |> ignore)
 
-                            requestMessage.Content <- new StringContent(payloadJson, Encoding.UTF8, "application/json")
+                                requestMessage.Content <- new StringContent(payloadJson, Encoding.UTF8, "application/json")
 
-                            use! responseMessage = httpClient.SendAsync(requestMessage)
-                            let! responseBody = responseMessage.Content.ReadAsStringAsync()
+                                use! responseMessage = httpClient.SendAsync(requestMessage)
+                                let! responseBody = responseMessage.Content.ReadAsStringAsync()
 
-                            if not responseMessage.IsSuccessStatusCode then
-                                return
-                                    Error(
-                                        $"Conflict resolution model request failed with status {(int responseMessage.StatusCode)} ({responseMessage.ReasonPhrase})."
-                                    )
-                            else
-                                try
-                                    use responseDocument = JsonDocument.Parse(responseBody)
-                                    let rootElement = responseDocument.RootElement
-                                    let choicesElement = rootElement.GetProperty("choices")
+                                if not responseMessage.IsSuccessStatusCode then
+                                    return
+                                        Error(
+                                            $"Conflict resolution model request failed with status {(int responseMessage.StatusCode)} ({responseMessage.ReasonPhrase})."
+                                        )
+                                else
+                                    try
+                                        use responseDocument = JsonDocument.Parse(responseBody)
+                                        let rootElement = responseDocument.RootElement
+                                        let choicesElement = rootElement.GetProperty("choices")
 
-                                    if choicesElement.GetArrayLength() = 0 then
-                                        return Error "Conflict resolution model response did not include choices."
-                                    else
-                                        let firstChoiceElement = choicesElement[0]
-                                        let messageElement = firstChoiceElement.GetProperty("message")
-                                        let content = messageElement.GetProperty("content").GetString()
+                                        if choicesElement.GetArrayLength() = 0 then
+                                            return Error "Conflict resolution model response did not include choices."
+                                        else
+                                            let firstChoiceElement = choicesElement[0]
+                                            let messageElement = firstChoiceElement.GetProperty("message")
+                                            let content = messageElement.GetProperty("content").GetString()
 
-                                        match tryParseModelResponse content with
-                                        | Ok parsedResponse -> return Ok parsedResponse
-                                        | Error errorText -> return Error errorText
-                                with
-                                | ex -> return Error($"Conflict resolution model response was malformed and could not be parsed: {ex.Message}")
-                        with
-                        | ex -> return Error $"Conflict resolution model request failed: {ex.Message}"
-                }
+                                            match tryParseModelResponse content with
+                                            | Ok parsedResponse -> return Ok parsedResponse
+                                            | Error errorText -> return Error errorText
+                                    with
+                                    | ex -> return Error($"Conflict resolution model response was malformed and could not be parsed: {ex.Message}")
+                            with
+                            | ex -> return Error $"Conflict resolution model request failed: {ex.Message}"
+                    }
 
     /// Attempts to get settings.
     let private tryGetSettings (configuration: IConfiguration) =

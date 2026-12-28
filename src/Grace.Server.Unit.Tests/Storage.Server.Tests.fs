@@ -2,6 +2,7 @@ namespace Grace.Server.Tests
 
 open Giraffe
 open Grace.Server
+open Grace.Server.Security
 open Grace.Actors.Interfaces
 open Grace.Shared
 open Grace.Types.Common
@@ -65,10 +66,13 @@ type StorageContentBlockSdkContract() =
 
         { manifest with ManifestAddress = ContentAddress.computeManifestAddressForManifest manifest }
 
-    /// Builds one valid immutable manifest for Library upload-completion tests.
-    let libraryManifest () =
-        let payload = bytes "Library upload payload"
-        buildManifest "fastcdc-v1" payload [| contentBlockPayload 0L payload |]
+    /// Binds getDownloadUri JSON through the same canonical server path used by authorization and handler processing.
+    let bindGetDownloadUriJson json =
+        task {
+            let context = DefaultHttpContext()
+            context.Request.Body <- new MemoryStream(bytes json)
+            return! StorageDownloadRequestBinding.bindGetDownloadUriParameters context "unit-test-correlation"
+        }
 
     /// Answers a scoped lookup the way the dedupe index does: a point read of the manifest record by its key, then of
     /// the block's metadata by its key. `records` and `metadata` stand in for the stored records.
@@ -179,6 +183,69 @@ type StorageContentBlockSdkContract() =
         Assert.That(parameterType.GetProperty("ContentBlockAddress"), Is.Null)
         assertSdkMethod "DiscoverContentBlocks" "DiscoverContentBlocksParameters"
 
+    /// Verifies that get Download Uri Binding Rejects Duplicate Semantic Path Properties.
+    [<Test>]
+    member _.GetDownloadUriBindingRejectsDuplicateSemanticPathProperties() =
+        task {
+            let! result =
+                bindGetDownloadUriJson
+                    """
+                    {
+                      "ReferenceId": "11111111-1111-1111-1111-111111111111",
+                      "RelativePath": "authorized/file.txt",
+                      "relativePath": "other/file.txt",
+                      "Sha256Hash": "805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243"
+                    }
+                    """
+
+            match result with
+            | Error error ->
+                Assert.That(error.Error, Does.Contain("Duplicate getDownloadUri request property"))
+                Assert.That(error.Error, Does.Contain("RelativePath"))
+            | Ok parameters -> Assert.Fail($"Expected duplicate semantic path properties to reject, but bound {parameters.RelativePath}.")
+        }
+
+    /// Verifies that get Download Uri Binding Uses Canonical Case Insensitive Request View.
+    [<Test>]
+    member _.GetDownloadUriBindingUsesCanonicalCaseInsensitiveRequestView() =
+        task {
+            let! result =
+                bindGetDownloadUriJson
+                    """
+                    {
+                      "referenceId": "11111111-1111-1111-1111-111111111111",
+                      "relativePath": "src/download.fs",
+                      "blake3Hash": "9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d"
+                    }
+                    """
+
+            match result with
+            | Error error -> Assert.Fail($"Expected canonical case-insensitive binding to succeed, got {error.Error}.")
+            | Ok parameters ->
+                Assert.That(parameters.ReferenceId, Is.EqualTo(Guid.Parse("11111111-1111-1111-1111-111111111111")))
+                Assert.That(parameters.RelativePath, Is.EqualTo("src/download.fs"))
+                Assert.That(parameters.Blake3Hash, Is.EqualTo("9a35d91b2f631be9025de753139b88f7b1e71385c412bc3986ff2f38f230841d"))
+        }
+
+    /// Verifies that get Download Uri Binding Keeps Malformed Reference Id As Bad Request Shape.
+    [<Test>]
+    member _.GetDownloadUriBindingKeepsMalformedReferenceIdAsBadRequestShape() =
+        task {
+            let! result =
+                bindGetDownloadUriJson
+                    """
+                    {
+                      "ReferenceId": "not-a-guid",
+                      "RelativePath": "src/download.fs",
+                      "Sha256Hash": "805331a98813206270e35564769e8bb59eea02aeb7b27c7d6c63e625e1857243"
+                    }
+                    """
+
+            match result with
+            | Error error -> Assert.That(error.Error, Does.Contain("Malformed getDownloadUri request body"))
+            | Ok parameters -> Assert.Fail($"Expected malformed ReferenceId to reject, but bound {parameters.ReferenceId}.")
+        }
+
     /// Verifies that download Placement Resolution Uses Finalized Scoped Metadata Placement.
     [<Test>]
     member _.DownloadPlacementResolutionUsesFinalizedScopedMetadataPlacement() =
@@ -245,7 +312,7 @@ type StorageContentBlockSdkContract() =
         Assert.That(lookup exact storagePoolId otherRepositoryId authorizedScope manifestAddress contentBlockAddress, Is.EqualTo(None))
 
     /// Verifies that the content block download handler asks the scoped lookup for exactly the request's storage pool,
-    /// repository, scope, manifest, and block, and signs the placement that lookup returns.
+    /// repository, scope, manifest, and block, signs the placement that lookup returns, and sends the URI as text/plain.
     [<Test>]
     member _.ContentBlockDownloadHandlerLooksUpTheRequestScopeAndSignsItsPlacement() =
         task {
@@ -300,6 +367,8 @@ type StorageContentBlockSdkContract() =
             parameters.AuthorizedScope <- authorizedScope
             parameters.ManifestAddress <- manifestAddress
             parameters.ContentBlockAddress <- contentBlockAddress
+            parameters.ReferenceId <- Guid.NewGuid()
+            parameters.Sha256Hash <- String('a', 64)
             parameters.CorrelationId <- correlationId
 
             let context = DefaultHttpContext()
@@ -325,7 +394,7 @@ type StorageContentBlockSdkContract() =
                     HasRepository = true
                 }
 
-            let handler = Storage.getContentBlockDownloadUriWith scopedLookup signReadUri
+            let handler = Storage.getContentBlockDownloadUriWith (fun _ next ctx -> next ctx) (fun _ _ _ _ -> Task.FromResult(Ok())) scopedLookup signReadUri
             let! _ = handler (fun ctx -> Task.FromResult(Some ctx)) context
             context.Response.Body.Position <- 0L
             use reader = new StreamReader(context.Response.Body)
@@ -344,6 +413,7 @@ type StorageContentBlockSdkContract() =
             Assert.That(List.ofSeq signed, Is.EqualTo([ (placement, correlationId) ]), "The handler must sign the placement the lookup returned.")
             Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK))
             Assert.That(body, Is.EqualTo(signedUri.AbsoluteUri))
+            Assert.That(context.Response.ContentType, Does.StartWith("text/plain"), "The OpenAPI description promises a text/plain URI.")
         }
         :> Task
 
@@ -447,7 +517,7 @@ type StorageContentBlockSdkContract() =
         | Error error -> Assert.Fail($"Expected default repository dedupe pool to resolve, got {error.Error}.")
         | Ok storagePoolId ->
             Assert.That(storagePoolId, Is.EqualTo(StoragePoolRouting.defaultStoragePoolId))
-            Assert.That(storagePoolId, Is.Not.EqualTo(DedupeIndex.storagePoolIdForRepositoryId repositoryId))
+            Assert.That(storagePoolId, Is.Not.EqualTo(StoragePoolId "pool-other"))
 
     /// Verifies that storage Session Repository Validation Rejects Missing Or Mismatched Repository Before Routing.
     [<Test>]
@@ -777,8 +847,17 @@ type StorageContentBlockSdkContract() =
 
         Assert.That(storageServerSource, Does.Contain("StoragePoolId = storagePoolId"))
         Assert.That(storageServerSource, Does.Contain("parameters.StoragePoolId"))
+        Assert.That(storageServerSource, Does.Contain("validatePlan context repositoryId parameters correlationId"))
         Assert.That(storageServerSource, Does.Contain("validateManifestForContentBlockDownload scopedLookup repositoryId parameters"))
         Assert.That(storageServerSource, Does.Contain("DedupeIndexActor.discover correlationId storagePoolId keyChunkAddresses"))
+
+        let planValidation = compactedSource.IndexOf("validatePlan context repositoryId parameters correlationId", StringComparison.Ordinal)
+
+        let placementLookup =
+            compactedSource.IndexOf("validateManifestForContentBlockDownload scopedLookup repositoryId parameters correlationId", StringComparison.Ordinal)
+
+        Assert.That(planValidation, Is.GreaterThanOrEqualTo(0))
+        Assert.That(placementLookup, Is.GreaterThan(planValidation))
 
     /// Verifies that discover Content Blocks Validates Repository Before Resolving Shared Dedupe Pool.
     [<Test>]

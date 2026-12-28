@@ -13,12 +13,15 @@ open Grace.Shared
 open Grace.Shared.AnnotationLineCore
 open Grace.Shared.Extensions
 open Grace.Shared.Parameters.Branch
+open Grace.Shared.Parameters.Visibility
 open Grace.Types
 open Grace.Types.Annotation
 open Grace.Types.Authorization
 open Grace.Types.Branch
 open Grace.Types.Diff
 open Grace.Types.Common
+open Grace.Types.Repository
+open Grace.Types.Visibility
 open Grace.Shared.Utilities
 open Grace.Shared.Validation.Common
 open Grace.Shared.Validation.Errors
@@ -30,7 +33,6 @@ open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Text.Json
@@ -40,6 +42,9 @@ open System.Threading.Tasks
 module Branch =
 
     let private branchHashLookupErrorItemKey = "BranchHashLookupError"
+    let private callerSuppliedBranchIdItemKey = "CallerSuppliedBranchId"
+    let private visibleReferenceInitialScanLimit = 32
+    let private visibleReferenceMaxScanLimit = 1024
 
     /// Identifies one live Watch subscription without treating process identity as repository identity.
     [<Struct>]
@@ -217,6 +222,14 @@ module Branch =
         graceError.Properties[ "Path" ] <- context.Request.Path.Value
         context.Items[ branchHashLookupErrorItemKey ] <- graceError
 
+    /// Records a pre-change rejection when a delete's named new parent passed validation but no longer resolves, so the
+    /// delete is never sent with the children's default destination in its place.
+    let private setParentBranchDoesNotExistError (context: HttpContext) correlationId =
+        let graceError = GraceError.Create (BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist) correlationId
+
+        graceError.Properties.Add("Path", context.Request.Path.Value)
+        context.Items[ branchHashLookupErrorItemKey ] <- graceError
+
     /// Gets try get branch hash lookup error data needed by the server flow.
     let private tryGetBranchHashLookupError (context: HttpContext) =
         let mutable item = null
@@ -228,8 +241,6 @@ module Branch =
 
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> BranchParameters> = 'T -> ValueTask<Result<unit, BranchError>> array
-
-    let activitySource = new ActivitySource("Branch")
 
     /// Implements branch logger for the server request pipeline.
     let private branchLogger () = ApplicationContext.loggerFactory.CreateLogger("Branch.Server")
@@ -410,7 +421,7 @@ module Branch =
     /// default. A Reference on another branch is accepted only as the base this branch's newest Rebase names, and then
     /// the Rebase supplies the cursor. The default is the later of the branch's latest Promotion and its newest Rebase;
     /// on equal creation times the Promotion wins.
-    let internal trySelectReferenceMaterializationBoundary
+    let private selectMaterialization
         repositoryId
         branchId
         (parameters: GetReferenceMaterializationBoundaryParameters)
@@ -420,7 +431,8 @@ module Branch =
         =
         let live = isLiveBranchReference repositoryId branchId
         let liveRebase = newestRebase |> Option.filter live
-        let fromReference referenceDto = createReferenceMaterializationBoundary repositoryId branchId referenceDto referenceDto
+        let choose (root: Reference.ReferenceDto) cursor = root.ReferenceId, createReferenceMaterializationBoundary repositoryId branchId root cursor
+        let fromReference referenceDto = choose referenceDto referenceDto
 
         if parameters.DirectoryVersionId
            <> DirectoryVersionId.Empty then
@@ -444,7 +456,7 @@ module Branch =
                     else
                         liveRebase
                         |> Option.filter (fun rebaseReference -> rebaseNamesBasedOn rebaseReference referenceId)
-                        |> Option.map (createReferenceMaterializationBoundary repositoryId branchId referenceDto))
+                        |> Option.map (choose referenceDto))
             | _ -> None
         elif not (String.IsNullOrWhiteSpace parameters.ReferenceType) then
             match discriminatedUnionFromString<ReferenceType> parameters.ReferenceType with
@@ -469,6 +481,11 @@ module Branch =
             | Some promotion, _ -> Some promotion
             | None, rebase -> rebase
             |> Option.map fromReference
+
+    /// Existing callers only need the root and event cursor.
+    let internal trySelectReferenceMaterializationBoundary repositoryId branchId parameters selected latestPromotion newestRebase =
+        selectMaterialization repositoryId branchId parameters selected latestPromotion newestRebase
+        |> Option.map snd
 
     /// Rebuilds a selected Reference boundary from the current durable root DirectoryVersion while retaining its event cursor.
     let internal tryCreateCanonicalReferenceMaterializationBoundary
@@ -497,16 +514,14 @@ module Branch =
                     Blake3Hash = directoryVersion.Blake3Hash
                 }
 
-    /// Resolves an absent Watch cursor: the newest eligible Reference on the branch with exactly the local root, else the
-    /// Branch's latest Reference, which treats the client as caught up. `rootMatches` is the branch's References with the
-    /// local root, merged with the Branch's latest slots so a Reference the query hasn't caught up on still matches.
-    let internal tryResolveReferenceEventBoundary
+    /// Resolves a Watch boundary from an exact local root match or a supplied fallback.
+    let private tryResolveReferenceEventBoundaryCore
         repositoryId
         branchId
         (parameters: ResolveReferenceEventBoundaryParameters)
         (rootMatches: Reference.ReferenceDto seq)
         (branchSlots: Reference.ReferenceDto seq)
-        (latestReference: Reference.ReferenceDto)
+        (fallback: Reference.ReferenceDto option)
         =
         let hasCompleteLocalRoot =
             parameters.DirectoryVersionId
@@ -516,22 +531,18 @@ module Branch =
 
         if repositoryId = RepositoryId.Empty
            || branchId = BranchId.Empty
-           || not hasCompleteLocalRoot
-           || latestReference.ReferenceId = ReferenceId.Empty then
+           || not hasCompleteLocalRoot then
             None
         else
-            let exactMatch =
-                mergeQueriedAndSlotReferences rootMatches branchSlots
-                |> Seq.filter (fun referenceDto ->
-                    isEligibleBranchReference repositoryId branchId referenceDto
-                    && referenceDto.DirectoryId = parameters.DirectoryVersionId
-                    && referenceDto.Sha256Hash = parameters.Sha256Hash
-                    && referenceDto.Blake3Hash = parameters.Blake3Hash)
-                |> tryNewest
-
-            let cursorReference = exactMatch |> Option.defaultValue latestReference
-
-            Some
+            mergeQueriedAndSlotReferences rootMatches branchSlots
+            |> Seq.filter (fun referenceDto ->
+                isEligibleBranchReference repositoryId branchId referenceDto
+                && referenceDto.DirectoryId = parameters.DirectoryVersionId
+                && referenceDto.Sha256Hash = parameters.Sha256Hash
+                && referenceDto.Blake3Hash = parameters.Blake3Hash)
+            |> tryNewest
+            |> Option.orElse fallback
+            |> Option.map (fun cursorReference ->
                 { Reference.ReferenceMaterializationBoundaryDto.Default with
                     RepositoryId = repositoryId
                     BranchId = branchId
@@ -539,7 +550,14 @@ module Branch =
                     Sha256Hash = parameters.Sha256Hash
                     Blake3Hash = parameters.Blake3Hash
                     EventCursor = referenceEventCursor cursorReference.CreatedAt
-                }
+                })
+
+    /// Resolves a missing Watch cursor when the Branch has a latest Reference.
+    let internal tryResolveReferenceEventBoundary repositoryId branchId parameters rootMatches branchSlots (latestReference: Reference.ReferenceDto) =
+        if latestReference.ReferenceId = ReferenceId.Empty then
+            None
+        else
+            tryResolveReferenceEventBoundaryCore repositoryId branchId parameters rootMatches branchSlots (Some latestReference)
 
     /// Implements annotation error for the server request pipeline.
     let private annotationError correlationId message = GraceError.Create message correlationId
@@ -581,7 +599,8 @@ module Branch =
     let private getReferenceContents repositoryId correlationId (referenceDto: Reference.ReferenceDto) =
         task {
             let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-            return! directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+            let! contents = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+            return contents.Value
         }
 
     /// Why an annotation request failed: a request the caller must fix (400), or a branch-read check on a reference in
@@ -606,6 +625,259 @@ module Branch =
             | CouldNotEvaluate ex -> return Error(AnnotationPermissionUnavailable(resource, ex))
         }
 
+    /// Checks private-reference audience without treating a Branch-scope role alone as terminal reveal authority.
+    let private canObserveReferenceForReveal (context: HttpContext) (branchDto: BranchDto) (referenceDto: Reference.ReferenceDto) =
+        task {
+            let! caller = BranchAudience.getCallerAudience context branchDto
+            let resource = BranchAudience.referenceResource referenceDto
+            return VisibilityAuthorization.canObserveReference caller (fun _ -> VisibilityResourceAudience.None) resource
+        }
+
+    /// Checks whether PromotionSet review metadata is safe to disclose because the selected reference is terminal.
+    let internal isRevealablePromotionSetMetadataLink (referenceDto: Reference.ReferenceDto) promotionSetId =
+        referenceDto.Links
+        |> Seq.exists (function
+            | ReferenceLinkType.PromotionSetTerminal terminalPromotionSetId when terminalPromotionSetId = promotionSetId -> true
+            | _ -> false)
+
+    /// Selects terminal PromotionSet authority from a reference reveal when it is the first public publication point.
+    let internal tryGetTerminalPromotionSetForReveal (referenceDto: Reference.ReferenceDto) =
+        referenceDto.Links
+        |> Seq.tryPick (function
+            | ReferenceLinkType.PromotionSetTerminal promotionSetId -> Some promotionSetId
+            | _ -> None)
+
+    /// Orders non-deleted references newest-first, breaking exact recorded-time ties by ReferenceId as Services does, so
+    /// public windows can refill past deleted rows before applying MaxCount.
+    let internal activeReferencesLatestFirst (references: Reference.ReferenceDto seq) =
+        references
+            .Where(fun referenceDto -> referenceDto.DeletedAt.IsNone)
+            .OrderByDescending(fun referenceDto -> referenceDto.CreatedAt)
+            .ThenByDescending(fun referenceDto -> referenceDto.ReferenceId)
+            .ToArray()
+
+    /// Applies hidden-as-missing behavior to a reference that must be observable from the already-selected branch.
+    let private getObservableReferenceInBranchOrDefault (context: HttpContext) (branchDto: BranchDto) (referenceDto: Reference.ReferenceDto) =
+        task {
+            if referenceDto.ReferenceId = ReferenceId.Empty then
+                return Reference.ReferenceDto.Default
+            else
+                let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
+                return if isObservable then referenceDto else Reference.ReferenceDto.Default
+        }
+
+    /// Filters references for one already-authorized branch without reloading branch authority for every returned row.
+    let internal filterVisibleReferenceWindowForBranch (context: HttpContext) (branchDto: BranchDto) maxCount (references: Reference.ReferenceDto seq) =
+        task {
+            if maxCount = 0 then
+                return Array.empty<Reference.ReferenceDto>
+            else
+                let visibleReferences = List<Reference.ReferenceDto>()
+                let latestFirst = activeReferencesLatestFirst references
+
+                let mutable index = 0
+
+                let mutable keepScanning =
+                    index < latestFirst.Length
+                    && (maxCount < 0 || visibleReferences.Count < maxCount)
+
+                while keepScanning do
+                    let referenceDto = latestFirst[index]
+                    let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
+
+                    if isObservable then visibleReferences.Add referenceDto
+
+                    index <- index + 1
+
+                    keepScanning <-
+                        index < latestFirst.Length
+                        && (maxCount < 0 || visibleReferences.Count < maxCount)
+
+                return
+                    visibleReferences
+                        .OrderBy(fun referenceDto -> referenceDto.CreatedAt)
+                        .ThenBy(fun referenceDto -> referenceDto.ReferenceId)
+                        .ToArray()
+        }
+
+    /// Checks whether a Reveal may keep its BasedOn link. A Public base qualifies. So does a RepositoryOwned base on the same
+    /// Branch, because everyone who can read the Branch already sees it. Private contributor work and a private base on
+    /// another Branch don't.
+    let private canRevealBasedOn (referenceDto: Reference.ReferenceDto) (basedOnReference: Reference.ReferenceDto) =
+        basedOnReference.Visibility = ResourceVisibility.Public
+        || (basedOnReference.Ownership = ResourceOwnership.RepositoryOwned
+            && basedOnReference.BranchId = referenceDto.BranchId)
+
+    /// Validates that a reveal will not disclose hidden reference or non-terminal promotion-review links.
+    let private validateRevealLinks context branchDto repositoryId selectedReferenceId (referenceDto: Reference.ReferenceDto) correlationId =
+        task {
+            let linkArray = referenceDto.Links |> Seq.toArray
+            let mutable index = 0
+            let mutable error: GraceError option = None
+
+            while index < linkArray.Length && error.IsNone do
+                match linkArray[index] with
+                | ReferenceLinkType.BasedOn basedOnReferenceId when basedOnReferenceId <> selectedReferenceId ->
+                    let basedOnActorProxy = Reference.CreateActorProxy basedOnReferenceId repositoryId correlationId
+                    let! basedOnReference = basedOnActorProxy.Get correlationId
+
+                    if basedOnReference.ReferenceId = ReferenceId.Empty then
+                        error <-
+                            Some(
+                                (GraceError.Create "Reference reveal cannot follow a missing BasedOn reference." correlationId)
+                                    .enhance(nameof ReferenceId, selectedReferenceId)
+                                    .enhance ("BasedOnReferenceId", basedOnReferenceId)
+                            )
+                    elif not (canRevealBasedOn referenceDto basedOnReference) then
+                        error <-
+                            Some(
+                                (GraceError.Create "Reference reveal cannot disclose a private BasedOn reference." correlationId)
+                                    .enhance(nameof ReferenceId, selectedReferenceId)
+                                    .enhance ("BasedOnReferenceId", basedOnReferenceId)
+                            )
+                | ReferenceLinkType.IncludedInPromotionSet promotionSetId when not (isRevealablePromotionSetMetadataLink referenceDto promotionSetId) ->
+                    error <-
+                        Some(
+                            (GraceError.Create "Reference reveal cannot disclose promotion review metadata in this slice." correlationId)
+                                .enhance(nameof ReferenceId, selectedReferenceId)
+                                .enhance (nameof PromotionSetId, promotionSetId)
+                        )
+                | ReferenceLinkType.PromotionSetTerminal promotionSetId ->
+                    let! canObserveReferenceAudience = canObserveReferenceForReveal context branchDto referenceDto
+
+                    if not canObserveReferenceAudience then
+                        error <-
+                            Some(
+                                (GraceError.Create
+                                    "Reference reveal requires private terminal audience before publishing PromotionSet terminal metadata."
+                                    correlationId)
+                                    .enhance(nameof ReferenceId, selectedReferenceId)
+                                    .enhance (nameof PromotionSetId, promotionSetId)
+                            )
+                | _ -> ()
+
+                index <- index + 1
+
+            match error with
+            | Some error -> return Error error
+            | None -> return Ok()
+        }
+
+    /// Revalidates root graph completeness immediately before the durable reveal event is persisted.
+    let private validateRevealGraph repositoryId (referenceDto: Reference.ReferenceDto) correlationId =
+        task {
+            let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
+            let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions true correlationId
+
+            return
+                Reference.validateRecursiveDirectoryVersionsComplete
+                    referenceDto.DirectoryId
+                    (directoryVersionDtos.Value
+                     |> Seq.map (fun directoryVersionDto -> directoryVersionDto.DirectoryVersion))
+                    correlationId
+                |> Result.map (fun _ -> ())
+        }
+
+    /// Creates the hidden-as-missing response used when a private contributor branch exists but is not observable.
+    let internal hiddenBranchError context branchId =
+        let error = GraceError.Create (BranchError.getErrorMessage BranchError.BranchIdDoesNotExist) (getCorrelationId context)
+
+        branchId
+        |> Option.iter (fun callerSuppliedBranchId ->
+            error.enhance (nameof BranchId, callerSuppliedBranchId)
+            |> ignore)
+
+        error.enhance ("Path", context.Request.Path.Value)
+
+    /// Returns a caller-supplied branch id without exposing ids resolved from branch-name-only requests.
+    let private callerSuppliedBranchId (context: HttpContext) (parameters: #BranchParameters) =
+        let mutable callerSuppliedBranchIdItem = null
+
+        let branchId =
+            if context.Items.TryGetValue(callerSuppliedBranchIdItemKey, &callerSuppliedBranchIdItem) then
+                callerSuppliedBranchIdItem :?> string
+            else
+                parameters.BranchId
+
+        if String.IsNullOrWhiteSpace branchId then None else Some(Guid.Parse branchId)
+
+    /// Loads the branch selected by middleware and enforces hidden-as-missing visibility before route data is returned.
+    let private requireObservableBranch (context: HttpContext) (parameters: #BranchParameters) =
+        task {
+            let graceIds = getGraceIds context
+            let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId (getCorrelationId context)
+            let! branchDto = actorProxy.Get(getCorrelationId context)
+            let! isObservable = BranchAudience.canObserveBranch context branchDto
+
+            if isObservable then
+                return Ok()
+            else
+                return Error(hiddenBranchError context (callerSuppliedBranchId context parameters))
+        }
+
+    /// Runs before the permission check on every command against an existing Branch (Issue #1251). A signed-in caller who
+    /// can't observe the Branch gets the not-found answer ValidateIds gives a Branch that doesn't exist (#1117), and the
+    /// command never runs, so nothing is written. The check comes first because a caller who can read the Repository would
+    /// otherwise get 403 from a denied BranchAdmin check, and 403 says the Branch exists. A caller who isn't signed in
+    /// goes on to the permission check's 401.
+    let HiddenBranchCommandAsMissing: HttpHandler =
+        fun (next: HttpFunc) (context: HttpContext) ->
+            task {
+                match PrincipalMapper.tryGetUserId context.User with
+                | None -> return! next context
+                | Some _ ->
+                    let graceIds = getGraceIds context
+                    let correlationId = getCorrelationId context
+                    let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+                    let! branchDto = actorProxy.Get correlationId
+
+                    if branchDto.BranchId = BranchId.Empty then
+                        return! next context
+                    else
+                        match! BranchAudience.canObserveBranch context branchDto with
+                        | true -> return! next context
+                        | false -> return! EntityNotFound.respond context
+            }
+
+
+    /// Validates an optional visibility input without accepting deferred values.
+    let private visibilityInputIsImplemented (visibility: string) =
+        ValueTask<Result<unit, BranchError>>(
+            if String.IsNullOrWhiteSpace visibility
+               || (tryParseVisibilityInput visibility).IsSome then
+                Ok()
+            else
+                Error BranchError.InvalidReferenceType
+        )
+
+    /// Validates an optional ownership input without accepting arbitrary contributor owner identifiers.
+    let private ownershipInputIsImplemented (ownership: string) =
+        ValueTask<Result<unit, BranchError>>(
+            if String.IsNullOrWhiteSpace ownership
+               || (tryParseOwnershipInput ownership).IsSome then
+                Ok()
+            else
+                Error BranchError.InvalidReferenceType
+        )
+
+    /// Refuses a contributor-owned Branch while this server's contributor-owned work setting is off (Issue #1248).
+    let internal contributorOwnedBranchRefusal (contributorOwnedWorkEnabled: bool) (ownership: string) =
+        match tryParseOwnershipInput ownership with
+        | Some ResourceOwnership.ContributorOwned when not contributorOwnedWorkEnabled -> Some BranchError.ContributorOwnedWorkIsNotEnabled
+        | _ -> None
+
+    /// Resolves validated inputs together so omitted ownership follows the same rule as explicit RepositoryOwned.
+    let internal resolveBranchVisibility repositoryType ownershipInput visibilityInput =
+        let ownership =
+            tryParseOwnershipInput ownershipInput
+            |> Option.defaultValue ResourceOwnership.RepositoryOwned
+
+        match repositoryType, ownership, tryParseVisibilityInput visibilityInput with
+        | RepositoryType.Public, ResourceOwnership.RepositoryOwned, Some ResourceVisibility.Private ->
+            Error "A RepositoryOwned Branch in a Public Repository must be Public."
+        | RepositoryType.Public, ResourceOwnership.RepositoryOwned, _ -> Ok(ResourceVisibility.Public, ownership)
+        | _, _, visibility -> Ok(Option.defaultValue ResourceVisibility.Private visibility, ownership)
+
     /// Gets try get based on reference id data needed by the server flow.
     let tryGetBasedOnReferenceId (referenceDto: Reference.ReferenceDto) =
         referenceDto.Links
@@ -625,7 +897,7 @@ module Branch =
     /// Implements materialize annotation document for the server request pipeline.
     let private materializeAnnotationDocument
         (context: HttpContext)
-        (repositoryDto: Repository.RepositoryDto)
+        (repositoryDto: Grace.Types.Repository.RepositoryDto)
         (path: RelativePath)
         (referenceDto: Reference.ReferenceDto)
         =
@@ -681,7 +953,7 @@ module Branch =
     /// Materializes annotation history across references while preserving unreadable ancestor boundaries for the caller.
     let internal buildEffectiveHistory
         (context: HttpContext)
-        (repositoryDto: Repository.RepositoryDto)
+        (repositoryDto: Grace.Types.Repository.RepositoryDto)
         (path: RelativePath)
         (targetReferenceId: ReferenceId)
         (references: Reference.ReferenceDto array)
@@ -819,13 +1091,9 @@ module Branch =
 
             { References = window; SyntheticBasedOnByReferenceId = syntheticBasedOnByReferenceId }
 
-    /// Implements ordered history window for the server request pipeline.
-    let internal orderedHistoryWindow targetReferenceId maxReferences (references: Reference.ReferenceDto array) =
-        (orderedHistoryWindowWithSyntheticBoundaries targetReferenceId maxReferences references)
-            .References
-
     /// Implements include stored based on references for the server request pipeline.
     let private includeStoredBasedOnReferences
+        (context: HttpContext)
         repositoryId
         correlationId
         maxReferences
@@ -858,31 +1126,38 @@ module Branch =
                     if basedOnReference.ReferenceId <> ReferenceId.Empty
                        && basedOnReference.DeletedAt.IsNone
                        && basedOnReference.RepositoryId = repositoryId then
-                        let! branchReferences = getReferences basedOnReference.RepositoryId basedOnReference.BranchId Int32.MaxValue correlationId
+                        let basedOnBranchActorProxy = Branch.CreateActorProxy basedOnReference.BranchId basedOnReference.RepositoryId correlationId
+                        let! basedOnBranch = basedOnBranchActorProxy.Get correlationId
+                        let! observableBasedOnReference = getObservableReferenceInBranchOrDefault context basedOnBranch basedOnReference
 
-                        let basedOnHistoryWindow =
-                            if branchReferences
-                               |> Array.exists (fun branchReference -> branchReference.ReferenceId = basedOnReference.ReferenceId) then
-                                branchReferences
-                            else
-                                Array.append branchReferences [| basedOnReference |]
-                            |> orderedHistoryWindowWithSyntheticBoundaries basedOnReference.ReferenceId maxReferences
+                        if observableBasedOnReference.ReferenceId
+                           <> ReferenceId.Empty then
+                            let! branchReferences = getReferences basedOnReference.RepositoryId basedOnReference.BranchId Int32.MaxValue correlationId
+                            let! visibleBranchReferences = filterVisibleReferenceWindowForBranch context basedOnBranch -1 branchReferences
 
-                        for syntheticBasedOn in basedOnHistoryWindow.SyntheticBasedOnByReferenceId do
-                            syntheticBasedOnByReferenceId[syntheticBasedOn.Key] <- syntheticBasedOn.Value
+                            let basedOnHistoryWindow =
+                                if visibleBranchReferences
+                                   |> Array.exists (fun branchReference -> branchReference.ReferenceId = basedOnReference.ReferenceId) then
+                                    visibleBranchReferences
+                                else
+                                    Array.append visibleBranchReferences [| basedOnReference |]
+                                |> orderedHistoryWindowWithSyntheticBoundaries basedOnReference.ReferenceId maxReferences
 
-                        let mutable basedOnHistoryIndex = 0
+                            for syntheticBasedOn in basedOnHistoryWindow.SyntheticBasedOnByReferenceId do
+                                syntheticBasedOnByReferenceId[syntheticBasedOn.Key] <- syntheticBasedOn.Value
 
-                        while basedOnHistoryIndex < basedOnHistoryWindow.References.Length do
-                            let basedOnHistoryReference = basedOnHistoryWindow.References[basedOnHistoryIndex]
+                            let mutable basedOnHistoryIndex = 0
 
-                            if not (knownReferenceIds.Contains basedOnHistoryReference.ReferenceId) then
-                                knownReferenceIds.Add basedOnHistoryReference.ReferenceId
-                                |> ignore
+                            while basedOnHistoryIndex < basedOnHistoryWindow.References.Length do
+                                let basedOnHistoryReference = basedOnHistoryWindow.References[basedOnHistoryIndex]
 
-                                effectiveReferences.Add basedOnHistoryReference
+                                if not (knownReferenceIds.Contains basedOnHistoryReference.ReferenceId) then
+                                    knownReferenceIds.Add basedOnHistoryReference.ReferenceId
+                                    |> ignore
 
-                            basedOnHistoryIndex <- basedOnHistoryIndex + 1
+                                    effectiveReferences.Add basedOnHistoryReference
+
+                                basedOnHistoryIndex <- basedOnHistoryIndex + 1
                 | _ -> ()
 
                 index <- index + 1
@@ -906,77 +1181,94 @@ module Branch =
                 return Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.InvalidReferenceId)))
             | Ok () ->
                 let normalizedPath = normalizeAnnotationPath parameters.Path
-                let repositoryActorProxy = Repository.CreateActorProxy graceIds.RepositoryId correlationId
+
+                let repositoryActorProxy = Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy graceIds.RepositoryId correlationId
+
                 let! repositoryDto = repositoryActorProxy.Get correlationId
 
-                let referenceActorProxy = Reference.CreateActorProxy parameters.TargetReferenceId graceIds.RepositoryId correlationId
-                let! targetReference = referenceActorProxy.Get correlationId
+                let branchActorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+                let! branchDto = branchActorProxy.Get correlationId
+                let! isBranchObservable = BranchAudience.canObserveBranch context branchDto
 
-                if targetReference.ReferenceId = ReferenceId.Empty then
-                    return Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
-                elif targetReference.DeletedAt.IsSome then
-                    return Error(InvalidAnnotationRequest(annotationError correlationId "Annotation target Reference has been deleted."))
-                elif targetReference.RepositoryId
-                     <> graceIds.RepositoryId
-                     || targetReference.BranchId <> graceIds.BranchId then
-                    return
-                        Error(
-                            InvalidAnnotationRequest(
-                                annotationError correlationId "Annotation target Reference must belong to the requested repository and branch."
-                            )
-                        )
+                if not isBranchObservable then
+                    return Error(InvalidAnnotationRequest(hiddenBranchError context (callerSuppliedBranchId context parameters)))
                 else
-                    let! targetContents = getReferenceContents repositoryDto.RepositoryId correlationId targetReference
+                    let referenceActorProxy = Reference.CreateActorProxy parameters.TargetReferenceId graceIds.RepositoryId correlationId
+                    let! targetReference = referenceActorProxy.Get correlationId
 
-                    match tryFindFileVersion normalizedPath targetContents with
-                    | None ->
-                        return
-                            Error(
-                                InvalidAnnotationRequest(
-                                    annotationError correlationId $"Annotation target path '{normalizedPath}' was not found in the target Reference."
-                                )
-                            )
-                    | Some _ ->
-                        let! branchReferences = getReferences targetReference.RepositoryId targetReference.BranchId Int32.MaxValue correlationId
+                    if targetReference.ReferenceId <> ReferenceId.Empty
+                       && (targetReference.RepositoryId
+                           <> graceIds.RepositoryId
+                           || targetReference.BranchId <> graceIds.BranchId) then
+                        return Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
+                    else
+                        let! targetReference = getObservableReferenceInBranchOrDefault context branchDto targetReference
 
-                        let localHistoryWindow =
-                            if branchReferences
-                               |> Array.exists (fun referenceDto -> referenceDto.ReferenceId = targetReference.ReferenceId) then
-                                branchReferences
-                            else
-                                Array.append branchReferences [| targetReference |]
-                            |> orderedHistoryWindowWithSyntheticBoundaries targetReference.ReferenceId parameters.MaxReferences
+                        if targetReference.ReferenceId = ReferenceId.Empty then
+                            return
+                                Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
+                        elif targetReference.DeletedAt.IsSome then
+                            return Error(InvalidAnnotationRequest(annotationError correlationId "Annotation target Reference has been deleted."))
+                        elif targetReference.RepositoryId
+                             <> graceIds.RepositoryId
+                             || targetReference.BranchId <> graceIds.BranchId then
+                            return
+                                Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
+                        else
+                            let! targetContents = getReferenceContents repositoryDto.RepositoryId correlationId targetReference
 
-                        let! references =
-                            includeStoredBasedOnReferences
-                                targetReference.RepositoryId
-                                correlationId
-                                parameters.MaxReferences
-                                localHistoryWindow.SyntheticBasedOnByReferenceId
-                                localHistoryWindow.References
-
-                        match! buildEffectiveHistory context repositoryDto normalizedPath targetReference.ReferenceId references with
-                        | Error error -> return Error error
-                        | Ok history ->
-                            let traversal = AnnotationLineCore.traverseEffectiveBranchHistory targetReference.ReferenceId parameters.MaxReferences history
-
-                            match
-                                AnnotationLineCore.buildAnnotationFromEffectiveHistoryTraversal
-                                    (
-                                        parameters.LineRange,
-                                        targetReference.ReferenceId,
-                                        normalizedPath,
-                                        parameters.ReferenceTypes,
-                                        parameters.MaxReferences,
-                                        parameters.IncludeLineText,
-                                        traversal
+                            match tryFindFileVersion normalizedPath targetContents with
+                            | None ->
+                                return
+                                    Error(
+                                        InvalidAnnotationRequest(
+                                            annotationError correlationId $"Annotation target path '{normalizedPath}' was not found in the target Reference."
+                                        )
                                     )
-                                with
-                            | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
-                            | Ok annotation ->
-                                match Annotation.validate annotation with
-                                | Ok () -> return Ok annotation
-                                | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
+                            | Some _ ->
+                                let! branchReferences = getReferences targetReference.RepositoryId targetReference.BranchId Int32.MaxValue correlationId
+                                let! visibleBranchReferences = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
+
+                                let localHistoryWindow =
+                                    if visibleBranchReferences
+                                       |> Array.exists (fun referenceDto -> referenceDto.ReferenceId = targetReference.ReferenceId) then
+                                        visibleBranchReferences
+                                    else
+                                        Array.append visibleBranchReferences [| targetReference |]
+                                    |> orderedHistoryWindowWithSyntheticBoundaries targetReference.ReferenceId parameters.MaxReferences
+
+                                let! references =
+                                    includeStoredBasedOnReferences
+                                        context
+                                        targetReference.RepositoryId
+                                        correlationId
+                                        parameters.MaxReferences
+                                        localHistoryWindow.SyntheticBasedOnByReferenceId
+                                        localHistoryWindow.References
+
+                                match! buildEffectiveHistory context repositoryDto normalizedPath targetReference.ReferenceId references with
+                                | Error error -> return Error error
+                                | Ok history ->
+                                    let traversal =
+                                        AnnotationLineCore.traverseEffectiveBranchHistory targetReference.ReferenceId parameters.MaxReferences history
+
+                                    match
+                                        AnnotationLineCore.buildAnnotationFromEffectiveHistoryTraversal
+                                            (
+                                                parameters.LineRange,
+                                                targetReference.ReferenceId,
+                                                normalizedPath,
+                                                parameters.ReferenceTypes,
+                                                parameters.MaxReferences,
+                                                parameters.IncludeLineText,
+                                                traversal
+                                            )
+                                        with
+                                    | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
+                                    | Ok annotation ->
+                                        match Annotation.validate annotation with
+                                        | Ok () -> return Ok annotation
+                                        | Error errors -> return Error(InvalidAnnotationRequest(annotationError correlationId (String.Join(" ", errors))))
         }
 
     /// Coordinates process command with post success processing for Grace Server.
@@ -995,7 +1287,6 @@ module Branch =
 
             try
                 let commandName = context.Items["Command"] :?> string
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -1173,7 +1464,9 @@ module Branch =
                         .enhance(nameof BranchId, graceIds.BranchId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
     /// Coordinates process command processing for Grace Server.
@@ -1236,14 +1529,6 @@ module Branch =
                 return Services.NoMatches
         }
 
-    /// Resolves try resolve root directory version for hash query data from request or repository state.
-    let private tryResolveRootDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
-        task { return! getRootDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
-
-    /// Resolves try resolve directory version for hash query data from request or repository state.
-    let private tryResolveDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
-        task { return! Services.getDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
-
     /// Checks every path under one resolved root against the Library catalog in a single read. A path the catalog owns
     /// is recorded as this request's rejection, so the Branch command is never sent. Otherwise the command carries the
     /// Library anchor from that same read. A failed read throws, and the request fails before anything is sent.
@@ -1293,7 +1578,7 @@ module Branch =
                 let! descendants = directoryVersionActor.GetRecursiveDirectoryVersions false correlationId
 
                 // The traversal is already read for the Library check; checking it in memory adds no reads.
-                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants
+                let missingDirectoryVersionIds = Grace.Actors.MissingDirectoryVersionChecks.inTraversal directoryVersion descendants.Value
 
                 let candidatePaths =
                     seq {
@@ -1304,7 +1589,7 @@ module Branch =
                             |> Seq.map (fun file -> string file.RelativePath)
 
                         yield!
-                            descendants
+                            descendants.Value
                             |> Seq.collect (fun descendant ->
                                 seq {
                                     yield string descendant.DirectoryVersion.RelativePath
@@ -1350,6 +1635,9 @@ module Branch =
     /// Validates the caller-supplied stable identity required by every Reference producer.
     let validateReferenceId referenceId = Guid.isNotEmpty referenceId BranchError.InvalidReferenceId
 
+    /// Assign permits an empty message and has no length limit. Use the optional Reference message null check.
+    let internal validateAssignMessage (parameters: AssignParameters) = String.maxLength parameters.Message Int32.MaxValue BranchError.StringIsTooLong
+
     /// Preserves the focused Commit validation seam while using the Reference-wide identity rule.
     let validateCommitReferenceId (parameters: CommitReferenceParameters) = validateReferenceId parameters.ReferenceId
 
@@ -1362,7 +1650,6 @@ module Branch =
         (query: QueryResult<IBranchActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -1419,8 +1706,334 @@ module Branch =
                         .enhance(nameof BranchId, graceIds.BranchId)
                         .enhance ("Path", context.Request.Path.Value)
 
-                return! context |> result500ServerError graceError
+                return!
+                    context
+                    |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
+
+    /// Runs the normal branch query pipeline only after the target branch is observable to the caller.
+    let private processObservableQuery<'T, 'U when 'T :> BranchParameters>
+        (context: HttpContext)
+        (parameters: 'T)
+        (validations: Validations<'T>)
+        maxCount
+        (query: QueryResult<IBranchActor, 'U>)
+        =
+        task {
+            match! requireObservableBranch context parameters with
+            | Ok _ -> return! processQuery context parameters validations maxCount query
+            | Error error -> return! context |> result400BadRequest error
+        }
+
+    /// Loads the branch that owns a reference so inherited visibility is evaluated from the durable branch state.
+    let private loadReferenceBranch (referenceDto: Reference.ReferenceDto) correlationId =
+        task {
+            let branchActorProxy = Branch.CreateActorProxy referenceDto.BranchId referenceDto.RepositoryId correlationId
+            return! branchActorProxy.Get correlationId
+        }
+
+    /// Chooses the maximum bounded reference-history scan size for a public reference window.
+    let internal visibleReferenceScanLimitCap maxCount =
+        if maxCount < 0 then
+            Int32.MaxValue
+        else
+            Math.Max(visibleReferenceMaxScanLimit, maxCount)
+
+    /// Chooses the first bounded reference-history scan size for a public reference window.
+    let internal initialVisibleReferenceScanLimit maxCount =
+        if maxCount <= 0 then
+            0
+        else
+            Math.Min(visibleReferenceScanLimitCap maxCount, Math.Max(visibleReferenceInitialScanLimit, maxCount))
+
+    /// Chooses the next bounded reference-history scan size for a public reference window refill.
+    let internal nextVisibleReferenceScanLimit maxCount currentLimit =
+        let scanLimitCap = visibleReferenceScanLimitCap maxCount
+
+        if currentLimit >= scanLimitCap then
+            currentLimit
+        else
+            let doubled = if currentLimit > Int32.MaxValue / 2 then Int32.MaxValue else currentLimit * 2
+
+            Math.Min(scanLimitCap, doubled)
+
+    /// Reads and refills a bounded branch reference-history window before public max-count projection.
+    let private getVisibleReferencesWithLoader
+        (context: HttpContext)
+        (branchDto: BranchDto)
+        maxCount
+        (loadReferences: int -> Task<Reference.ReferenceDto array>)
+        =
+        task {
+            if maxCount <= 0 then
+                return Array.empty<Reference.ReferenceDto>
+            else
+                let mutable queryLimit = initialVisibleReferenceScanLimit maxCount
+                let mutable visibleReferences = Array.empty<Reference.ReferenceDto>
+                let mutable lastFetchedCount = 0
+                let mutable keepScanning = true
+
+                while keepScanning do
+                    let! references = loadReferences queryLimit
+                    lastFetchedCount <- references.Length
+                    let! filteredReferences = filterVisibleReferenceWindowForBranch context branchDto maxCount references
+                    visibleReferences <- filteredReferences
+
+                    let nextQueryLimit = nextVisibleReferenceScanLimit maxCount queryLimit
+
+                    keepScanning <-
+                        filteredReferences.Length < maxCount
+                        && lastFetchedCount >= queryLimit
+                        && nextQueryLimit > queryLimit
+
+                    queryLimit <- nextQueryLimit
+
+                return visibleReferences
+        }
+
+    /// Reads a branch reference window with hidden rows removed before max-count projection.
+    let private getVisibleReferences (context: HttpContext) (branchDto: BranchDto) maxCount =
+        task {
+            return!
+                getVisibleReferencesWithLoader context branchDto maxCount (fun queryLimit ->
+                    getReferences branchDto.RepositoryId branchDto.BranchId queryLimit (getCorrelationId context))
+        }
+
+    /// Reads a typed branch reference window with hidden rows removed before max-count projection.
+    let private getVisibleReferencesByType (context: HttpContext) (branchDto: BranchDto) referenceType maxCount =
+        task {
+            return!
+                getVisibleReferencesWithLoader context branchDto maxCount (fun queryLimit ->
+                    getReferencesByType referenceType branchDto.RepositoryId branchDto.BranchId queryLimit (getCorrelationId context))
+        }
+
+    /// Selects the latest reference that remains observable after inherited branch visibility is applied.
+    let private getLatestVisibleReference (context: HttpContext) (branchDto: BranchDto) =
+        task {
+            let! references = getVisibleReferences context branchDto 1
+            return references |> Array.tryLast
+        }
+
+    /// Builds latest reference buckets from visible rows only so hidden rows cannot occupy a requested type bucket.
+    let private getLatestVisibleReferencesByTypes (context: HttpContext) (branchDto: BranchDto) (referenceTypes: ReferenceType array) =
+        task {
+            let buckets = Dictionary<ReferenceType, Reference.ReferenceDto>()
+
+            let mutable index = 0
+
+            while index < referenceTypes.Length do
+                let referenceType = referenceTypes[index]
+                let! references = getVisibleReferencesByType context branchDto referenceType 1
+
+                references.FirstOrDefault(Reference.ReferenceDto.Default)
+                |> fun referenceDto ->
+                    if referenceDto.ReferenceId <> ReferenceId.Empty then
+                        buckets[referenceType] <- referenceDto
+
+                index <- index + 1
+
+            return buckets :> IReadOnlyDictionary<ReferenceType, Reference.ReferenceDto>
+        }
+
+    /// Applies hidden-as-missing behavior to direct reference lookups after loading the reference's owning branch.
+    let private getObservableReferenceOrDefault (context: HttpContext) (referenceDto: Reference.ReferenceDto) =
+        task {
+            if referenceDto.ReferenceId = ReferenceId.Empty then
+                return Reference.ReferenceDto.Default
+            else
+                let! branchDto = loadReferenceBranch referenceDto (getCorrelationId context)
+                let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
+                return if isObservable then referenceDto else Reference.ReferenceDto.Default
+        }
+
+    /// Checks whether a directory version satisfies the caller's optional SHA-256 and BLAKE3 prefix evidence.
+    let private directoryVersionMatchesHashQuery (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) (directoryVersion: Grace.Types.Common.DirectoryVersion) =
+        let requestedSha256Hash = string sha256Hash
+        let requestedBlake3Hash = string blake3Hash
+
+        let shaMatches =
+            String.IsNullOrEmpty requestedSha256Hash
+            || (string directoryVersion.Sha256Hash)
+                .StartsWith(requestedSha256Hash, StringComparison.OrdinalIgnoreCase)
+
+        let blake3Matches =
+            String.IsNullOrEmpty requestedBlake3Hash
+            || (string directoryVersion.Blake3Hash)
+                .StartsWith(requestedBlake3Hash, StringComparison.OrdinalIgnoreCase)
+
+        shaMatches && blake3Matches
+
+    /// Checks whether a directory version is a root suitable for reference-root hash lookups.
+    let private isReferenceRootDirectoryVersion (directoryVersion: Grace.Types.Common.DirectoryVersion) =
+        directoryVersion.RelativePath = Constants.RootDirectoryPath
+        || directoryVersion.RelativePath = "/"
+
+    /// Loads the References that a hash lookup must consider. A root lookup reads only those whose root hashes match, after
+    /// the permission checks that could decide any Reference on the Branch. When those checks can't run it reads every
+    /// Reference instead: if all are public the lookup still answers, and if any is hidden it fails the same way whether or
+    /// not the hash exists. A nested DirectoryVersion's hashes aren't recorded on its Reference, so that lookup always reads
+    /// every Reference.
+    let private getReferencesForHashLookup (context: HttpContext) (branchDto: BranchDto) includeOnlyReferenceRoots sha256Hash blake3Hash =
+        task {
+            let correlationId = getCorrelationId context
+
+            let! canReadMatchesOnly =
+                task {
+                    if includeOnlyReferenceRoots then
+                        try
+                            do! BranchAudience.resolveBranchAudience context branchDto
+                            return true
+                        with
+                        // The visibility filter meets the same failed check again if it needs one. Any other failure, and a
+                        // canceled request, stops here.
+                        | ex when
+                            not context.RequestAborted.IsCancellationRequested
+                            && AuthorizationMiddleware.isUnavailableVisibilityCheck context ex
+                            ->
+                            return false
+                    else
+                        return false
+                }
+
+            if canReadMatchesOnly then
+                return! getReferencesByRootHashPrefix branchDto.RepositoryId branchDto.BranchId sha256Hash blake3Hash correlationId
+            else
+                return! getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
+        }
+
+    /// Resolves caller-supplied hash evidence only across directories owned by observable references in the requested branch.
+    /// Also returns, for each match, the observable roots that contain it.
+    let private resolveObservableDirectoryVersionByHash
+        (context: HttpContext)
+        (branchDto: BranchDto)
+        includeOnlyReferenceRoots
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
+        =
+        task {
+            let correlationId = getCorrelationId context
+            let! branchReferences = getReferencesForHashLookup context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
+            let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
+
+            let rootDirectoryVersionIds =
+                visibleReferences
+                |> Array.map (fun referenceDto -> referenceDto.DirectoryId)
+                |> Array.distinct
+
+            let matchesByDirectoryVersionId = Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>()
+
+            let owningRootIds = Dictionary<DirectoryVersionId, List<DirectoryVersionId>>()
+
+            /// Multiple visible roots can contain the same DirectoryVersion.
+            let addMatch rootDirectoryVersionId directoryVersion =
+                if directoryVersionMatchesHashQuery sha256Hash blake3Hash directoryVersion then
+                    let directoryVersionId = directoryVersion.DirectoryVersionId
+
+                    if matchesByDirectoryVersionId.TryAdd(directoryVersionId, directoryVersion) then
+                        owningRootIds[directoryVersionId] <- List()
+
+                    owningRootIds[directoryVersionId]
+                        .Add rootDirectoryVersionId
+
+            for rootDirectoryVersionId in rootDirectoryVersionIds do
+                let directoryActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryVersionId branchDto.RepositoryId correlationId
+
+                if includeOnlyReferenceRoots then
+                    // Only roots can match, so read each root alone. A failed recursive read must not fail this lookup.
+                    let! root = directoryActorProxy.Get correlationId
+
+                    if isReferenceRootDirectoryVersion root.DirectoryVersion then
+                        addMatch rootDirectoryVersionId root.DirectoryVersion
+                else
+                    let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
+
+                    for dto in directoryVersionDtos.Value do
+                        addMatch rootDirectoryVersionId dto.DirectoryVersion
+
+            let matches = matchesByDirectoryVersionId.Values.ToArray()
+
+            let resolution =
+                match matches.Length with
+                | 0 -> Services.NoMatches
+                | 1 -> Services.UniqueMatch matches[0]
+                | _ -> Services.AmbiguousMatches matches
+
+            return resolution, owningRootIds
+        }
+
+    /// Checks whether the caller can still observe a Reference on the Branch to any of these roots. References are deleted
+    /// when they expire, which can happen while a lookup runs. Stops at the first root that still has one.
+    let private anyRootStillObservable (context: HttpContext) (branchDto: BranchDto) (rootDirectoryVersionIds: List<DirectoryVersionId>) =
+        task {
+            let mutable index = 0
+            let mutable isObservable = false
+
+            while not isObservable
+                  && index < rootDirectoryVersionIds.Count do
+                let! references =
+                    getReferencesByDirectoryVersionId branchDto.RepositoryId branchDto.BranchId rootDirectoryVersionIds[index] (getCorrelationId context)
+
+                let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto 1 references
+                isObservable <- visibleReferences.Length > 0
+                index <- index + 1
+
+            return isObservable
+        }
+
+    /// Resolves hash-addressed directory data only when the requested branch has an observable owning reference, and reads
+    /// that Reference again before answering.
+    let private tryResolveObservableDirectoryVersionByHash
+        (context: HttpContext)
+        (actorProxy: IBranchActor)
+        (restrict: Services.VersionHashPrefixResolution<Grace.Types.Common.DirectoryVersion>
+                       -> Task<Services.VersionHashPrefixResolution<Grace.Types.Common.DirectoryVersion>>)
+        (sha256Hash: Sha256Hash)
+        (blake3Hash: Blake3Hash)
+        includeOnlyReferenceRoots
+        =
+        task {
+            let correlationId = getCorrelationId context
+            let! branchDto = actorProxy.Get correlationId
+            let! resolution, owningRootIds = resolveObservableDirectoryVersionByHash context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
+
+            match! restrict resolution with
+            | Services.UniqueMatch directoryVersion ->
+                let! isObservable = anyRootStillObservable context branchDto owningRootIds[directoryVersion.DirectoryVersionId]
+                return if isObservable then Some directoryVersion else None
+            | Services.NoMatches -> return None
+            | Services.AmbiguousMatches _ ->
+                setAmbiguousBranchHashLookupError context sha256Hash blake3Hash correlationId
+                return None
+        }
+
+    /// Checks that the parent Branch exists and that the caller can observe it. A parent outside the caller's audience
+    /// fails with the error a missing parent gets, so creating from it, moving a Branch under it, or reassigning a deleted
+    /// Branch's children to it stores nothing and doesn't reveal it (Issue #1251).
+    let private observableParentBranchExists (context: HttpContext) (graceIds: GraceIds) parentBranchId parentBranchName correlationId =
+        task {
+            match!
+                Branch.branchExists
+                    graceIds.OwnerId
+                    graceIds.OrganizationId
+                    graceIds.RepositoryId
+                    parentBranchId
+                    parentBranchName
+                    correlationId
+                    BranchError.ParentBranchDoesNotExist
+                with
+            | Error error -> return Error error
+            | Ok () ->
+                match! resolveBranchId graceIds.OwnerId graceIds.OrganizationId graceIds.RepositoryId parentBranchId parentBranchName correlationId with
+                | None -> return Error BranchError.ParentBranchDoesNotExist
+                | Some resolvedParentBranchId ->
+                    let parentActorProxy = Branch.CreateActorProxy resolvedParentBranchId graceIds.RepositoryId correlationId
+                    let! parentBranchDto = parentActorProxy.Get correlationId
+
+                    match! BranchAudience.canObserveBranch context parentBranchDto with
+                    | true -> return Ok()
+                    | false -> return Error BranchError.ParentBranchDoesNotExist
+        }
+        |> ValueTask<Result<unit, BranchError>>
 
     /// Creates a new branch.
     let Create: HttpHandler =
@@ -1428,20 +2041,13 @@ module Branch =
             task {
                 let graceIds = getGraceIds context
 
-                /// Implements validations for the server request pipeline.
-                let validations (parameters: CreateBranchParameters) =
+                /// The ordinary create checks, which read the parent Branch and the Branch name.
+                let createValidations (parameters: CreateBranchParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
                         Guid.isValidAndNotEmptyGuid parameters.ParentBranchId BranchError.InvalidBranchId
                         String.isValidGraceName parameters.ParentBranchName BranchError.InvalidBranchName
-                        Branch.branchExists
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            graceIds.RepositoryId
-                            parameters.ParentBranchId
-                            parameters.ParentBranchName
-                            parameters.CorrelationId
-                            BranchError.ParentBranchDoesNotExist
+                        observableParentBranchExists context graceIds parameters.ParentBranchId parameters.ParentBranchName parameters.CorrelationId
                         Branch.parentBranchAllowsPromotions
                             graceIds.OwnerId
                             graceIds.OrganizationId
@@ -1457,27 +2063,77 @@ module Branch =
                             parameters.BranchName
                             parameters.CorrelationId
                             BranchError.BranchNameAlreadyExists
+                        visibilityInputIsImplemented parameters.Visibility
+                        ownershipInputIsImplemented parameters.Ownership
                     |]
+
+                /// Implements validations for the server request pipeline. A refused contributor-owned Branch is the only
+                /// check, so the refusal comes before any read.
+                let validations (parameters: CreateBranchParameters) =
+                    match contributorOwnedBranchRefusal (ApplicationContext.ContributorOwnedWorkEnabled()) parameters.Ownership with
+                    | Some refusal ->
+                        [|
+                            ValueTask<Result<unit, BranchError>>(Error refusal)
+                        |]
+                    | None -> createValidations parameters
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: CreateBranchParameters) =
                     task {
-                        match! (resolveBranchId
-                                    graceIds.OwnerId
-                                    graceIds.OrganizationId
-                                    graceIds.RepositoryId
-                                    parameters.ParentBranchId
-                                    parameters.ParentBranchName
-                                    parameters.CorrelationId)
-                            with
-                        | Some parentBranchId ->
+                        /// Retains the existing fallback command. A recorded error prevents its dispatch.
+                        let fallback () =
+                            BranchCommand.Create(
+                                graceIds.BranchId,
+                                (BranchName parameters.BranchName),
+                                Constants.DefaultParentBranchId,
+                                ReferenceId.Empty,
+                                parameters.ReferenceId,
+                                graceIds.OwnerId,
+                                graceIds.OrganizationId,
+                                graceIds.RepositoryId,
+                                parameters.InitialPermissions,
+                                ResourceVisibility.Private,
+                                ResourceOwnership.RepositoryOwned,
+                                UserId String.Empty
+                            )
+
+                        let! parentId =
+                            resolveBranchId
+                                graceIds.OwnerId
+                                graceIds.OrganizationId
+                                graceIds.RepositoryId
+                                parameters.ParentBranchId
+                                parameters.ParentBranchName
+                                parameters.CorrelationId
+
+                        let repositoryActorProxy = Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy graceIds.RepositoryId parameters.CorrelationId
+
+                        let! repositoryDto = repositoryActorProxy.Get parameters.CorrelationId
+
+                        // Check the request even if the parent stopped resolving after validation.
+                        let policy = resolveBranchVisibility repositoryDto.RepositoryType parameters.Ownership parameters.Visibility
+
+                        match parentId, policy with
+                        | _, Error message ->
+                            let error = GraceError.Create message parameters.CorrelationId
+                            error.Properties[ "Path" ] <- context.Request.Path.Value
+                            context.Items[ branchHashLookupErrorItemKey ] <- error
+                            return fallback ()
+                        | None, Ok _ -> return fallback ()
+                        | Some parentBranchId, Ok (visibility, ownership) ->
                             let repositoryId = Guid.Parse(parameters.RepositoryId)
+
+                            let creatorUserId =
+                                PrincipalMapper.tryGetUserId context.User
+                                |> Option.map UserId
+                                |> Option.defaultValue (UserId String.Empty)
+
                             let parentBranchActorProxy = Branch.CreateActorProxy parentBranchId repositoryId parameters.CorrelationId
 
                             let! parentBranch = parentBranchActorProxy.Get parameters.CorrelationId
 
                             return
-                                Create(
+                                BranchCommand.Create(
                                     graceIds.BranchId,
                                     (BranchName parameters.BranchName),
                                     parentBranchId,
@@ -1486,20 +2142,10 @@ module Branch =
                                     graceIds.OwnerId,
                                     graceIds.OrganizationId,
                                     graceIds.RepositoryId,
-                                    parameters.InitialPermissions
-                                )
-                        | None ->
-                            return
-                                Create(
-                                    graceIds.BranchId,
-                                    (BranchName parameters.BranchName),
-                                    Constants.DefaultParentBranchId,
-                                    ReferenceId.Empty, // This is fucked.
-                                    parameters.ReferenceId,
-                                    graceIds.OwnerId,
-                                    graceIds.OrganizationId,
-                                    graceIds.RepositoryId,
-                                    parameters.InitialPermissions
+                                    parameters.InitialPermissions,
+                                    visibility,
+                                    ownership,
+                                    creatorUserId
                                 )
                     }
                     |> ValueTask<BranchCommand>
@@ -1522,6 +2168,23 @@ module Branch =
                 return! processCommandWithPostSuccess context validations command ensureCreatorAdmin ignore
             }
 
+    /// A Rebase may name a Reference on a parent Branch within the request Repository.
+    let internal validateRebaseReference
+        (context: HttpContext)
+        (repositoryId: RepositoryId)
+        (loadBranch: Reference.ReferenceDto -> Task<BranchDto>)
+        (referenceDto: Reference.ReferenceDto)
+        =
+        task {
+            if referenceDto.ReferenceId = ReferenceId.Empty
+               || referenceDto.RepositoryId <> repositoryId then
+                return Error BranchError.ReferenceIdDoesNotExist
+            else
+                let! branchDto = loadBranch referenceDto
+                let! visible = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
+                return if visible then Ok() else Error BranchError.ReferenceIdDoesNotExist
+        }
+
     /// Rebases a branch on its parent branch.
     let Rebase: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -1532,7 +2195,21 @@ module Branch =
                 let validations (parameters: RebaseParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
-                        Branch.referenceIdExists parameters.BasedOn graceIds.RepositoryId parameters.CorrelationId BranchError.ReferenceIdDoesNotExist
+                        task {
+                            if parameters.BasedOn = ReferenceId.Empty then
+                                return Ok()
+                            else
+                                let referenceActor = Reference.CreateActorProxy parameters.BasedOn graceIds.RepositoryId parameters.CorrelationId
+                                let! referenceDto = referenceActor.Get parameters.CorrelationId
+
+                                return!
+                                    validateRebaseReference
+                                        context
+                                        graceIds.RepositoryId
+                                        (fun dto -> loadReferenceBranch dto parameters.CorrelationId)
+                                        referenceDto
+                        }
+                        |> ValueTask<Result<unit, BranchError>>
                         Branch.branchAllowsReferenceType
                             graceIds.OwnerId
                             graceIds.OrganizationId
@@ -1564,6 +2241,7 @@ module Branch =
                 let validations (parameters: AssignParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
+                        validateAssignMessage parameters
                         String.isEmptyOrValidSha256HashPrefix parameters.Sha256Hash BranchError.InvalidSha256Hash
                         String.isEmptyOrValidBlake3HashPrefix parameters.Blake3Hash BranchError.InvalidBlake3Hash
                         Input.oneOfTheseValuesMustBeProvided
@@ -1613,7 +2291,6 @@ module Branch =
 
                 let! parameters = context |> parse<AssignParameters>
                 context.Items.Add("Command", nameof Assign)
-                context.Items[ "AssignParameters" ] <- parameters
 
                 context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
                 |> ignore
@@ -1652,8 +2329,8 @@ module Branch =
     /// Checks that the source Branch a Promote names proves `basedOn` is the base of the promoted root. The source must
     /// be a live child of the receiving Branch in this Repository and still be based on `basedOn`, and its latest Rebase
     /// must be onto `basedOn`. The root must be the source's latest Commit or Promotion made at or after that Rebase, so
-    /// work prepared before the source last rebased is refused rather than given a base it didn't start from. A missing
-    /// source gets the same answer as a non-child, so the reply says nothing about other Branches. The receiving Branch
+    /// work prepared before the source last rebased is refused rather than given a base it didn't start from. A hidden
+    /// or missing source gets the same answer as a non-child. The receiving Branch
     /// checks that `basedOn` is still its latest Promotion in the turn that writes the new one.
     let internal verifyPromotionSource
         (getSourceBranch: unit -> Task<BranchDto option>)
@@ -1749,6 +2426,7 @@ module Branch =
                         | None, Promote (_, directoryVersionId, _, _, _, _, basedOn) ->
                             let correlationId = parameters.CorrelationId
 
+                            /// Hide the source before checking its base or reading its latest Rebase.
                             let getSourceBranch () =
                                 task {
                                     let sourceActorProxy = Branch.CreateActorProxy parameters.SourceBranchId graceIds.RepositoryId correlationId
@@ -1756,7 +2434,8 @@ module Branch =
                                     match! sourceActorProxy.Exists correlationId with
                                     | true ->
                                         let! source = sourceActorProxy.Get correlationId
-                                        return Some source
+                                        let! visible = BranchAudience.canObserveBranch context source
+                                        return if visible then Some source else None
                                     | false -> return None
                                 }
 
@@ -2151,18 +2830,19 @@ module Branch =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
                 /// Implements validations for the server request pipeline.
-                let validations (parameters: SetPromotionModeParameters) = [||]
+                let validations (parameters: SetPromotionModeParameters) =
+                    [|
+                        Grace.Shared.Validation.Branch.toPromotionMode parameters.PromotionMode
+                        |> Result.map ignore
+                        |> returnValueTask
+                    |]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: SetPromotionModeParameters) =
-                    let promotionMode =
-                        match parameters.PromotionMode.ToLowerInvariant() with
-                        | "individualonly" -> BranchPromotionMode.IndividualOnly
-                        | "grouponly" -> BranchPromotionMode.GroupOnly
-                        | "hybrid" -> BranchPromotionMode.Hybrid
-                        | _ -> BranchPromotionMode.IndividualOnly
-
-                    SetPromotionMode(promotionMode) |> returnValueTask
+                    match Grace.Shared.Validation.Branch.toPromotionMode parameters.PromotionMode with
+                    | Ok promotionMode -> SetPromotionMode(promotionMode) |> returnValueTask
+                    // The validation above already refused these, so this can't run. It must never fall back to a mode.
+                    | Error error -> invalidOp (BranchError.getErrorMessage error)
 
                 context.Items.Add("Command", nameof SetPromotionMode)
                 return! processCommand context validations command
@@ -2176,9 +2856,24 @@ module Branch =
 
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: DeleteBranchParameters) =
-                    [| // If reassigning child branches, validate that at least one parent is provided OR let it default to the deleted branch's parent
-                    // No validation needed here since None is valid (uses deleted branch's parent)
-                    |]
+                    // With no new parent named, reassigned children go to the deleted Branch's parent. A named new
+                    // parent must exist, so the children are never sent somewhere the caller did not ask for, and the
+                    // caller must be able to observe it; a hidden one fails as missing (Issue #1251).
+                    if
+                        parameters.ReassignChildBranches
+                        && not
+                            (
+                                String.IsNullOrEmpty(parameters.NewParentBranchId)
+                                && String.IsNullOrEmpty(parameters.NewParentBranchName)
+                            )
+                    then
+                        [|
+                            Guid.isValidAndNotEmptyGuid parameters.NewParentBranchId BranchError.InvalidBranchId
+                            String.isValidGraceName parameters.NewParentBranchName BranchError.InvalidBranchName
+                            observableParentBranchExists context graceIds parameters.NewParentBranchId parameters.NewParentBranchName parameters.CorrelationId
+                        |]
+                    else
+                        [||]
 
                 /// Implements command for the server request pipeline.
                 let command (parameters: DeleteBranchParameters) =
@@ -2190,6 +2885,9 @@ module Branch =
                                        <| String.IsNullOrEmpty(parameters.NewParentBranchId)
                                        || not
                                           <| String.IsNullOrEmpty(parameters.NewParentBranchName) then
+                                        // The validations resolved this new parent, which leaves it in the cache. If it
+                                        // no longer resolves, the delete is rejected before it is sent: a None here
+                                        // would send the children to the deleted Branch's parent instead.
                                         match!
                                             resolveBranchId
                                                 graceIds.OwnerId
@@ -2199,15 +2897,17 @@ module Branch =
                                                 parameters.NewParentBranchName
                                                 parameters.CorrelationId
                                             with
-                                        | Some branchId -> return Some branchId
-                                        | None -> return None
+                                        | Some newParentBranchId -> return Some newParentBranchId
+                                        | None ->
+                                            setParentBranchDoesNotExistError context (getCorrelationId context)
+                                            return None
                                     else
                                         return None
                                 else
                                     return None
                             }
 
-                        return DeleteLogical(parameters.Force, parameters.DeleteReason, parameters.ReassignChildBranches, newParentBranchIdOption)
+                        return BranchCommand.DeleteLogical(parameters.Force, parameters.DeleteReason, parameters.ReassignChildBranches, newParentBranchIdOption)
                     }
                     |> ValueTask<BranchCommand>
 
@@ -2230,14 +2930,7 @@ module Branch =
                             BranchError.EitherBranchIdOrBranchNameRequired
                         Guid.isValidAndNotEmptyGuid parameters.NewParentBranchId BranchError.InvalidBranchId
                         String.isValidGraceName parameters.NewParentBranchName BranchError.InvalidBranchName
-                        Branch.branchExists
-                            graceIds.OwnerId
-                            graceIds.OrganizationId
-                            graceIds.RepositoryId
-                            parameters.NewParentBranchId
-                            parameters.NewParentBranchName
-                            parameters.CorrelationId
-                            BranchError.ParentBranchDoesNotExist
+                        observableParentBranchExists context graceIds parameters.NewParentBranchId parameters.NewParentBranchName parameters.CorrelationId
                         Branch.parentBranchAllowsPromotions
                             graceIds.OwnerId
                             graceIds.OrganizationId
@@ -2286,14 +2979,27 @@ module Branch =
                 let graceIds = getGraceIds context
 
                 try
-                    /// Implements validations for the server request pipeline.
-                    let validations (parameters: GetBranchParameters) = [||]
-
-                    /// Implements query for the server request pipeline.
-                    let query (context: HttpContext) maxCount (actorProxy: IBranchActor) = actorProxy.Get(getCorrelationId context)
-
                     let! parameters = context |> parse<GetBranchParameters>
-                    let! result = processQuery context parameters validations 1 query
+                    let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId (getCorrelationId context)
+                    let! branchDto = actorProxy.Get(getCorrelationId context)
+                    let! isObservable = BranchAudience.canObserveBranch context branchDto
+
+                    let! result =
+                        match isObservable with
+                        | true ->
+                            let graceReturnValue =
+                                (GraceReturnValue.Create branchDto (getCorrelationId context))
+                                    .enhance(getParametersAsDictionary parameters)
+                                    .enhance(nameof OwnerId, graceIds.OwnerId)
+                                    .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                    .enhance(nameof BranchId, graceIds.BranchId)
+                                    .enhance ("Path", context.Request.Path.Value)
+
+                            context |> result200Ok graceReturnValue
+                        | false ->
+                            context
+                            |> result400BadRequest (hiddenBranchError context (callerSuppliedBranchId context parameters))
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -2325,7 +3031,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Keeps the References a client may materialize. A Promotion qualifies only by the rule the Branch projection uses,
@@ -2380,8 +3088,136 @@ module Branch =
                 return Array.empty
         }
 
-    /// Returns the selected root together with the opaque cursor of the Reference that supplies it.
-    let GetReferenceMaterializationBoundary: HttpHandler =
+    /// Walk immutable versions without writing recursive cache blobs. Only descend into readable children.
+    let private visibleContent (context: HttpContext) (root: DirectoryVersion) canRead =
+        task {
+            let pending = Queue<DirectoryVersion>()
+            let seen = HashSet<Guid>()
+            let paths = ResizeArray<RelativePath>()
+            let files = ResizeArray<FileVersion>()
+            pending.Enqueue root
+
+            while pending.Count > 0 do
+                context.RequestAborted.ThrowIfCancellationRequested()
+                let node = pending.Dequeue()
+
+                if not (seen.Add node.DirectoryVersionId) then
+                    invalidOp "Repeated DirectoryVersion."
+
+                paths.Add node.RelativePath
+
+                for file in node.Files do
+                    if canRead file.RelativePath then files.Add file
+
+                for childId in node.Directories do
+                    let correlationId = getCorrelationId context
+                    let actor = DirectoryVersion.CreateActorProxy childId root.RepositoryId correlationId
+                    let! child = actor.Get correlationId
+                    let value = child.DirectoryVersion
+
+                    if value.RepositoryId <> root.RepositoryId
+                       || value.DirectoryVersionId <> childId
+                       || child.DeletedAt.IsSome then
+                        invalidOp "Incomplete DirectoryVersion."
+
+                    if canRead value.RelativePath then pending.Enqueue value
+
+            return paths.ToArray(), files.ToArray()
+        }
+
+    /// Evaluate all paths against one set of role assignments and rules, then check again before sending metadata.
+    let private connectRead (context: HttpContext) referenceId (boundary: Reference.ReferenceMaterializationBoundaryDto) root =
+        task {
+            let ids = getGraceIds context
+            let correlationId = getCorrelationId context
+            let branch = Resource.Branch(ids.OwnerId, ids.OrganizationId, ids.RepositoryId, ids.BranchId)
+            let repo = Resource.Repository(ids.OwnerId, ids.OrganizationId, ids.RepositoryId)
+            let claims = PrincipalMapper.getEffectiveClaims context.User
+            let principals = PrincipalMapper.getPrincipals context.User
+
+            /// Read all relevant scopes once per check. Compare the values of the mutable permission lists.
+            let loadPolicy () =
+                task {
+                    let! roles =
+                        Authorization.scopesForResource branch
+                        |> List.map (fun scope -> PermissionEvaluatorDefaults.getAssignmentsForScope (scope, correlationId))
+                        |> Task.WhenAll
+
+                    let operations = Authorization.effectiveOperations (Authorization.RoleCatalog.getAll ()) (List.concat roles) principals
+                    let! rules = PermissionEvaluatorDefaults.getPathPermissionsForRepository (ids.RepositoryId, correlationId)
+
+                    let values =
+                        rules
+                        |> List.map (fun rule -> rule.Path, List.ofSeq rule.Permissions)
+
+                    return (operations repo, operations branch, values), rules
+                }
+
+            try
+                let! policy, rules = loadPolicy ()
+                let repositoryOps, branchOps, _ = policy
+
+                if
+                    not
+                        (
+                            repositoryOps.Contains RepositoryRead
+                            && branchOps.Contains BranchRead
+                        )
+                then
+                    return! EntityNotFound.respond context
+                else
+                    let actor = Branch.CreateActorProxy ids.BranchId ids.RepositoryId correlationId
+                    let! dto = actor.Get correlationId
+
+                    let filtered =
+                        WholeRootRead.hasDenial claims rules
+                        || not (repositoryOps.Contains PathRead)
+
+                    let canRead path =
+                        match Authorization.checkPathPermission rules claims path PathRead with
+                        | Some (Allowed _) -> true
+                        | Some (Denied _) -> false
+                        | None -> repositoryOps.Contains PathRead
+
+                    let! paths, files =
+                        if filtered then
+                            visibleContent context root canRead
+                        else
+                            Task.FromResult([||], [||])
+
+                    let! current, _ = if filtered then loadPolicy () else Task.FromResult(policy, rules)
+
+                    if current <> policy then
+                        return! RequestErrors.FORBIDDEN "Access changed during Connect." earlyReturn context
+                    else
+                        let response: Reference.ConnectReadDto =
+                            {
+                                BranchName = dto.BranchName
+                                ReferenceId = referenceId
+                                Boundary =
+                                    if filtered then
+                                        { Reference.ReferenceMaterializationBoundaryDto.Default with
+                                            RepositoryId = ids.RepositoryId
+                                            BranchId = ids.BranchId
+                                            EventCursor = boundary.EventCursor
+                                        }
+                                    else
+                                        boundary
+                                Filtered = filtered
+                                RelativeDirectories = paths
+                                Files = files
+                            }
+
+                        return!
+                            context
+                            |> result200Ok (GraceReturnValue.Create response correlationId)
+            with
+            | ex -> return! AuthorizationMiddleware.permissionUnavailable context Operation.BranchRead branch ex earlyReturn context
+        }
+
+    /// Both reads use the same Reference ordering and stored-root checks. For every selector the caller must observe the
+    /// Branch, and a Reference on it is used only if the caller can observe it.
+    let private readBoundary forConnect : HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
                 let graceIds = getGraceIds context
@@ -2394,7 +3230,6 @@ module Branch =
 
                     let repositoryId = graceIds.RepositoryId
                     let branchId = graceIds.BranchId
-                    let! selected = readMaterializableSelection repositoryId branchId parameters correlationId
 
                     let usesDefault =
                         parameters.DirectoryVersionId = DirectoryVersionId.Empty
@@ -2411,77 +3246,121 @@ module Branch =
 
                         context |> result400BadRequest error
 
-                    // The default needs the Branch's latest Promotion and its newest Rebase, and takes the later; a cross-branch ID
-                    // needs the newest Rebase too. The Branch's fields can't prove no Rebase is newer than its Promotion: a Rebase onto
-                    // the Branch's own latest Promotion leaves BasedOn naming that Promotion. A Branch whose projection can't be
-                    // returned has no default root to offer.
-                    let! latestPromotion =
-                        if usesDefault then
-                            task {
-                                try
-                                    let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
-                                    let! branchDto = actorProxy.Get correlationId
-                                    return Some branchDto.LatestPromotion
-                                with
-                                | :? InvalidOperationException -> return None
-                            }
+                    // Every selector reads the Branch once and authorizes the caller against its audience before selecting
+                    // anything (decision 37A). A Branch whose projection can't be returned has no root to offer, the answer the
+                    // default selector has always given; whether that is the right answer is a separate review question.
+                    let! currentBranch =
+                        task {
+                            try
+                                let actorProxy = Branch.CreateActorProxy branchId repositoryId correlationId
+                                let! branchDto = actorProxy.Get correlationId
+                                return Some branchDto
+                            with
+                            | :? InvalidOperationException -> return None
+                        }
+
+                    if currentBranch.IsNone then
+                        return! noOrderedBoundary ()
+                    else
+                        let branchDto = currentBranch.Value
+                        let! isObservable = BranchAudience.canObserveBranch context branchDto
+
+                        // A Branch the caller can't observe gets the answer ValidateIds gives a Branch that doesn't exist.
+                        if not isObservable then
+                            return! EntityNotFound.respond context
                         else
-                            Task.FromResult(Some Reference.ReferenceDto.Default)
+                            let! selected = readMaterializableSelection repositoryId branchId parameters correlationId
 
-                    let projectionUnavailable = latestPromotion.IsNone
+                            // A Promotion takes its PromotionSet's audience rather than the Branch's, so a Reference on this
+                            // Branch that the caller can't observe is treated as absent. Deciding it reads no actor. A base on
+                            // another Branch, which only a Rebase on this Branch can name, is used as before.
+                            let! selected =
+                                task {
+                                    let kept = List<Reference.ReferenceDto>()
 
-                    let latestPromotion =
-                        latestPromotion
-                        |> Option.defaultValue Reference.ReferenceDto.Default
+                                    for referenceDto in selected do
+                                        if referenceDto.BranchId <> branchId then
+                                            kept.Add referenceDto
+                                        else
+                                            let! observable = getObservableReferenceInBranchOrDefault context branchDto referenceDto
 
-                    let needsRebase =
-                        (usesDefault && not projectionUnavailable)
-                        || (selected
-                            |> Array.exists (fun referenceDto ->
-                                referenceDto.ReferenceId <> ReferenceId.Empty
-                                && referenceDto.BranchId <> branchId)
-                            && not (String.IsNullOrWhiteSpace parameters.ReferenceId))
+                                            if observable.ReferenceId <> ReferenceId.Empty then kept.Add observable
 
-                    let! newestRebase =
-                        if needsRebase then
-                            getLatestRebase repositoryId branchId
-                        else
-                            Task.FromResult None
+                                    return kept.ToArray()
+                                }
 
-                    match trySelectReferenceMaterializationBoundary repositoryId branchId parameters selected latestPromotion newestRebase with
-                    | _ when projectionUnavailable -> return! noOrderedBoundary ()
-                    | Some selectedBoundary ->
-                        let directoryVersionActor = DirectoryVersion.CreateActorProxy selectedBoundary.DirectoryId repositoryId correlationId
+                            // The default needs the Branch's latest Promotion and its newest Rebase, and takes the later; a cross-branch ID
+                            // needs the newest Rebase too. The Branch's fields can't prove no Rebase is newer than its Promotion: a Rebase onto
+                            // the Branch's own latest Promotion leaves BasedOn naming that Promotion. A Promotion or Rebase the caller
+                            // can't observe is treated as absent.
+                            let! latestPromotion =
+                                if usesDefault then
+                                    getObservableReferenceInBranchOrDefault context branchDto branchDto.LatestPromotion
+                                else
+                                    Task.FromResult Reference.ReferenceDto.Default
 
-                        let! directoryVersionDto = directoryVersionActor.Get correlationId
+                            let needsRebase =
+                                usesDefault
+                                || (selected
+                                    |> Array.exists (fun referenceDto ->
+                                        referenceDto.ReferenceId <> ReferenceId.Empty
+                                        && referenceDto.BranchId <> branchId)
+                                    && not (String.IsNullOrWhiteSpace parameters.ReferenceId))
 
-                        match tryCreateCanonicalReferenceMaterializationBoundary selectedBoundary directoryVersionDto.DirectoryVersion with
-                        | Some boundary ->
-                            let returnValue =
-                                (GraceReturnValue.Create boundary correlationId)
-                                    .enhance(getParametersAsDictionary parameters)
-                                    .enhance(nameof RepositoryId, repositoryId)
-                                    .enhance(nameof BranchId, branchId)
-                                    .enhance ("Path", context.Request.Path.Value)
+                            let! newestRebase =
+                                if needsRebase then
+                                    task {
+                                        let! newestRebase = getLatestRebase repositoryId branchId
 
-                            return! context |> result200Ok returnValue
-                        | None ->
-                            let error =
-                                (GraceError.Create "The selected Reference does not resolve to a complete durable root DirectoryVersion." correlationId)
-                                    .enhance(getParametersAsDictionary parameters)
-                                    .enhance(nameof RepositoryId, repositoryId)
-                                    .enhance(nameof BranchId, branchId)
-                                    .enhance(nameof DirectoryVersionId, selectedBoundary.DirectoryId)
-                                    .enhance ("Path", context.Request.Path.Value)
+                                        match newestRebase with
+                                        | Some rebaseReference ->
+                                            let! observable = getObservableReferenceInBranchOrDefault context branchDto rebaseReference
+                                            return if observable.ReferenceId = ReferenceId.Empty then None else Some observable
+                                        | None -> return None
+                                    }
+                                else
+                                    Task.FromResult None
 
-                            return! context |> result400BadRequest error
-                    | None -> return! noOrderedBoundary ()
+                            match selectMaterialization repositoryId branchId parameters selected latestPromotion newestRebase with
+                            | Some (referenceId, selectedBoundary) ->
+                                let directoryVersionActor = DirectoryVersion.CreateActorProxy selectedBoundary.DirectoryId repositoryId correlationId
+
+                                let! directoryVersionDto = directoryVersionActor.Get correlationId
+
+                                match tryCreateCanonicalReferenceMaterializationBoundary selectedBoundary directoryVersionDto.DirectoryVersion with
+                                | Some boundary when forConnect -> return! connectRead context referenceId boundary directoryVersionDto.DirectoryVersion
+                                | Some boundary ->
+                                    let returnValue =
+                                        (GraceReturnValue.Create boundary correlationId)
+                                            .enhance(getParametersAsDictionary parameters)
+                                            .enhance(nameof RepositoryId, repositoryId)
+                                            .enhance(nameof BranchId, branchId)
+                                            .enhance ("Path", context.Request.Path.Value)
+
+                                    return! context |> result200Ok returnValue
+                                | None ->
+                                    let error =
+                                        (GraceError.Create "The selected Reference does not resolve to a complete durable root DirectoryVersion." correlationId)
+                                            .enhance(getParametersAsDictionary parameters)
+                                            .enhance(nameof RepositoryId, repositoryId)
+                                            .enhance(nameof BranchId, branchId)
+                                            .enhance(nameof DirectoryVersionId, selectedBoundary.DirectoryId)
+                                            .enhance ("Path", context.Request.Path.Value)
+
+                                    return! context |> result400BadRequest error
+                            | None -> return! noOrderedBoundary ()
                 with
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
+
+    /// Returns the stored root and cursor for existing clients.
+    let GetReferenceMaterializationBoundary: HttpHandler = readBoundary false
+
+    /// Returns a selected Reference and the content available to this reader.
+    let GetConnect: HttpHandler = readBoundary true
 
     /// Returns the Branch's latest Save, Commit and Checkpoint slots, which the Branch updates in the turn that creates them.
     let private latestEligibleSlots (branchDto: BranchDto) =
@@ -2506,44 +3385,77 @@ module Branch =
                     let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
                     let! branchDto = actorProxy.Get correlationId
 
-                    let! rootMatches =
-                        if parameters.DirectoryVersionId = DirectoryVersionId.Empty then
-                            Task.FromResult Array.empty
-                        else
-                            getReferencesByDirectoryVersionId graceIds.RepositoryId graceIds.BranchId parameters.DirectoryVersionId correlationId
+                    match! BranchAudience.canObserveBranch context branchDto with
+                    // A Branch the caller can't observe gets the answer ValidateIds gives a Branch that doesn't exist.
+                    | false -> return! EntityNotFound.respond context
+                    | true ->
+                        let! rootMatches =
+                            if parameters.DirectoryVersionId = DirectoryVersionId.Empty then
+                                Task.FromResult Array.empty
+                            else
+                                getReferencesByDirectoryVersionId graceIds.RepositoryId graceIds.BranchId parameters.DirectoryVersionId correlationId
 
-                    match
-                        tryResolveReferenceEventBoundary
-                            graceIds.RepositoryId
-                            graceIds.BranchId
-                            parameters
-                            rootMatches
-                            (latestEligibleSlots branchDto)
-                            branchDto.LatestReference
-                        with
-                    | Some boundary ->
-                        let returnValue =
-                            (GraceReturnValue.Create boundary correlationId)
-                                .enhance(getParametersAsDictionary parameters)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof BranchId, graceIds.BranchId)
-                                .enhance ("Path", context.Request.Path.Value)
+                        let resolve matches slots latest =
+                            tryResolveReferenceEventBoundary graceIds.RepositoryId graceIds.BranchId parameters matches slots latest
 
-                        return! context |> result200Ok returnValue
-                    | None ->
-                        let error =
-                            (GraceError.Create "The supplied local root cannot establish a Watch event boundary for this branch." correlationId)
-                                .enhance(getParametersAsDictionary parameters)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof BranchId, graceIds.BranchId)
-                                .enhance ("Path", context.Request.Path.Value)
+                        let! boundary =
+                            task {
+                                let exactBoundary =
+                                    if branchDto.LatestReference.ReferenceId = ReferenceId.Empty then
+                                        None
+                                    else
+                                        tryResolveReferenceEventBoundaryCore
+                                            graceIds.RepositoryId
+                                            graceIds.BranchId
+                                            parameters
+                                            rootMatches
+                                            (latestEligibleSlots branchDto)
+                                            None
 
-                        return! context |> result400BadRequest error
+                                match exactBoundary with
+                                | Some boundary -> return Some boundary
+                                | None ->
+                                    // Save, Commit and Checkpoint take the Branch's audience. A latest Promotion can
+                                    // require its own audience check and a fallback to the latest observable Reference.
+                                    let! observable = getObservableReferenceInBranchOrDefault context branchDto branchDto.LatestReference
+
+                                    if observable.ReferenceId <> ReferenceId.Empty
+                                       || branchDto.LatestReference.ReferenceId = ReferenceId.Empty then
+                                        return resolve Seq.empty Seq.empty observable
+                                    else
+                                        let! latestVisible = getLatestVisibleReference context branchDto
+
+                                        let fallback =
+                                            latestVisible
+                                            |> Option.defaultValue Reference.ReferenceDto.Default
+
+                                        return resolve Seq.empty Seq.empty fallback
+                            }
+
+                        match boundary with
+                        | Some boundary ->
+                            let returnValue =
+                                (GraceReturnValue.Create boundary correlationId)
+                                    .enhance(getParametersAsDictionary parameters)
+                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                    .enhance(nameof BranchId, graceIds.BranchId)
+                                    .enhance ("Path", context.Request.Path.Value)
+
+                            return! context |> result200Ok returnValue
+                        | None ->
+                            let error =
+                                (GraceError.Create "The supplied local root cannot establish a Watch event boundary for this branch." correlationId)
+                                    .enhance(getParametersAsDictionary parameters)
+                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                    .enhance(nameof BranchId, graceIds.BranchId)
+                                    .enhance ("Path", context.Request.Path.Value)
+
+                            return! context |> result400BadRequest error
                 with
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Replays the branch's eligible References created after a branch-scoped opaque cursor: one Branch Get for its
@@ -2577,50 +3489,64 @@ module Branch =
 
                         context |> result400BadRequest error
 
-                    match tryParseReplayCursor graceIds.RepositoryId graceIds.BranchId cursorRepositoryId cursorBranchId parameters.EventCursor with
-                    | Error _ -> return! invalidCursor ()
-                    | Ok cursor ->
-                        let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
-                        let! branchDto = actorProxy.Get correlationId
+                    let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+                    let! branchDto = actorProxy.Get correlationId
 
-                        let! queried =
-                            getReferencesCreatedAtOrAfter
-                                [|
-                                    ReferenceType.Save
-                                    ReferenceType.Commit
-                                    ReferenceType.Checkpoint
-                                |]
-                                graceIds.RepositoryId
-                                graceIds.BranchId
-                                (referenceReplayQueryLowerBound cursor)
-                                correlationId
-
-                        match
-                            replayReferenceEventsAfterCursor
-                                graceIds.RepositoryId
-                                graceIds.BranchId
-                                cursorRepositoryId
-                                cursorBranchId
-                                parameters.EventCursor
-                                queried
-                                (latestEligibleSlots branchDto)
-                            with
-                        | Ok replay ->
-                            let returnValue =
-                                (GraceReturnValue.Create replay correlationId)
-                                    .enhance(getParametersAsDictionary parameters)
-                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                    .enhance(nameof BranchId, graceIds.BranchId)
-                                    .enhance ("Path", context.Request.Path.Value)
-
-                            return! context |> result200Ok returnValue
+                    // The visibility check runs before the cursor is read, so a hidden Branch answers as a missing one whatever
+                    // the cursor. Save, Commit and Checkpoint take the Branch's audience, so an observable Branch's replay
+                    // needs no per-Reference check.
+                    match! BranchAudience.canObserveBranch context branchDto with
+                    | false -> return! EntityNotFound.respond context
+                    | true ->
+                        match tryParseReplayCursor graceIds.RepositoryId graceIds.BranchId cursorRepositoryId cursorBranchId parameters.EventCursor with
                         | Error _ -> return! invalidCursor ()
+                        | Ok cursor ->
+                            let! queried =
+                                getReferencesCreatedAtOrAfter
+                                    [|
+                                        ReferenceType.Save
+                                        ReferenceType.Commit
+                                        ReferenceType.Checkpoint
+                                    |]
+                                    graceIds.RepositoryId
+                                    graceIds.BranchId
+                                    (referenceReplayQueryLowerBound cursor)
+                                    correlationId
+
+                            match
+                                replayReferenceEventsAfterCursor
+                                    graceIds.RepositoryId
+                                    graceIds.BranchId
+                                    cursorRepositoryId
+                                    cursorBranchId
+                                    parameters.EventCursor
+                                    queried
+                                    (latestEligibleSlots branchDto)
+                                with
+                            | Ok replay ->
+                                let returnValue =
+                                    (GraceReturnValue.Create replay correlationId)
+                                        .enhance(getParametersAsDictionary parameters)
+                                        .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                        .enhance(nameof BranchId, graceIds.BranchId)
+                                        .enhance ("Path", context.Request.Path.Value)
+
+                                return! context |> result200Ok returnValue
+                            | Error _ -> return! invalidCursor ()
                 with
                 | ex ->
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
+
+    /// Leaves out the Reference a Branch Reveal copied (#1521). It can be Private, and everyone who can see the Branch can
+    /// read its events.
+    let private withoutRevealSource (branchEvent: BranchEvent) =
+        match branchEvent.Event with
+        | BranchEventType.Revealed (operationId, revealAllReferences, Some _) ->
+            { branchEvent with Event = BranchEventType.Revealed(operationId, revealAllReferences, None) }
+        | _ -> branchEvent
 
     /// Gets the events handled by this branch.
     let GetEvents: HttpHandler =
@@ -2637,12 +3563,12 @@ module Branch =
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchEvents = actorProxy.GetEvents(getCorrelationId context)
-                            return branchEvents.Select(fun branchEvent -> serialize branchEvent)
+                            return branchEvents.Select(fun branchEvent -> serialize (withoutRevealSource branchEvent))
                         //return List<Events.Branch.BranchEvent>()
                         }
 
                     let! parameters = context |> parse<GetBranchParameters>
-                    let! result = processQuery context parameters validations 1 query
+                    let! result = processObservableQuery context parameters validations 1 query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -2674,7 +3600,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Gets details about the parent branch of the provided branch.
@@ -2688,33 +3616,41 @@ module Branch =
                     let! parameters = context |> parse<BranchParameters>
                     let correlationId = getCorrelationId context
                     let parameterDictionary = getParametersAsDictionary parameters
-                    let branchActorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
-                    let! parentBranch = branchActorProxy.GetParentBranch correlationId
 
                     let! result =
-                        match parentBranch with
-                        | Some parentBranchDto ->
-                            context
-                            |> result200Ok (
-                                (GraceReturnValue.Create parentBranchDto correlationId)
-                                    .enhance(parameterDictionary)
-                                    .enhance(nameof OwnerId, graceIds.OwnerId)
-                                    .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                    .enhance(nameof BranchId, graceIds.BranchId)
-                                    .enhance ("Path", context.Request.Path.Value)
-                            )
-                        | None ->
-                            context
-                            |> result400BadRequest (
-                                (GraceError.Create (BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist) correlationId)
-                                    .enhance(parameterDictionary)
-                                    .enhance(nameof OwnerId, graceIds.OwnerId)
-                                    .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                    .enhance(nameof BranchId, graceIds.BranchId)
-                                    .enhance ("Path", context.Request.Path.Value)
-                            )
+                        task {
+                            match! requireObservableBranch context parameters with
+                            | Error error -> return! context |> result400BadRequest error
+                            | Ok () ->
+                                let branchActorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+                                let! parentBranch = branchActorProxy.GetParentBranch correlationId
+
+                                match parentBranch with
+                                | Some parentBranchDto ->
+                                    return!
+                                        context
+                                        |> result200Ok (
+                                            (GraceReturnValue.Create parentBranchDto correlationId)
+                                                .enhance(parameterDictionary)
+                                                .enhance(nameof OwnerId, graceIds.OwnerId)
+                                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                                .enhance(nameof BranchId, graceIds.BranchId)
+                                                .enhance ("Path", context.Request.Path.Value)
+                                        )
+                                | None ->
+                                    return!
+                                        context
+                                        |> result400BadRequest (
+                                            (GraceError.Create (BranchError.getErrorMessage BranchError.ParentBranchDoesNotExist) correlationId)
+                                                .enhance(parameterDictionary)
+                                                .enhance(nameof OwnerId, graceIds.OwnerId)
+                                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                                .enhance(nameof BranchId, graceIds.BranchId)
+                                                .enhance ("Path", context.Request.Path.Value)
+                                        )
+                        }
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -2746,7 +3682,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Gets details about the reference with the provided ReferenceId.
@@ -2772,12 +3710,12 @@ module Branch =
                             let referenceActorProxy = Reference.CreateActorProxy referenceGuid repositoryId (getCorrelationId context)
 
                             let! referenceDto = referenceActorProxy.Get(getCorrelationId context)
-                            return referenceDto
+                            return! getObservableReferenceOrDefault context referenceDto
                         }
 
                     let! parameters = context |> parse<GetReferenceParameters>
                     context.Items[ "ReferenceId" ] <- parameters.ReferenceId
-                    let! result = processQuery context parameters validations 1 query
+                    let! result = processObservableQuery context parameters validations 1 query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -2809,7 +3747,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Gets details about multiple references in one API call.
@@ -2830,12 +3770,12 @@ module Branch =
                     let query (context: HttpContext) (maxCount: int) (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getReferences branchDto.RepositoryId branchDto.BranchId maxCount (getCorrelationId context)
+                            let! results = getVisibleReferences context branchDto maxCount
                             return results
                         }
 
                     let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -2867,7 +3807,255 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+            }
+
+    /// Reveals the Branch the request names (Issue #1521). Decision 1521G1 requires BranchAdmin on that Branch: a caller with
+    /// only BranchWrite is refused before the Branch grain gets the command, so no event is saved and no notification is
+    /// sent. That includes a repeat, which would send the saved event again. A Branch the caller can't observe answers as
+    /// missing. The Repository must also be Public (Issue #638, decision 7). That is checked last, so only a BranchAdmin learns
+    /// it, and it covers a repeat too: one refused because the Repository is now Private works once it's Public again. The
+    /// subscriber doesn't check it, because a Reveal that Service Bus accepted finishes even if the Repository becomes
+    /// Private.
+    ///
+    /// No route calls this yet. Before one does, the client must also explain a connection that drops without a response.
+    /// Today the SDK returns only the transport error. The text must fit a Reveal that was saved, where a retry finishes the
+    /// original one, and one that wasn't, where the retry is the first Reveal and uses the Branch as it is then.
+    let internal revealBranch (operationId: string) (revealAllReferences: bool) : HttpHandler =
+        let branchFromContext (context: HttpContext) =
+            let graceIds = getGraceIds context
+            Task.FromResult(Resource.Branch(graceIds.OwnerId, graceIds.OrganizationId, graceIds.RepositoryId, graceIds.BranchId))
+
+        /// Refuses a Reveal in a Repository that isn't Public.
+        let requirePublicRepository: HttpHandler =
+            fun next context ->
+                task {
+                    let correlationId = getCorrelationId context
+
+                    let! repositoryDto =
+                        (Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy (getGraceIds context).RepositoryId correlationId)
+                            .Get correlationId
+
+                    if repositoryDto.RepositoryType = RepositoryType.Public then
+                        return! next context
+                    else
+                        return!
+                            context
+                            |> result400BadRequest (GraceError.Create "Branch reveal requires a Public Repository." correlationId)
+                }
+
+        /// Sends the command once the checks have passed. When the Branch grain's answer never arrives, for example because
+        /// its silo stopped or the call timed out, the Reveal may or may not be saved. The caller gets a 500 that says how
+        /// to retry it. A cancellation because the caller aborted the request isn't a failure and passes through. If this
+        /// server process stops instead, the caller gets no response, only a connection error.
+        let sendReveal: HttpHandler =
+            fun _ context ->
+                task {
+                    let graceIds = getGraceIds context
+                    let correlationId = getCorrelationId context
+
+                    /// Whether the caller aborted the request, rather than something else cancelling or losing the call.
+                    let callerCancelled (ex: exn) =
+                        ex :? OperationCanceledException
+                        && context.RequestAborted.IsCancellationRequested
+
+                    try
+                        let actorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
+
+                        match! actorProxy.Handle (BranchCommand.Reveal(operationId, revealAllReferences)) (createMetadata context) with
+                        | Ok graceReturnValue -> return! context |> result200Ok graceReturnValue
+                        | Error graceError -> return! context |> result400BadRequest graceError
+                    with
+                    | ex when
+                        not (callerCancelled ex)
+                        && not context.Response.HasStarted
+                        ->
+                        log.LogError(
+                            ex,
+                            "{CurrentInstant}: CorrelationId: {CorrelationId}; The Reveal of branch {BranchId} got no answer from the Branch grain.",
+                            getCurrentInstantExtended (),
+                            correlationId,
+                            graceIds.BranchId
+                        )
+
+                        return!
+                            context
+                            |> result500ServerError (
+                                Grace.Actors.Branch.revealRetryError
+                                    "Grace cannot tell whether the Reveal finished."
+                                    revealAllReferences
+                                    graceIds.RepositoryId
+                                    graceIds.BranchId
+                                    operationId
+                                    correlationId
+                            )
+                }
+
+        HiddenBranchCommandAsMissing
+        >=> AuthorizationMiddleware.requiresPermission Operation.BranchAdmin branchFromContext
+        >=> requirePublicRepository
+        >=> sendReveal
+
+    /// Reveals one private reference the caller can observe in a Public Repository, after revalidating graph completeness and
+    /// hidden-link safety.
+    let RevealReference: HttpHandler =
+        fun (next: HttpFunc) (context: HttpContext) ->
+            task {
+                let startTime = getCurrentInstant ()
+                let graceIds = getGraceIds context
+                let repositoryId = graceIds.RepositoryId
+                let correlationId = getCorrelationId context
+
+                try
+                    let! parameters = context |> parse<RevealReferenceParameters>
+                    let parameterDictionary = getParametersAsDictionary parameters
+
+                    let badRequest message =
+                        (GraceError.Create message correlationId)
+                            .enhance(parameterDictionary)
+                            .enhance(nameof OwnerId, graceIds.OwnerId)
+                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                            .enhance(nameof BranchId, graceIds.BranchId)
+                            .enhance ("Path", context.Request.Path.Value)
+
+                    if parameters.ReferenceId = ReferenceId.Empty then
+                        return!
+                            context
+                            |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.InvalidReferenceId))
+                    elif String.IsNullOrWhiteSpace parameters.OperationId then
+                        return!
+                            context
+                            |> result400BadRequest (badRequest "Reference reveal operationId is required.")
+                    else
+                        let branchActorProxy = Branch.CreateActorProxy graceIds.BranchId repositoryId correlationId
+                        let! branchDto = branchActorProxy.Get correlationId
+
+                        // Reads check the Branch before the Reference, so a reveal on a Branch the public can't see
+                        // would be recorded and disclose nothing. It's refused before the Reference is read.
+                        if branchDto.Visibility = ResourceVisibility.Private
+                           && branchDto.Ownership = ResourceOwnership.ContributorOwned then
+                            return!
+                                context
+                                |> result400BadRequest (badRequest "Reference reveal requires a Branch the public can already see.")
+                        else
+                            let referenceActorProxy = Reference.CreateActorProxy parameters.ReferenceId repositoryId correlationId
+                            let! referenceDto = referenceActorProxy.Get correlationId
+
+                            let referenceIsOnBranch =
+                                referenceDto.ReferenceId <> ReferenceId.Empty
+                                && referenceDto.RepositoryId = repositoryId
+                                && referenceDto.BranchId = graceIds.BranchId
+
+                            // The caller must observe the named Reference itself, whatever its links (Issue #1251). Reads
+                            // use the same Branch-reference rule, and a Reference the caller can't observe answers as
+                            // missing. It runs only for a Reference on this Branch, after the existence checks.
+                            let! referenceIsObservable =
+                                if referenceIsOnBranch then
+                                    BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
+                                else
+                                    Task.FromResult false
+
+                            if referenceDto.ReferenceId = ReferenceId.Empty then
+                                return!
+                                    context
+                                    |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
+                            elif referenceDto.RepositoryId <> repositoryId
+                                 || referenceDto.BranchId <> graceIds.BranchId then
+                                return!
+                                    context
+                                    |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
+                            elif not referenceIsObservable then
+                                return!
+                                    context
+                                    |> result400BadRequest (badRequest (ReferenceError.getErrorMessage ReferenceError.ReferenceIdDoesNotExist))
+                            else
+                                let revealPrincipal =
+                                    PrincipalMapper.tryGetUserId context.User
+                                    |> Option.defaultValue String.Empty
+
+                                let metadata = EventMetadata.New correlationId revealPrincipal
+                                metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+                                metadata.Properties[ nameof OwnerId ] <- $"{graceIds.OwnerId}"
+                                metadata.Properties[ nameof OrganizationId ] <- $"{graceIds.OrganizationId}"
+                                metadata.Properties[ nameof BranchId ] <- $"{graceIds.BranchId}"
+                                metadata.Properties[ nameof ReferenceId ] <- $"{parameters.ReferenceId}"
+                                metadata.Properties[ "ReferenceRevealOperationId" ] <- parameters.OperationId
+
+                                referenceDto
+                                |> tryGetTerminalPromotionSetForReveal
+                                |> Option.iter (fun promotionSetId ->
+                                    metadata.Properties[ nameof PromotionSetId ] <- $"{promotionSetId}"
+                                    metadata.Properties[ "TerminalPromotionReferenceId" ] <- $"{parameters.ReferenceId}")
+
+                                /// Runs the durable actor transition after route-local reveal preconditions have passed or replay is detected.
+                                let executeReveal () =
+                                    task {
+                                        match!
+                                            referenceActorProxy.Handle
+                                                (Grace.Types.Reference.ReferenceCommand.Reveal(parameters.OperationId, parameters.Reason))
+                                                metadata
+                                            with
+                                        | Ok revealReturnValue ->
+                                            let graceReturnValue =
+                                                (GraceReturnValue.Create revealReturnValue.ReturnValue correlationId)
+                                                    .enhance(parameterDictionary)
+                                                    .enhance(nameof OwnerId, graceIds.OwnerId)
+                                                    .enhance(nameof OrganizationId, graceIds.OrganizationId)
+                                                    .enhance(nameof RepositoryId, graceIds.RepositoryId)
+                                                    .enhance(nameof BranchId, graceIds.BranchId)
+                                                    .enhance(nameof ReferenceId, parameters.ReferenceId)
+                                                    .enhance ("Path", context.Request.Path.Value)
+
+                                            return! context |> result200Ok graceReturnValue
+                                        | Error error -> return! context |> result400BadRequest error
+                                    }
+
+                                /// Reveals only in a Public Repository (Issue #638, decision 7), including a repeat of a finished
+                                /// Reveal. It runs after every other check, so those refusals keep their answers.
+                                let revealInPublicRepository () =
+                                    task {
+                                        let repositoryActorProxy = Grace.Actors.Extensions.ActorProxy.Repository.CreateActorProxy repositoryId correlationId
+                                        let! repositoryDto = repositoryActorProxy.Get correlationId
+
+                                        if repositoryDto.RepositoryType = RepositoryType.Public then
+                                            return! executeReveal ()
+                                        else
+                                            return!
+                                                context
+                                                |> result400BadRequest (badRequest "Reference reveal requires a Public Repository.")
+                                    }
+
+                                if referenceDto.Visibility = ResourceVisibility.Public
+                                   && referenceDto.LastRevealOperationId = Some parameters.OperationId then
+                                    return! revealInPublicRepository ()
+                                else
+                                    match! validateRevealGraph repositoryId referenceDto correlationId with
+                                    | Error error -> return! context |> result400BadRequest error
+                                    | Ok () ->
+                                        match! validateRevealLinks context branchDto repositoryId parameters.ReferenceId referenceDto correlationId with
+                                        | Error error -> return! context |> result400BadRequest error
+                                        | Ok () -> return! revealInPublicRepository ()
+                with
+                | ex ->
+                    let duration_ms = getDurationRightAligned_ms startTime
+
+                    log.LogError(
+                        ex,
+                        "{CurrentInstant}: Node: {HostName}; Duration: {duration_ms}ms; CorrelationId: {correlationId}; Error in {path}; BranchId: {branchId}.",
+                        getCurrentInstantExtended (),
+                        getMachineName,
+                        duration_ms,
+                        correlationId,
+                        context.Request.Path,
+                        graceIds.BranchIdString
+                    )
+
+                    return!
+                        context
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Annotates a server-known file from an existing reference in a branch.
@@ -2940,7 +4128,7 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Gets a list of references, given a list of reference IDs.
@@ -2967,15 +4155,16 @@ module Branch =
                                 serialize referenceTypes
                             )
 
-                            return! getLatestReferenceByReferenceTypes referenceTypes graceIds.RepositoryId graceIds.BranchId
+                            let! branchDto = actorProxy.Get(getCorrelationId context)
+                            return! getLatestVisibleReferencesByTypes context branchDto referenceTypes
                         }
 
                     let! parameters =
                         context
                         |> parse<GetLatestReferencesByReferenceTypeParameters>
 
-                    context.Items.Add("ReferenceTypes", serialize parameters.ReferenceTypes)
-                    let! result = processQuery context parameters validations 1 query
+                    context.Items.Add("ReferenceTypes", parameters.ReferenceTypes)
+                    let! result = processObservableQuery context parameters validations 1 query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3007,7 +4196,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Retrieves the diffs between references in a branch by ReferenceType.
@@ -3037,8 +4228,7 @@ module Branch =
                                 (context.Items[nameof ReferenceType] :?> String)
                                 |> discriminatedUnionFromString<ReferenceType>
 
-                            let! references =
-                                getReferencesByType referenceType.Value branchDto.RepositoryId branchDto.BranchId maxCount (getCorrelationId context)
+                            let! references = getVisibleReferencesByType context branchDto referenceType.Value maxCount
 
                             let sortedRefs =
                                 references
@@ -3076,7 +4266,7 @@ module Branch =
                         |> parse<GetDiffsForReferenceTypeParameters>
 
                     context.Items.Add(nameof ReferenceType, parameters.ReferenceType)
-                    let! result = processQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3108,7 +4298,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Gets the promotions in a branch.
@@ -3129,12 +4321,12 @@ module Branch =
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getPromotions branchDto.RepositoryId branchDto.BranchId maxCount (getCorrelationId context)
+                            let! results = getVisibleReferencesByType context branchDto ReferenceType.Promotion maxCount
                             return results
                         }
 
                     let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3166,7 +4358,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Gets the commits in a branch.
@@ -3187,12 +4381,12 @@ module Branch =
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getCommits branchDto.RepositoryId branchDto.BranchId maxCount (getCorrelationId context)
+                            let! results = getVisibleReferencesByType context branchDto ReferenceType.Commit maxCount
                             return results
                         }
 
                     let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3224,7 +4418,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Gets the checkpoints in a branch.
@@ -3245,12 +4441,12 @@ module Branch =
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getCheckpoints branchDto.RepositoryId branchDto.BranchId maxCount (getCorrelationId context)
+                            let! results = getVisibleReferencesByType context branchDto ReferenceType.Checkpoint maxCount
                             return results
                         }
 
                     let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3282,7 +4478,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Gets the saves in a branch.
@@ -3304,12 +4502,12 @@ module Branch =
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getSaves branchDto.RepositoryId branchDto.BranchId maxCount (getCorrelationId context)
+                            let! results = getVisibleReferencesByType context branchDto ReferenceType.Save maxCount
                             return results
                         }
 
                     let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3341,7 +4539,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Gets the tags in a branch.
@@ -3358,16 +4558,25 @@ module Branch =
                             Number.isPositiveOrZero parameters.MaxCount BranchError.ValueMustBePositive
                         |]
 
-                    /// Implements query for the server request pipeline.
+                    let! parameters = context |> parse<GetReferencesParameters>
+
+                    /// Keep ordinary listing bounded. A named lookup must continue past hidden duplicates.
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getTags branchDto.RepositoryId branchDto.BranchId maxCount (getCorrelationId context)
-                            return results
+
+                            if isNull parameters.TagName then
+                                return! getVisibleReferencesByType context branchDto ReferenceType.Tag maxCount
+                            elif maxCount = 0 then
+                                return Array.empty
+                            else
+                                let canObserve = BranchAudience.canObserveReferenceInBranch context branchDto
+                                let! latest = getLatestNamedTag branchDto.RepositoryId branchDto.BranchId parameters.TagName canObserve
+
+                                return latest |> Option.toArray
                         }
 
-                    let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations parameters.MaxCount query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3399,7 +4608,9 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Gets the external references in a branch.
@@ -3420,12 +4631,12 @@ module Branch =
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getExternals branchDto.RepositoryId branchDto.BranchId maxCount (getCorrelationId context)
+                            let! results = getVisibleReferencesByType context branchDto ReferenceType.External maxCount
                             return results
                         }
 
                     let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3457,12 +4668,15 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck
+                            ex
+                            (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
     /// Handles the Grace Server get recursive size request.
     let GetRecursiveSize: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
+        CompleteTree.guard
+        <| fun canRead (next: HttpFunc) (context: HttpContext) ->
             task {
                 let startTime = getCurrentInstant ()
                 let graceIds = getGraceIds context
@@ -3483,6 +4697,18 @@ module Branch =
                         task {
                             let listContentsParameters = context.Items["ListContentsParameters"] :?> ListContentsParameters
 
+                            /// Keep the existing missing result when the requested tree is only partly readable.
+                            let read directoryId =
+                                task {
+                                    let! allowed = canRead [ directoryId ]
+
+                                    if allowed then
+                                        let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
+                                        return! proxy.GetRecursiveSize correlationId
+                                    else
+                                        return Constants.InitialDirectorySize
+                                }
+
                             if
                                 String.IsNullOrEmpty(listContentsParameters.ReferenceId)
                                 && String.IsNullOrEmpty(listContentsParameters.Sha256Hash)
@@ -3490,14 +4716,10 @@ module Branch =
                             then
                                 // If we don't have a referenceId or sha256Hash, we'll get the contents of the most recent reference in the branch.
                                 let! branchDto = actorProxy.Get correlationId
-                                let! latestReference = getLatestReference branchDto.RepositoryId branchDto.BranchId
+                                let! latestReference = getLatestVisibleReference context branchDto
 
                                 match latestReference with
-                                | Some latestReference ->
-                                    let directoryActorProxy = DirectoryVersion.CreateActorProxy latestReference.DirectoryId branchDto.RepositoryId correlationId
-
-                                    let! recursiveSize = directoryActorProxy.GetRecursiveSize(getCorrelationId context)
-                                    return recursiveSize
+                                | Some latestReference -> return! read latestReference.DirectoryId
                                 | None -> return Constants.InitialDirectorySize
                             elif
                                 not
@@ -3508,34 +4730,33 @@ module Branch =
                                 let referenceActorProxy = Reference.CreateActorProxy referenceGuid repositoryId correlationId
 
                                 let! referenceDto = referenceActorProxy.Get correlationId
+                                let! referenceDto = getObservableReferenceOrDefault context referenceDto
 
-                                let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-
-                                let! recursiveSize = directoryActorProxy.GetRecursiveSize correlationId
-                                return recursiveSize
+                                if referenceDto.ReferenceId = ReferenceId.Empty then
+                                    return Constants.InitialDirectorySize
+                                else
+                                    return! read referenceDto.DirectoryId
                             else
                                 match!
-                                    Services.getDirectoryVersionResolutionByHashQuery
-                                        graceIds.RepositoryId
+                                    tryResolveObservableDirectoryVersionByHash
+                                        context
+                                        actorProxy
+                                        (CompleteTree.resolution canRead)
                                         listContentsParameters.Sha256Hash
                                         listContentsParameters.Blake3Hash
-                                        correlationId
+                                        false
                                     with
-                                | Services.UniqueMatch directoryVersion ->
+                                | Some directoryVersion ->
                                     let directoryActorProxy = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
 
                                     let! recursiveSize = directoryActorProxy.GetRecursiveSize correlationId
                                     return recursiveSize
-                                | Services.NoMatches -> return Constants.InitialDirectorySize
-                                | Services.AmbiguousMatches _ ->
-                                    setAmbiguousBranchHashLookupError context listContentsParameters.Sha256Hash listContentsParameters.Blake3Hash correlationId
-
-                                    return Constants.InitialDirectorySize
+                                | None -> return Constants.InitialDirectorySize
                         }
 
                     let! parameters = context |> parse<ListContentsParameters>
                     context.Items[ "ListContentsParameters" ] <- parameters
-                    let! result = processQuery context parameters validations 1 query
+                    let! result = processObservableQuery context parameters validations 1 query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3567,12 +4788,13 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Handles the Grace Server list contents request.
     let ListContents: HttpHandler =
-        fun (next: HttpFunc) (context: HttpContext) ->
+        CompleteTree.guard
+        <| fun canRead (next: HttpFunc) (context: HttpContext) ->
             task {
                 let startTime = getCurrentInstant ()
                 let graceIds = getGraceIds context
@@ -3593,6 +4815,19 @@ module Branch =
                         task {
                             let listContentsParameters = context.Items["ListContentsParameters"] :?> ListContentsParameters
 
+                            /// Keep the existing missing result when the requested tree is only partly readable.
+                            let read directoryId =
+                                task {
+                                    let! allowed = canRead [ directoryId ]
+
+                                    if allowed then
+                                        let proxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
+                                        let! contents = proxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
+                                        return contents.Value
+                                    else
+                                        return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
+                                }
+
                             if
                                 String.IsNullOrEmpty(listContentsParameters.ReferenceId)
                                 && String.IsNullOrEmpty(listContentsParameters.Sha256Hash)
@@ -3600,15 +4835,10 @@ module Branch =
                             then
                                 // If we don't have a referenceId or sha256Hash, we'll get the contents of the most recent reference in the branch.
                                 let! branchDto = actorProxy.Get correlationId
-                                let! latestReference = getLatestReference branchDto.RepositoryId branchDto.BranchId
+                                let! latestReference = getLatestVisibleReference context branchDto
 
                                 match latestReference with
-                                | Some latestReference ->
-                                    let directoryActorProxy = DirectoryVersion.CreateActorProxy latestReference.DirectoryId graceIds.RepositoryId correlationId
-
-                                    let! contents = directoryActorProxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
-
-                                    return contents
+                                | Some latestReference -> return! read latestReference.DirectoryId
                                 | None -> return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
                             elif
                                 not
@@ -3620,36 +4850,34 @@ module Branch =
                                 let referenceActorProxy = Reference.CreateActorProxy referenceGuid repositoryId correlationId
 
                                 let! referenceDto = referenceActorProxy.Get correlationId
+                                let! referenceDto = getObservableReferenceOrDefault context referenceDto
 
-                                let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-
-                                let! contents = directoryActorProxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
-
-                                return contents
+                                if referenceDto.ReferenceId = ReferenceId.Empty then
+                                    return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
+                                else
+                                    return! read referenceDto.DirectoryId
                             else
                                 match!
-                                    Services.getRootDirectoryVersionResolutionByHashQuery
-                                        graceIds.RepositoryId
+                                    tryResolveObservableDirectoryVersionByHash
+                                        context
+                                        actorProxy
+                                        (CompleteTree.resolution canRead)
                                         listContentsParameters.Sha256Hash
                                         listContentsParameters.Blake3Hash
-                                        correlationId
+                                        true
                                     with
-                                | Services.UniqueMatch directoryVersion ->
+                                | Some directoryVersion ->
                                     let directoryActorProxy = DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId repositoryId correlationId
 
                                     let! contents = directoryActorProxy.GetRecursiveDirectoryVersions listContentsParameters.ForceRecompute correlationId
 
-                                    return contents
-                                | Services.NoMatches -> return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
-                                | Services.AmbiguousMatches _ ->
-                                    setAmbiguousBranchHashLookupError context listContentsParameters.Sha256Hash listContentsParameters.Blake3Hash correlationId
-
-                                    return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
+                                    return contents.Value
+                                | None -> return Array.Empty<DirectoryVersion.DirectoryVersionDto>()
                         }
 
                     let! parameters = context |> parse<ListContentsParameters>
                     context.Items[ "ListContentsParameters" ] <- parameters
-                    let! result = processQuery context parameters validations 1 query
+                    let! result = processObservableQuery context parameters validations 1 query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 
@@ -3681,7 +4909,7 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }
 
     /// Builds the validation checks for a version query based on the requested target type.
@@ -3705,20 +4933,22 @@ module Branch =
                 not (String.IsNullOrEmpty(parameters.Sha256Hash))
                 || not (String.IsNullOrEmpty(parameters.Blake3Hash))
             then
-                match! Services.getRootDirectoryVersionResolutionByHashQuery repositoryId parameters.Sha256Hash parameters.Blake3Hash correlationId with
-                | Services.UniqueMatch directoryVersion -> return Some directoryVersion
-                | Services.NoMatches -> return None
-                | Services.AmbiguousMatches _ ->
-                    setAmbiguousBranchHashLookupError context parameters.Sha256Hash parameters.Blake3Hash correlationId
-                    return None
+                return! tryResolveObservableDirectoryVersionByHash context actorProxy Task.FromResult parameters.Sha256Hash parameters.Blake3Hash true
             elif
                 not
                 <| String.IsNullOrEmpty(parameters.ReferenceId)
             then
-                return! getRootDirectoryVersionByReferenceId repositoryId (Guid.Parse(parameters.ReferenceId)) correlationId
+                let referenceActorProxy = Reference.CreateActorProxy (Guid.Parse(parameters.ReferenceId)) repositoryId correlationId
+                let! referenceDto = referenceActorProxy.Get correlationId
+                let! referenceDto = getObservableReferenceOrDefault context referenceDto
+
+                if referenceDto.ReferenceId = ReferenceId.Empty then
+                    return None
+                else
+                    return! getRootDirectoryVersionByReferenceId repositoryId referenceDto.ReferenceId correlationId
             else
                 let! branchDto = actorProxy.Get(getCorrelationId context)
-                let! latestReference = getLatestReference branchDto.RepositoryId branchDto.BranchId
+                let! latestReference = getLatestVisibleReference context branchDto
 
                 match latestReference with
                 | Some referenceDto -> return! getRootDirectoryVersionByReferenceId repositoryId referenceDto.ReferenceId correlationId
@@ -3740,10 +4970,16 @@ module Branch =
 
                 let! directoryVersionDtos = directoryVersionActorProxy.GetRecursiveDirectoryVersions false correlationId
 
-                let directoryIds =
+                let rootDirectoryId = rootDirectoryVersion.DirectoryVersionId
+                let directoryIds = List<DirectoryVersionId>()
+                directoryIds.Add(rootDirectoryId)
+
+                directoryIds.AddRange(
                     directoryVersionDtos
+                        .Value
                         .Select(fun dv -> dv.DirectoryVersion.DirectoryVersionId)
-                        .ToList()
+                        .Where(fun directoryVersionId -> directoryVersionId <> rootDirectoryId)
+                )
 
                 return directoryIds
             | None -> return List<DirectoryVersionId>()
@@ -3768,44 +5004,34 @@ module Branch =
             | None -> () // This should never happen because it would get caught in validations.
         }
 
-    /// Implements update parameters from reference for the server request pipeline.
-    let private updateParametersFromReference
+    /// Updates getVersion branch routing from ReferenceId only when that reference is observable to the caller.
+    let private updateParametersFromObservableReference
         (context: HttpContext)
         (parameters: GetBranchVersionParameters)
         (repositoryIdResolved: Guid)
         (correlationId: CorrelationId)
         =
         task {
-            logToConsole $"In Branch.GetVersion: parameters.ReferenceId: {parameters.ReferenceId}"
-            let referenceGuid = Guid.Parse(parameters.ReferenceId)
-            let referenceActorProxy = Reference.CreateActorProxy referenceGuid repositoryIdResolved correlationId
+            let mutable referenceGuid = Guid.Empty
 
-            let! referenceDto = referenceActorProxy.Get(getCorrelationId context)
-            logToConsole $"referenceDto.ReferenceId: {referenceDto.ReferenceId}"
-            parameters.BranchId <- $"{referenceDto.BranchId}"
-        }
+            if
+                Guid.TryParse(parameters.ReferenceId, &referenceGuid)
+                && referenceGuid <> Guid.Empty
+            then
+                let referenceActorProxy = Reference.CreateActorProxy referenceGuid repositoryIdResolved correlationId
+                let! referenceDto = referenceActorProxy.Get correlationId
 
-    /// Implements update parameters from sha for the server request pipeline.
-    let private updateParametersFromSha (parameters: GetBranchVersionParameters) (repositoryIdFromRoute: Guid) (graceIds: GraceIds) =
-        task {
-            logToConsole $"In Branch.GetVersion: parameters.Sha256Hash: {parameters.Sha256Hash}"
+                if referenceDto.ReferenceId <> ReferenceId.Empty then
+                    let branchActorProxy = Branch.CreateActorProxy referenceDto.BranchId referenceDto.RepositoryId correlationId
+                    let! branchDto = branchActorProxy.Get correlationId
+                    let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
 
-            let! referenceResult = getReferenceBySha256Hash repositoryIdFromRoute graceIds.BranchId parameters.Sha256Hash
-
-            match referenceResult with
-            | Some referenceDto ->
-                logToConsole $"referenceDto.ReferenceId: {referenceDto.ReferenceId}"
-                parameters.BranchId <- $"{referenceDto.BranchId}"
-            | None ->
-                // Reference Id was not found in the database.
-                ()
+                    if isObservable then parameters.BranchId <- $"{referenceDto.BranchId}"
         }
 
     /// Implements update parameters for repository id option for the server request pipeline.
     let private updateParametersForRepositoryIdOption
         (context: HttpContext)
-        (graceIds: GraceIds)
-        (repositoryIdFromRoute: Guid)
         (correlationId: CorrelationId)
         (parameters: GetBranchVersionParameters)
         (repositoryIdOption: Guid option)
@@ -3823,9 +5049,7 @@ module Branch =
                 not
                 <| String.IsNullOrEmpty(parameters.ReferenceId)
             then
-                updateParametersFromReference context parameters repositoryIdResolved correlationId
-            elif not <| String.IsNullOrEmpty(parameters.Sha256Hash) then
-                updateParametersFromSha parameters repositoryIdFromRoute graceIds
+                updateParametersFromObservableReference context parameters repositoryIdResolved correlationId
             else
                 Task.FromResult(())
 
@@ -3834,18 +5058,18 @@ module Branch =
         task {
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
-            let repositoryIdFromRoute = graceIds.RepositoryId
 
             let! parameters = context |> parse<GetBranchVersionParameters>
+            context.Items[ callerSuppliedBranchIdItemKey ] <- parameters.BranchId
 
             let! repositoryIdOption =
                 resolveRepositoryId graceIds.OwnerId graceIds.OrganizationId parameters.RepositoryId parameters.RepositoryName parameters.CorrelationId
 
-            do! updateParametersForRepositoryIdOption context graceIds repositoryIdFromRoute correlationId parameters repositoryIdOption
+            do! updateParametersForRepositoryIdOption context correlationId parameters repositoryIdOption
 
             // Now that we've populated BranchId for sure...
             context.Items.Add("GetVersionParameters", parameters)
-            return! processQuery context parameters getVersionValidations 1 getVersionQuery
+            return! processObservableQuery context parameters getVersionValidations 1 getVersionQuery
         }
 
     /// Handles the Grace Server get version request.
@@ -3875,5 +5099,5 @@ module Branch =
 
                     return!
                         context
-                        |> result500ServerError (GraceError.CreateWithException ex String.Empty correlationId)
+                        |> AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex (GraceError.CreateWithException ex String.Empty correlationId)
             }

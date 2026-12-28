@@ -113,14 +113,6 @@ module Organization =
 
         let force = new Option<bool>(OptionName.Force, Required = false, Description = "Delete even if there is data under this organization. [default: false]")
 
-        let includeDeleted =
-            new Option<bool>(
-                OptionName.IncludeDeleted,
-                [| "-d" |],
-                Required = false,
-                Description = "Include deleted organizations in the result. [default: false]"
-            )
-
         let deleteReason =
             new Option<String>(
                 OptionName.DeleteReason,
@@ -225,7 +217,12 @@ module Organization =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if
+                        parseResult |> verbose
+                        && not (parseResult |> json)
+                    then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -237,11 +234,13 @@ module Organization =
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,
                                 OrganizationName = graceIds.OrganizationName,
-                                IncludeDeleted = parseResult.GetValue(Options.includeDeleted),
                                 CorrelationId = getCorrelationId parseResult
                             )
 
-                        if parseResult |> hasOutput then
+                        if
+                            parseResult |> hasOutput
+                            && not (parseResult |> json)
+                        then
                             let! result =
                                 progress
                                     .Columns(progressColumns)
@@ -266,9 +265,15 @@ module Organization =
 
                             match result with
                             | Ok graceReturnValue ->
-                                let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
-                                AnsiConsole.Write(jsonText)
-                                AnsiConsole.WriteLine()
+                                // renderOutput writes the JSON document, and Silent writes nothing.
+                                if
+                                    not (parseResult |> json)
+                                    && not (parseResult |> silent)
+                                then
+                                    let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
+                                    AnsiConsole.Write(jsonText)
+                                    AnsiConsole.WriteLine()
+
                                 return Ok graceReturnValue |> renderOutput parseResult
                             | Error graceError -> return Error graceError |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
@@ -628,7 +633,6 @@ module Organization =
 
         let getCommand =
             new Command("get", Description = "Gets details for the organization.")
-            |> addOption Options.includeDeleted
             |> addCommonOptions
 
         getCommand.Action <- new Get()
