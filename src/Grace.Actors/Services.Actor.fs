@@ -1873,7 +1873,7 @@ module Services =
         }
 
     /// Checks the current name of each Organization under this Owner, including logically deleted Organizations.
-    let organizationNameIsUnique<'T> (ownerId: string) (organizationName: string) (correlationId: CorrelationId) =
+    let organizationNameIsUnique<'T> (ownerId: string) (organizationName: string) (renamingId: OrganizationId option) (correlationId: CorrelationId) =
         task {
             match actorStateStorageProvider with
             | Unknown -> return Ok false
@@ -1915,7 +1915,11 @@ module Services =
                                     history.State
                                     |> Array.fold (fun dto event -> OrganizationDto.UpdateDto event dto) OrganizationDto.Default
 
-                                String.Equals(current.OrganizationName, organizationName, StringComparison.OrdinalIgnoreCase))
+                                not (
+                                    renamingId
+                                    |> Option.contains current.OrganizationId
+                                )
+                                && String.Equals(current.OrganizationName, organizationName, StringComparison.OrdinalIgnoreCase))
 
                     return Ok(not held)
                 with

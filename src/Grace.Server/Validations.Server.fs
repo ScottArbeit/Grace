@@ -99,10 +99,9 @@ module Validations =
     /// Contains Grace Server organization behavior and supporting helpers.
     module Organization =
 
-        /// Implements organization name is unique within owner for the server request pipeline.
+        /// Only the Organization being renamed may keep its own current name.
         let organizationNameIsUniqueWithinOwner<'T>
-            (ownerId: string)
-            (ownerName: string)
+            (renamingId: OrganizationId option)
             (organizationName: string)
             (context: HttpContext)
             correlationId
@@ -112,12 +111,8 @@ module Validations =
                 if not <| String.IsNullOrEmpty(organizationName) then
                     let graceIds = getGraceIds context
 
-                    match! organizationNameIsUnique graceIds.OwnerIdString organizationName correlationId with
-                    | Ok isUnique ->
-                        //logToConsole
-                        //    $"In organizationNameIsUnique: correlationId: {correlationId}; ownerId: {ownerId}; ownerName: {ownerName}; organizationName: {organizationName}; isUnique: {isUnique}"
-
-                        if isUnique then return Ok() else return Error error
+                    match! organizationNameIsUnique graceIds.OwnerIdString organizationName renamingId correlationId with
+                    | Ok isUnique -> if isUnique then return Ok() else return Error error
                     | Error internalError ->
                         logToConsole internalError
                         return Error error
