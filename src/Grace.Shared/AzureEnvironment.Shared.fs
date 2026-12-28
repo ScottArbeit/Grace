@@ -120,9 +120,6 @@ module AzureEnvironment =
             |> Option.map ensureUri
         )
 
-    /// Attempts to get service bus connection string.
-    let tryGetServiceBusConnectionString () = serviceBusConnectionStringValue
-
     /// Normalizes service bus namespace.
     let private normalizeServiceBusNamespace (value: string) =
         let trimmed = value.Trim()
