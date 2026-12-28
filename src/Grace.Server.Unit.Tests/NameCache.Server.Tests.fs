@@ -1319,7 +1319,7 @@ type NameLifecycleWiringTests() =
         {
             LookupStart = "let private lookupRepositoryIdByName"
             ResolverStart = "let resolveRepositoryId"
-            ResolverEnd = "let branchIsDeleted"
+            ResolverEnd = "let branchExists"
             LookupName = "lookupRepositoryIdByName"
             GatedCall = "lookupUnderNameGate nameLookupGate [ repositoryNameKey ownerId organizationId repositoryName ] (fun () ->"
             CallbackCall = "return! lookupRepositoryIdByName ownerId organizationId repositoryName correlationId"

@@ -1645,22 +1645,6 @@ module Services =
                                 })
         }
 
-    /// Checks whether a branch has been deleted by querying the actor, and updates the MemoryCache with the result.
-    let branchIsDeleted (branchId: string) repositoryId correlationId =
-        task {
-            let branchGuid = Guid.Parse(branchId)
-            let branchActorProxy = Branch.CreateActorProxy branchGuid repositoryId correlationId
-
-            let! isDeleted = branchActorProxy.IsDeleted correlationId
-
-            if isDeleted then
-                memoryCache.CreateDeletedBranchIdEntry branchGuid MemoryCache.DoesNotExist
-                return Some branchId
-            else
-                memoryCache.CreateDeletedBranchIdEntry branchGuid MemoryCache.Exists
-                return None
-        }
-
     /// Checks whether a branch exists by querying the actor, and updates the MemoryCache with the result.
     let branchExists (branchId: BranchId) repositoryId correlationId =
         task {

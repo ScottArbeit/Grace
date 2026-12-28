@@ -1,6 +1,5 @@
 namespace Grace.Shared
 
-open System
 open Grace.Types.Common
 
 /// Contains storage keys helpers.
@@ -25,10 +24,15 @@ module StorageKeys =
 
     /// Builds the storage object key for whole-file content using the current hash-addressed layout.
     let private wholeFileContentObjectFileName (fileVersion: FileVersion) =
-        if String.IsNullOrWhiteSpace(string fileVersion.Blake3Hash) then
-            fileVersion.GetObjectFileName
-        else
-            Utilities.getObjectFileName fileVersion.RelativePath $"{fileVersion.Sha256Hash}_{fileVersion.Blake3Hash}"
+        let hash = fileVersion.Blake3Hash
+
+        if
+            isNull hash
+            || not (Constants.Blake3FullHashRegex.IsMatch hash)
+        then
+            invalidArg (nameof fileVersion) "Expected a BLAKE3 hash of 64 lowercase hexadecimal characters."
+
+        Utilities.getObjectFileName fileVersion.RelativePath $"{fileVersion.Sha256Hash}_{hash}"
 
     /// Builds the current repository-scoped object key for whole-file content.
     let wholeFileContentObjectKey (fileVersion: FileVersion) = $"{fileVersion.RelativePath}/{wholeFileContentObjectFileName fileVersion}"
