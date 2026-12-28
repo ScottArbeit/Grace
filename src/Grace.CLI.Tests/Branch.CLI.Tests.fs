@@ -968,14 +968,13 @@ module BranchCommandTests =
     /// Identifies the platform-specific OIDC discovery request that precedes SDK route calls on Linux.
     let private oidcDiscoveryRequest = "GET /authenticate/oidc/config HTTP/1.1"
 
-    /// Names the complete Save, selection, and direct Blob operation sequence required from the public switch command.
+    /// The upload supplies the only tracked file's reference, so only the selected tree needs a recursive read.
     let private saveSwitchOperationSequence =
         [
             "POST /branch/Get HTTP/1.1"
             "POST /branch/Get HTTP/1.1"
             "POST /storage/getUploadMetadataForFiles HTTP/1.1"
             "PUT /fixture-container/save-object?sig=fake HTTP/1.1"
-            "POST /directory/GetDirectoryVersionsRecursive HTTP/1.1"
             "POST /directory/SaveDirectoryVersions HTTP/1.1"
             "POST /branch/Save HTTP/1.1"
             "POST /branch/GetReference HTTP/1.1"
@@ -987,8 +986,18 @@ module BranchCommandTests =
             "POST /libraries/catalog/get HTTP/1.1"
         ]
 
-    /// Separates supported OIDC discovery traffic while retaining source indices for operation-specific header and body assertions.
-    let private saveSwitchOperationEntries (requests: ResizeArray<string>) =
+    /// Verify the selected root and retain the original request indices when excluding OIDC discovery.
+    let private saveSwitchOperationEntries (requests: ResizeArray<string>) (bodies: ResizeArray<byte array>) (selectedRootId: DirectoryVersionId) =
+        let readIndex =
+            requests
+            |> Seq.indexed
+            |> Seq.filter (fun (_, request) -> request = "POST /directory/GetDirectoryVersionsRecursive HTTP/1.1")
+            |> Seq.exactlyOne
+            |> fst
+
+        let read = deserialize<Grace.Shared.Parameters.DirectoryVersion.GetParameters> (Encoding.UTF8.GetString(bodies[readIndex]))
+        Guid.Parse(read.DirectoryVersionId) |> should equal selectedRootId
+
         requests
         |> Seq.filter (fun request -> request.StartsWith("GET /authenticate/oidc/", StringComparison.Ordinal))
         |> Seq.iter (fun request -> request |> should equal oidcDiscoveryRequest)
@@ -1602,7 +1611,7 @@ module BranchCommandTests =
                         |> fun task -> task.GetAwaiter().GetResult()
                         |> should be (greaterThan 0L)
 
-                        let operationEntries = saveSwitchOperationEntries requests
+                        let operationEntries = saveSwitchOperationEntries requests bodies selectedRoot.DirectoryVersionId
 
                         let branchGetIndex =
                             operationEntries
@@ -2357,7 +2366,7 @@ module BranchCommandTests =
                         |> fun task -> task.GetAwaiter().GetResult()
                         |> should equal None
 
-                        let operationEntries = saveSwitchOperationEntries requests
+                        let operationEntries = saveSwitchOperationEntries requests bodies selectedRoot.DirectoryVersionId
 
                         let uploadIndex =
                             operationEntries
