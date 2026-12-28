@@ -5630,10 +5630,25 @@ module Watch =
     /// Exposes SignalR JSON protocol configuration to Watch tests without opening a connection.
     let internal configureGraceSignalRJsonProtocolForWatchTests options = configureGraceSignalRJsonProtocol options
 
-    /// Opens the SignalR connection Grace Watch uses to receive server-side notifications.
-    let private createSignalRConnection (signalRUrl: Uri) =
+    /// Keep SignalR's initial delays, then retry once a minute until Watch stops.
+    let private signalRRetryPolicy (cancellationToken: CancellationToken) =
+        { new IRetryPolicy with
+            member _.NextRetryDelay context =
+                if cancellationToken.IsCancellationRequested then
+                    Nullable<TimeSpan>()
+                else
+                    match context.PreviousRetryCount with
+                    | 0L -> Nullable TimeSpan.Zero
+                    | 1L -> Nullable(TimeSpan.FromSeconds(2.0))
+                    | 2L -> Nullable(TimeSpan.FromSeconds(10.0))
+                    | 3L -> Nullable(TimeSpan.FromSeconds(30.0))
+                    | _ -> Nullable(TimeSpan.FromMinutes(1.0))
+        }
+
+    /// Configures the SignalR connection Grace Watch uses to receive server-side notifications.
+    let internal signalRConnectionBuilder (signalRUrl: Uri) cancellationToken =
         HubConnectionBuilder()
-            .WithAutomaticReconnect()
+            .WithAutomaticReconnect(signalRRetryPolicy cancellationToken)
             .WithUrl(
                 signalRUrl,
                 fun options ->
@@ -5650,7 +5665,6 @@ module Watch =
                             })
             )
             .AddJsonProtocol(configureGraceSignalRJsonProtocol)
-            .Build()
 
     /// Describes a closed SignalR connection. SignalR passes a null exception when it closes without an error.
     let internal signalRConnectionClosedMessage (ex: exn) =
@@ -10537,7 +10551,9 @@ module Watch =
                     | Error message -> raise (InvalidOperationException(message))
                     | Ok _ -> ()
 
-                    use signalRConnection = createSignalRConnection signalRUrl
+                    use signalRConnection =
+                        (signalRConnectionBuilder signalRUrl cancellationToken)
+                            .Build()
 
                     let libraryRegistration =
                         LibraryWatch.Registration(
