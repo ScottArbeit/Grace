@@ -4346,17 +4346,6 @@ module Services =
             RootDirectory = current.RootDirectory
         }
 
-    /// Checks if the Grace Watch status is within the past 5m.
-    let private isGraceWatchStatusFresh (graceWatchStatus: GraceWatchStatus) =
-        graceWatchStatus.UpdatedAt > getCurrentInstant()
-            .Minus(Duration.FromMinutes(5.0))
-
-    /// Checks if the Grace Watch status is valid and has data.
-    let private isGraceWatchStatusUsable (graceWatchStatus: GraceWatchStatus) =
-        isGraceWatchStatusFresh graceWatchStatus
-        && not graceWatchStatus.IsStartupClaim
-        && graceWatchStatus.Mode = GraceWatchRuntimeMode.HealthyIncremental
-
     /// Writes Grace Watch IPC JSON to disk after the caller has acquired the status write gate.
     let private writeGraceWatchStatusWithPersistedModeCore persistedModeOverride fileMode graceWatchStatus =
         task {
