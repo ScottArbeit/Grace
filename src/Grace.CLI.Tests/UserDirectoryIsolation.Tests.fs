@@ -821,6 +821,45 @@ public class StartupHook {
                 AppContext.SetData(RepositorySearch.RootSetting, previousLimit)
                 Environment.CurrentDirectory <- previousDirectory)
 
+    /// Exercises SDK address resolution without starting a request or allowing an unrestricted search.
+    [<Test>]
+    let ``SDK fallback cannot select a server from outside the allowed directory`` () =
+        withOwnedRoot (fun root ->
+            let key = Constants.EnvironmentVariables.GraceServerUri
+            let previousUri = Environment.GetEnvironmentVariable key
+            let previousDirectory = Environment.CurrentDirectory
+            let previousLimit = AppContext.GetData RepositorySearch.RootSetting
+
+            let allowed =
+                Directory
+                    .CreateDirectory(
+                        Path.Combine(root, "allowed")
+                    )
+                    .FullName
+
+            let directory = Directory.CreateDirectory(Path.Combine(root, Constants.GraceConfigDirectory))
+            let uri = "https://ancestor.invalid"
+            Configuration.saveConfigFile (Path.Combine(directory.FullName, Constants.GraceConfigFileName)) (Configuration.GraceConfiguration(ServerUri = uri))
+
+            try
+                Environment.SetEnvironmentVariable(key, null)
+                Environment.CurrentDirectory <- allowed
+                Configuration.resetConfiguration ()
+                AppContext.SetData(RepositorySearch.RootSetting, allowed)
+
+                Assert.Throws<InvalidOperationException> (fun () ->
+                    Grace.SDK.Common.resolveGraceServerUri ()
+                    |> ignore)
+                |> ignore
+
+                AppContext.SetData(RepositorySearch.RootSetting, root)
+                Assert.That(Grace.SDK.Common.resolveGraceServerUri (), Is.EqualTo(uri))
+            finally
+                AppContext.SetData(RepositorySearch.RootSetting, previousLimit)
+                Environment.CurrentDirectory <- previousDirectory
+                Environment.SetEnvironmentVariable(key, previousUri)
+                Configuration.resetConfiguration ())
+
     /// Runs both repository searches from a directory with a given limit, then restores everything. Returns what each found.
     let private searchFrom (directory: string) (limit: string) =
         let previousDirectory = Environment.CurrentDirectory
