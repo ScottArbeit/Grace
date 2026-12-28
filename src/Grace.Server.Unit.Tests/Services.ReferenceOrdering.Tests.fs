@@ -292,6 +292,22 @@ type ServicesReferenceOrderingTests() =
                         | None -> Assert.Fail($"{query.FunctionName} orders by {orderPath}, which the stored Reference document does not have."))
         )
 
+    /// Both activity queries return the same JSON shape. Exercise the Cosmos client's serializer before ranking.
+    [<Test>]
+    member _.ActivityProjectionReadsIdentityAndExactTimestamp() =
+        let json = """{"branchId":"22222222-1237-4444-8888-222222222222","timestamps":["2026-12-04T10:15:05.1234567Z"]}"""
+        let row = JsonSerializer.Deserialize<BranchActivityRow>(json, Constants.JsonSerializerOptions)
+        Assert.That(row.Activity, Is.EqualTo((branchId, createdAt)))
+
+    /// Missing identity or time must fail the listing rather than silently omitting a candidate.
+    [<TestCase("""{"timestamps":["2026-12-04T10:15:05Z"]}""")>]
+    [<TestCase("""{"branchId":"22222222-1237-4444-8888-222222222222","timestamps":[]}""")>]
+    member _.ActivityProjectionRejectsIncompleteRows(json: string) =
+        let row = JsonSerializer.Deserialize<BranchActivityRow>(json, Constants.JsonSerializerOptions)
+
+        Assert.Throws<InvalidOperationException>(fun () -> row.Activity |> ignore)
+        |> ignore
+
     /// Evaluate the listing's required paths against serialized Reference state and cleared storage shapes.
     [<Test>]
     member _.BranchActivitySkipsClearedState() =

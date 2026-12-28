@@ -4700,8 +4700,12 @@ module Services =
         }
 
     /// Cosmos projects only identity and time. Require both fields so a partial row cannot silently change the order.
-    type private BranchActivityRow() =
+    type internal BranchActivityRow() =
+        // F# emits nonpublic setters on this internal type. System.Text.Json otherwise leaves both defaults in place.
+        [<System.Text.Json.Serialization.JsonInclude>]
         member val public branchId = BranchId.Empty with get, set
+
+        [<System.Text.Json.Serialization.JsonInclude>]
         member val public timestamps: string array = Array.empty with get, set
 
         /// Parse persisted instants before comparing fractional seconds.
