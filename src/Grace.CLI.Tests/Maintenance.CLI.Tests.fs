@@ -711,7 +711,7 @@ module MaintenanceCliTests =
             requests.Enqueue route
             None
 
-        withLoopbackServer record (fun root run ->
+        withLoopbackServer ignore record (fun root run ->
             if command = "branch" then
                 let indexed, output, error = run [ "maintenance"; "update-index" ]
                 Assert.That(indexed, Is.Zero, output + error)
