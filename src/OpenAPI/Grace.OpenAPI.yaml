@@ -1259,6 +1259,41 @@ paths:
           $ref: '#/components/responses/EntityNotFound'
         '500':
           $ref: '#/components/responses/500'
+  /branch/setName:
+    post:
+      tags:
+        - Branches
+      summary: Rename a Branch.
+      description: Requires BranchAdmin on the Branch. You cannot rename the Repository's default Branch, even to change only the letter case. For other Branches, you can change the case or choose a name no other Branch in the Repository uses.
+      operationId: SetBranchName
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetBranchNameParameters'
+            examples:
+              setBranchName:
+                summary: Rename a Branch to ReleaseCandidate
+                value:
+                  CorrelationId: cli-20260604T181500Z-0001
+                  Principal: user:alice
+                  OwnerId: 9dd5f81f-dc43-4839-9173-85d09394f30f
+                  OrganizationId: e35d64a9-b990-44f5-bf02-32ad7d15630c
+                  RepositoryId: ab6f35ef-6e01-440b-8f9b-c343a5272095
+                  BranchId: de7bf47d-23ae-4599-af68-68a317ea390d
+                  NewName: ReleaseCandidate
+      responses:
+        '200':
+          $ref: '#/components/responses/BranchCommandResponse'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
+        '404':
+          $ref: '#/components/responses/EntityNotFound'
+        '500':
+          $ref: '#/components/responses/500'
   /branch/delete:
     post:
       tags:

@@ -1,6 +1,7 @@
 namespace Grace.Server.Tests
 
 open Grace.Actors.BranchRelationships
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Shared.Constants
 open Grace.Shared.Utilities
@@ -82,6 +83,11 @@ type BranchRelationshipSiloTests() =
                         let reminder = ActorTestHarness.dispatchProxy<IReminderActor> (fun _ _ -> box Task.CompletedTask)
                         let grain = GrainId.Create(GrainType.Create "reminder", GrainIdKeyExtensions.CreateGuidKey(unbox<Guid> key))
                         box (ActorTestHarness.turnGated<IGatedReminderActor> (SimulatedGrainTurns("reminder", limit)) grain reminder)
+                    elif kind = typeof<IBranchNameActor> then
+                        box (Grace.Actors.BranchName.BranchNameActor())
+                    elif kind = typeof<IRepositoryActor>
+                         && unbox<Guid> key = repo then
+                        box (ActorTestHarness.readOnlyRepository repo (fun () -> "main"))
                     else
                         box (silo.GrainFactory.GetGrain(kind, unbox<Guid> key)))
 
@@ -112,13 +118,25 @@ type BranchRelationshipSiloTests() =
                                 delete.Properties[ "RepositoryLogicalDeleteDays" ] <- "1"
                                 let pending = (branch leaf).Handle (BranchCommand.DeleteLogical(false, "delete", false, None)) delete
                                 do! paused.Task.WaitAsync(limit)
-                                silo.Storage.AfterWrite <- fun key -> if failSave && key = leafId then raise (TimeoutException("lost rename reply"))
 
                                 let! renamed =
-                                    ((branch leaf).Handle (BranchCommand.SetName "renamed") (EventMetadata.New "rename" "user"))
-                                        .WaitAsync(limit)
+                                    task {
+                                        let previous = Grace.Actors.Context.cosmosContainer
+                                        let afterWrite = silo.Storage.AfterWrite
 
-                                silo.Storage.AfterWrite <- ignore
+                                        try
+                                            Grace.Actors.Context.setCosmosContainer (Grace.Server.Unit.Tests.RecordingCosmosContainer(fun _ -> [ Ok [||] ]))
+                                            silo.Storage.AfterWrite <- fun key -> if failSave && key = leafId then raise (TimeoutException("lost rename reply"))
+
+                                            return!
+                                                ((branch leaf).Handle (BranchCommand.SetName "renamed") (EventMetadata.New "rename" "user"))
+                                                    .WaitAsync(limit)
+                                        finally
+                                            silo.Storage.AfterWrite <- afterWrite
+                                            Grace.Actors.Context.setCosmosContainer previous
+                                            memoryCache.RemoveBranchNameEntry(repo, "renamed")
+                                    }
+
                                 Assert.That(Result.isError renamed, Is.EqualTo(failSave))
                                 release.TrySetResult() |> ignore
                                 let! refused = pending.WaitAsync(limit)

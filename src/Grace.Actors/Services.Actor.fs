@@ -1650,6 +1650,56 @@ module Services =
                 return None
         }
 
+    /// Look for the current holder first. A matching creation name is a fallback only after all pages have been read.
+    /// The query returns just the creation and rename events of Branches that have used this name.
+    let internal lookupBranchName ownerId organizationId (repositoryId: RepositoryId) (branchName: BranchName) =
+        task {
+            let query =
+                QueryDefinition(
+                    """
+                    SELECT ARRAY(SELECT VALUE e FROM e IN c.State
+                                 WHERE IS_DEFINED(e.Event.created) OR IS_DEFINED(e.Event.nameSet)) AS State
+                    FROM c
+                    WHERE c.PartitionKey = @partitionKey AND c.PartitionKey2 = @grainType
+                        AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
+                        AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
+                        AND (STRINGEQUALS(c.State[0].Event.created.branchName, @branchName, true)
+                             OR EXISTS (SELECT VALUE e FROM e IN c.State WHERE STRINGEQUALS(e.Event.nameSet, @branchName, true)))
+                    """
+                )
+                    .WithParameter("@branchName", branchName)
+                    .WithParameter("@organizationId", organizationId)
+                    .WithParameter("@ownerId", ownerId)
+                    .WithParameter("@grainType", StateName.Branch)
+                    .WithParameter("@partitionKey", repositoryId)
+
+            use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchEventValue>(query))
+            let matches name = String.Equals(name, branchName, StringComparison.OrdinalIgnoreCase)
+            let mutable current = None
+            let mutable created = None
+
+            while current.IsNone && iterator.HasMoreResults do
+                let! page = iterator.ReadNextAsync()
+
+                for row in page.Resource do
+                    match row.State[0].Event with
+                    | BranchEventType.Created (id, original, _, _, _, _, _, _, _, _, _) ->
+                        let latest =
+                            row.State
+                            |> Array.fold
+                                (fun name event ->
+                                    match event.Event with
+                                    | BranchEventType.NameSet newName -> newName
+                                    | _ -> name)
+                                original
+
+                        if matches latest then current <- Some id
+                        if matches original then created <- Some id
+                    | _ -> invalidOp "Expected a Branch creation event."
+
+            return current, created
+        }
+
     /// Gets the BranchId by returning BranchId if provided, or searching by BranchName within the provided repository.
     let resolveBranchId ownerId organizationId (repositoryId: RepositoryId) branchIdString branchName (correlationId: CorrelationId) =
         task {
@@ -1671,7 +1721,7 @@ module Services =
                 // We don't have a BranchId or BranchName, so we can't resolve the BranchId.
                 return None
             else
-                // Hold the same gate as physical deletion through the storage read and both cache writes.
+                // Hold the same gate as rename and physical deletion through the storage read and both cache writes.
                 use! held = nameLookupGate.AcquireAsync [ branchNameKey (string repositoryId) branchName ]
 
                 match memoryCache.GetBranchNameEntry(repositoryId, branchName) with
@@ -1698,48 +1748,16 @@ module Services =
                         match actorStateStorageProvider with
                         | Unknown -> return None
                         | AzureCosmosDb ->
-                            let queryDefinition =
-                                QueryDefinition(
-                                    """
-                                    SELECT c.State[0].Event.created.branchId AS BranchId
-                                    FROM c
-                                    WHERE STRINGEQUALS(c.State[0].Event.created.branchName, @branchName, true)
-                                        AND STRINGEQUALS(c.State[0].Event.created.organizationId, @organizationId, true)
-                                        AND STRINGEQUALS(c.State[0].Event.created.ownerId, @ownerId, true)
-                                        AND c.PartitionKey2 = @grainType
-                                        AND c.PartitionKey = @partitionKey
-                                    """
-                                )
-                                    .WithParameter("@branchName", branchName)
-                                    .WithParameter("@organizationId", organizationId)
-                                    .WithParameter("@ownerId", ownerId)
-                                    .WithParameter("@grainType", StateName.Branch)
-                                    .WithParameter("@partitionKey", repositoryId)
+                            let! current, created = lookupBranchName ownerId organizationId repositoryId branchName
 
-                            use iterator = DefaultRetryPolicy.Execute(fun () -> cosmosContainer.GetItemQueryIterator<BranchIdRecord>(queryDefinition))
-
-                            let! row = firstStoredRow iterator
-
-                            match row with
-                            | None -> return None
-                            | Some value ->
-                                let branchId = value.branchId
-
-                                if String.IsNullOrEmpty(branchId) then
-                                    // We didn't find the BranchId.
-                                    return None
-                                else
-                                    // Add this BranchName and BranchId to the MemoryCache.
-                                    branchGuid <- Guid.Parse(branchId)
-
-                                    // Add this BranchName and BranchId to the MemoryCache.
-                                    memoryCache.CreateBranchNameEntry(repositoryId, branchName, branchGuid)
-                                    memoryCache.CreateBranchIdEntry branchGuid MemoryCache.Exists
-
-                                    // Set the BranchId in the BranchName actor.
-                                    do! branchNameActorProxy.SetBranchId branchGuid correlationId
-                                    //logToConsole $"BranchName actor was not active. BranchName: {branchName}; BranchId: {branchGuid}."
-                                    return Some branchGuid
+                            match current with
+                            | Some id ->
+                                memoryCache.CreateBranchNameEntry(repositoryId, branchName, id)
+                                memoryCache.CreateBranchIdEntry id MemoryCache.Exists
+                                do! branchNameActorProxy.SetBranchId id correlationId
+                                return Some id
+                            // A later rename can take a creation name. Never cache this fallback as a current holder.
+                            | None -> return created
                         | MongoDB -> return None
         }
 

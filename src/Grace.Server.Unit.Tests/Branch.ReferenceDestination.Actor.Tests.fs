@@ -1,5 +1,6 @@
 namespace Grace.Server.Tests
 
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Types.Branch
 open Grace.Types.Common
 open Grace.Types.Reference
@@ -263,6 +264,11 @@ type BranchReferenceDestinationActorTests() =
                         let referenceKey = unbox<Guid> key
                         let grainId = GrainId.Create(GrainType.Create("referenceactor"), GrainIdKeyExtensions.CreateGuidKey(referenceKey))
                         box (ActorTestHarness.turnGated<IRecordingReferenceActor> referenceTurns grainId (reference referenceKey))
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IBranchNameActor> then
+                        box (Grace.Actors.BranchName.BranchNameActor())
+                    elif grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor>
+                         && unbox<Guid> key = repositoryId then
+                        box (ActorTestHarness.readOnlyRepository repositoryId (fun () -> "main"))
                     else
                         failwith $"Unexpected grain {grainInterface.Name}.")
 
@@ -322,10 +328,22 @@ type BranchReferenceDestinationActorTests() =
                         latestPromotion <- promotion
                         latestCommit <- commit
 
-                        let! handled =
-                            branch.Handle (BranchCommand.SetName(BranchName "branch-a-renamed")) (EventMetadata.New "branch-a-rename" "user:branch-a-writer")
+                        // No other Branch holds the name used by the Branch-only command.
+                        let previous = Grace.Actors.Context.cosmosContainer
 
-                        branchControl <- handled
+                        try
+                            Grace.Actors.Context.setCosmosContainer (Grace.Server.Unit.Tests.RecordingCosmosContainer(fun _ -> [ Ok [||] ]))
+
+                            let! handled =
+                                branch.Handle
+                                    (BranchCommand.SetName(BranchName "branch-a-renamed"))
+                                    (EventMetadata.New "branch-a-rename" "user:branch-a-writer")
+
+                            branchControl <- handled
+                        finally
+                            Grace.Shared.Utilities.memoryCache.RemoveBranchNameEntry(repositoryId, "branch-a-renamed")
+                            Grace.Actors.Context.setCosmosContainer previous
+
                         let! events = branch.GetEvents "branch-a-read"
                         eventsAfterControl <- events |> Seq.toArray
                     }

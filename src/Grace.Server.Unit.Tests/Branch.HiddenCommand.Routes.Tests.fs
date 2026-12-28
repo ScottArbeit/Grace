@@ -8,6 +8,8 @@ open Grace.Server.Security
 open Grace.Server.Unit.Tests
 open Grace.Shared
 open Grace.Shared.Parameters.Branch
+open Grace.Shared.Validation.Errors
+open Grace.Actors.Extensions.MemoryCache
 open Grace.Types.Authorization
 open Grace.Types.Branch
 open Grace.Types.Common
@@ -44,6 +46,7 @@ type BranchHiddenCommandRouteTests() =
     let parentBranchId = Guid.Parse("12510000-0000-4000-8000-000000000005")
     let creator = "hidden-command-creator"
     let outsider = "hidden-command-outsider"
+    let reader = "branch-reader"
 
     /// The parent Branch's Promotion that the private Branch was created on.
     let creationBase =
@@ -98,8 +101,8 @@ type BranchHiddenCommandRouteTests() =
         document.Document <- Some(box (ActorTestHarness.toCosmosGrainDocument (List<BranchEvent>([ created ]))))
         document
 
-    /// Both users can write to the Repository's Branches. The creator also has the BranchAdmin grant that creating a Branch
-    /// gives, and nothing gives the outsider a role on the private Branch.
+    /// All three users are Repository contributors. On the private Branch the creator has BranchAdmin,
+    /// the reader has BranchReader and the outsider has no role.
     let assignments =
         let grant userId scope roleId =
             {
@@ -115,6 +118,8 @@ type BranchHiddenCommandRouteTests() =
             grant creator (Scope.Repository(ownerId, organizationId, repositoryId)) "RepositoryContributor"
             grant outsider (Scope.Repository(ownerId, organizationId, repositoryId)) "RepositoryContributor"
             grant creator (Scope.Branch(ownerId, organizationId, repositoryId, branchId)) "BranchAdmin"
+            grant reader (Scope.Branch(ownerId, organizationId, repositoryId, branchId)) "BranchReader"
+            grant reader (Scope.Repository(ownerId, organizationId, repositoryId)) "RepositoryContributor"
         ]
 
     let assignmentsAt scope =
@@ -281,8 +286,8 @@ type BranchHiddenCommandRouteTests() =
 
     /// Every registered Branch command answers a Repository contributor who can't see a private Branch exactly as it answers
     /// a missing Branch, reaches no other grain, and leaves the Branch's stored history unchanged. The creator then sends the
-    /// same requests: each settings command stores one event, and each command that needs more input fails its own
-    /// validation. Delete has no creator request here because it reads child Branches from Cosmos DB.
+    /// same requests. Settings with all required inputs store one event. Commands missing input, including the
+    /// rename without NewName, fail validation. Delete would read child Branches, so the creator skips it.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.RegisteredCommandsOnAHiddenBranchAnswerAsMissingAndStoreNothing() =
         task {
@@ -351,7 +356,7 @@ type BranchHiddenCommandRouteTests() =
                                         (createContext services userId route correlationId)
                                 | registered -> failwith $"Startup must register POST {route} once, but found {registered}."
 
-                            Assert.That(commandRoutes, Has.Length.EqualTo 20, "Every Branch command route in the manifest.")
+                            Assert.That(commandRoutes, Has.Length.EqualTo 21, "Every Branch command route in the manifest.")
 
                             for route in commandRoutes do
                                 let correlationId = $"hidden{route}"
@@ -404,6 +409,292 @@ type BranchHiddenCommandRouteTests() =
                         }
                         :> Task)
             finally
+                Grace.Actors.Context.setActorStateStorageProvider previousProvider
+                Grace.Actors.Context.setCosmosContainer previousContainer
+                ApplicationContext.loggerFactory <- previousLoggerFactory
+        }
+
+    /// Exercises ordinary renames, then makes the renamed Branch the default and checks refusal through the same
+    /// registered handler. The container supplies the stored histories in two pages. It doesn't execute Cosmos SQL.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.RenameUsesTheCurrentHolderAndPreservesBranchRelationships() =
+        task {
+            let document = storedBranch ()
+            /// Read the committed events, independently of the active grain.
+            let history () = document.Activate().State.ToArray()
+            let childId = Guid.NewGuid()
+
+            let child: BranchEvent array =
+                [|
+                    {
+                        Event =
+                            BranchEventType.Created(
+                                childId,
+                                BranchName "child",
+                                branchId,
+                                creationBase.ReferenceId,
+                                ownerId,
+                                organizationId,
+                                repositoryId,
+                                [ ReferenceType.Save ],
+                                ResourceVisibility.Private,
+                                ResourceOwnership.RepositoryOwned,
+                                UserId creator
+                            )
+                        Metadata = (history () |> Array.head).Metadata
+                    }
+                    { Event = BranchEventType.NameSet(BranchName "occupied"); Metadata = EventMetadata.New "child-rename" creator }
+                |]
+
+            let names = Dictionary<string, Grace.Actors.Interfaces.IBranchNameActor>()
+            let mutable branch = Unchecked.defaultof<Grace.Actors.Interfaces.IBranchActor>
+            let mutable defaultBranchName = "main"
+            let mutable repositoryReads = 0
+
+            let repository =
+                ActorTestHarness.readOnlyRepository repositoryId (fun () ->
+                    repositoryReads <- repositoryReads + 1
+                    defaultBranchName)
+
+            let factory =
+                ActorTestHarness.grainFactory (fun kind key ->
+                    if kind = typeof<Grace.Actors.Interfaces.IBranchActor>
+                       && unbox<Guid> key = branchId then
+                        box branch
+                    elif kind = typeof<Grace.Actors.Interfaces.IRepositoryActor>
+                         && unbox<Guid> key = repositoryId then
+                        box repository
+                    elif kind = typeof<Grace.Actors.Interfaces.IBranchNameActor> then
+                        let key = unbox<string> key
+
+                        if not (names.ContainsKey key) then
+                            names[key] <- Grace.Actors.BranchName.BranchNameActor()
+
+                        box names[key]
+                    elif kind = typeof<Grace.Actors.Interfaces.IReferenceActor>
+                         && unbox<Guid> key = creationBase.ReferenceId then
+                        box (
+                            ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IReferenceActor> (fun methodInfo _ ->
+                                if methodInfo.Name <> "Get" then
+                                    failwith $"Unexpected Reference call {methodInfo.Name}."
+
+                                box (Task.FromResult creationBase))
+                        )
+                    else
+                        failwith $"Unexpected grain {kind.Name}/{key}.")
+
+            let container =
+                RecordingReferenceContainer (fun query options ->
+                    if query.GetQueryParameters()
+                       |> Seq.exists (fun struct (name, _) -> name = "@branchName") then
+                        [
+                            [|
+                                box (Grace.Actors.Services.BranchEventValue(State = child))
+                            |]
+                            [|
+                                box (Grace.Actors.Services.BranchEventValue(State = history ()))
+                            |]
+                        ]
+                    else
+                        RecordedReferenceStorage.answer Array.empty query options)
+
+            /// Discard both caches to force a fresh lookup from the saved histories.
+            let clearNames () =
+                names.Clear()
+
+                for name in
+                    [
+                        "hidden-command"
+                        "renamed"
+                        "child"
+                        "occupied"
+                    ] do
+                    Utilities.memoryCache.RemoveBranchNameEntry(repositoryId, name)
+
+            let previousLoggerFactory = ApplicationContext.loggerFactory
+            let previousProvider = Grace.Actors.Context.actorStateStorageProvider
+            let previousContainer = Grace.Actors.Context.cosmosContainer
+            ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
+
+            try
+                do!
+                    ActorTestHarness.withActorContext factory (fun () ->
+                        task {
+                            Grace.Actors.Context.setActorStateStorageProvider ActorStateStorageProvider.AzureCosmosDb
+                            Grace.Actors.Context.setCosmosContainer container
+
+                            /// Start a new Branch activation over the last committed document.
+                            let activate () =
+                                task {
+                                    let grain = Grace.Actors.Branch.BranchActor(document.Activate())
+                                    let id = GrainId.Create(GrainType.Create("branch"), GrainIdKeyExtensions.CreateGuidKey branchId)
+                                    ActorTestHarness.attachGrain grain id factory ignore
+                                    do! grain.OnActivateAsync CancellationToken.None
+                                    branch <- grain
+                                }
+
+                            do! activate ()
+                            use services = buildServices ()
+                            let route = "/branch/setName"
+
+                            let handler =
+                                match registeredHandlers services |> Map.tryFind route with
+                                | Some [ handler ] -> handler
+                                | _ -> failwith $"Expected a single POST {route}."
+
+                            /// Submit a synthetic request through the registered permission and visibility checks.
+                            let rename user name (expected: int) =
+                                task {
+                                    let correlationId = string (Guid.NewGuid())
+                                    let context = createContext services user route correlationId
+
+                                    let body =
+                                        Utilities.serialize (SetBranchNameParameters(BranchId = string branchId, NewName = name, CorrelationId = correlationId))
+
+                                    context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes body)
+
+                                    let! answer =
+                                        EntityNotFoundAnswers.run
+                                            (fun _ ctx ->
+                                                task {
+                                                    do! handler.Invoke ctx
+                                                    return Some ctx
+                                                })
+                                            context
+
+                                    Assert.That(answer.Status, Is.EqualTo expected, answer.Body)
+                                    return answer.Body
+                                }
+
+                            /// Resolve by name alone, including the process cache and the BranchName actor.
+                            let expectName name expected =
+                                task {
+                                    let! actual = Grace.Actors.Services.resolveBranchId ownerId organizationId repositoryId "" name "lookup"
+                                    Assert.That(actual, Is.EqualTo(expected: Guid option), name)
+                                }
+
+                            /// Check the first lookup, then force another through the BranchName actor alone.
+                            let expectImmediateLookup name =
+                                task {
+                                    let queries = container.Received.Length
+                                    do! expectName name (Some branchId)
+                                    Utilities.memoryCache.RemoveBranchNameEntry(repositoryId, name)
+                                    do! expectName name (Some branchId)
+                                    Assert.That(container.Received.Length, Is.EqualTo queries, $"Lookup of {name} queried storage after rename.")
+                                }
+
+                            /// Access the shared mapping independently of the local cache.
+                            let mapping name = Grace.Actors.Extensions.ActorProxy.BranchName.CreateActorProxy repositoryId name "cache"
+                            do! expectName "hidden-command" (Some branchId)
+                            do! expectName "occupied" (Some childId)
+                            let before = document.Document
+                            let! _ = rename reader "renamed" 403
+
+                            for name, error in
+                                [
+                                    "bad name", BranchError.InvalidBranchName
+                                    "", BranchError.BranchNameIsRequired
+                                    "OCCUPIED", BranchError.BranchNameAlreadyExists
+                                ] do
+                                let! body = rename creator name 400
+                                Assert.That((Utilities.deserialize<GraceError> body).Error, Is.EqualTo(BranchError.getErrorMessage error))
+
+                            Assert.That(document.Document, Is.EqualTo before)
+                            Assert.That(document.Writes, Is.Zero)
+                            do! expectName "occupied" (Some childId)
+                            let! original = branch.Get "before"
+                            use _ = Assert.EnterMultipleScope()
+                            let readsBeforeRename = repositoryReads
+                            let! _ = rename creator "Renamed" 200
+                            do! expectImmediateLookup "RENAMED"
+                            Assert.That(repositoryReads - readsBeforeRename, Is.LessThanOrEqualTo 1)
+
+                            let! oldMapping =
+                                (mapping "hidden-command")
+                                    .GetBranchId "after-rename"
+
+                            Assert.That(oldMapping, Is.EqualTo(None: Guid option), "A creation alias must not stay cached.")
+                            do! expectName "hidden-command" (Some branchId)
+
+                            let alias = Utilities.memoryCache.GetBranchNameEntry(repositoryId, "hidden-command")
+                            Assert.That(alias, Is.EqualTo(None: Guid option))
+
+                            clearNames ()
+                            let! _ = rename creator "reNAMED" 200
+                            do! expectImmediateLookup "Renamed"
+                            clearNames ()
+                            do! activate ()
+                            let! renamed = branch.Get "after"
+                            Assert.That(renamed.BranchName, Is.EqualTo "reNAMED")
+                            Assert.That(renamed.ParentBranchId, Is.EqualTo parentBranchId)
+                            Assert.That(renamed.BasedOn, Is.EqualTo original.BasedOn)
+                            Assert.That(renamed.BasedOn.ReferenceId, Is.EqualTo creationBase.ReferenceId)
+                            do! expectName "renamed" (Some branchId)
+                            do! expectName "child" (Some childId)
+                            // A failed save must leave the old name usable and the child's creation name uncached.
+                            let incoming = mapping "child"
+                            do! incoming.SetBranchId childId "stale"
+                            document.BeforeCommit <- fun _ -> raise (TimeoutException "Write refused.")
+                            let! failed = branch.Handle (BranchCommand.SetName "Child") (EventMetadata.New "failed-rename" creator)
+                            document.BeforeCommit <- ignore
+                            Assert.That(Result.isError failed, Is.True)
+                            let! afterFailure = incoming.GetBranchId "after-failure"
+                            Assert.That(afterFailure, Is.EqualTo(None: Guid option), "An unacknowledged write must force a fresh lookup.")
+                            do! expectName "child" (Some childId)
+                            do! expectName "renamed" (Some branchId)
+
+                            // Model stale entries for the child's original name and a lookup that puts the outgoing
+                            // name back in the shared actor while the save completes.
+                            Utilities.memoryCache.CreateBranchNameEntry(repositoryId, "child", childId)
+                            do! incoming.SetBranchId childId "stale"
+                            let outgoing = mapping "renamed"
+
+                            document.AfterCommit <-
+                                fun _ ->
+                                    (outgoing.SetBranchId branchId "late-lookup")
+                                        .GetAwaiter()
+                                        .GetResult()
+
+                            let! _ = rename creator "Child" 200
+                            do! expectImmediateLookup "CHILD"
+                            do! expectName "renamed" None
+                            clearNames ()
+                            do! expectName "CHILD" (Some branchId)
+                            do! expectName "occupied" (Some childId)
+                            Assert.That(document.Writes, Is.EqualTo 3)
+
+                            Assert.That(
+                                history ()
+                                |> Array.skip 1
+                                |> Array.map (fun e -> e.Event),
+                                Is.EqualTo [| BranchEventType.NameSet "Renamed"
+                                              BranchEventType.NameSet "reNAMED"
+                                              BranchEventType.NameSet "Child" |]
+                            )
+
+                            // The Repository now names this Branch by its current name, with different casing.
+                            defaultBranchName <- "cHiLd"
+                            let saved = document.Document
+                            let reads = repositoryReads
+                            let! _ = rename outsider "Renamed" 404
+                            let! _ = rename reader "Renamed" 403
+                            Assert.That(repositoryReads, Is.EqualTo reads)
+                            let queries = container.Received.Length
+
+                            for name in [ "CHILD"; "Renamed" ] do
+                                let! body = rename creator name 400
+                                Assert.That(body, Does.Contain(Utilities.serialize "Cannot rename the Repository's default Branch."))
+
+                            Assert.That(repositoryReads - reads, Is.LessThanOrEqualTo 2)
+                            Assert.That(container.Received.Length, Is.EqualTo queries)
+                            Assert.That(document.Document, Is.EqualTo saved)
+                            Assert.That(document.Writes, Is.EqualTo 3)
+                            let! unchanged = branch.Get "after-refusal"
+                            Assert.That(unchanged.BranchName, Is.EqualTo "Child")
+                        }
+                        :> Task)
+            finally
+                clearNames ()
                 Grace.Actors.Context.setActorStateStorageProvider previousProvider
                 Grace.Actors.Context.setCosmosContainer previousContainer
                 ApplicationContext.loggerFactory <- previousLoggerFactory

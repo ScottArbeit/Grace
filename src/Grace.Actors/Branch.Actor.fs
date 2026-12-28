@@ -1402,6 +1402,54 @@ module Branch =
                     return Error graceError
             }
 
+        /// Hold both local name gates through the write and the cache updates. Only a saved name gets a mapping.
+        member private this.Rename(newName, metadata: EventMetadata) =
+            task {
+                let repo, id, oldName = branchDto.RepositoryId, branchDto.BranchId, branchDto.BranchName
+                let key = branchNameKey (string repo)
+
+                use! held =
+                    nameLookupGate.AcquireAsync [ key oldName
+                                                  key newName ]
+
+                let! current, created = lookupBranchName branchDto.OwnerId branchDto.OrganizationId repo newName
+
+                match current with
+                | Some other when other <> id -> return Error(GraceError.Create (getErrorMessage BranchError.BranchNameAlreadyExists) metadata.CorrelationId)
+                | _ ->
+                    let changesKey = key oldName <> key newName
+                    let correlationId = metadata.CorrelationId
+                    let newMapping = BranchName.CreateActorProxy repo newName correlationId
+
+                    /// A lookup on another server can refill the shared mapping during the write.
+                    /// Clear only this Branch's entry so a replacement keeps its name.
+                    let clearOldName () =
+                        if memoryCache.GetBranchNameEntry(repo, oldName) = Some id then
+                            memoryCache.RemoveBranchNameEntry(repo, oldName)
+
+                        let oldMapping = BranchName.CreateActorProxy repo oldName correlationId
+                        oldMapping.ClearBranchId id correlationId
+
+                    if changesKey then
+                        // If the write loses its reply, neither the outgoing name nor a cached creation
+                        // alias should hide the result stored in the Branch histories.
+                        do! clearOldName ()
+                        memoryCache.RemoveBranchNameEntry(repo, newName)
+
+                        match created with
+                        | Some originalId -> do! newMapping.ClearBranchId originalId correlationId
+                        | None -> ()
+
+                    let! result = this.ApplyEvent { Event = NameSet newName; Metadata = metadata }
+
+                    if Result.isOk result then
+                        if changesKey then do! clearOldName ()
+                        do! newMapping.SetBranchId id correlationId
+                        memoryCache.CreateBranchNameEntry(repo, newName, id)
+
+                    return result
+            }
+
         interface IGraceReminderWithGuidKey with
             /// Schedules a Grace reminder.
             member this.ScheduleReminderAsync reminderType delay state correlationId =
@@ -2059,7 +2107,15 @@ module Branch =
                                                     return refuse "The branch has no Reference of its own to publish a copy of."
                                                 else
                                                     return Ok(BranchEventType.Revealed(operationId, false, Some latest.ReferenceId))
-                                | SetName branchName -> return Ok(NameSet branchName)
+                                | SetName branchName ->
+                                    // Compare the Branch's current name before Rename touches either name cache.
+                                    let repository = Repository.CreateActorProxy branchDto.RepositoryId metadata.CorrelationId
+                                    let! repositoryDto = repository.Get metadata.CorrelationId
+
+                                    if String.Equals(branchDto.BranchName, repositoryDto.DefaultBranchName, StringComparison.OrdinalIgnoreCase) then
+                                        return Error(GraceError.Create "Cannot rename the Repository's default Branch." metadata.CorrelationId)
+                                    else
+                                        return Ok(NameSet branchName)
                                 | EnableAssign enabled -> return Ok(EnabledAssign enabled)
                                 | EnablePromotion enabled -> return Ok(EnabledPromotion enabled)
                                 | EnableCommit enabled -> return Ok(EnabledCommit enabled)
@@ -2236,6 +2292,7 @@ module Branch =
                             }
 
                         match event, referenceDisposition with
+                        | Ok (NameSet newName), _ -> return! this.Rename(newName, metadata)
                         | Ok (BranchEventType.Revealed _ as event), _ ->
                             // A repeat, with the same operationId or a new one, finishes the saved Reveal.
                             match tryFindSavedReveal state.State with

@@ -171,6 +171,7 @@ module EndpointAuthorizationManifest =
                 "/branch/save"
                 (AnyOf [ Authorized(BranchAdmin, Branch)
                          Authorized(BranchWrite, Branch) ])
+            endpoint "POST" "/branch/setName" (Authorized(BranchAdmin, Branch))
             endpoint "POST" "/branch/setPromotionMode" (Authorized(BranchAdmin, Branch))
             endpoint
                 "POST"

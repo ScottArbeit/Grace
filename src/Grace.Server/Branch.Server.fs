@@ -2825,6 +2825,22 @@ module Branch =
                 return! processCommand context validations command
             }
 
+    /// Renames the resolved Branch using the same required name and format checks as Branch creation.
+    let SetName: HttpHandler =
+        fun _ context ->
+            let validations (parameters: SetBranchNameParameters) =
+                [|
+                    String.isNotEmpty parameters.NewName BranchError.BranchNameIsRequired
+                    String.isValidGraceName parameters.NewName BranchError.InvalidBranchName
+                |]
+
+            let command (parameters: SetBranchNameParameters) =
+                BranchCommand.SetName(BranchName parameters.NewName)
+                |> returnValueTask
+
+            context.Items.Add("Command", nameof SetName)
+            processCommand context validations command
+
     /// Sets the promotion mode for the provided branch.
     let SetPromotionMode: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->

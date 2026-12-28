@@ -1468,6 +1468,9 @@ module Application =
                                route "/enableTag" (composeHandlers requireBranchAdmin Branch.EnableTag)
                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
+                               route "/setName" (composeHandlers requireBranchAdmin Branch.SetName)
+                               |> addMetadata typeof<Branch.SetBranchNameParameters>
+
                                route "/setPromotionMode" (composeHandlers requireBranchAdmin Branch.SetPromotionMode)
                                |> addMetadata typeof<Branch.SetPromotionModeParameters>
 

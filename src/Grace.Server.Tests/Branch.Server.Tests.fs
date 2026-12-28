@@ -2366,9 +2366,8 @@ type BranchServer() =
                     ()
 
             // Each of them also gets past the visibility check on every other command route and gets that route's own answer to
-            // a body that names only the Branch; Delete is left for last. A settings command succeeds and stores one event,
-            // and any other command, SetPromotionMode without a mode included, fails its first input validation and stores
-            // nothing.
+            // a body that names only the Branch. Delete is left for last. The enable commands store one event each.
+            // Commands missing required input, including SetName without NewName, fail validation and store nothing.
             let commandSucceeded = Some "Branch command succeeded."
 
             let expectedAnswers =
@@ -2388,6 +2387,7 @@ type BranchServer() =
                              "/branch/rebase", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/revealReference", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/save", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
+                             "/branch/setName", Error(BranchError.getErrorMessage BranchError.BranchNameIsRequired)
                              "/branch/setPromotionMode", Error(BranchError.getErrorMessage BranchError.InvalidPromotionMode)
                              "/branch/tag", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/updateParentBranch", Error(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired) ]

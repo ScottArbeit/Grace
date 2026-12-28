@@ -357,6 +357,17 @@ pub enum SaveBranchError {
     UnknownValue(serde_json::Value),
 }
 
+/// struct for typed errors of method [`set_branch_name`]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SetBranchNameError {
+    Status400(models::GraceError),
+    Status403(String),
+    Status404(models::GraceError),
+    Status500(models::GraceError),
+    UnknownValue(serde_json::Value),
+}
+
 /// struct for typed errors of method [`tag_branch`]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -1636,6 +1647,47 @@ pub async fn save_branch(configuration: &configuration::Configuration, create_re
     } else {
         let content = resp.text().await?;
         let entity: Option<SaveBranchError> = serde_json::from_str(&content).ok();
+        Err(Error::ResponseError(ResponseContent { status, content, entity }))
+    }
+}
+
+/// Requires BranchAdmin on the Branch. You cannot rename the Repository's default Branch, even to change only the letter case. For other Branches, you can change the case or choose a name no other Branch in the Repository uses.
+pub async fn set_branch_name(configuration: &configuration::Configuration, set_branch_name_parameters: models::SetBranchNameParameters) -> Result<models::BranchCommandReturnValue, Error<SetBranchNameError>> {
+    // add a prefix to parameters to efficiently prevent name collisions
+    let p_body_set_branch_name_parameters = set_branch_name_parameters;
+
+    let uri_str = format!("{}/branch/setName", configuration.base_path);
+    let mut req_builder = configuration.client.request(reqwest::Method::POST, &uri_str);
+
+    if let Some(ref user_agent) = configuration.user_agent {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, user_agent.clone());
+    }
+    if let Some(ref token) = configuration.bearer_access_token {
+        req_builder = req_builder.bearer_auth(token.to_owned());
+    };
+    req_builder = req_builder.json(&p_body_set_branch_name_parameters);
+
+    let req = req_builder.build()?;
+    let resp = configuration.client.execute(req).await?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream");
+    let content_type = super::ContentType::from(content_type);
+
+    if !status.is_client_error() && !status.is_server_error() {
+        let content = resp.text().await?;
+        match content_type {
+            ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::BranchCommandReturnValue`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::BranchCommandReturnValue`")))),
+        }
+    } else {
+        let content = resp.text().await?;
+        let entity: Option<SetBranchNameError> = serde_json::from_str(&content).ok();
         Err(Error::ResponseError(ResponseContent { status, content, entity }))
     }
 }

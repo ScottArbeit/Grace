@@ -1374,6 +1374,12 @@ module Branch =
                     | Ok _ ->
                         let parameters =
                             Parameters.Branch.SetBranchNameParameters(
+                                OwnerId = graceIds.OwnerIdString,
+                                OwnerName = graceIds.OwnerName,
+                                OrganizationId = graceIds.OrganizationIdString,
+                                OrganizationName = graceIds.OrganizationName,
+                                RepositoryId = graceIds.RepositoryIdString,
+                                RepositoryName = graceIds.RepositoryName,
                                 BranchId = graceIds.BranchIdString,
                                 BranchName = graceIds.BranchName,
                                 NewName = newName,
@@ -1394,6 +1400,19 @@ module Branch =
                                         })
                             else
                                 Branch.SetName(parameters)
+
+                        // A request by name may have omitted both IDs. Use the IDs the server resolved.
+                        match result with
+                        | Ok response ->
+                            match tryCurrent () with
+                            | Ok config when
+                                Guid.Parse($"{response.Properties[nameof RepositoryId]}") = config.RepositoryId
+                                && Guid.Parse($"{response.Properties[nameof BranchId]}") = config.BranchId
+                                ->
+                                config.BranchName <- newName
+                                updateConfigurationForCommand config
+                            | _ -> ()
+                        | Error _ -> ()
 
                         return result |> renderOutput parseResult
                     | Error error ->
