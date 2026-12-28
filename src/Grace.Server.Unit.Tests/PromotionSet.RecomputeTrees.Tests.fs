@@ -709,7 +709,10 @@ type PromotionSetRecomputeBudgetTests() =
             let repository = RecomputeRepository blobs
 
             // Each Promotion changes a different file, so both steps can complete without conflict.
-            let original = Map.ofList [ "a.txt", "old"; "b.txt", "old" ]
+            let original =
+                Map.ofList [ "a.txt", "old"
+                             "b.txt", "old" ]
+
             let main = repository.Promote(repository.SaveTree(original, true), Option.None)
             let first = repository.Promote(repository.SaveTree(original.Add("a.txt", "first"), true), Some main)
             let second = repository.Promote(repository.SaveTree(original.Add("b.txt", "second"), true), Some main)
