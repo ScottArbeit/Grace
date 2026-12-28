@@ -35,8 +35,6 @@ module Webhooks =
     type ApprovalResponderSelector = string
     /// Represents approval client decision id.
     type ApprovalClientDecisionId = string
-    /// Represents approval request attempt.
-    type ApprovalRequestAttempt = int option
 
     /// Represents outbound url safety.
     [<KnownType("GetKnownTypes"); GenerateSerializer>]
@@ -132,21 +130,6 @@ module Webhooks =
 
         /// Returns known nested union types for serializers.
         static member GetKnownTypes() = GetKnownTypes<PromotionSetApprovalState>()
-
-    /// Represents external webhook event source.
-    [<CLIMutable; GenerateSerializer>]
-    type ExternalWebhookEventSource =
-        {
-            SourceFamily: string
-            SourceCase: string
-        }
-
-        /// Identifies the webhook event emitted when a promotion set is applied.
-        static member PromotionSetApplied =
-            { SourceFamily = nameof PromotionSet.PromotionSetEventType; SourceCase = nameof PromotionSet.PromotionSetEventType.Applied }
-
-        /// Identifies the webhook event emitted when a terminal promotion reference is created.
-        static member TerminalPromotionReferenceCreated = { SourceFamily = "TerminalPromotionReference"; SourceCase = "Created" }
 
     /// Represents scoped outbound url.
     [<CLIMutable; GenerateSerializer>]
@@ -503,19 +486,9 @@ module Webhooks =
                 Reason = None
             }
 
-    /// Represents the external webhook dedupe key shape contract.
-    [<CLIMutable; GenerateSerializer>]
-    type ExternalWebhookDedupeKeyShape = { Version: ExternalWebhookEventVersion; ScopeFields: string list; EventFields: string list }
-
     /// Represents external webhook event definition.
     [<CLIMutable; GenerateSerializer>]
-    type ExternalWebhookEventDefinition =
-        {
-            Name: ExternalWebhookEventName
-            Version: ExternalWebhookEventVersion
-            CanonicalSource: ExternalWebhookEventSource
-            DedupeKeyShape: ExternalWebhookDedupeKeyShape
-        }
+    type ExternalWebhookEventDefinition = { Name: ExternalWebhookEventName; Version: ExternalWebhookEventVersion }
 
 /// Contains external webhook event registry helpers.
 module ExternalWebhookEventRegistry =
@@ -525,62 +498,9 @@ module ExternalWebhookEventRegistry =
     [<Literal>]
     let PromotionSetAppliedName = "promotion-set.applied"
 
-    let promotionSetApplied =
-        {
-            Name = PromotionSetAppliedName
-            Version = 1
-            CanonicalSource = ExternalWebhookEventSource.PromotionSetApplied
-            DedupeKeyShape =
-                {
-                    Version = 1
-                    ScopeFields =
-                        [
-                            "ownerId"
-                            "organizationId"
-                            "repositoryId"
-                            "targetBranchId"
-                            "promotionSetId"
-                        ]
-                    EventFields = [ "terminalPromotionReferenceId" ]
-                }
-        }
+    let promotionSetApplied = { Name = PromotionSetAppliedName; Version = 1 }
 
-    /// Validates unique canonical sources.
-    let validateUniqueCanonicalSources definitions =
-        let duplicates =
-            definitions
-            |> Seq.groupBy (fun definition -> definition.CanonicalSource)
-            |> Seq.choose (fun (source, entries) ->
-                let entries = entries |> Seq.toList
-
-                if entries.Length > 1 then
-                    Some(
-                        source,
-                        entries
-                        |> List.map (fun definition -> definition.Name)
-                    )
-                else
-                    None)
-            |> Seq.toList
-
-        if duplicates.IsEmpty then
-            Ok()
-        else
-            let duplicateText =
-                duplicates
-                |> List.map (fun (source, names) ->
-                    let joinedNames = String.Join(", ", names)
-                    $"{source}: {joinedNames}")
-                |> String.concat "; "
-
-            Error $"External webhook event registry contains duplicate canonical sources: {duplicateText}."
-
-    let private registryDefinitions = [ promotionSetApplied ]
-
-    let All =
-        match validateUniqueCanonicalSources registryDefinitions with
-        | Ok () -> registryDefinitions
-        | Error errorText -> failwith errorText
+    let All = [ promotionSetApplied ]
 
     /// Attempts to parse.
     let tryParse (eventName: string) =
