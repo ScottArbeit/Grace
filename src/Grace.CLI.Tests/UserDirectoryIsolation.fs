@@ -618,15 +618,22 @@ type internal StartupHook =
 /// for the user directory fails.
 [<SetUpFixture>]
 type UserDirectorySetUp() =
+    /// Records successful startup checks in this test assembly only. This says nothing about file access.
+    static let mutable completedProfile: string option = None
+
     /// The profile this run created. It stays empty when Redirect refuses.
     let mutable claimed: string option = None
 
     /// Restores the temporary directory. It does nothing until Redirect has moved it.
     let mutable restoreTemporaryDirectory = ignore
 
+    /// Lets diagnostics distinguish a claimed profile from a completed redirect.
+    static member internal CompletedProfile = completedProfile
+
     /// Redirects this process before the first test. A missing or unsafe selection is refused before anything is created.
     [<OneTimeSetUp>]
     member _.Redirect() =
+        completedProfile <- None
         TestUserDirectory.requireNoSearchYet ()
 
         let profile =
@@ -639,6 +646,7 @@ type UserDirectorySetUp() =
         restoreTemporaryDirectory <- TestUserDirectory.redirectRun profile
 
         TestUserDirectory.checkStartupPaths profile (Path.Combine(profile, ".grace")) (Path.Combine(profile, "t"))
+        completedProfile <- Some profile
 
     /// Removes this run's profile after the last test, unless it may still be needed. Profiles of interrupted runs stay until
     /// someone deletes them, because no test run can tell whether another run's child processes still use one. NUnit calls

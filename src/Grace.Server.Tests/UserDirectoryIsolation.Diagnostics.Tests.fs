@@ -97,6 +97,7 @@ module UserDirectoryIsolationDiagnosticsTests =
     /// Verifies the AppHost model's paths are inside the profile this run's launcher selected. It builds no AppHost.
     [<Test>]
     let ``AppHost paths are inside the selected user directory`` () =
+        let completed = UserDirectorySetUp.CompletedProfile
         TestContext.Out.WriteLine($"Server test process architecture: {Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}")
 
         let selected =
@@ -104,6 +105,7 @@ module UserDirectoryIsolationDiagnosticsTests =
             | Grace.CLI.Tests.TestUserDirectory.SelectInTestProcess -> UserConfiguration.getUserGraceDirectory ()
             | selected -> selected
 
+        Assert.That((completed = Some(Path.GetDirectoryName selected)), Is.True, "No matching redirect completion was observed before the test.")
         Assert.That(Program.LocalStateRoot, Is.EqualTo(Path.Combine(selected, "aspire")))
 
         let state = Path.Combine(selected, "aspire", "test-runs")

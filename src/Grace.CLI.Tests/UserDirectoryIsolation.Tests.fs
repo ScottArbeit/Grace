@@ -280,12 +280,30 @@ module UserDirectoryIsolationTests =
                 """
 using System;
 using System.Diagnostics;
+using System.IO;
 // The launcher doubles as the x64 startup hook for a portable child.
 public class StartupHook {
     // Called by dotnet before the portable child's Main.
     public static void Initialize() { Console.WriteLine("hook"); }
-    // With arguments, launch the stand-in. Without them, report the host that actually loaded us.
+    // Run the interruption pair, launch the portable stand-in or report the host that loaded us.
     public static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "relay") {
+            var start = new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, "wait");
+            start.UseShellExecute = false;
+            using (var leaf = Process.Start(start)) {
+                Console.WriteLine(leaf.Id);
+                return leaf.WaitForExit(20000) ? 1 : 2;
+            }
+        }
+        if (args.Length == 1 && args[0] == "wait") {
+            // Bound the lifetime even if the test host disappears before releasing us.
+            using (File.Create("held")) {
+                var timer = Stopwatch.StartNew();
+                while (!File.Exists("release") && timer.ElapsedMilliseconds < 15000)
+                    System.Threading.Thread.Sleep(25);
+                return File.Exists("release") ? 0 : 3;
+            }
+        }
         if (args.Length == 0) {
             Console.WriteLine(Process.GetCurrentProcess().MainModule.FileName);
             return 0;
@@ -303,8 +321,8 @@ public class StartupHook {
                 """{"runtimeOptions":{"tfm":"net11.0","framework":{"name":"Microsoft.NETCore.App","version":"11.0.0"}}}"""
             )
 
-            /// Runs a compiler or stand-in with only the synthetic profile and system paths.
-            let run (program: string) (args: string list) =
+            /// Prepares a compiler or stand-in with only the synthetic profile and system paths.
+            let prepare (program: string) (args: string list) =
                 let info = ProcessStartInfo(program, WorkingDirectory = root, UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true)
                 info.Environment.Clear()
                 info.Environment[ "SystemRoot" ] <- Environment.GetEnvironmentVariable "SystemRoot"
@@ -328,7 +346,11 @@ public class StartupHook {
                     info.Environment[ name ] <- home
 
                 args |> List.iter info.ArgumentList.Add
-                use child = Process.Start info
+                info
+
+            /// Runs a bounded compiler or host check.
+            let run program args =
+                use child = Process.Start(prepare program args)
                 let output = child.StandardOutput.ReadToEndAsync()
 
                 if not (child.WaitForExit 30000) then
@@ -386,16 +408,54 @@ public class StartupHook {
             let output = run parent [ selected.FileName; parent ]
             let expectedOutput = $"hook{Environment.NewLine}{expected}"
             Assert.That(output, Is.EqualTo(expectedOutput).IgnoreCase)
-            TestContext.Out.WriteLine("The x64 hook ran before the stand-in child entered Main."))
+            TestContext.Out.WriteLine("The x64 hook ran before the stand-in child entered Main.")
+
+            // Interrupt only the inert relay. Keep the descendant handle open across the interruption.
+            let held = Path.Combine(root, "held")
+            let release = Path.Combine(root, "release")
+            use relay = Process.Start(prepare parent [ "relay" ])
+
+            try
+                let line = relay.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 5.0).Result
+                use leaf = Process.GetProcessById(Int32.Parse line)
+                leaf.Handle |> ignore
+
+                try
+                    Assert.That(SpinWait.SpinUntil((fun () -> File.Exists held), 5000), Is.True)
+                    relay.Kill()
+                    Assert.That(relay.WaitForExit 5000, Is.True)
+                    Assert.That(leaf.HasExited, Is.False)
+                    Assert.That(File.Exists held, Is.True)
+                finally
+                    File.WriteAllText(release, "")
+                    Assert.That(leaf.WaitForExit 5000, Is.True)
+
+                Assert.That(leaf.ExitCode, Is.Zero)
+                File.Delete held
+                Assert.That(Directory.GetFiles(root, "held"), Is.Empty)
+                TestContext.Progress.WriteLine("Synthetic relay exited. Descendant survived, then exited on release. Marker removed.")
+            finally
+                if not (relay.HasExited) then
+                    relay.Kill true
+                    Assert.That(relay.WaitForExit 5000, Is.True))
 
     /// Checks child preparation without starting a process, then simulates a separate run with two sibling profiles.
     [<Test>]
     let ``the selected profile reaches child preparation and missing redirects stop operations`` () =
+        let completed = UserDirectorySetUp.CompletedProfile
         TestContext.Out.WriteLine($"CLI test process architecture: {Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}")
         let previous = UserConfiguration.userGraceDirectoryOverride
         let directory = TestUserDirectory.verifyOwned previous
         let profile = Path.GetDirectoryName directory
         let temporary = Path.Combine(profile, "t")
+        Assert.That((completed = Some profile), Is.True, "No matching redirect completion was observed before the test.")
+
+        let mutable entered = false
+
+        /// Records entry without calling Grace.
+        let standIn _ =
+            entered <- true
+            0
 
         TestUserDirectory.cliPaths profile directory temporary
         |> TestUserDirectory.checkRefusals
@@ -406,12 +466,22 @@ public class StartupHook {
         try
             UserConfiguration.userGraceDirectoryOverride <- None
             assertRefused TestUserDirectory.requireRedirect
+
+            assertRefused (fun () ->
+                TestUserDirectory.runGuarded UserConfiguration.userGraceDirectoryOverride standIn [||]
+                |> ignore)
+
+            Assert.That(entered, Is.False)
             assertRefused (fun () -> TestUserDirectory.addTo child)
             Assert.That(child.Environment, Is.Empty)
         finally
             UserConfiguration.userGraceDirectoryOverride <- previous
 
         TestUserDirectory.requireRedirect ()
+        TestUserDirectory.runGuarded UserConfiguration.userGraceDirectoryOverride standIn [||]
+        |> ignore
+
+        Assert.That(entered, Is.True)
         TestUserDirectory.addTo child
         Assert.That(child.Environment[TestUserDirectory.OwnedProfileVariableName], Is.EqualTo(profile))
         Assert.That(child.Environment[TestUserDirectory.VariableName], Is.EqualTo(directory))
