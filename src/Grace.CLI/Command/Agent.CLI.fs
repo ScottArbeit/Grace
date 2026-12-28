@@ -17,7 +17,6 @@ open System.CommandLine
 open System.CommandLine.Invocation
 open System.CommandLine.Parsing
 open System.IO
-open System.Security.Cryptography
 open System.Threading
 open System.Threading.Tasks
 
