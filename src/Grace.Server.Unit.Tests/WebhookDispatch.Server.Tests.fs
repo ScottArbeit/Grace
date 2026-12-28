@@ -330,7 +330,13 @@ type WebhookDispatchUnitTests() =
         Assert.That((retryRoute "events" "" "").IsNone, Is.True)
         Assert.That(retryRoute "events" "retries" "grace-server", Is.EqualTo(Some("retries", "grace-server")))
 
-        for topic, subscription in [ "retries", ""; "", "grace-server"; "EVENTS", "other"; "events/subscriptions/other", "server" ] do
+        for topic, subscription in
+            [
+                "retries", ""
+                "", "grace-server"
+                "EVENTS", "other"
+                "events/subscriptions/other", "server"
+            ] do
             Assert.Throws<InvalidOperationException>(fun () -> retryRoute "events" topic subscription |> ignore)
             |> ignore
 
@@ -338,7 +344,12 @@ type WebhookDispatchUnitTests() =
     [<Test>]
     member _.RetryTopicIsOptInAndRejectsPartialConfigurationAtConstruction() =
         task {
-            let configuration = ConfigurationBuilder().AddInMemoryCollection().Build() :> IConfiguration
+            let configuration =
+                ConfigurationBuilder()
+                    .AddInMemoryCollection()
+                    .Build()
+                :> IConfiguration
+
             let topic = "grace:azure_service_bus:webhook_retry_topic"
             let subscription = "grace:azure_service_bus:webhook_retry_subscription"
             use disabled = new RetryTopicConnection(configuration)
@@ -347,6 +358,7 @@ type WebhookDispatchUnitTests() =
             for topicName, subscriptionName in [ "retries", ""; "", "grace-server" ] do
                 configuration[topic] <- topicName
                 configuration[subscription] <- subscriptionName
+
                 Assert.Throws<InvalidOperationException>(fun () -> new RetryTopicConnection(configuration) |> ignore)
                 |> ignore
 
@@ -360,11 +372,15 @@ type WebhookDispatchUnitTests() =
     [<Test>]
     member _.WebhookReplacementStaysOnTheReceivedPartition() =
         let due = Instant.FromUtc(2026, 12, 27, 12, 0)
-        let initial = retryTopicMessage None due [| 1uy |]
+        let initial = retryTopicMessage Option.None due [| 1uy |]
         Assert.That(initial.PartitionKey, Is.Not.Null.And.Not.Empty)
         Assert.That(initial.ScheduledEnqueueTime, Is.EqualTo(due.ToDateTimeOffset()))
 
-        for body in [ [| 2uy |]; Encoding.UTF8.GetBytes("GraceWebhookBlob1:reference") ] do
+        for body in
+            [
+                [| 2uy |]
+                Encoding.UTF8.GetBytes("GraceWebhookBlob1:reference")
+            ] do
             let replacement = retryTopicMessage (Some initial.PartitionKey) due body
             Assert.That(replacement.Body.ToArray(), Is.EqualTo(body))
             Assert.That(replacement.PartitionKey, Is.EqualTo(initial.PartitionKey))

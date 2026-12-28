@@ -559,13 +559,16 @@ module WebhookDispatch =
 
     /// A retry topic has one subscription shared by all servers. Never publish retries to the Grace event stream.
     let internal retryRoute (eventTopic: string) (topic: string) (subscription: string) =
-        if String.IsNullOrWhiteSpace topic && String.IsNullOrWhiteSpace subscription then
+        if String.IsNullOrWhiteSpace topic
+           && String.IsNullOrWhiteSpace subscription then
             None
         elif String.IsNullOrWhiteSpace topic
              || String.IsNullOrWhiteSpace subscription
              || topic.Contains('/')
              || subscription.Contains('/')
-             || topic.Trim().Equals(eventTopic, StringComparison.OrdinalIgnoreCase) then
+             || topic
+                 .Trim()
+                 .Equals(eventTopic, StringComparison.OrdinalIgnoreCase) then
             invalidOp "Webhook retries require a dedicated Service Bus topic and subscription."
         else
             Some(topic.Trim(), subscription.Trim())
