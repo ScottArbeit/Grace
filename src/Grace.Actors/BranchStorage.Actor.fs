@@ -482,6 +482,9 @@ module internal BranchStorage =
     /// Refuse unreadable values before calling the store or publisher.
     let prepare saved = originalFor saved |> ignore
 
+    /// Compare the complete prepared event, including its metadata, with the JSON read back from storage.
+    let matchesPreparedEvent attempted saved = JsonElement.DeepEquals((originalFor attempted).Json, (originalFor saved).Json)
+
     /// Orleans still owns the document, its partition keys and the outer State list.
     type private EventConverter() =
         inherit JsonConverter<BranchEvent>()

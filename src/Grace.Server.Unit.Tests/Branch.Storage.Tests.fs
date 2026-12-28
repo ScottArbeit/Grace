@@ -181,8 +181,8 @@ type BranchStorageTests() =
             })
 
     /// Exercise the Branch command and publisher with two independent views of one in-memory v1 document.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.EnableSaveRejectsStaleReplacementAndReplaysWithoutPublishing() =
+    [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnableSaveRejectsStaleReplacementAndReplaysWithoutPublishing(enabled: bool) =
         withSaveHistory [ saveV1 true ] (fun stored activate sender ->
             task {
                 let! winner = activate ignore
@@ -191,8 +191,12 @@ type BranchStorageTests() =
                 Assert.That(Result.isOk changed, Is.True)
                 Assert.That(sender.Accepted, Has.Length.EqualTo 1)
                 let committed = stored.Document
-                let! rejected = stale.Handle (BranchCommand.EnableSave true) (EventMetadata.New "stale" "user:test")
-                Assert.That(Result.isError rejected, Is.True)
+                let! rejected = stale.Handle (BranchCommand.EnableSave enabled) (EventMetadata.New "stale" "user:test")
+
+                match rejected with
+                | Error error -> Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.FailedWhileApplyingEvent))
+                | Ok _ -> Assert.Fail("The winning setting belongs to a different request.")
+
                 Assert.That(stored.RejectedWrites, Is.EqualTo 1)
                 Assert.That(stored.Document, Is.EqualTo committed)
                 let! reloaded = stale.GetEvents "reload"
@@ -216,9 +220,9 @@ type BranchStorageTests() =
                 | _ -> Assert.Fail("Expected the winning EnabledSave event.")
             })
 
-    /// Records the current recovery gap. The retry sees the saved request but neither call publishes it.
+    /// The original call confirms its append on reload. An ordinary duplicate still fails without another send.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.EnableSaveLostReplyAfterEarlierSettingRejectsRetryAsDuplicateWithoutPublishing() =
+    member _.EnableSaveConfirmsLostReplyAndPublishesOnceBeforeRejectingDuplicate() =
         withSaveHistory [ saveV1 true ] (fun stored activate sender ->
             task {
                 let! first = activate ignore
@@ -234,10 +238,20 @@ type BranchStorageTests() =
                         (EventMetadata.New "lost" "user:test")
 
                 let! result = change first
-                Assert.That(Result.isError result, Is.True)
+
+                match result with
+                | Ok response -> Assert.That(response.CorrelationId, Is.EqualTo "lost")
+                | Error error -> Assert.Fail(error.Error)
+
                 Assert.That(reloads, Is.EqualTo 1)
                 Assert.That(stored.Writes, Is.EqualTo 1)
-                Assert.That(sender.Accepted, Is.Empty)
+
+                match Seq.exactlyOne sender.Accepted with
+                | Grace.Types.Events.GraceEvent.BranchEvent saved ->
+                    Assert.That(saved.Metadata.CorrelationId, Is.EqualTo "lost")
+                    Assert.That(saved.Event, Is.EqualTo(BranchEventType.EnabledSave false))
+                | _ -> Assert.Fail("Expected the confirmed EnabledSave event.")
+
                 stored.AfterCommit <- ignore
                 let! replay = activate ignore
                 let! events = replay.GetEvents "verify"
@@ -251,7 +265,29 @@ type BranchStorageTests() =
                 | Ok _ -> Assert.Fail("The current actor rejects this retry as a duplicate.")
 
                 Assert.That(stored.Writes, Is.EqualTo 1, "A retry after a committed EnableSave must not append a second setting.")
-                Assert.That(sender.Accepted, Is.Empty, "The committed change remains unpublished after the rejected retry.")
+                Assert.That(sender.Accepted, Has.Length.EqualTo 1)
+            })
+
+    /// A lagging reload can show the requested setting from an earlier write without confirming this append.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnableSaveDoesNotConfirmAnEarlierSettingAfterLostReply() =
+        withSaveHistory [ saveV1 false ] (fun stored activate sender ->
+            task {
+                let! actor = activate ignore
+                stored.StaleReads <- 1
+                stored.AfterCommit <- fun _ -> raise (TimeoutException("Lost write reply."))
+                let! result = actor.Handle (BranchCommand.EnableSave false) (EventMetadata.New "missing" "user:test")
+
+                match result with
+                | Error error ->
+                    Assert.That(error.CorrelationId, Is.EqualTo "missing")
+                    Assert.That(error.Error, Does.Contain "Do not resend")
+                | Ok _ -> Assert.Fail("The reload did not contain the attempted append.")
+
+                Assert.That(stored.StaleReads, Is.Zero)
+                Assert.That(stored.Writes, Is.EqualTo 1)
+                Assert.That(stored.RejectedWrites, Is.Zero)
+                Assert.That(sender.Accepted, Is.Empty)
             })
 
     /// A failed reload leaves the actor unable to tell whether its write committed. It must retire without resending.
@@ -270,7 +306,14 @@ type BranchStorageTests() =
                         raise (TimeoutException("Reload unavailable."))
 
                 let! result = actor.Handle (BranchCommand.EnableSave false) (EventMetadata.New "unresolved" "user:test")
-                Assert.That(Result.isError result, Is.True)
+
+                match result with
+                | Error error ->
+                    Assert.That(error.CorrelationId, Is.EqualTo "unresolved")
+                    Assert.That(error.Error, Does.Contain "Do not resend")
+                    Assert.That(error.Error, Does.Contain "decide")
+                | Ok _ -> Assert.Fail("A failed reload cannot confirm the write.")
+
                 Assert.That(reads, Is.EqualTo 1)
                 Assert.That(retired, Is.True)
                 Assert.That(stored.Writes, Is.EqualTo 1)

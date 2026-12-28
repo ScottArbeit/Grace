@@ -1276,6 +1276,8 @@ module Branch =
         /// Applies one persisted Branch event to this activation's in-memory state.
         member private this.ApplyEvent branchEvent =
             task {
+                let mutable saveOutcomeUnknown = false
+
                 try
                     // Created already carries the snapshot checked before the initial Rebase.
                     match branchEvent.Event with
@@ -1311,6 +1313,8 @@ module Branch =
                     // Physical deletion already cleared storage. Publish the event without recreating the record.
                     if branchEvent.Event <> PhysicalDeleted
                        && shouldPersistAndPublishBranchEvent branchEvent.Event then
+                        let appendIndex = state.State.Count
+
                         let! outcome =
                             task {
                                 match branchEvent.Event with
@@ -1332,6 +1336,10 @@ module Branch =
                                 | _ -> return! persistBranchEventWithDurableRecovery state branchEvent
                             }
 
+                        // A rejected ETag is a definite failure, even if another write saved the same setting.
+                        let needsConfirmation (writeError: exn) =
+                            branchEvent.Event.IsEnabledSave && not (writeError :? Orleans.Storage.InconsistentStateException)
+
                         match outcome with
                         | Persisted -> ()
                         | FailedRecovered writeError ->
@@ -1342,11 +1350,18 @@ module Branch =
                                 state.State
                                 |> Seq.fold (fun durableBranch branchEvent -> durableBranch |> BranchDto.UpdateDto branchEvent) BranchDto.Default
 
-                            raise writeError
+                            // Only this call's exact append can proceed to its first publication.
+                            if not (needsConfirmation writeError) then raise writeError
+
+                            if state.State.Count <= appendIndex
+                               || not (BranchStorage.matchesPreparedEvent branchEvent state.State[appendIndex]) then
+                                saveOutcomeUnknown <- true
+                                raise writeError
                         | FailedUnrecoverable (writeError, reloadError) as outcome ->
                             if branchPersistenceRequiresDeactivation outcome then
                                 this.DeactivateActorOnIdle()
 
+                            saveOutcomeUnknown <- needsConfirmation writeError
                             raise (AggregateException("Branch persistence failed and durable state could not be reloaded.", writeError, reloadError))
 
                     match branchEvent.Event with
@@ -1385,7 +1400,13 @@ module Branch =
                                 branchEvent.Metadata.CorrelationId
                         )
                 | ex ->
-                    let graceError = GraceError.CreateWithException ex (getErrorMessage BranchError.FailedWhileApplyingEvent) branchEvent.Metadata.CorrelationId
+                    let message =
+                        if saveOutcomeUnknown then
+                            "Grace could not confirm the Save setting change. Do not resend this request. Check the Branch and decide whether a new change is needed."
+                        else
+                            getErrorMessage BranchError.FailedWhileApplyingEvent
+
+                    let graceError = GraceError.CreateWithException ex message branchEvent.Metadata.CorrelationId
 
                     graceError
                         .enhance(nameof RepositoryId, branchDto.RepositoryId)
