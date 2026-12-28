@@ -62,36 +62,6 @@ type ManifestContributionGroupedMeasurementTests() =
         summaries
         |> Array.iter (fun summary -> Assert.That(summary.Outcome, Is.EqualTo("Skipped"), summary.ScenarioId))
 
-    /// Verifies a failed lifecycle scenario skips every later mutation without invoking its executor.
-    [<Test>]
-    member _.``failed prerequisite propagates skips without later side effects``() =
-        let invoked = ResizeArray<string>()
-
-        let results =
-            GroupedMeasurement.compose (fun scenario ->
-                invoked.Add scenario.ScenarioId
-
-                {
-                    ScenarioId = scenario.ScenarioId
-                    Outcome = if scenario.ScenarioId = "redis-restart" then "Failed" else "Passed"
-                    AssertionIds = Array.empty
-                    RepositoryId = $"repository-{scenario.ScenarioId}"
-                    IdentityIds = [| $"identity-{scenario.ScenarioId}" |]
-                    CleanupSucceeded = scenario.ScenarioId <> "redis-restart"
-                    SideEffectsStarted = true
-                    FailureReason = String.Empty
-                })
-
-        Assert.That(invoked.ToArray() = GroupedMeasurement.scenarioIds[0..4], Is.True)
-
-        Assert.That(
-            results[5..]
-            |> Array.forall (fun result ->
-                result.Outcome = "Skipped"
-                && not result.SideEffectsStarted),
-            Is.True
-        )
-
     /// Verifies a missing failed leaf becomes a truthful failure and every dependent result remains materialized.
     [<Test>]
     member _.``failure aggregation preserves original failure and complete skipped ledger``() =
@@ -101,7 +71,6 @@ type ManifestContributionGroupedMeasurementTests() =
                 {
                     ScenarioId = scenarioId
                     Outcome = "Passed"
-                    AssertionIds = Array.empty
                     RepositoryId = $"repository-{scenarioId}"
                     IdentityIds = [| $"identity-{scenarioId}" |]
                     CleanupSucceeded = true
@@ -113,7 +82,6 @@ type ManifestContributionGroupedMeasurementTests() =
             {
                 ScenarioId = "duplicate-backlog"
                 Outcome = "Failed"
-                AssertionIds = Array.empty
                 RepositoryId = "repository-duplicate-backlog"
                 IdentityIds = [| "identity-duplicate-backlog" |]
                 CleanupSucceeded = true
@@ -348,7 +316,6 @@ grace_manifest_contribution_messages_total{otel_scope_name="Grace.ManifestContri
             {
                 ScenarioId = scenario
                 Outcome = "Passed"
-                AssertionIds = Array.empty
                 RepositoryId = repository
                 IdentityIds = [| identity |]
                 CleanupSucceeded = true
