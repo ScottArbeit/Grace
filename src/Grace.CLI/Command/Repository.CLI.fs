@@ -563,6 +563,9 @@ module Repository =
 
                                                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
 
+                                                    tryFindSavePathCollision graceStatus (List<FileSystemDifference>())
+                                                    |> Option.iter invalidOp
+
                                                     t1.Value <- 100.0
 
                                                     // Local status is committed only after the complete tree and matching Reference succeed.

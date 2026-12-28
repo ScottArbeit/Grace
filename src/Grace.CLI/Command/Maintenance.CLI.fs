@@ -334,6 +334,16 @@ module Maintenance =
 
         failedFiles
 
+    /// Reject colliding paths before update-index writes cached files or local status.
+    let private validateUpdatedIndex (status: GraceStatus) =
+        tryFindSavePathCollision status (System.Collections.Generic.List<FileSystemDifference>())
+        |> Option.iter invalidOp
+
+    /// Validate the scan before replacing local status in the JSON path.
+    let internal writeUpdatedIndexStatus write (status: GraceStatus) =
+        validateUpdatedIndex status
+        write status
+
     /// Routes the update index command from parsed options through validation, the SDK call, and result rendering.
     let private updateIndexHandler (parseResult: ParseResult) =
         task {
@@ -344,7 +354,7 @@ module Maintenance =
                 if parseResult |> json then
                     let! previousGraceStatus = readGraceStatusFile ()
                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
-                    do! writeGraceStatusFile graceStatus
+                    do! writeUpdatedIndexStatus writeGraceStatusFile graceStatus
                     do! upsertObjectCache graceStatus.Index.Values
                     return renderLocalJson parseResult (toStatsDto graceStatus)
                 elif parseResult |> hasOutput then
@@ -387,6 +397,8 @@ module Maintenance =
                                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
 
                                     t1.Value <- 100.0
+
+                                    validateUpdatedIndex graceStatus
 
                                     // Ensure all files are in the object cache.
                                     t3.StartTask()
@@ -611,6 +623,7 @@ module Maintenance =
                 else
                     let! previousGraceStatus = readGraceStatusFile ()
                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
+                    validateUpdatedIndex graceStatus
 
                     let fileVersions = ConcurrentDictionary<RelativePath, LocalFileVersion>()
 

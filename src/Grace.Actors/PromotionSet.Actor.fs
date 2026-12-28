@@ -172,6 +172,14 @@ module PromotionSet =
             tryBuildSnapshot knownById root
             |> Option.iter (fun snapshot -> treesInMemory[root] <- snapshot)
 
+    /// Check the entire assembled tree, including reused directories, before the first actor create.
+    let internal createForCheckedTree correlationId directories files (create: unit -> Task<GraceError option>) =
+        match Seq.append directories files
+              |> tryFindRepositoryPathCollision
+            with
+        | Option.Some message -> Task.FromResult(Option.Some(GraceError.Create message correlationId))
+        | Option.None -> create ()
+
     /// Defines the contract for internal.
     type internal ComputedDirectoryMetadata = { DirectoryVersionId: DirectoryVersionId; Sha256Hash: Sha256Hash; Blake3Hash: Blake3Hash; Size: int64 }
 
@@ -1548,11 +1556,9 @@ module PromotionSet =
 
                 let computedDirectoryMetadata = Dictionary<RelativePath, ComputedDirectoryMetadata>(StringComparer.OrdinalIgnoreCase)
                 let directoryVersionsToCreate = ResizeArray<DirectoryVersion>()
-                let mutable materializationError: GraceError option = Option.None
                 let mutable buildIndex = 0
 
-                while buildIndex < orderedDirectoryPaths.Length
-                      && materializationError.IsNone do
+                while buildIndex < orderedDirectoryPaths.Length do
                     let directoryPath = orderedDirectoryPaths[buildIndex]
                     let mutable childDirectoryPaths = Unchecked.defaultof<ResizeArray<RelativePath>>
 
@@ -1665,24 +1671,39 @@ module PromotionSet =
 
                     buildIndex <- buildIndex + 1
 
-                let mutable createIndex = 0
+                /// Create only versions that could not be reused, stopping on the first actor error.
+                let createVersions () =
+                    task {
+                        let mutable createIndex = 0
+                        let mutable error = Option.None
 
-                while createIndex < directoryVersionsToCreate.Count
-                      && materializationError.IsNone do
-                    let directoryVersion = directoryVersionsToCreate[createIndex]
+                        while createIndex < directoryVersionsToCreate.Count
+                              && error.IsNone do
+                            let directoryVersion = directoryVersionsToCreate[createIndex]
 
-                    let directoryVersionActorProxy =
-                        DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId promotionSetDto.RepositoryId this.correlationId
+                            let directoryVersionActorProxy =
+                                DirectoryVersion.CreateActorProxy directoryVersion.DirectoryVersionId promotionSetDto.RepositoryId this.correlationId
 
-                    match!
-                        directoryVersionActorProxy.Handle
-                            (Grace.Types.DirectoryVersion.DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
-                            (this.WithActorMetadata metadata)
-                        with
-                    | Ok _ -> ()
-                    | Error graceError -> materializationError <- Option.Some graceError
+                            match!
+                                directoryVersionActorProxy.Handle
+                                    (Grace.Types.DirectoryVersion.DirectoryVersionCommand.Create(directoryVersion, repositoryDto))
+                                    (this.WithActorMetadata metadata)
+                                with
+                            | Ok _ -> ()
+                            | Error graceError -> error <- Option.Some graceError
 
-                    createIndex <- createIndex + 1
+                            createIndex <- createIndex + 1
+
+                        return error
+                    }
+
+                let! materializationError =
+                    createForCheckedTree
+                        this.correlationId
+                        orderedDirectoryPaths
+                        (mergedFileValues
+                         |> Seq.map (fun file -> file.RelativePath))
+                        createVersions
 
                 match materializationError with
                 | Option.Some graceError -> return Error graceError
