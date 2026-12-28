@@ -818,7 +818,8 @@ module MaintenanceCliTests =
     [<TestCase("peer")>]
     [<TestCase("hold")>]
     let ``cache repair rechecks the file after a reader blocks replacement`` (scenario: string) =
-        if not (OperatingSystem.IsWindows()) then Assert.Ignore("Windows denies replacement while the reader is open.")
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows denies replacement while the reader is open.")
 
         withTempRepo (fun root ->
             let path = Path.Combine(root, "tracked.txt")
@@ -830,7 +831,10 @@ module MaintenanceCliTests =
                 |> Option.get
 
             let cached = Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion
-            Directory.CreateDirectory(Path.GetDirectoryName cached) |> ignore
+
+            Directory.CreateDirectory(Path.GetDirectoryName cached)
+            |> ignore
+
             File.WriteAllText(cached, "damaged content")
             use reader = File.OpenRead cached
             let waits = ResizeArray<int>()

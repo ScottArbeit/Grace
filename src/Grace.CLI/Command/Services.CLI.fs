@@ -5285,14 +5285,17 @@ module Services =
                             let! existingFileContentHash = computeBlake3ForFile objectFileStream
                             do! objectFileStream.DisposeAsync()
 
-                            if Blake3Hash $"{existingFileContentHash}" <> blake3Hash then
+                            if Blake3Hash $"{existingFileContentHash}"
+                               <> blake3Hash then
                                 File.Move(tempFilePath, objectFilePath, true)
 
                             ready <- true
                         with
-                        | ex when delayMs <= 400
-                                  && OperatingSystem.IsWindows()
-                                  && (ex.HResult = 0x80070020 || ex.HResult = 0x80070005) ->
+                        | ex when
+                            delayMs <= 400
+                            && OperatingSystem.IsWindows()
+                            && (ex.HResult = 0x80070020 || ex.HResult = 0x80070005)
+                            ->
                             do! wait delayMs
                             delayMs <- delayMs * 2
 
