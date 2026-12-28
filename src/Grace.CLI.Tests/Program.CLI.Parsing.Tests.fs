@@ -353,6 +353,53 @@ module LazyCommandTreeTests =
 
         failures |> should be Empty
 
+/// Checks which commands accept a request to include deleted items without invoking any command.
+[<Parallelizable(ParallelScope.All)>]
+module IncludeDeletedParsingTests =
+    open System.CommandLine
+
+    /// An ordinary get accepts the same arguments until the caller adds the obsolete option.
+    [<TestCase("owner", "--include-deleted")>]
+    [<TestCase("owner", "-d")>]
+    [<TestCase("organization", "--include-deleted")>]
+    [<TestCase("organization", "-d")>]
+    [<TestCase("branch", "--include-deleted")>]
+    [<TestCase("branch", "-d")>]
+    let ``get rejects the deleted item filter`` command option =
+        let root = GraceCommand.buildRootCommand (Some command)
+        let ordinary = root.Parse([| command; "get" |])
+        Assert.That(ordinary.Errors, Is.Empty)
+        Assert.That(ordinary.CommandResult.Command.Name, Is.EqualTo("get"))
+
+        let filtered = root.Parse([| command; "get"; option |])
+        Assert.That(filtered.UnmatchedTokens, Does.Contain(option))
+        Assert.That(filtered.Errors, Is.Not.Empty)
+
+    /// Requesting events on a Branch is independent of filtering deleted items.
+    [<TestCase("--show-events")>]
+    [<TestCase("-e")>]
+    let ``branch get accepts a request for events`` option =
+        let root = GraceCommand.buildRootCommand (Some "branch")
+        let parsed = root.Parse([| "branch"; "get"; option |])
+        Assert.That(parsed.Errors, Is.Empty)
+        Assert.That(parsed.GetValue<bool>("--show-events"), Is.True)
+
+    /// Lists exclude deleted items by default and still accept their existing ways to include them.
+    [<TestCase("repository get-branches", "--include-deleted")>]
+    [<TestCase("repository get-branches", "-d")>]
+    [<TestCase("approval policy list", "--include-deleted")>]
+    [<TestCase("webhook list", "--include-deleted")>]
+    let ``lists include deleted items only on request`` (command: string) option =
+        let args = command.Split(' ')
+        let root = GraceCommand.buildRootCommand (Some args[0])
+        let ordinary = root.Parse(args)
+        Assert.That(ordinary.Errors, Is.Empty)
+        Assert.That(ordinary.GetValue<bool>("--include-deleted"), Is.False)
+
+        let filtered = root.Parse(Array.append args [| option |])
+        Assert.That(filtered.Errors, Is.Empty)
+        Assert.That(filtered.GetValue<bool>("--include-deleted"), Is.True)
+
 /// Covers reflection-free output format names and parsing used on every CLI invocation.
 [<Parallelizable(ParallelScope.All)>]
 module OutputFormatTests =
@@ -475,6 +522,10 @@ module StartBannerTests =
                 .SetName("examples draws no bar")
             TestCaseData([| "doctor" |], NoStartBanner)
                 .SetName("doctor draws no bar")
+            TestCaseData([| "update" |], NoStartBanner)
+                .SetName("update draws no bar")
+            TestCaseData([| "update"; "--check" |], NoStartBanner)
+                .SetName("update --check draws no bar")
             TestCaseData([| "brnch"; "status" |], NoStartBanner)
                 .SetName("unknown command draws no early bar")
             TestCaseData(Array.empty<string>, NoStartBanner)
@@ -543,3 +594,448 @@ module StartBannerTests =
     let ``no start bar without a graceconfig`` () =
         startBannerFromArgs [| "branch"; "status" |] notConfigured
         |> should equal NoStartBanner
+
+/// Covers changing only the name part of a declared option, so option values reach commands exactly as typed.
+[<Parallelizable(ParallelScope.All)>]
+module OptionNameCaseTests =
+    open System
+    open System.CommandLine
+    open Grace.CLI.Text
+
+    /// Looks up the option names a small synthetic command declares, ignoring case.
+    let private tryFindDeclaredName (name: string) =
+        [|
+            OptionName.Output
+            OptionName.Message
+            "--workItemId"
+        |]
+        |> Array.tryFind (fun declared -> declared.Equals(name, StringComparison.OrdinalIgnoreCase))
+
+    let private cases =
+        [
+            TestCaseData(
+                [|
+                    "-m"
+                    "--Force now works on Windows"
+                |],
+                [|
+                    "-m"
+                    "--Force now works on Windows"
+                |]
+            )
+                .SetName("a split value starting with dashes keeps its case")
+            TestCaseData([| "--Message:Fix Login" |], [| "--message:Fix Login" |])
+                .SetName("a colon value keeps its case")
+            TestCaseData([| "--Message:Fix=Login" |], [| "--message:Fix=Login" |])
+                .SetName("an equals sign inside a colon value keeps its case")
+            TestCaseData([| "--Message=Fix:Login" |], [| "--message=Fix:Login" |])
+                .SetName("a colon inside an equals value keeps its case")
+            TestCaseData([| "--Message=" |], [| "--message=" |])
+                .SetName("an empty attached value stays empty")
+            TestCaseData([| "--Output"; "Json" |], [| "--output"; "Json" |])
+                .SetName("a split option name uses its declared case")
+            TestCaseData([| "--WORKITEMID"; "Ab" |], [| "--workItemId"; "Ab" |])
+                .SetName("a declared mixed-case alias keeps its declared case")
+            TestCaseData([| "--Unknown=Value"; "--Other" |], [| "--Unknown=Value"; "--Other" |])
+                .SetName("undeclared names are unchanged")
+            TestCaseData(
+                [|
+                    "--Output"
+                    "Json"
+                    "--"
+                    "--Output"
+                    "--Message=Hi"
+                |],
+                [|
+                    "--output"
+                    "Json"
+                    "--"
+                    "--Output"
+                    "--Message=Hi"
+                |]
+            )
+                .SetName("arguments after the separator are unchanged")
+            TestCaseData([| "--"; "--Output" |], [| "--"; "--Output" |])
+                .SetName("a leading separator protects every later argument")
+            TestCaseData([| "Branch"; ""; "-O"; "/Help" |], [| "Branch"; ""; "-O"; "/Help" |])
+                .SetName("arguments without two leading dashes are unchanged")
+            TestCaseData(Array.empty<string>, Array.empty<string>)
+                .SetName("no arguments stay empty")
+        ]
+
+    /// Verifies the exact arguments produced for each way a value could be mistaken for an option name.
+    [<TestCaseSource(nameof cases)>]
+    let ``only declared option names change case`` (args: string array) (expected: string array) =
+        let typed = Array.copy args
+
+        ArgumentText.normalizeOptionNames tryFindDeclaredName args
+        |> should equal expected
+
+        args |> should equal typed
+
+    let private commitMessages =
+        [
+            TestCaseData(
+                [|
+                    "commit"
+                    "-m"
+                    "--Force now works on Windows"
+                |],
+                "--Force now works on Windows"
+            )
+                .SetName("commit alias with a split dashed message")
+            TestCaseData(
+                [|
+                    "branch"
+                    "commit"
+                    "--message:Fix Login"
+                |],
+                "Fix Login"
+            )
+                .SetName("commit with a colon message")
+            TestCaseData(
+                [|
+                    "branch"
+                    "commit"
+                    "--Message:Fix=Login"
+                |],
+                "Fix=Login"
+            )
+                .SetName("commit with an equals sign in a colon message")
+            TestCaseData(
+                [|
+                    "--Output"
+                    "Json"
+                    "branch"
+                    "commit"
+                    "--MESSAGE=Hello"
+                |],
+                "Hello"
+            )
+                .SetName("commit after a differently cased global option")
+            TestCaseData([| "commit"; "-m"; "--Force" |], "--Force")
+                .SetName("commit message that names another command's option")
+            TestCaseData(
+                [|
+                    "branch"
+                    "commit"
+                    "--Message"
+                    "--To-Branch-Name"
+                |],
+                "--To-Branch-Name"
+            )
+                .SetName("commit message after a differently cased option name")
+            TestCaseData(
+                [|
+                    "branch"
+                    "-c"
+                    "delete"
+                    "commit"
+                    "-m"
+                    "--Force"
+                |],
+                "--Force"
+            )
+                .SetName("commit after an option value that names another command")
+            TestCaseData(
+                [|
+                    "branch"
+                    "commit"
+                    "-m"
+                    "--Message=Hello"
+                |],
+                "Hello"
+            )
+                .SetName("the selected command's own option is still an option after -m")
+        ]
+
+    /// Verifies the message Grace's own commit command parses, without running the command.
+    [<TestCaseSource(nameof commitMessages)>]
+    let ``commit parses the message exactly as typed`` (args: string array) (expected: string) =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse(GraceCommand.normalizeArguments args true)
+
+        parseResult.Errors |> should be Empty
+
+        Services.getValueByName<string> parseResult OptionName.Message
+        |> should equal expected
+
+    /// Verifies every long option Grace declares still works in uppercase on the command that declares it.
+    [<Test>]
+    let ``every declared option name works in uppercase on its own command`` () =
+        let rec check (path: string array) (command: Command) =
+            [
+                for option in command.Options do
+                    for name in Seq.append [ option.Name ] option.Aliases do
+                        if name.StartsWith("--", StringComparison.Ordinal) then
+                            let actual = GraceCommand.normalizeArguments (Array.append path [| name.ToUpperInvariant() |]) true
+
+                            if actual <> Array.append path [| name |] then
+                                yield $"""{String.Join(" ", path)} {name}: got {String.Join(" ", actual)}"""
+
+                for subcommand in command.Subcommands do
+                    yield! check (Array.append path [| subcommand.Name |]) subcommand
+            ]
+
+        check Array.empty GraceCommand.fullRootCommand.Value
+        |> should be Empty
+
+    let private aliasCases =
+        [
+            TestCaseData([| "Commit"; "-m"; "Hi" |], [| "branch"; "commit"; "-m"; "Hi" |])
+                .SetName("a leading alias expands")
+            TestCaseData(
+                [| "--Output"; "json"; "status" |],
+                [|
+                    "--output"
+                    "Json"
+                    "branch"
+                    "status"
+                |]
+            )
+                .SetName("an alias after a global option expands")
+            TestCaseData([| "status"; "--"; "Commit" |], [| "branch"; "status"; "--"; "Commit" |])
+                .SetName("only the alias before the separator expands")
+            TestCaseData([| "--"; "commit" |], [| "--"; "commit" |])
+                .SetName("an alias name after a leading separator is text")
+            TestCaseData(
+                [|
+                    "--output"
+                    "Json"
+                    "--"
+                    "Status"
+                    "--Force"
+                |],
+                [|
+                    "--output"
+                    "Json"
+                    "--"
+                    "Status"
+                    "--Force"
+                |]
+            )
+                .SetName("an alias name after an option and a separator is text")
+            TestCaseData([| "branch"; "commit"; "-m"; "status" |], [| "branch"; "commit"; "-m"; "status" |])
+                .SetName("an alias name used as a message is text")
+        ]
+
+    /// Verifies built-in aliases expand only where Grace reads a command, on both platform policies.
+    [<TestCaseSource(nameof aliasCases)>]
+    let ``aliases expand only before the separator`` (args: string array) (expected: string array) =
+        GraceCommand.normalizeArguments args true
+        |> should equal expected
+
+    /// Verifies platforms with case-sensitive names also leave text after the separator alone.
+    [<Test>]
+    let ``case-sensitive policy leaves an alias name after the separator`` () =
+        GraceCommand.normalizeArguments [| "--"; "commit" |] false
+        |> should equal [| "--"; "commit" |]
+
+    /// Verifies help and version still work in any case, since the root command declares them.
+    [<TestCase("--HELP", "--help")>]
+    [<TestCase("--Version", "--version")>]
+    [<TestCase("--Schema", "--schema")>]
+    let ``root options work in any case`` (typed: string) (expected: string) =
+        GraceCommand.normalizeOptionNameCase [| typed |] true
+        |> should equal [| expected |]
+
+    /// Verifies platforms with case-sensitive names keep accepting only `--OUTPUT=value` in another case.
+    [<Test>]
+    let ``case-sensitive policy changes only the output equals form`` () =
+        GraceCommand.normalizeOptionNameCase
+            [|
+                "branch"
+                "--Message=Hi"
+                "--OUTPUT=Json"
+                "--"
+                "--OUTPUT=Json"
+            |]
+            false
+        |> should
+            equal
+            [|
+                "branch"
+                "--Message=Hi"
+                "--output=Json"
+                "--"
+                "--OUTPUT=Json"
+            |]
+
+/// Covers recognizing a request for JSON from the arguments, which decides how Grace prints errors.
+[<Parallelizable(ParallelScope.All)>]
+module JsonOutputRequestTests =
+    open System.CommandLine
+    open Grace.CLI.Text
+
+    /// Builds a throwaway command with only an output option and a message option.
+    let private syntheticRoot () =
+        let output = Option<string>(OptionName.Output, [| "-o" |])
+        let message = Option<string>(OptionName.Message, [| "-m" |])
+        let root = RootCommand()
+        root.Options.Add output
+        root.Options.Add message
+        root, output
+
+    let private jsonForms =
+        [
+            [| "--output"; "Json" |]
+            [| "--output=Json" |]
+            [| "--output:Json" |]
+            [| "-o"; "Json" |]
+            [| "-o=Json" |]
+            [| "-o:Json" |]
+            [| "-oJson" |]
+        ]
+        |> List.map (fun form ->
+            let name = System.String.Join(" ", form)
+
+            TestCaseData(box form)
+                .SetName($"Json requested with {name}"))
+
+    /// Verifies every form System.CommandLine reads as Json is also recognized from the arguments, before and after an
+    /// unknown option.
+    [<TestCaseSource(nameof jsonForms)>]
+    let ``each accepted Json form is recognized`` (form: string array) =
+        let root, output = syntheticRoot ()
+
+        root.Parse(form).GetValue(output)
+        |> should equal "Json"
+
+        ArgumentText.requestsJson form
+        |> should equal true
+
+        ArgumentText.requestsJson (Array.append [| "--bogus" |] form)
+        |> should equal true
+
+        ArgumentText.requestsJson (Array.append form [| "--bogus" |])
+        |> should equal true
+
+    let private otherRequests =
+        [
+            TestCaseData([| "--output"; "-oJson" |], true)
+                .SetName("Json after an output option without a value")
+            TestCaseData([| "-OJSON" |], true)
+                .SetName("Json in another case")
+            TestCaseData([| "--select"; "Name" |], true)
+                .SetName("select asks for Json")
+            TestCaseData([| "--select=Name" |], true)
+                .SetName("select equals asks for Json")
+            TestCaseData([| "--select:Name" |], true)
+                .SetName("select colon asks for Json")
+            TestCaseData([| "branch"; "get" |], false)
+                .SetName("no output option")
+            TestCaseData([| "--output:Normal" |], false)
+                .SetName("colon Normal")
+            TestCaseData([| "-oNormal" |], false)
+                .SetName("attached Normal")
+            TestCaseData([| "-o:Jsonish" |], false)
+                .SetName("unknown value starting with Json")
+            TestCaseData([| "--outputJson" |], false)
+                .SetName("long names take no attached value")
+            TestCaseData([| "--output-file"; "Json" |], false)
+                .SetName("a longer option name")
+            TestCaseData([| "--output" |], false)
+                .SetName("missing output value")
+            TestCaseData([| "branch"; "Json" |], false)
+                .SetName("Json as an ordinary argument")
+            TestCaseData([| "--"; "--output"; "Json" |], false)
+                .SetName("split Json after the separator")
+            TestCaseData([| "--"; "-oJson" |], false)
+                .SetName("attached Json after the separator")
+            TestCaseData([| "--output"; "--"; "Json" |], false)
+                .SetName("separator before the value")
+            TestCaseData(Array.empty<string>, false)
+                .SetName("empty arguments")
+            TestCaseData(null, false)
+                .SetName("null arguments")
+        ]
+
+    /// Verifies the remaining argument shapes, so Normal output and text after `--` never turn on JSON errors.
+    [<TestCaseSource(nameof otherRequests)>]
+    let ``other argument shapes`` (args: string array) (expected: bool) =
+        ArgumentText.requestsJson args
+        |> should equal expected
+
+/// Covers the Branch and Repository commands that change one boolean setting. These tests only parse, so no handler runs.
+[<Parallelizable(ParallelScope.All)>]
+module BooleanSettingParsingTests =
+    open System
+    open System.CommandLine
+    open System.CommandLine.Invocation
+
+    let private branchSettings =
+        [
+            "enable-assign"
+            "enable-promotion"
+            "enable-commit"
+            "enable-checkpoints"
+            "enable-save"
+            "enable-tag"
+            "enable-external"
+            "enable-auto-rebase"
+        ]
+        |> List.map (fun command -> "branch", command, "--enabled")
+
+    let private repositorySettings =
+        [
+            "repository", "set-anonymous-access", "--anonymous-access"
+            "repository", "set-allows-large-files", "--allows-large-files"
+            "repository", "set-record-saves", "--record-saves"
+        ]
+
+    /// Shares the same commands and option names with the introspection tests.
+    let internal settings = branchSettings @ repositorySettings
+
+    /// Parses one setting command with the supplied option tokens.
+    let private parse (group, command, _) optionTokens = GraceCommand.fullRootCommand.Value.Parse(Array.append [| group; command |] optionTokens)
+
+    /// Reads the parse error messages, so a failed assertion names them.
+    let private errorMessages (parseResult: ParseResult) =
+        parseResult.Errors
+        |> Seq.map (fun error -> error.Message)
+        |> Seq.toList
+
+    /// Verifies that leaving out the value is a parse error that names the option. The parser then selects its own error
+    /// action, so the command's handler never sends a request.
+    [<Test>]
+    let ``setting commands without a value name the missing option`` () =
+        for (_, command, optionName) as setting in settings do
+            let parseResult = parse setting [||]
+
+            Assert.That(parseResult.Errors, Has.Count.EqualTo(1), command)
+            Assert.That(parseResult.Errors[0].Message, Does.Contain(optionName), command)
+            Assert.That(parseResult.Action, Is.InstanceOf<ParseErrorAction>(), command)
+
+    /// Verifies that both explicit values still reach the command unchanged.
+    [<TestCase("true", true)>]
+    [<TestCase("false", false)>]
+    let ``setting commands keep an explicit value`` (value: string, expected: bool) =
+        for (_, command, optionName) as setting in settings do
+            for tokens in
+                [
+                    [| optionName; value |]
+                    [| $"{optionName}={value}" |]
+                ] do
+                let parseResult = parse setting tokens
+
+                Assert.That(errorMessages parseResult, Is.Empty, command)
+                Assert.That(parseResult.GetValue<Nullable<bool>>(optionName), Is.EqualTo(expected), command)
+                Assert.That(parseResult.Action, Is.SameAs(parseResult.CommandResult.Command.Action), command)
+
+    /// Verifies that a bare `--enabled` still means true on the Branch commands.
+    [<Test>]
+    let ``bare enabled flag turns the Branch feature on`` () =
+        for (_, command, optionName) as setting in branchSettings do
+            let parseResult = parse setting [| optionName |]
+
+            Assert.That(errorMessages parseResult, Is.Empty, command)
+            Assert.That(parseResult.GetValue<Nullable<bool>>(optionName), Is.EqualTo(true), command)
+
+    /// Verifies that the Repository commands still reject their option when it has no value.
+    [<Test>]
+    let ``bare Repository setting option stays an error`` () =
+        for (_, command, optionName) as setting in repositorySettings do
+            let parseResult = parse setting [| optionName |]
+
+            Assert.That(parseResult.Errors, Has.Count.EqualTo(1), command)
+            Assert.That(parseResult.Errors[0].Message, Does.Contain(optionName), command)
+            Assert.That(parseResult.Action, Is.InstanceOf<ParseErrorAction>(), command)

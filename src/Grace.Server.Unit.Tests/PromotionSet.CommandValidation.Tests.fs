@@ -149,15 +149,12 @@ type PromotionSetCommandValidationTests() =
 
         Assert.That(allowed.IsNone, Is.True)
 
-    /// Verifies that apply Rejected When Promotion Set Already Succeeded.
+    /// An already applied command must reach the no-op handler.
     [<Test>]
-    member _.ApplyRejectedWhenPromotionSetAlreadySucceeded() =
+    member _.ApplyAllowedWhenPromotionSetAlreadySucceeded() =
         let dto = existingPromotionSet PromotionSetStatus.Succeeded StepsComputationStatus.Computed
-        let metadata = createMetadata "corr-apply-succeeded"
-
-        match PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply([], Option.None)) metadata with
-        | Ok _ -> Assert.Fail("Expected apply validation to fail for succeeded PromotionSet.")
-        | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet has already been applied successfully."))
+        let result = PromotionSet.validateCommandForState [] dto (PromotionSetCommand.Apply([], Option.None)) (createMetadata "repeat")
+        Assert.That(Result.isOk result, Is.True)
 
     /// Verifies that apply Rejected When Promotion Set Already Running.
     [<Test>]
@@ -438,18 +435,20 @@ type PromotionSetCommandValidationTests() =
                 ConflictStatus = StepConflictStatus.NoConflicts
             }
 
-        let referenceId = PromotionSet.buildPromotionReferenceId promotionSetId step false
+        let baseId = Guid.NewGuid()
+        let referenceId = PromotionSet.buildPromotionReferenceId promotionSetId baseId step false
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId (Guid.NewGuid()) step false, Is.Not.EqualTo(referenceId))
 
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId step false, Is.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId step false, Is.EqualTo(referenceId))
 
         Assert.That(
-            PromotionSet.buildPromotionReferenceId promotionSetId { step with AppliedDirectoryVersionId = Guid.NewGuid() } false,
+            PromotionSet.buildPromotionReferenceId promotionSetId baseId { step with AppliedDirectoryVersionId = Guid.NewGuid() } false,
             Is.Not.EqualTo(referenceId)
         )
 
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId { step with Order = 2 } false, Is.Not.EqualTo(referenceId))
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId { step with StepId = Guid.NewGuid() } false, Is.Not.EqualTo(referenceId))
-        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId step true, Is.Not.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId { step with Order = 2 } false, Is.Not.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId { step with StepId = Guid.NewGuid() } false, Is.Not.EqualTo(referenceId))
+        Assert.That(PromotionSet.buildPromotionReferenceId promotionSetId baseId step true, Is.Not.EqualTo(referenceId))
 
     /// Verifies that update Input Promotions Rejected After Success.
     [<Test>]

@@ -6,29 +6,6 @@
   "private": true,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "graceProtocol": {
-    "tier": 3,
-    "protocolVersion": "grace-protocol-v1",
-    "vectorSuite": "grace-protocol-v1",
-    "supportedVectors": [
-      "content-addresses.v1.json",
-      "manifest-validation.v1.json",
-      "eligibility.v1.json"
-    ],
-    "tier4LocalIntegration": {
-      "capabilities": [
-        "facade-transfer-progress-diagnostics"
-      ],
-      "nonClaims": [
-        "manifest-upload",
-        "contentblock-transfer",
-        "direct-storage-deduplication",
-        "resumable-upload-download",
-        "offline-watch"
-      ]
-    },
-    "runtimeBoundary": "native-typescript-node-no-dotnet-runtime"
-  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

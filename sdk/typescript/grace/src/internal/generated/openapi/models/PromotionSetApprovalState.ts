@@ -18,12 +18,12 @@
  * @export
  */
 export const PromotionSetApprovalState = {
-    NotRequired: 'NotRequired',
-    Pending: 'Pending',
-    Approved: 'Approved',
-    Rejected: 'Rejected',
-    Expired: 'Expired',
-    Stale: 'Stale'
+    NotRequired: 'notRequired',
+    Pending: 'pending',
+    Approved: 'approved',
+    Rejected: 'rejected',
+    Expired: 'expired',
+    Stale: 'stale'
 } as const;
 export type PromotionSetApprovalState = typeof PromotionSetApprovalState[keyof typeof PromotionSetApprovalState];
 

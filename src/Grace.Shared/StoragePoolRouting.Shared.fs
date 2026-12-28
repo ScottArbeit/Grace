@@ -18,9 +18,6 @@ module StoragePoolRouting =
 
     let defaultStoragePoolId = StoragePoolId Constants.DefaultStoragePoolId
 
-    /// Derives the only supported repository-scoped dedupe pool id.
-    let repositoryDedupeStoragePoolId (repositoryId: RepositoryId) = StoragePoolId $"{repositoryId}"
-
     /// Builds the default shard configuration used when no external routing is configured.
     let defaultStorageShard () =
         {
@@ -121,12 +118,6 @@ module StoragePoolRouting =
 
             match configuredPool with
             | Some pool -> Ok { RepositoryId = repositoryId; StoragePoolId = pool.StoragePoolId; Shard = pool.Shard }
-            | None when storagePoolId = repositoryDedupeStoragePoolId repositoryId ->
-                match configuredPools
-                      |> Seq.tryFind (fun pool -> pool.StoragePoolId = defaultStoragePoolId)
-                    with
-                | Some defaultPool -> Ok { RepositoryId = repositoryId; StoragePoolId = storagePoolId; Shard = defaultPool.Shard }
-                | None -> fail correlationId $"StoragePoolId '{defaultStoragePoolId}' is not configured. StoragePool routing fails closed."
             | None -> fail correlationId $"StoragePoolId '{storagePoolId}' is not configured. StoragePool routing fails closed."
 
     /// Resolves the repository storage route used for repository-scoped objects.

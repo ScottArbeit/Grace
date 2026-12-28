@@ -10,6 +10,8 @@ open Microsoft.Data.Sqlite
 open SQLitePCL
 
 [<assembly: InternalsVisibleTo("Grace.Cache.Storage.Tests")>]
+[<assembly: InternalsVisibleTo("Grace.CLI.Tests")>]
+[<assembly: InternalsVisibleTo("Grace.Cache")>]
 do ()
 
 /// Reports the SQLite settings verified whenever a storage store gains process ownership.
@@ -34,12 +36,6 @@ type CacheStore = private { Shared: CacheStoreShared; mutable Released: int }
 type CacheStoreOpenResult =
     | Opened of store: CacheStore
     | CacheDatabaseInUse
-
-    /// Returns the opened lease or fails when another process currently owns the database.
-    member this.Store =
-        match this with
-        | Opened store -> store
-        | CacheDatabaseInUse -> invalidOp "Cache database is already owned by another process."
 
 /// Owns the development-only SQLite database and process ownership behavior for the storage tracer.
 module CacheStore =
@@ -221,6 +217,9 @@ module CacheStore =
                     invalidOp "Cache store registry removed a different owner."
 
                 sharedStore.OwnershipLock.Dispose()
+
+    /// Count registered operations, including those waiting for publication, so tests can coordinate overlapping requests.
+    let internal activeOperationsForTest (store: CacheStore) = lock store.Shared.LifecycleGate (fun () -> store.Shared.ActiveOperationCount)
 
     /// Runs one serialized artifact operation while retaining database process ownership through cleanup.
     let internal withStoreOperation (store: CacheStore) operation =

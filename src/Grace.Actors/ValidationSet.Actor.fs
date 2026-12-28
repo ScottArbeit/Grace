@@ -8,6 +8,7 @@ open Grace.Actors.Types
 open Grace.Shared
 open Grace.Shared.Constants
 open Grace.Shared.Utilities
+open Grace.Shared.Validation.Errors
 open Grace.Types.Events
 open Grace.Types.Common
 open Grace.Types.Validation
@@ -25,14 +26,9 @@ module ValidationSet =
     type ValidationSetActor([<PersistentState(StateName.ValidationSet, Constants.GraceActorStorage)>] state: IPersistentState<List<ValidationSetEvent>>) =
         inherit Grain()
 
-        static let actorName = ActorName.ValidationSet
         let log = loggerFactory.CreateLogger("ValidationSet.Actor")
 
-        let mutable currentCommand = String.Empty
         let mutable validationSet = ValidationSetDto.Default
-
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
 
         override this.OnActivateAsync(ct) =
             let activateStartTime = getCurrentInstant ()
@@ -86,28 +82,18 @@ module ValidationSet =
                         )
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this ValidationSet actor state.
-            member this.GetRepositoryId correlationId = validationSet.RepositoryId |> returnTask
-
         interface IValidationSetActor with
             /// Reports whether this ValidationSet actor has persisted state.
             member this.Exists correlationId =
-                this.correlationId <- correlationId
-
                 not
                 <| validationSet.ValidationSetId.Equals(ValidationSetId.Empty)
                 |> returnTask
 
             /// Reports whether this ValidationSet actor state is marked logically deleted.
-            member this.IsDeleted correlationId =
-                this.correlationId <- correlationId
-                validationSet.DeletedAt.IsSome |> returnTask
+            member this.IsDeleted correlationId = validationSet.DeletedAt.IsSome |> returnTask
 
             /// Returns the current ValidationSet actor state snapshot.
             member this.Get correlationId =
-                this.correlationId <- correlationId
-
                 if validationSet.ValidationSetId = ValidationSetId.Empty then
                     Option.None
                 else
@@ -116,8 +102,6 @@ module ValidationSet =
 
             /// Returns the persisted ValidationSet event stream for replay or audit.
             member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
                 state.State :> IReadOnlyList<ValidationSetEvent>
                 |> returnTask
 
@@ -135,6 +119,18 @@ module ValidationSet =
                                 <> ValidationSetId.Empty
                                 ->
                                 return Error(GraceError.Create "ValidationSet already exists." eventMetadata.CorrelationId)
+                            // An event saved before Create has no ValidationSetId, and it stops every read of the Repository's ValidationSets.
+                            | ValidationSetCommand.Update _
+                            | ValidationSetCommand.DeleteLogical _ when validationSet.ValidationSetId = ValidationSetId.Empty ->
+                                return
+                                    Error(
+                                        GraceError.Create
+                                            (ValidationSetError.getErrorMessage ValidationSetError.ValidationSetDoesNotExist)
+                                            eventMetadata.CorrelationId
+                                    )
+                            // The caller may have read its copy before DeleteLogical.
+                            | ValidationSetCommand.Update _ when validationSet.DeletedAt.IsSome ->
+                                return Error(GraceError.Create "The ValidationSet was deleted." eventMetadata.CorrelationId)
                             | _ -> return Ok validationSetCommand
                     }
 
@@ -152,9 +148,6 @@ module ValidationSet =
                     }
 
                 task {
-                    currentCommand <- getDiscriminatedUnionCaseName command
-                    this.correlationId <- metadata.CorrelationId
-
                     match! isValid command metadata with
                     | Ok validCommand -> return! processCommand validCommand metadata
                     | Error validationError -> return Error validationError

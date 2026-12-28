@@ -6,9 +6,6 @@ open System.Net
 open System.Net.Http
 open System.Text
 open System.Text.Json
-open System.Collections.Generic
-open Azure.Storage.Blobs.Specialized
-open Grace.Actors
 open Grace.Server.Library
 open Grace.Server.Tests.LibraryHttp
 open Grace.Server.Tests.Services
@@ -16,9 +13,6 @@ open Grace.Shared
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open Grace.Types.Library
-open Grace.Types.ContentBlockMetadata
-open Grace.Types.UploadSession
-open Microsoft.Azure.Cosmos
 open NUnit.Framework
 
 /// Uses accepted Library uploads and namespace operations to prove lifetime declaration membership over HTTP.
@@ -98,11 +92,6 @@ module LibrarySizeDiagnosisHttpTests =
                     .GetProperty("CommittedCursor")
                     .GetInt64(),
                 Is.EqualTo 0L
-            )
-
-            TestContext.Error.WriteLine(
-                "LIBRARY_SIZE_DIAGNOSTIC_HOSTED_ZERO_JSON_BASE64:"
-                + Convert.ToBase64String(Encoding.UTF8.GetBytes emptyBody)
             )
 
             let zeroOutput = Path.Combine(TestContext.CurrentContext.WorkDirectory, "library-size-diagnostic-hosted-zero-response.json")
@@ -229,11 +218,6 @@ module LibrarySizeDiagnosisHttpTests =
             Assert.That(result.DeclaredLogicalBytes, Is.EqualTo(int64 (payloadA.Length + payloadB.Length)))
             Assert.That(result.DistinctManifestCount, Is.EqualTo 2L)
             Assert.That(result.CommittedCursor, Is.EqualTo 205L)
-
-            TestContext.Error.WriteLine(
-                "LIBRARY_SIZE_DIAGNOSTIC_HOSTED_POSITIVE_JSON_BASE64:"
-                + Convert.ToBase64String(Encoding.UTF8.GetBytes body)
-            )
 
             let positiveOutput = Path.Combine(TestContext.CurrentContext.WorkDirectory, "library-size-diagnostic-hosted-response.json")
             File.WriteAllText(positiveOutput, body)

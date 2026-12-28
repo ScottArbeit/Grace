@@ -46,9 +46,6 @@ module Annotation =
             EndLine: int
         }
 
-        /// Represents the deterministic default instance used when callers need an initialized contract value.
-        static member Default = { StartLine = 1; EndLine = 1 }
-
     /// Represents annotation line.
     [<MessagePackObject; GenerateSerializer>]
     type AnnotationLine =
@@ -58,9 +55,6 @@ module Annotation =
             [<Key(1)>]
             Text: string
         }
-
-        /// Represents the deterministic default instance used when callers need an initialized contract value.
-        static member Default = { LineNumber = 1; Text = String.Empty }
 
     /// Represents annotation source reference.
     [<MessagePackObject; GenerateSerializer>]
@@ -108,9 +102,6 @@ module Annotation =
             LineRange: AnnotationLineRange
         }
 
-        /// Represents the deterministic default instance used when callers need an initialized contract value.
-        static member Default = { SourceRowId = String.Empty; SourceReferenceId = String.Empty; Path = String.Empty; LineRange = AnnotationLineRange.Default }
-
     /// Represents annotation boundary.
     [<MessagePackObject; GenerateSerializer>]
     type AnnotationBoundary =
@@ -125,9 +116,6 @@ module Annotation =
             BoundaryKind: string
         }
 
-        /// Represents the deterministic default instance used when callers need an initialized contract value.
-        static member Default = { BoundaryId = String.Empty; LineRange = AnnotationLineRange.Default; SourceRowIds = Array.empty; BoundaryKind = String.Empty }
-
     /// Represents annotation span.
     [<MessagePackObject; GenerateSerializer>]
     type AnnotationSpan =
@@ -141,9 +129,6 @@ module Annotation =
             [<Key(3)>]
             SourceRowIds: AnnotationSourceRowId array
         }
-
-        /// Represents the deterministic default instance used when callers need an initialized contract value.
-        static member Default = { SpanId = String.Empty; BoundaryId = String.Empty; LineRange = AnnotationLineRange.Default; SourceRowIds = Array.empty }
 
     /// Represents branch annotation dto.
     [<MessagePackObject; GenerateSerializer>]
@@ -175,23 +160,6 @@ module Annotation =
             SourceReferences: AnnotationSourceReference array
         }
 
-        /// Represents the deterministic default instance used when callers need an initialized contract value.
-        static member Default =
-            {
-                Class = nameof BranchAnnotationDto
-                RequestedLineRange = AnnotationLineRange.Default
-                TargetReferenceId = ReferenceId.Empty
-                Path = String.Empty
-                ReferenceTypeFilter = Array.empty
-                MaxReferences = DefaultMaxReferences
-                IncludeLineText = false
-                Lines = Array.empty
-                Boundaries = Array.empty
-                Spans = Array.empty
-                SourceRows = Array.empty
-                SourceReferences = Array.empty
-            }
-
         /// Builds the contract value from required caller inputs and generated defaults used by this surface.
         static member Create
             (
@@ -207,7 +175,8 @@ module Annotation =
                 sourceRows: AnnotationSourceRow array,
                 sourceReferences: AnnotationSourceReference array
             ) =
-            { BranchAnnotationDto.Default with
+            {
+                Class = nameof BranchAnnotationDto
                 RequestedLineRange = requestedLineRange
                 TargetReferenceId = targetReferenceId
                 Path = path
