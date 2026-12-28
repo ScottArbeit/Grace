@@ -607,46 +607,6 @@ module Interfaces =
         /// is applied again, even over a later change.
         abstract member Handle: command: WebhookRuleCommand -> correlationId: CorrelationId -> Task<WebhookRule option>
 
-    /// Defines the operations for the approval request scope index actor.
-    [<Interface>]
-    type IApprovalRequestIndexActor =
-        inherit IGrainWithStringKey
-
-        /// Adds an approval request id to this scope index.
-        abstract member Handle: command: ApprovalRequestIndexCommand -> eventMetadata: EventMetadata -> Task<GraceResult<ApprovalRequestId array>>
-
-        /// Adds an approval request id to this scope index across the Orleans boundary.
-        abstract member AddRequest: approvalRequestId: ApprovalRequestId * eventMetadata: EventMetadata -> Task<GraceResult<ApprovalRequestId array>>
-
-        /// Adds or replays a durable approval request record in this index.
-        abstract member RegisterRequest: request: ApprovalRequest * eventMetadata: EventMetadata -> Task<GraceResult<ApprovalRequestId array>>
-
-        /// Adds or replays a durable generated approval request record from primitive fields across the Orleans boundary.
-        abstract member RegisterGeneratedRequest:
-            approvalRequestId: ApprovalRequestId *
-            approvalPolicyId: ApprovalPolicyId *
-            approvalPolicyVersion: ApprovalPolicyVersion *
-            subject: ApprovalSubject *
-            ownerId: OwnerId *
-            organizationId: OrganizationId *
-            repositoryId: RepositoryId *
-            targetBranchId: BranchId *
-            promotionSetId: PromotionSetId option *
-            stepsComputationAttempt: int option *
-            requiredResponder: ApprovalResponderSelector *
-            createdBy: string *
-            eventMetadata: EventMetadata ->
-                Task<GraceResult<ApprovalRequestId array>>
-
-        /// Returns an indexed approval request record when this index has one.
-        abstract member GetRequest: approvalRequestId: ApprovalRequestId -> correlationId: CorrelationId -> Task<ApprovalRequest option>
-
-        /// Returns an indexed approval request record as JSON when this index has one.
-        abstract member GetRequestJson: approvalRequestId: ApprovalRequestId -> correlationId: CorrelationId -> Task<string option>
-
-        /// Returns the request ids currently indexed for the scope.
-        abstract member List: correlationId: CorrelationId -> Task<ApprovalRequestId array>
-
     /// Defines the operations for the StoragePool-scoped ContentBlock metadata actor.
     [<Interface>]
     type IContentBlockMetadataActor =
@@ -1071,8 +1031,4 @@ module Interfaces =
 
         /// Validates token before the operation continues.
         abstract member ValidateToken:
-            tokenId: PersonalAccessTokenId ->
-            secret: byte [] ->
-            now: Instant ->
-            correlationId: CorrelationId ->
-                Task<PersonalAccessTokenValidationResult option>
+            tokenId: PersonalAccessTokenId -> secret: byte[] -> now: Instant -> correlationId: CorrelationId -> Task<PersonalAccessTokenValidationResult option>

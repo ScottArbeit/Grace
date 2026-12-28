@@ -246,18 +246,10 @@ module ActorProxy =
 
     /// Groups Orleans actor helpers for approval request keys, proxies, state, or workflow transitions.
     module ApprovalRequest =
-        /// Builds the approval-request index key from repository scope and target branch identifiers.
-        let scopeKey (scope: ApprovalScope) = $"{scope.OwnerId:N}|{scope.OrganizationId:N}|{scope.RepositoryId:N}|{scope.TargetBranchId:N}"
-
         /// Creates the typed Orleans proxy for the ActorProxy Extensions actor key.
         let CreateActorProxy (approvalRequestId: ApprovalRequestId) (repositoryId: RepositoryId) (correlationId: string) =
             RequestContext.Set(nameof RepositoryId, repositoryId)
             orleansClient.CreateActorProxyWithCorrelationId<IApprovalRequestActor>(approvalRequestId, correlationId)
-
-        /// Creates the approval-request index actor for a repository and target branch scope.
-        let CreateIndexActorProxy (scope: ApprovalScope) (correlationId: string) =
-            RequestContext.Set(nameof RepositoryId, scope.RepositoryId)
-            orleansClient.CreateActorProxyWithCorrelationId<IApprovalRequestIndexActor>(scopeKey scope, correlationId)
 
     /// Creates proxies for the grain that holds a Repository's webhook rules.
     module WebhookRules =

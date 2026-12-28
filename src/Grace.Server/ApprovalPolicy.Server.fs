@@ -52,12 +52,10 @@ module ApprovalStore =
 
     /// Implements request is complete for the server request pipeline.
     let private requestIsComplete (request: ApprovalRequestDto) =
-        request.ApprovalRequestId
-        <> ApprovalRequestId.Empty
+        request.ApprovalRequestId <> ApprovalRequestId.Empty
         && (isNull (box request.Scope) |> not)
         && (isNull (box request.Status) |> not)
-        && (String.IsNullOrWhiteSpace request.RequiredResponder
-            |> not)
+        && (String.IsNullOrWhiteSpace request.RequiredResponder |> not)
 
     /// Implements usable events for the server request pipeline.
     let private usableEvents (events: IReadOnlyList<ApprovalRequestEvent>) =
@@ -96,8 +94,7 @@ module ApprovalStore =
         policies.Values
         |> Seq.filter (fun policy ->
             scopeMatches scope policy.Scope
-            && (includeDeleted
-                || policy.Status <> ApprovalPolicyStatus.Deleted))
+            && (includeDeleted || policy.Status <> ApprovalPolicyStatus.Deleted))
         |> Seq.toArray
         :> IReadOnlyList<ApprovalPolicyDto>
 
@@ -208,50 +205,7 @@ module ApprovalStore =
     /// Gets try get request async data needed by the server flow.
     let tryGetRequestAsync approvalRequestId fallbackScope correlationId = tryGetRequestFromActorAsync approvalRequestId fallbackScope correlationId
 
-    /// Implements register generated index request async for the server request pipeline.
-    let private registerGeneratedIndexRequestAsync (indexActor: IApprovalRequestIndexActor) (request: ApprovalRequestDto) correlationId =
-        indexActor.RegisterGeneratedRequest(
-            request.ApprovalRequestId,
-            request.ApprovalPolicyId,
-            request.ApprovalPolicyVersion,
-            request.Subject,
-            request.Scope.OwnerId,
-            request.Scope.OrganizationId,
-            request.Scope.RepositoryId,
-            request.Scope.TargetBranchId,
-            request.Scope.PromotionSetId,
-            request.Scope.StepsComputationAttempt,
-            request.RequiredResponder,
-            $"{request.CreatedBy}",
-            metadata correlationId "system"
-        )
-
-    /// Attempts to find generated request async and returns an option or result instead of throwing.
-    let private tryFindGeneratedRequestAsync (candidate: ApprovalRequestDto) correlationId =
-        task {
-            let indexActor = ActorProxy.ApprovalRequest.CreateIndexActorProxy candidate.Scope correlationId
-            let! requestIds = indexActor.List correlationId
-            let mutable index = 0
-            let mutable matchedRequest = None
-
-            while index < requestIds.Length && matchedRequest.IsNone do
-                let! indexedRequestJson = indexActor.GetRequestJson requestIds[index] correlationId
-
-                let! request =
-                    match requestFromJson indexedRequestJson with
-                    | Some request -> Task.FromResult(Some request)
-                    | None -> tryGetRequestAsync requestIds[index] candidate.Scope correlationId
-
-                match request with
-                | Some existing when generatedRequestMatches candidate existing -> matchedRequest <- Some existing
-                | _ -> ()
-
-                index <- index + 1
-
-            return matchedRequest
-        }
-
-    /// Coordinates seed generated request async processing for Grace Server.
+    /// Read the stable request id directly so a retry does not depend on query visibility.
     let seedGeneratedRequestAsync (request: ApprovalRequestDto) correlationId =
         task {
             let approvalRequestId =
@@ -262,44 +216,37 @@ module ApprovalStore =
 
             let requestToCreate = { request with ApprovalRequestId = approvalRequestId }
 
-            match! tryFindGeneratedRequestAsync requestToCreate correlationId with
-            | Some existingRequest -> return Ok existingRequest
-            | None ->
+            match! tryGetRequestAsync approvalRequestId request.Scope correlationId with
+            | Some existingRequest when generatedRequestMatches requestToCreate existingRequest -> return Ok existingRequest
+            | _ ->
                 let actor = ActorProxy.ApprovalRequest.CreateActorProxy requestToCreate.ApprovalRequestId requestToCreate.Scope.RepositoryId correlationId
 
                 match!
-                    actor.CreateGenerated
-                        (
-                            requestToCreate.ApprovalRequestId,
-                            requestToCreate.ApprovalPolicyId,
-                            requestToCreate.ApprovalPolicyVersion,
-                            requestToCreate.Subject,
-                            requestToCreate.Scope.OwnerId,
-                            requestToCreate.Scope.OrganizationId,
-                            requestToCreate.Scope.RepositoryId,
-                            requestToCreate.Scope.TargetBranchId,
-                            requestToCreate.Scope.PromotionSetId,
-                            requestToCreate.Scope.StepsComputationAttempt,
-                            requestToCreate.RequiredResponder,
-                            $"{requestToCreate.CreatedBy}",
-                            metadata correlationId $"{requestToCreate.CreatedBy}"
-                        )
-                    with
+                    actor.CreateGenerated(
+                        requestToCreate.ApprovalRequestId,
+                        requestToCreate.ApprovalPolicyId,
+                        requestToCreate.ApprovalPolicyVersion,
+                        requestToCreate.Subject,
+                        requestToCreate.Scope.OwnerId,
+                        requestToCreate.Scope.OrganizationId,
+                        requestToCreate.Scope.RepositoryId,
+                        requestToCreate.Scope.TargetBranchId,
+                        requestToCreate.Scope.PromotionSetId,
+                        requestToCreate.Scope.StepsComputationAttempt,
+                        requestToCreate.RequiredResponder,
+                        $"{requestToCreate.CreatedBy}",
+                        metadata correlationId $"{requestToCreate.CreatedBy}"
+                    )
+                with
                 | Error error -> return Error error
                 | Ok result ->
-                    let indexActor = ActorProxy.ApprovalRequest.CreateIndexActorProxy requestToCreate.Scope correlationId
-
                     let storedRequest =
                         if requestIsComplete result.ReturnValue.Request then
                             result.ReturnValue.Request
                         else
                             requestToCreate
 
-                    let! indexResult = registerGeneratedIndexRequestAsync indexActor storedRequest correlationId
-
-                    match indexResult with
-                    | Error error -> return Error error
-                    | Ok _ -> return Ok storedRequest
+                    return Ok storedRequest
         }
 
     /// Coordinates handle request command async processing for Grace Server.
@@ -324,11 +271,17 @@ module ApprovalStore =
                 return result
         }
 
-    /// Lists list requests async data for the server response.
-    let listRequestsAsync scope includeTerminal correlationId =
+    /// Preserve oldest-first display, breaking ties by id independently of Cosmos page order.
+    let internal orderRequests (rows: ApprovalRequestDto array) =
+        rows
+        |> Array.sortWith (fun a b ->
+            let time = compare a.CreatedAt b.CreatedAt
+            if time <> 0 then time else compare a.ApprovalRequestId b.ApprovalRequestId)
+
+    /// Check current actor state and the complete scope for every id visible in the Branch query.
+    let listRequestsAsync (scope: ApprovalScope) includeTerminal correlationId =
         task {
-            let indexActor = ActorProxy.ApprovalRequest.CreateIndexActorProxy scope correlationId
-            let! requestIds = indexActor.List correlationId
+            let! requestIds = Grace.Actors.Services.getApprovalRequestIds scope.RepositoryId scope.TargetBranchId
             let requests = ResizeArray<ApprovalRequestDto>()
             let mutable index = 0
 
@@ -338,15 +291,14 @@ module ApprovalStore =
                 match request with
                 | Some approvalRequest when
                     scopeMatches scope approvalRequest.Scope
-                    && (includeTerminal
-                        || not approvalRequest.Status.IsTerminal)
+                    && (includeTerminal || not approvalRequest.Status.IsTerminal)
                     ->
                     requests.Add approvalRequest
                 | _ -> ()
 
                 index <- index + 1
 
-            return requests.ToArray() :> IReadOnlyList<ApprovalRequestDto>
+            return orderRequests (requests.ToArray()) :> IReadOnlyList<ApprovalRequestDto>
         }
 
     /// Implements request history async for the server request pipeline.
@@ -367,50 +319,40 @@ module ApprovalCommon =
     let tryParseGuid value =
         let mutable parsed = Guid.Empty
 
-        if String.IsNullOrWhiteSpace value |> not
-           && Guid.TryParse(value, &parsed)
-           && parsed <> Guid.Empty then
+        if
+            String.IsNullOrWhiteSpace value |> not
+            && Guid.TryParse(value, &parsed)
+            && parsed <> Guid.Empty
+        then
             Some parsed
         else
             None
 
     /// Computes scope from policy parameters data used by Grace Server.
     let scopeFromPolicyParameters (parameters: ApprovalPolicyParameters) =
-        let ownerId =
-            tryParseGuid parameters.OwnerId
-            |> Option.defaultValue OwnerId.Empty
+        let ownerId = tryParseGuid parameters.OwnerId |> Option.defaultValue OwnerId.Empty
 
         let organizationId =
             tryParseGuid parameters.OrganizationId
             |> Option.defaultValue OrganizationId.Empty
 
-        let repositoryId =
-            tryParseGuid parameters.RepositoryId
-            |> Option.defaultValue RepositoryId.Empty
+        let repositoryId = tryParseGuid parameters.RepositoryId |> Option.defaultValue RepositoryId.Empty
 
-        let targetBranchId =
-            tryParseGuid parameters.TargetBranchId
-            |> Option.defaultValue BranchId.Empty
+        let targetBranchId = tryParseGuid parameters.TargetBranchId |> Option.defaultValue BranchId.Empty
 
         { ApprovalScope.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; TargetBranchId = targetBranchId }
 
     /// Computes scope from request parameters data used by Grace Server.
     let scopeFromRequestParameters (parameters: ApprovalRequestParameters) =
-        let ownerId =
-            tryParseGuid parameters.OwnerId
-            |> Option.defaultValue OwnerId.Empty
+        let ownerId = tryParseGuid parameters.OwnerId |> Option.defaultValue OwnerId.Empty
 
         let organizationId =
             tryParseGuid parameters.OrganizationId
             |> Option.defaultValue OrganizationId.Empty
 
-        let repositoryId =
-            tryParseGuid parameters.RepositoryId
-            |> Option.defaultValue RepositoryId.Empty
+        let repositoryId = tryParseGuid parameters.RepositoryId |> Option.defaultValue RepositoryId.Empty
 
-        let targetBranchId =
-            tryParseGuid parameters.TargetBranchId
-            |> Option.defaultValue BranchId.Empty
+        let targetBranchId = tryParseGuid parameters.TargetBranchId |> Option.defaultValue BranchId.Empty
 
         { ApprovalScope.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; TargetBranchId = targetBranchId }
 
@@ -502,8 +444,7 @@ module ApprovalPolicy =
             context.Request.EnableBuffering()
             let! parameters = context.BindJsonAsync<'T>()
 
-            context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-            |> ignore
+            context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
             return
                 tryParseGuid parameters.ApprovalPolicyId
@@ -529,10 +470,7 @@ module ApprovalPolicy =
                 let approvalPolicyId = Guid.NewGuid()
 
                 match! buildPolicy context approvalPolicyId 1 ApprovalPolicyStatus.Disabled parameters with
-                | Error message ->
-                    return!
-                        context
-                        |> Services.result400BadRequest (error context message)
+                | Error message -> return! context |> Services.result400BadRequest (error context message)
                 | Ok policy ->
                     return!
                         context
@@ -559,9 +497,10 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<ShowApprovalPolicyParameters> context
 
-                match tryParseGuid parameters.ApprovalPolicyId
-                      |> Option.bind ApprovalStore.tryGetPolicy
-                    with
+                match
+                    tryParseGuid parameters.ApprovalPolicyId
+                    |> Option.bind ApprovalStore.tryGetPolicy
+                with
                 | Some policy ->
                     return!
                         context
@@ -575,9 +514,10 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<UpdateApprovalPolicyParameters> context
 
-                match tryParseGuid parameters.ApprovalPolicyId
-                      |> Option.bind ApprovalStore.tryGetPolicy
-                    with
+                match
+                    tryParseGuid parameters.ApprovalPolicyId
+                    |> Option.bind ApprovalStore.tryGetPolicy
+                with
                 | None -> return! Services.result404NotFound context
                 | Some existing ->
                     let requestedScope = scopeFromPolicyParameters parameters
@@ -588,10 +528,7 @@ module ApprovalPolicy =
                             |> Services.result400BadRequest (error context "Approval policy scope cannot be changed.")
                     else
                         match! buildPolicy context existing.ApprovalPolicyId (existing.Version + 1) existing.Status parameters with
-                        | Error message ->
-                            return!
-                                context
-                                |> Services.result400BadRequest (error context message)
+                        | Error message -> return! context |> Services.result400BadRequest (error context message)
                         | Ok policy ->
                             return!
                                 context
@@ -613,9 +550,10 @@ module ApprovalPolicy =
             task {
                 let! parameters = Services.parse<ApprovalPolicyParameters> context
 
-                match tryParseGuid parameters.ApprovalPolicyId
-                      |> Option.bind ApprovalStore.tryGetPolicy
-                    with
+                match
+                    tryParseGuid parameters.ApprovalPolicyId
+                    |> Option.bind ApprovalStore.tryGetPolicy
+                with
                 | None -> return! Services.result404NotFound context
                 | Some policy ->
                     return!

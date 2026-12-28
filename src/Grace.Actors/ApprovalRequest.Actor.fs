@@ -58,9 +58,7 @@ module ApprovalRequest =
 
     /// Validates a ApprovalRequest command and derives the events needed for a state transition.
     let decideCommand (request: ApprovalRequest) (command: ApprovalRequestCommand) (metadata: EventMetadata) =
-        let exists =
-            request.ApprovalRequestId
-            <> ApprovalRequestId.Empty
+        let exists = request.ApprovalRequestId <> ApprovalRequestId.Empty
 
         match command with
         | ApprovalRequestCommand.Create candidate ->
@@ -127,8 +125,10 @@ module ApprovalRequest =
                 Error(graceError metadata.CorrelationId "Approval request must be created before superseding.")
             elif supersededByApprovalRequestId = ApprovalRequestId.Empty then
                 Error(graceError metadata.CorrelationId "SupersededByApprovalRequestId must be a non-empty Guid.")
-            elif request.Status = ApprovalRequestStatus.Superseded
-                 && request.SupersededByApprovalRequestId = Some supersededByApprovalRequestId then
+            elif
+                request.Status = ApprovalRequestStatus.Superseded
+                && request.SupersededByApprovalRequestId = Some supersededByApprovalRequestId
+            then
                 ok request [] true "Approval request supersede command replayed."
             elif request.Status.IsTerminal then
                 Error(graceError metadata.CorrelationId $"Approval request is already {request.Status}.")
@@ -147,7 +147,8 @@ module ApprovalRequest =
             let activateStartTime = getCurrentInstant ()
             logActorActivation log this.IdentityString activateStartTime (getActorActivationMessage state.RecordExists)
 
-            if isNull state.State then state.State <- List<ApprovalRequestEvent>()
+            if isNull state.State then
+                state.State <- List<ApprovalRequestEvent>()
 
             request <-
                 state.State
@@ -158,7 +159,8 @@ module ApprovalRequest =
         /// Replays persisted ApprovalRequest events into an in-memory state snapshot.
         member private this.ApplyEvents(events: ApprovalRequestEvent list) =
             task {
-                if isNull state.State then state.State <- List<ApprovalRequestEvent>()
+                if isNull state.State then
+                    state.State <- List<ApprovalRequestEvent>()
 
                 state.State.AddRange(events)
                 do! state.WriteStateAsync()
@@ -185,13 +187,14 @@ module ApprovalRequest =
 
                 match decideCommand currentRequest command metadata with
                 | Ok decision ->
-                    if not decision.Events.IsEmpty then do! this.ApplyEvents decision.Events
+                    if not decision.Events.IsEmpty then
+                        do! this.ApplyEvents decision.Events
 
                     let returnValue =
                         (GraceReturnValue.Create decision metadata.CorrelationId)
                             .enhance(nameof ApprovalRequestId, decision.Request.ApprovalRequestId)
                             .enhance(nameof RepositoryId, decision.Request.Scope.RepositoryId)
-                            .enhance (nameof ApprovalRequestStatus, decision.Request.Status)
+                            .enhance(nameof ApprovalRequestStatus, decision.Request.Status)
 
                     return Ok returnValue
                 | Error error ->
@@ -209,10 +212,7 @@ module ApprovalRequest =
 
         interface IApprovalRequestActor with
             /// Reports whether this ApprovalRequest actor has persisted state.
-            member this.Exists correlationId =
-                (request.ApprovalRequestId
-                 <> ApprovalRequestId.Empty)
-                |> returnTask
+            member this.Exists correlationId = (request.ApprovalRequestId <> ApprovalRequestId.Empty) |> returnTask
 
             /// Returns the current ApprovalRequest actor state snapshot.
             member this.Get correlationId =
@@ -231,9 +231,7 @@ module ApprovalRequest =
                 |> returnTask
 
             /// Returns the persisted ApprovalRequest event stream for replay or audit.
-            member this.GetEvents correlationId =
-                (state.State :> IReadOnlyList<ApprovalRequestEvent>)
-                |> returnTask
+            member this.GetEvents correlationId = (state.State :> IReadOnlyList<ApprovalRequestEvent>) |> returnTask
 
             /// Serializes the approval-request event history and current state as JSON.
             member this.GetHistoryJson correlationId =
@@ -326,178 +324,3 @@ module ApprovalRequest =
 
             /// Routes a public actor command to the domain operation that validates and persists it.
             member this.Handle command metadata = this.ProcessCommand command metadata
-
-    /// Implements the Orleans grain for approval request index actor.
-    type ApprovalRequestIndexActor
-        (
-            [<PersistentState(StateName.ApprovalRequestIndex, GraceActorStorage)>] state: IPersistentState<List<ApprovalRequestIndexEvent>>
-        ) =
-        inherit Grain()
-
-        let mutable requestIds = HashSet<ApprovalRequestId>()
-        let mutable requests = Dictionary<ApprovalRequestId, ApprovalRequest>()
-        let mutable requestJsonById = Dictionary<ApprovalRequestId, string>()
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
-
-        override _.OnActivateAsync(ct) =
-            if isNull state.State then state.State <- List<ApprovalRequestIndexEvent>()
-
-            requestIds <- HashSet<ApprovalRequestId>()
-            requests <- Dictionary<ApprovalRequestId, ApprovalRequest>()
-            requestJsonById <- Dictionary<ApprovalRequestId, string>()
-
-            state.State
-            |> Seq.iter (fun indexEvent ->
-                if isNull (box indexEvent) |> not
-                   && isNull (box indexEvent.Event) |> not then
-                    match indexEvent.Event with
-                    | ApprovalRequestIndexEventType.RequestAdded approvalRequestId -> requestIds.Add approvalRequestId |> ignore
-                    | ApprovalRequestIndexEventType.RequestIndexed request ->
-                        if isNull (box request) |> not
-                           && request.ApprovalRequestId
-                              <> ApprovalRequestId.Empty then
-                            requestIds.Add request.ApprovalRequestId |> ignore
-                            requests[request.ApprovalRequestId] <- request
-                            requestJsonById[request.ApprovalRequestId] <- serialize request
-                    | ApprovalRequestIndexEventType.RequestIndexedJson requestJson ->
-                        if String.IsNullOrWhiteSpace requestJson |> not then
-                            let request = deserialize<ApprovalRequest> requestJson
-
-                            if request.ApprovalRequestId
-                               <> ApprovalRequestId.Empty then
-                                requestIds.Add request.ApprovalRequestId |> ignore
-                                requests[request.ApprovalRequestId] <- request
-                                requestJsonById[request.ApprovalRequestId] <- requestJson)
-
-            Task.CompletedTask
-
-        /// Adds an approval request id to the scope index if it is not already tracked.
-        member private this.AddRequestCore (approvalRequestId: ApprovalRequestId) (eventMetadata: EventMetadata) =
-            task {
-                this.correlationId <- eventMetadata.CorrelationId
-
-                if approvalRequestId = ApprovalRequestId.Empty then
-                    return Error(GraceError.Create "ApprovalRequestId must be a non-empty Guid." eventMetadata.CorrelationId)
-                elif requestIds.Contains approvalRequestId then
-                    let returnValue = GraceReturnValue.Create (requestIds |> Seq.toArray) eventMetadata.CorrelationId
-                    return Ok returnValue
-                else
-                    let event: ApprovalRequestIndexEvent = { Event = ApprovalRequestIndexEventType.RequestAdded approvalRequestId; Metadata = eventMetadata }
-                    if isNull state.State then state.State <- List<ApprovalRequestIndexEvent>()
-
-                    state.State.Add event
-                    do! state.WriteStateAsync()
-                    requestIds.Add approvalRequestId |> ignore
-                    let returnValue = GraceReturnValue.Create (requestIds |> Seq.toArray) eventMetadata.CorrelationId
-                    return Ok returnValue
-            }
-
-        /// Registers an approval request in the scope index while preserving retry idempotency.
-        member private this.RegisterRequestCore (request: ApprovalRequest) (eventMetadata: EventMetadata) =
-            task {
-                this.correlationId <- eventMetadata.CorrelationId
-
-                if
-                    isNull (box request)
-                    || request.ApprovalRequestId = ApprovalRequestId.Empty
-                then
-                    return Error(GraceError.Create "ApprovalRequestId must be a non-empty Guid." eventMetadata.CorrelationId)
-                elif requests.ContainsKey request.ApprovalRequestId
-                     && requests[request.ApprovalRequestId] = request then
-                    let returnValue = GraceReturnValue.Create (requestIds |> Seq.toArray) eventMetadata.CorrelationId
-                    return Ok returnValue
-                else
-                    let requestJson = serialize request
-                    let event: ApprovalRequestIndexEvent = { Event = ApprovalRequestIndexEventType.RequestIndexedJson requestJson; Metadata = eventMetadata }
-                    if isNull state.State then state.State <- List<ApprovalRequestIndexEvent>()
-
-                    state.State.Add event
-                    do! state.WriteStateAsync()
-                    requestIds.Add request.ApprovalRequestId |> ignore
-                    requests[request.ApprovalRequestId] <- request
-                    requestJsonById[request.ApprovalRequestId] <- requestJson
-                    let returnValue = GraceReturnValue.Create (requestIds |> Seq.toArray) eventMetadata.CorrelationId
-                    return Ok returnValue
-            }
-
-        interface IApprovalRequestIndexActor with
-            /// Routes a public actor command to the domain operation that validates and persists it.
-            member this.Handle command metadata =
-                task {
-                    this.correlationId <- metadata.CorrelationId
-
-                    match command with
-                    | ApprovalRequestIndexCommand.AddRequest approvalRequestId -> return! this.AddRequestCore approvalRequestId metadata
-                }
-
-            /// Adds an existing approval request id to the approval-scope index.
-            member this.AddRequest(approvalRequestId, eventMetadata) = this.AddRequestCore approvalRequestId eventMetadata
-
-            /// Registers an approval request object with the approval-scope index.
-            member this.RegisterRequest(request, eventMetadata) = this.RegisterRequestCore request eventMetadata
-
-            /// Registers an approval request in the scope index using generated metadata.
-            member this.RegisterGeneratedRequest
-                (
-                    approvalRequestId,
-                    approvalPolicyId,
-                    approvalPolicyVersion,
-                    subject,
-                    ownerId,
-                    organizationId,
-                    repositoryId,
-                    targetBranchId,
-                    promotionSetId,
-                    stepsComputationAttempt,
-                    requiredResponder,
-                    createdBy,
-                    eventMetadata
-                ) =
-                let request =
-                    { Grace.Types.Webhooks.ApprovalRequest.Default with
-                        ApprovalRequestId = approvalRequestId
-                        ApprovalPolicyId = approvalPolicyId
-                        ApprovalPolicyVersion = approvalPolicyVersion
-                        Subject = subject
-                        Scope =
-                            { ApprovalScope.Default with
-                                OwnerId = ownerId
-                                OrganizationId = organizationId
-                                RepositoryId = repositoryId
-                                TargetBranchId = targetBranchId
-                                PromotionSetId = promotionSetId
-                                StepsComputationAttempt = stepsComputationAttempt
-                                ApprovalPolicyId = Some approvalPolicyId
-                                ApprovalPolicyVersion = Some approvalPolicyVersion
-                            }
-                        RequiredResponder = requiredResponder
-                        Status = ApprovalRequestStatus.Pending
-                        CreatedBy = UserId createdBy
-                        CreatedAt = eventMetadata.Timestamp
-                    }
-
-                this.RegisterRequestCore request eventMetadata
-
-            /// Loads an approval request from its id through the scoped index.
-            member this.GetRequest approvalRequestId correlationId =
-                this.correlationId <- correlationId
-
-                match requests.TryGetValue approvalRequestId with
-                | true, request -> Some request
-                | _ -> None
-                |> returnTask
-
-            /// Loads an approval request from the index and serializes it as JSON.
-            member this.GetRequestJson approvalRequestId correlationId =
-                this.correlationId <- correlationId
-
-                match requestJsonById.TryGetValue approvalRequestId with
-                | true, requestJson -> Some requestJson
-                | _ -> None
-                |> returnTask
-
-            /// Returns the ApprovalRequest records tracked by this actor.
-            member this.List correlationId =
-                this.correlationId <- correlationId
-                requestIds |> Seq.toArray |> returnTask

@@ -35,6 +35,7 @@
     <Compile Include="Repository.Server.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
     <Compile Include="TwoServer.Server.Tests.fs" />
+    <Compile Include="ApprovalQueryMeasurement.fs" />
     <Compile Include="Approval.Server.Tests.fs" />
     <Compile Include="Webhook.Server.Tests.fs" />
     <Compile Include="Eventing.Integration.Server.Tests.fs" />
