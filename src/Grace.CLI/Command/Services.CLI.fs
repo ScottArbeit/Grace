@@ -5260,16 +5260,22 @@ module Services =
 
                     // If we don't already have this file, with this exact SHA256, make sure the directory exists,
                     //   and rename the temp file to the proper SHA256-enhanced name of the file.
-                    if not (File.Exists(objectFilePath)) then
-                        //logToConsole $"Before moving temp file to object storage..."
-                        Directory.CreateDirectory(objectDirectoryPath)
-                        |> ignore // No-op if the directory already exists
+                    let movedIntoPlace =
+                        if File.Exists(objectFilePath) then
+                            false
+                        else
+                            //logToConsole $"Before moving temp file to object storage..."
+                            Directory.CreateDirectory(objectDirectoryPath)
+                            |> ignore // No-op if the directory already exists
 
-                        try
-                            File.Move(tempFilePath, objectFilePath)
-                        with
-                        // Another process, such as Watch, just cached the same content.
-                        | :? IOException when File.Exists(objectFilePath) -> ()
+                            try
+                                File.Move(tempFilePath, objectFilePath)
+                                true
+                            with
+                            // Another process, such as Watch, just put a file here. Its content is checked below like any other existing file's.
+                            | :? IOException when File.Exists(objectFilePath) -> false
+
+                    if movedIntoPlace then
                         //logToConsole $"After moving temp file to object storage..."
                         let objectFilePathInfo = FileInfo(objectFilePath)
                         //logToConsole $"After creating FileInfo; Exists: {objectFilePathInfo.Exists}; FullName = {objectFilePathInfo.FullName}..."
@@ -5288,7 +5294,6 @@ module Services =
                         else
                             // The object already exists with matching SHA-256 and BLAKE3. Keep returning a version so
                             // cache-hit changed files remain available to manifest upload/overlay callers.
-                            File.Delete(tempFilePath)
                             let objectFilePathInfo = FileInfo(objectFilePath)
                             return Some(createFileVersion objectFilePathInfo)
                 //return result
