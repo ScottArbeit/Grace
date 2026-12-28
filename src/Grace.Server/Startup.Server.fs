@@ -18,7 +18,6 @@ open Grace.Server.Middleware
 open Grace.Server.ReminderService
 open Grace.Server.Security
 open Grace.Server.Security.TestAuth
-open Grace.Shared.Converters
 open Grace.Shared.Parameters
 open Grace.Shared.Parameters.Library
 open Grace.Types.Automation
