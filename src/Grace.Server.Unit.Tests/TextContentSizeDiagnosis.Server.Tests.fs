@@ -140,18 +140,13 @@ type TextContentSizeDiagnosisTests() =
             do! expectFailure typeof<InvalidDataException> (fun () -> enumerate [| [| [||] |] |])
         }
 
-    /// Rejects one immutable ID carrying conflicting declarations across pages.
-    [<TestCase("length")>]
-    member _.``conflicting retained identity returns no quantity``(field: string) =
+    /// Rejects conflicting UTF-8 byte lengths for the same immutable ID across pages.
+    [<Test>]
+    member _.``conflicting retained identity returns no quantity``() =
         let first = description "identity" "é🙂"
         let original = first.TextContent.Value
 
-        let changed =
-            if field = "length" then
-                { original with Utf8ByteLength = 7L }
-            else
-                { original with Blake3Hash = String.replicate 64 "a" }
-
+        let changed = { original with Utf8ByteLength = 7L }
         let second = { first with TextContent = Some changed }
 
         expectFailure typeof<InvalidDataException> (fun () ->

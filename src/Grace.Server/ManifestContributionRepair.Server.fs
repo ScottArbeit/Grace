@@ -318,6 +318,43 @@ module ManifestContributionRepair =
             |> Seq.toArray
             |> Ok
 
+    /// Splits a valid plan into the actions a repair may run and the actions it refuses (#1159). A count above its
+    /// relationships can mean that a retried Save counted the manifest twice, or that a Save has counted it and not yet
+    /// written its relationship. Nothing Grace stores tells these apart, so the repair never lowers a count. It also leaves
+    /// that manifest's relationships alone. Writing a missing one would stop a Save that has not counted yet from counting.
+    let private splitRefused (report: ManifestContributionDiagnosisReport) (plan: RepairMutation array) =
+        let refusedCounters =
+            report.CountEvidence
+            |> Array.choose (fun evidence ->
+                match evidence.StoredCount, evidence.RebuiltCount, counterFromEvidence evidence with
+                | Some stored, Some rebuilt, Ok counter when rebuilt < stored -> Some counter
+                | _ -> None)
+
+        let isRefused mutation =
+            match mutation.Target with
+            | RepairMutationTarget.Counter (counter, _) -> refusedCounters |> Array.contains counter
+            | RepairMutationTarget.Relationship (ExactRelationship.DirectoryVersionManifest relationship) ->
+                refusedCounters
+                |> Array.contains
+                    { RepositoryId = relationship.RepositoryId; StoragePoolId = relationship.StoragePoolId; ManifestAddress = relationship.ManifestAddress }
+            | RepairMutationTarget.Relationship _ -> false
+
+        let refused, permitted = plan |> Array.partition isRefused
+        permitted, refused
+
+    /// Tells the operator which counts were not lowered and why.
+    let private refusalMessage (refused: RepairMutation array) =
+        let counters =
+            refused
+            |> Array.choose (fun mutation ->
+                match mutation.Target with
+                | RepairMutationTarget.Counter _ -> Some mutation.Action.Identity
+                | RepairMutationTarget.Relationship _ -> None)
+
+        let identities = String.Join(", ", counters)
+
+        $"Refused to lower the count for {identities}. Grace cannot establish that no Save has counted the manifest and not yet written its relationship, so the repair left each manifest's count and relationships unchanged."
+
     /// Returns the source actor facts that must remain byte-for-byte stable during one signed execution.
     let private sourceFacts (report: ManifestContributionDiagnosisReport) =
         report.ActorFacts
@@ -580,7 +617,7 @@ module ManifestContributionRepair =
             return ()
         }
 
-    /// Applies one atomic positive logical count replacement after immediate actor rereads match signed evidence.
+    /// Applies one atomic logical count increase after immediate actor rereads match signed evidence.
     let internal reconcileCounterWith
         (dependencies: CounterReconciliationDependencies)
         (signedReport: ManifestContributionDiagnosisReport)
@@ -710,7 +747,8 @@ module ManifestContributionRepair =
             Message = message
         }
 
-    /// Executes each distinct signed action at most once, then runs one final bounded diagnosis.
+    /// Executes each distinct permitted action at most once, then runs one final bounded diagnosis. A repair that refuses to
+    /// lower a count never reports VerifiedComplete.
     let internal repairWith
         (dependencies: RepairDependencies)
         generatedAt
@@ -724,7 +762,8 @@ module ManifestContributionRepair =
             match selectorFromTarget report.Target, buildPlan report with
             | Error error, _
             | _, Error error -> return result generatedAt report execute Array.empty Array.empty RepairOutcome.FailedRetain error
-            | Ok selector, Ok proposed ->
+            | Ok selector, Ok plan ->
+                let proposed, refused = splitRefused report plan
                 let applied = ResizeArray<RepairMutation>()
                 let mutable terminal: ManifestContributionRepairReport option = None
 
@@ -745,7 +784,7 @@ module ManifestContributionRepair =
                             )
                     elif not execute then
                         let outcome =
-                            if proposed.Length = 0
+                            if plan.Length = 0
                                && initialCurrent.Outcome = DiagnosisOutcome.VerifiedComplete then
                                 RepairOutcome.VerifiedComplete
                             else
@@ -760,8 +799,10 @@ module ManifestContributionRepair =
                                     proposed
                                     Array.empty
                                     outcome
-                                    (if proposed.Length = 0 then
+                                    (if outcome = RepairOutcome.VerifiedComplete then
                                          "Dry run verified that no repair action is required."
+                                     elif proposed.Length = 0 then
+                                         "Dry run found no action this repair can take, and the diagnosis is incomplete."
                                      else
                                          "Dry run produced the bounded ordered repair plan and performed zero writes.")
                             )
@@ -790,10 +831,13 @@ module ManifestContributionRepair =
                                 | Ok currentPlan ->
                                     let expectedRemaining = proposed[index..] |> Array.map actionKey
 
-                                    let actualRemaining = currentPlan |> Array.map actionKey
+                                    let currentProposed, currentRefused = splitRefused current currentPlan
+                                    let actualRemaining = currentProposed |> Array.map actionKey
 
                                     if sourceFacts current <> sourceFacts report
-                                       || actualRemaining <> expectedRemaining then
+                                       || actualRemaining <> expectedRemaining
+                                       || Array.map actionKey currentRefused
+                                          <> Array.map actionKey refused then
                                         terminal <-
                                             Some(
                                                 result
@@ -844,7 +888,8 @@ module ManifestContributionRepair =
                             let finalPlan = buildPlan finalCurrent
 
                             let verified =
-                                sourceFacts finalCurrent = sourceFacts report
+                                refused.Length = 0
+                                && sourceFacts finalCurrent = sourceFacts report
                                 && finalCurrent.Outcome = DiagnosisOutcome.VerifiedComplete
                                 && (match finalPlan with
                                     | Ok actions -> actions.Length = 0
@@ -893,7 +938,11 @@ module ManifestContributionRepair =
                                 $"Repair failed after preserving the confirmed applied prefix; run a fresh diagnosis: {ex.Message}"
                         )
 
-                let completed = terminal.Value
+                let completed =
+                    if refused.Length = 0 then
+                        terminal.Value
+                    else
+                        { terminal.Value with Message = $"{terminal.Value.Message} {refusalMessage refused}" }
 
                 let terminalOutcome =
                     match completed.Outcome with

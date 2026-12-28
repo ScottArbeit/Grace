@@ -9,21 +9,11 @@ open Grace.Shared.Constants
 open Grace.Shared.Utilities
 open Grace.Types.Common
 open Microsoft.Azure.Cosmos
-open Microsoft.Extensions.Caching.Memory
-open Microsoft.Extensions.ObjectPool
 open Microsoft.Extensions.Logging
 open Orleans
 open System
-open System.Text
 open System.Collections.Concurrent
 open System.Collections.Generic
-open Azure.Storage.Blobs.Models
-open NodaTime.Serialization.SystemTextJson
-open MessagePack
-open MessagePack.Resolvers
-open MessagePack.FSharp
-open MessagePack.NodaTime
-open MessagePack.Resolvers
 
 open Grace.Shared.AzureEnvironment
 
@@ -46,6 +36,9 @@ module Context =
 
     /// Cosmos client instance
     let mutable internal cosmosClient: CosmosClient = null
+
+    /// Only the client configured by Grace Server for its local emulator may use ordinary Gateway reads.
+    let mutable internal localEmulatorClient: CosmosClient = null
 
     /// Setter for Cosmos client
     let setCosmosClient (client: CosmosClient) = cosmosClient <- client

@@ -71,9 +71,6 @@ module ReviewCommand =
 
         let note = new Option<string>("--note", Required = false, Description = "Optional note for the resolution.", Arity = ArgumentArity.ExactlyOne)
 
-        let chapterId =
-            new Option<string>("--chapter", Required = false, Description = "Chapter ID <Sha256Hash> for targeted deepening.", Arity = ArgumentArity.ExactlyOne)
-
         let candidateId =
             new Option<string>(
                 "--candidate",
@@ -91,14 +88,6 @@ module ReviewCommand =
                 [| "-f" |],
                 Required = true,
                 Description = "Write exported report content to this file path.",
-                Arity = ArgumentArity.ExactlyOne
-            )
-
-        let targetBranch =
-            new Option<string>(
-                "--target-branch",
-                Required = false,
-                Description = "Target branch ID or name for review inbox.",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -263,7 +252,7 @@ module ReviewCommand =
             CorrelationId = graceIds.CorrelationId
         )
 
-    /// Normalizes Grace ids for review report for output by keeping explicit scope values and clearing implicit child scopes.
+    /// Puts report sections, entries, source states, and diagnostics in a repeatable order. Entry values keep the server's ranking.
     let internal normalizeReviewReportForOutput (report: ReviewReportResult) =
         let normalized = ReviewReportResult()
         normalized.ReviewReportSchemaVersion <- report.ReviewReportSchemaVersion
@@ -292,7 +281,7 @@ module ReviewCommand =
                     |> List.map (fun entry ->
                         let normalizedEntry = ReviewReportEntry()
                         normalizedEntry.Key <- entry.Key
-                        normalizedEntry.Values <- entry.Values |> List.sort
+                        normalizedEntry.Values <- entry.Values
                         normalizedEntry)
 
                 normalizedSection.Diagnostics <- section.Diagnostics |> List.sort
@@ -372,25 +361,6 @@ module ReviewCommand =
                 AnsiConsole.MarkupLine($"[bold]Summary:[/] {Markup.Escape(notes.Summary)}")
 
             AnsiConsole.MarkupLine($"[bold]Chapters:[/] {notes.Chapters.Length}  [bold]Findings:[/] {notes.Findings.Length}")
-
-    /// Routes the inbox command from parsed options through validation, the SDK call, and result rendering.
-    let private inboxHandler (parseResult: ParseResult) =
-        task {
-            let graceError = GraceError.Create "Review inbox is not implemented yet." (getCorrelationId parseResult)
-
-            return Error graceError
-        }
-
-    /// Executes the inbox command by binding ParseResult values to the SDK request and CLI output contract.
-    type Inbox() =
-        inherit AsynchronousCommandLineAction()
-
-        /// Runs the asynchronous inbox action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
-            task {
-                let! result = inboxHandler parseResult
-                return result |> renderOutput parseResult
-            }
 
     /// Routes the open command from parsed options through validation, the SDK call, and result rendering.
     let private openHandler (parseResult: ParseResult) =
@@ -579,54 +549,19 @@ module ReviewCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Routes the deepen command from parsed options through validation, the SDK call, and result rendering.
-    let private deepenHandler (parseResult: ParseResult) =
-        task {
-            try
-                if parseResult |> verbose then printParseResult parseResult
-                let graceIds = parseResult |> getNormalizedIdsAndNames
+    /// Prints a fetched report as Markdown for human output, and returns it in the JSON export's order for JSON output.
+    let internal completeReportShow (parseResult: ParseResult) (result: GraceResult<ReviewReportResult>) =
+        match result with
+        | Ok returnValue ->
+            if
+                not (parseResult |> json)
+                && not (parseResult |> silent)
+            then
+                let markdown = renderReviewReportMarkdown returnValue.ReturnValue
+                Console.WriteLine(markdown)
 
-                let promotionSetIdRaw =
-                    parseResult.GetValue(Options.promotionSetId)
-                    |> Option.ofObj
-                    |> Option.defaultValue String.Empty
-
-                match tryParseGuid promotionSetIdRaw ReviewError.InvalidPromotionSetId parseResult with
-                | Error error -> return Error error
-                | Ok promotionSetId ->
-                    let chapterId =
-                        parseResult.GetValue(Options.chapterId)
-                        |> Option.ofObj
-                        |> Option.defaultValue String.Empty
-
-                    let parameters =
-                        Parameters.Review.DeepenReviewParameters(
-                            PromotionSetId = promotionSetId.ToString(),
-                            ChapterId = chapterId,
-                            OwnerId = graceIds.OwnerIdString,
-                            OwnerName = graceIds.OwnerName,
-                            OrganizationId = graceIds.OrganizationIdString,
-                            OrganizationName = graceIds.OrganizationName,
-                            RepositoryId = graceIds.RepositoryIdString,
-                            RepositoryName = graceIds.RepositoryName,
-                            CorrelationId = graceIds.CorrelationId
-                        )
-
-                    return! Review.Deepen(parameters)
-            with
-            | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
-        }
-
-    /// Executes the deepen command by binding ParseResult values to the SDK request and CLI output contract.
-    type Deepen() =
-        inherit AsynchronousCommandLineAction()
-
-        /// Runs the asynchronous deepen action when System.CommandLine dispatches the parsed command.
-        override _.InvokeAsync(parseResult: ParseResult, _: CancellationToken) : Task<int> =
-            task {
-                let! result = deepenHandler parseResult
-                return result |> renderOutput parseResult
-            }
+            Ok { returnValue with ReturnValue = normalizeReviewReportForOutput returnValue.ReturnValue }
+        | Error error -> Error error
 
     /// Routes the report show command from parsed options through validation, the SDK call, and result rendering.
     let private reportShowHandler (parseResult: ParseResult) =
@@ -640,18 +575,7 @@ module ReviewCommand =
                 | Ok candidateId ->
                     let parameters = buildCandidateProjectionParameters graceIds candidateId
                     let! result = Review.GetReviewReport(parameters)
-
-                    match result with
-                    | Ok returnValue ->
-                        if
-                            not (parseResult |> json)
-                            && not (parseResult |> silent)
-                        then
-                            let markdown = renderReviewReportMarkdown returnValue.ReturnValue
-                            Console.WriteLine(markdown)
-
-                        return Ok returnValue
-                    | Error error -> return Error error
+                    return completeReportShow parseResult result
             with
             | ex -> return Error(GraceError.Create $"{ExceptionResponse.Create ex}" (getCorrelationId parseResult))
         }
@@ -767,16 +691,6 @@ module ReviewCommand =
 
         let reviewCommand = new Command("review", Description = "Promotion-set review operations plus candidate report output.")
 
-        let inboxCommand = new Command("inbox", Description = "Show review inbox (stub).")
-
-        inboxCommand
-        |> addOption Options.targetBranch
-        |> addCommonOptions
-        |> ignore
-
-        inboxCommand.Action <- new Inbox()
-        reviewCommand.Subcommands.Add(inboxCommand)
-
         let openCommand = new Command("open", Description = "Open review notes for a promotion set.")
 
         openCommand
@@ -808,15 +722,6 @@ module ReviewCommand =
 
         resolveCommand.Action <- new Resolve()
         reviewCommand.Subcommands.Add(resolveCommand)
-
-        let deepenCommand =
-            new Command("deepen", Description = "Request deeper analysis (stub).")
-            |> addOption Options.promotionSetId
-            |> addOption Options.chapterId
-            |> addCommonOptions
-
-        deepenCommand.Action <- new Deepen()
-        reviewCommand.Subcommands.Add(deepenCommand)
 
         let reportCommand = new Command("report", Description = "Generate candidate-first unified review reports.")
 

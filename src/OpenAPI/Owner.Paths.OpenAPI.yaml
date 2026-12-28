@@ -24,6 +24,8 @@
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -51,6 +53,8 @@
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -72,7 +76,7 @@
                 summary: Set owner type
                 value:
                   <<: *ownerBaseExample
-                  OwnerType: Public
+                  OwnerType: public
       responses:
         '200':
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
@@ -99,7 +103,7 @@
                 summary: Set owner search visibility
                 value:
                   <<: *ownerBaseExample
-                  SearchVisibility: Visible
+                  SearchVisibility: visible
       responses:
         '200':
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
@@ -185,6 +189,8 @@
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -210,6 +216,8 @@
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -237,5 +245,7 @@
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'

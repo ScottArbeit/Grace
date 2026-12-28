@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum DifferenceType {
-    #[serde(rename = "Add")]
+    #[serde(rename = "add")]
     Add,
-    #[serde(rename = "Change")]
+    #[serde(rename = "change")]
     Change,
-    #[serde(rename = "Delete")]
+    #[serde(rename = "delete")]
     Delete,
 
 }
@@ -26,9 +26,9 @@ pub enum DifferenceType {
 impl std::fmt::Display for DifferenceType {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::Add => write!(f, "Add"),
-            Self::Change => write!(f, "Change"),
-            Self::Delete => write!(f, "Delete"),
+            Self::Add => write!(f, "add"),
+            Self::Change => write!(f, "change"),
+            Self::Delete => write!(f, "delete"),
         }
     }
 }

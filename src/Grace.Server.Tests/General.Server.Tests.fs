@@ -13,14 +13,9 @@ open System.Threading
 open System.Threading.Tasks
 open Grace.Types.Common
 open Grace.Types
-open FSharp.Control
-open Grace.Shared.Validation.Errors
 
 /// Groups shared helpers for common.
 module Common =
-    let okResult: Result<unit, TestError> = Result.Ok()
-    let errorResult: Result<unit, TestError> = Result.Error TestError.TestFailed
-
     /// Tries to resolve get guid property without failing the caller.
     let tryGetGuidProperty (value: obj) =
         let mutable parsed = Guid.Empty
@@ -81,7 +76,6 @@ module Services =
     let mutable serviceBusTestSubscription = String.Empty
     let mutable graceServerBaseAddress = String.Empty
     let mutable testUserId = String.Empty
-    let mutable testUserClaims: string list = []
 
     /// Defines log to test console behavior for the surrounding tests used by the server integration general scenario.
     let logToTestConsole (message: string) =
@@ -181,7 +175,6 @@ type Setup() =
             serviceBusTopic <- hostState.ServiceBusTopic
             serviceBusServerSubscription <- hostState.ServiceBusServerSubscription
             serviceBusTestSubscription <- hostState.ServiceBusTestSubscription
-            testUserClaims <- [ "engineering"; "contributors" ]
 
             Client.DefaultRequestHeaders.Add("x-grace-user-id", testUserId)
 
@@ -317,10 +310,7 @@ type Setup() =
 
                 match Environment.GetEnvironmentVariable("GRACE_TEST_SERVER_CLEANUP") with
                 | value when not (String.IsNullOrWhiteSpace value) -> isTruthyEnvironmentValue value
-                | _ ->
-                    match Environment.GetEnvironmentVariable("GRACE_TEST_CLEANUP") with
-                    | value when not (String.IsNullOrWhiteSpace value) -> isTruthyEnvironmentValue value
-                    | _ -> false
+                | _ -> false
 
             /// Tries to resolve post without failing the caller.
             let tryPost (label: string) (path: string) (content: HttpContent) =

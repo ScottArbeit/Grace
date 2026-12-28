@@ -1233,12 +1233,9 @@ type StartupSummaryDiagnosticsTests() =
         Assert.That(failure.InnerException, Is.InstanceOf<TimeoutException>())
         Assert.That(message, Does.StartWith("Grace-server HTTP readiness failed. Contained child capture, not Aspire ingestion"))
 
-        // The wait records its own first timeout as the last error before its final one, so the 503 comes through nested.
         Assert.That(
             message,
-            Does.Contain(
-                $"Error: Timed out waiting for Grace.Server HTTP readiness. Last error: Timed out waiting for Grace.Server HTTP readiness. Last error: Status 503 ServiceUnavailable{Environment.NewLine}Env: "
-            )
+            Does.Contain($"Error: Timed out waiting for Grace.Server HTTP readiness. Last error: Status 503 ServiceUnavailable{Environment.NewLine}Env: ")
         )
 
         Assert.That(failure.InnerException.Message, Does.EndWith("Last error: Status 503 ServiceUnavailable"))

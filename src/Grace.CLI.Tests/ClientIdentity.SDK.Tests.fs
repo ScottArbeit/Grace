@@ -372,3 +372,63 @@ type NotFoundResponseSdkTests() =
 
         Assert.That(error.Error, Is.EqualTo "Server endpoint repository/get not found.")
         Assert.That(error.CorrelationId, Is.EqualTo "client-correlation")
+
+/// Covers how the SDK reads a refused POST from Grace Server (#1726). Each response is built in memory, so no request is sent.
+[<Parallelizable(ParallelScope.All)>]
+type RefusedPostResponseSdkTests() =
+
+    /// Reads a response the way postServer does and returns its error.
+    let readError (statusCode: HttpStatusCode) (body: string) =
+        task {
+            use response = new HttpResponseMessage(statusCode, Content = new StringContent(body))
+
+            match! Common.readPostResponse<string> "client-correlation" "repository/create" (NodaTime.Duration.FromMilliseconds 5.0) response with
+            | Error error -> return error
+            | Ok _ -> return failwith "Expected a refused response."
+        }
+
+    /// A refused command shows only the server's message, and the server's properties stay readable.
+    [<Test>]
+    member _.``a 400 with a Grace error body keeps the server's message and properties``() =
+        task {
+            let message = "The repository name is already in use."
+            let missingId = Guid.NewGuid()
+
+            let serverError =
+                (GraceError.Create message "server-correlation")
+                    .enhance ("ServerProperty", "server value")
+                |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo [ missingId ]
+
+            let! error = readError HttpStatusCode.BadRequest (serialize serverError)
+
+            Assert.That(error.Error, Is.EqualTo message)
+            Assert.That(error.CorrelationId, Is.EqualTo "server-correlation")
+            Assert.That($"""{error.Properties["ServerProperty"]}""", Is.EqualTo "server value")
+            Assert.That(Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error, Is.EqualTo [| missingId |])
+            Assert.That($"""{error.Properties["StatusCode"]}""", Is.EqualTo "BadRequest")
+            Assert.That($"""{error.Properties["ServerResponseTime"]}""", Is.EqualTo "5.000 ms")
+        }
+
+    /// A 400 that isn't a GraceError, even one that is valid JSON, still shows the body.
+    [<TestCase("The request could not be read.")>]
+    [<TestCase("""{"title":"One or more validation errors occurred."}""")>]
+    [<TestCase("""{"Error":""}""")>]
+    [<TestCase("{}")>]
+    [<TestCase("null")>]
+    member _.``a 400 without a Grace error body shows the body text``(body: string) =
+        task {
+            let! error = readError HttpStatusCode.BadRequest body
+
+            Assert.That(error.Error, Is.EqualTo body)
+            Assert.That(error.CorrelationId, Is.EqualTo "client-correlation")
+            Assert.That($"""{error.Properties["StatusCode"]}""", Is.EqualTo "BadRequest")
+        }
+
+    /// A 404 for an unknown route names the route and never repeats the body.
+    [<Test>]
+    member _.``a 404 without a Grace error body does not show the body text``() =
+        task {
+            let! error = readError HttpStatusCode.NotFound "unexpected body"
+
+            Assert.That(error.Error, Is.EqualTo "Server endpoint repository/create not found.")
+        }

@@ -170,6 +170,9 @@ try {
         $hashPaths = @($hashes.path)
         Assert-True (-not (Compare-Object $hashPaths @($hashPaths | Sort-Object) -SyncWindow 0)) 'hash paths should be deterministic'
         $publishedRun = Get-Content (Join-Path $output 'run.json') -Raw | ConvertFrom-Json
+        $summary = Get-Content (Join-Path $output 'summary.json') -Raw | ConvertFrom-Json
+        Assert-True ($summary.groupedOutcome.assertionCount -eq 9) 'the published summary should include 9 grouped assertions'
+        Assert-True ($summary.assertionTotals.total -eq 102) 'the published summary should include 102 assertions in total'
         Assert-True ($publishedRun.command -ceq (Get-McaInvocationCommand $output)) 'command should record the actual absolute invocation'
         Assert-True ($publishedRun.outputDirectory -ceq [IO.Path]::GetFullPath($output)) 'run output should record the resolved absolute destination'
         Assert-True ($publishedRun.localClaims.Count -eq 10) 'local claim set should be explicit and exact'

@@ -17,7 +17,7 @@ module internal ApplyFailure =
 
     /// Match the activity after its 16-digit span ID. Nested scopes may quote other traces.
     let private isApplyError (trace: string) (line: string) =
-        let marker = "An unhandled exception occurred in the ValidateIdsMiddleware middleware. [Scope: SpanId:"
+        let marker = "An unhandled exception occurred while handling the request. [Scope: SpanId:"
         let index = line.IndexOf(marker, StringComparison.Ordinal)
         let traceStart = index + marker.Length + 16
 

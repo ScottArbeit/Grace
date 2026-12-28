@@ -256,7 +256,7 @@ module WebhookApprovalCommandTests =
             else
                 Task.FromResult(Error(GraceError.Create "stale promotion set id" "corr"))
 
-        match PromotionSetCommand.listPromotionSetsWith getQueueStatus getPromotionSet parseResult
+        match PromotionSetCommand.listPromotionSetsWith (fun _ -> failwith "unexpected Branch lookup") getQueueStatus getPromotionSet parseResult
               |> fun task -> task.GetAwaiter().GetResult()
             with
         | Error error ->
