@@ -86,6 +86,8 @@
     <Compile Include="UploadSession.Progress.Actor.Tests.fs" />
     <Compile Include="Library.Actor.Tests.fs" />
     <Compile Include="UploadSession.CleanupReminder.Actor.Tests.fs" />
+    <!-- Exercise the internal daily calculation with the meter's delivered rows. -->
+    <Compile Include="..\Grace.Operations.Data\StorageByteTime.fs" Link="StorageByteTime.fs" />
     <Compile Include="RepositoryStorageMeter.Actor.Tests.fs" />
     <Compile Include="StorageUsage.Server.Tests.fs" />
     <Compile Include="OrganizationDailyUsage.Server.Tests.fs" />

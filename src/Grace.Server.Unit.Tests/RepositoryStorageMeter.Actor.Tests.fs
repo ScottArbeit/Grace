@@ -14,6 +14,7 @@ open System.Threading.Tasks
 
 module MeterCounter = Grace.Actors.RepositoryContentCounter
 module Meter = Grace.Actors.RepositoryStorageMeter
+module ByteTime = Grace.Operations.Data.StorageByteTime
 
 /// Records the messages one component logs.
 type internal MeterTestLogger() =
@@ -432,6 +433,7 @@ type RepositoryStorageMeterTests() =
     /// held. Delivery fails before the ledger commits, after it commits, or at the meter's own write. The next sweep reads
     /// the counter's stored document again and must send both signed changes with their original instants. The in-memory
     /// ledger follows the SQL insert's rule: an exact replay adds nothing and a different payload for a stored key fails.
+    /// A missing pair must not look like an idle day. Losing an acknowledgement must not double the 400 byte-seconds.
     [<TestCase("sql")>]
     [<TestCase("lost")>]
     [<TestCase("persist")>]
@@ -481,6 +483,35 @@ type RepositoryStorageMeterTests() =
             let faults = HashSet [ failure ]
             let deliveries = List<string>()
             let ledger = Dictionary<string * string * int64, int64 * Instant>()
+
+            // Keep the original pending pair so releasing the counter cannot make an empty ledger look complete.
+            let expected = (load ()).PendingMeterChanges
+
+            /// Models coverage only for this one counter with a known zero opening and two expected changes.
+            let usage () =
+                let delivered =
+                    expected
+                    |> List.forall (fun change ->
+                        match ledger.TryGetValue((storagePoolId, manifestAddress, change.Revision)) with
+                        | true, value -> value = (change.LogicalBytesDelta, change.RecordedAt)
+                        | _ -> false)
+
+                let changes: ByteTime.StorageChange list =
+                    [
+                        for KeyValue((_, _, revision), (delta, instant)) in ledger ->
+                            {
+                                Revision = revision
+                                LogicalBytesDelta = delta
+                                RecordedAtSeconds = instant.ToUnixTimeSeconds()
+                                RecordedAtNanoseconds = instant.InUtc().NanosecondOfSecond
+                            }
+                    ]
+
+                let history: ByteTime.CounterHistory = { Opening = Some { AtRevision = 0L; RetainedBytes = 0L }; Changes = changes }
+                ByteTime.calculateDay (DateOnly(2026, 12, 12)) delivered [ history ]
+
+            let tenSeconds = ByteTime.Known 400_000_000_000I
+            Assert.That(usage (), Is.EqualTo ByteTime.Unknown)
 
             /// Commits one encoded batch as the SQL statement does, or changes nothing.
             let commit (payload: string) =
@@ -547,6 +578,7 @@ type RepositoryStorageMeterTests() =
 
             let! _ = Assert.ThrowsAsync<TimeoutException>(fun () -> sweep () :> Task)
             Assert.That(ledger.Count, Is.EqualTo(if failure = "sql" then 0 else 2))
+            Assert.That(usage (), Is.EqualTo(if failure = "sql" then ByteTime.Unknown else tenSeconds))
             Assert.That(document.Value, Is.EqualTo stored, "A failed delivery must leave the stored counter unchanged.")
             Assert.That((load ()).PendingMeterChangeCount, Is.EqualTo 2, "The pending query must still find a pair that sums to zero.")
 
@@ -557,6 +589,7 @@ type RepositoryStorageMeterTests() =
             Assert.That(ledger.Count, Is.EqualTo 2)
             Assert.That(ledger[(storagePoolId, manifestAddress, 1L)], Is.EqualTo((40L, retainedAt)))
             Assert.That(ledger[(storagePoolId, manifestAddress, 2L)], Is.EqualTo((-40L, releasedAt)))
+            Assert.That(usage (), Is.EqualTo tenSeconds)
             Assert.That(persisted.Value.RetainedManifestBytes, Is.Zero)
             Assert.That(persisted.Value.AppliedChanges, Is.Empty)
             Assert.That((load ()).PendingMeterChanges, Is.Empty)
