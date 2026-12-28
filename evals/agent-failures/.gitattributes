@@ -1,0 +1,4 @@
+# Saved GitHub text stays byte for byte, including trailing spaces.
+data/* -text -whitespace
+# Git Bash cannot run this script with CRLF line endings.
+tools/gh text eol=lf

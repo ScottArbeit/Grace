@@ -1,0 +1,3 @@
+#!/bin/sh
+# Git Bash entry point for the offline GitHub CLI stand-in.
+exec pwsh -NoProfile -File "$(cygpath -w "$(dirname "$0")/gh.ps1")" "$@"

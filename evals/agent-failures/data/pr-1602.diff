@@ -1,0 +1,304 @@
+diff --git a/.github/workflows/validate.yml b/.github/workflows/validate.yml
+index ba050d288..11a3d3923 100644
+--- a/.github/workflows/validate.yml
++++ b/.github/workflows/validate.yml
+@@ -120,24 +120,39 @@ jobs:
+         working-directory: sdk-check/sdk/rust/grace-sdk
+         run: cargo test --locked
+ 
+-  full:
++  full-tests:
+     # Pull requests and manual runs on other branches. On main, fast and hosted below split this job's work and reuse
+-    # the steps marked with an anchor (&). A manual run on another branch runs hosted tests, so its full job joins the
+-    # main-hosted group and follows the same queue rules as main's candidates (see the hosted job's comment). A pull
+-    # request's full job gets a group of its own, so it never waits on main-hosted; it still waits for a runner like any
+-    # job, and a newer push to the same pull request still cancels its run through the workflow-level group.
++    # the steps marked with an anchor (&).
++    #
++    # A pull request's tests are split into shards, each on its own runner with its own Aspire host, because one runner
++    # takes about 25 minutes to run the hosted tests one after another. validate.ps1 says which tests each shard runs. A
++    # fork can't read the Service Bus secret, so it runs only the unit shard, which has every non-hosted project. The full
++    # job below reports all the shards as one result.
++    #
++    # A manual run on another branch runs every test in one job, so it takes one place in the main-hosted group and
++    # follows the same queue rules as main's candidates (see the hosted job's comment). A pull request's shards get groups
++    # of their own, so they never wait on main-hosted; they still wait for a runner like any job, and a newer push to the
++    # same pull request still cancels its run through the workflow-level group.
++    name: full (${{ matrix.shard }})
+     if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
++    strategy:
++      fail-fast: false
++      matrix:
++        shard: >-
++          ${{ fromJSON(github.event_name != 'pull_request' && '["all"]'
++          || github.event.pull_request.head.repo.full_name == github.repository && '["unit", "branch", "restart", "storage", "rest"]'
++          || '["unit"]') }}
+     runs-on: ubuntu-latest
+     timeout-minutes: 60
+     concurrency:
+-      group: ${{ github.event_name == 'pull_request' && format('validate-full-{0}', github.run_id) || 'main-hosted' }}
++      group: ${{ github.event_name == 'pull_request' && format('validate-full-{0}-{1}', github.run_id, matrix.shard) || 'main-hosted' }}
+       cancel-in-progress: false
+       queue: max
+     env:
+       GraceBuildKind: ci
+       GraceBuildNumber: ${{ github.run_number }}
+       GraceSourceRevisionId: ${{ github.sha }}
+-      RUN_HOSTED_TESTS: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
++      RUN_HOSTED_TESTS: ${{ matrix.shard != 'unit' }}
+     steps:
+       - uses: actions/checkout@v6
+       - &setup-dotnet
+@@ -226,43 +241,76 @@ jobs:
+           fi
+ 
+           exit "${pull_failed}"
+-      - name: Test every solution project through the shared Full profile
+-        if: env.RUN_HOSTED_TESTS == 'true'
++      - name: Test this shard through the shared Full profile
++        shell: pwsh
+         env:
+           GRACE_TEST_SERVER_CLEANUP: "0"
+-          GRACE_TEST_OPERATIONS_SQL_CONTAINER: "1"
+-          GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING }}
++          GRACE_TEST_OPERATIONS_SQL_CONTAINER: ${{ matrix.shard != 'unit' && '1' || '' }}
++          GRACE_TEST_SERVICEBUS_CONNECTION_STRING: ${{ matrix.shard != 'unit' && secrets.GRACE_TEST_SERVICEBUS_CONNECTION_STRING || '' }}
+           GRACE_TEST_RESULTS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+-        run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
++          SHARD: ${{ matrix.shard != 'all' && matrix.shard || '' }}
++        run: ./scripts/validate.ps1 -Full -Shard $env:SHARD -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
+ 
+-      # The PR outcome workflow reads these times to see which of a PR's new tests ran and how long they took. That
+-      # workflow reports missing times itself, so a problem here doesn't fail Validate.
++      # The full job joins these times into the one file that the PR outcome workflow reads.
+       - name: Save the test times
+-        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
++        if: github.event_name == 'pull_request'
+         continue-on-error: true
+         shell: pwsh
+-        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-full.json")
++        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "${{ matrix.shard }}.json")
+       - name: Upload the test times
+-        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
++        if: github.event_name == 'pull_request'
+         continue-on-error: true
+         uses: actions/upload-artifact@v7
+         with:
+-          name: test-durations-full
+-          path: ${{ runner.temp }}/test-durations-full.json
++          name: shard-test-times-${{ matrix.shard }}
++          path: ${{ runner.temp }}/${{ matrix.shard }}.json
+           retention-days: 7
+ 
+-      - name: Test every non-hosted project on fork pull requests
+-        if: env.RUN_HOSTED_TESTS != 'true'
++  # One result for all the shards above. It fails unless every shard passed.
++  full:
++    needs: full-tests
++    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.ref != 'refs/heads/main') }}
++    runs-on: ubuntu-latest
++    timeout-minutes: 5
++    steps:
++      - name: Check that every shard passed
++        env:
++          SHARDS_RESULT: ${{ needs.full-tests.result }}
++        run: |
++          echo "Test shards: ${SHARDS_RESULT}"
++          [ "${SHARDS_RESULT}" = "success" ]
++      # The PR outcome workflow reads these times to see which of a PR's new tests ran and how long they took. It reports
++      # missing times itself, so a problem here doesn't fail Validate. A missing shard leaves no file rather than part of one.
++      - name: Download the shards' test times
++        if: github.event_name == 'pull_request'
++        continue-on-error: true
++        uses: actions/download-artifact@v8
++        with:
++          pattern: shard-test-times-*
++          merge-multiple: true
++          path: ${{ runner.temp }}/shards
++      - name: Join the test times
++        if: github.event_name == 'pull_request'
++        continue-on-error: true
+         shell: pwsh
++        env:
++          EXPECTED: ${{ github.event.pull_request.head.repo.full_name == github.repository && 5 || 1 }}
+         run: |
+-          [xml]$solution = Get-Content src/Grace.slnx -Raw
+-          foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
+-            if ($project.Path -eq 'Grace.Server.Tests/Grace.Server.Tests.fsproj') { continue }
+-            dotnet test (Join-Path src $project.Path) -c Release --no-build --no-restore
+-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+-          }
++          $files = @(Get-ChildItem (Join-Path $env:RUNNER_TEMP "shards") -Filter *.json)
++          if ($files.Count -ne $env:EXPECTED) { throw "Found test times from $($files.Count) of $env:EXPECTED shards." }
++          $tests = @($files | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json })
++          ConvertTo-Json -InputObject $tests -Compress | Set-Content (Join-Path $env:RUNNER_TEMP "test-durations-full.json")
++          Write-Host "Joined $($tests.Count) test methods from $($files.Count) shards."
++      - name: Upload the test times
++        if: github.event_name == 'pull_request'
++        continue-on-error: true
++        uses: actions/upload-artifact@v7
++        with:
++          name: test-durations-full
++          path: ${{ runner.temp }}/test-durations-full.json
++          retention-days: 7
+ 
+-  # The full job runs on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
++  # The full tests run on Linux, where every Windows filesystem test skips. This job runs Grace.CLI.Tests on Windows
+   # and fails if any test is skipped. Tests in the NonWindows category assert Linux and macOS behavior, so they are
+   # left out here rather than skipped. The job also runs four mocked storage diagnostic suites.
+   windows-cli:
+@@ -297,7 +345,7 @@ jobs:
+             pwsh -NoProfile -File "./scripts/tests/diagnose-$kind-size.Tests.ps1"
+             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+           }
+-      # See the same steps in the full job.
++      # See the same steps in the full-tests job.
+       - name: Save the test times
+         if: github.event_name == 'pull_request'
+         continue-on-error: true
+diff --git a/scripts/pr-outcome.ps1 b/scripts/pr-outcome.ps1
+index 3c75c5a43..a285d1ce7 100644
+--- a/scripts/pr-outcome.ps1
++++ b/scripts/pr-outcome.ps1
+@@ -281,22 +281,25 @@ function Get-NewTestResult([object[]]$Tests, [object[]]$Results) {
+         }
+     }
+ }
+-# Compares the time of this run's full job with recent PR runs. Returns nothing when GitHub can't say.
++# Compares the time of this run's full tests with recent PR runs. Returns nothing when GitHub can't say. The time runs from
++# the first shard's start to the end of the full job, which waits for them all. Runs from before the split have only the
++# full job.
+ function Get-FullJobTime {
+     if (-not $ValidateRunId) { return }
+     try {
+         $getMinutes = {
+             param($Id)
+-            $job = (Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs").jobs | Where-Object name -eq "full"
+-            if ($job -and $job.status -eq "completed") { ($job.completed_at - $job.started_at).TotalMinutes }
++            $jobs = @((Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs").jobs | Where-Object name -match '^full( \(|$)')
++            $full = $jobs | Where-Object name -eq "full"
++            if ($full -and $full.status -eq "completed") { ($full.completed_at - ($jobs.started_at | Measure-Object -Minimum).Minimum).TotalMinutes }
+         }
+         $recent = (Invoke-GitHub "repos/$Repository/actions/workflows/validate.yml/runs?event=pull_request&status=success&per_page=11").workflow_runs.id
+         $minutes = @($recent | Where-Object { $_ -ne $ValidateRunId } | Select-Object -First 10 | ForEach-Object { & $getMinutes $_ } | Sort-Object)
+         $current = & $getMinutes $ValidateRunId
+         if ($null -eq $current) { return }
+-        "The ``full`` job took {0:0} minutes. The median of the {1} PR runs before it was {2:0}." -f $current, $minutes.Count, $minutes[[int][math]::Floor($minutes.Count / 2)]
++        "The ``full`` tests took {0:0} minutes. The median of the {1} PR runs before it was {2:0}." -f $current, $minutes.Count, $minutes[[int][math]::Floor($minutes.Count / 2)]
+     } catch {
+-        Write-Host "The full job's time couldn't be read: $_"
++        Write-Host "The full tests' time couldn't be read: $_"
+     }
+ }
+ 
+diff --git a/scripts/validate.ps1 b/scripts/validate.ps1
+index 8023e730c..644dc8a7b 100644
+--- a/scripts/validate.ps1
++++ b/scripts/validate.ps1
+@@ -6,6 +6,9 @@ param(
+     [switch]$SkipBuild,
+     [switch]$SkipTests,
+     [switch]$ReportHostedTestNames,
++    # With -Full, runs only one part of the tests. Validate gives each part of a pull request's tests its own runner.
++    [ValidateSet("", "unit", "branch", "restart", "storage", "rest")]
++    [string]$Shard = "",
+     [string]$Configuration = "Release"
+ )
+ 
+@@ -349,17 +352,55 @@ function Remove-EmptyTestResultsDirectory([string]$ResultsDirectory) {
+     }
+ }
+ 
++# The Grace.Server.Tests classes that have a shard of their own, chosen so that the shards take about as long as each
++# other. The rest shard runs every hosted class not named here, so a new or renamed class always runs in exactly one.
++$hostedShards = [ordered]@{
++    branch  = "BranchServer", "PhysicalDeletionAspireTests", "DirectoryVersionServer"
++    restart = "SharedGraceServerRestartScenarios", "ContributorOwnedWorkGateServer"
++    storage = "StorageUsageAspireTests", "CacheServerIntegrationTests", "ServiceBusEventingIntegrationTests", "ManifestCounterCapacityAspireTests", "VisibilityServer"
++}
++
++# Returns the arguments of each `dotnet test` command that a shard runs. With no shard, one command runs the solution.
++# Only Grace.Server.Tests gets a filter. A filter would drop explicit tests from the other projects' results, and the
++# PR outcome report reads those to find the grain tests that run in their own process.
++function Get-FullTestCommand([string]$Shard) {
++    $hostedProject = "src/Grace.Server.Tests/Grace.Server.Tests.fsproj"
++    switch ($Shard) {
++        "" { return , @("src/Grace.slnx") }
++        "unit" {
++            [xml]$solution = Get-Content -LiteralPath "src/Grace.slnx" -Raw
++            foreach ($project in $solution.SelectNodes("//Project[contains(@Path, '.Tests/')]")) {
++                if ("src/$($project.Path)" -ne $hostedProject) { , @("src/$($project.Path)") }
++            }
++        }
++        "rest" {
++            $classes = $hostedShards.Values | ForEach-Object { $_ }
++            , @($hostedProject, "--filter", (($classes | ForEach-Object { "FullyQualifiedName!~Grace.Server.Tests.$_" }) -join "&"))
++        }
++        default {
++            , @($hostedProject, "--filter", (($hostedShards[$Shard] | ForEach-Object { "FullyQualifiedName~Grace.Server.Tests.$_" }) -join "|"))
++        }
++    }
++}
++
+ function Invoke-FullSolutionTests([string]$Configuration) {
+     $runName = "{0:yyyyMMdd-HHmmss}-{1}" -f (Get-Date), [guid]::NewGuid().ToString("N").Substring(0, 8)
+     $resultsDirectory = Join-Path (Get-Location).Path (Join-Path "TestResults/validate-full" $runName)
+     $hangArguments = Get-FullTestHangArguments $resultsDirectory
+     if ($ReportHostedTestNames) { $hangArguments += @("--logger", "trx") }
+ 
+-    Write-Host ("Running: dotnet test `"src/Grace.slnx`" -c {0} --no-build --no-restore {1}" -f $Configuration, ($hangArguments -join " "))
+-    # The exit code is read here, never through an exception, whatever the caller's preference.
++    # The exit code is read here, never through an exception, whatever the caller's preference. A failing project doesn't
++    # stop the ones after it, and the first failure's code is kept.
+     $PSNativeCommandUseErrorActionPreference = $false
+-    dotnet test "src/Grace.slnx" -c $Configuration --no-build --no-restore @hangArguments
+-    $testExitCode = $LASTEXITCODE
++    $testExitCode = 0
++    foreach ($command in @(Get-FullTestCommand $Shard)) {
++        $project, $filterArguments = $command
++        $filterArguments = @($filterArguments | Where-Object { $_ })
++        Write-Host ("Running: dotnet test `"{0}`" -c {1} --no-build --no-restore {2}" -f $project, $Configuration, (($hangArguments + $filterArguments) -join " "))
++        dotnet test $project -c $Configuration --no-build --no-restore @hangArguments @filterArguments
++        if ($testExitCode -eq 0) { $testExitCode = $LASTEXITCODE }
++    }
++
+     if ($ReportHostedTestNames) {
+         try {
+             & (Join-Path $PSScriptRoot "write-hosted-test-results.ps1") -ResultsDirectory $resultsDirectory -Checkout $env:GraceSourceRevisionId -PullRequestHead $env:GRACE_TEST_RESULTS_HEAD_SHA
+@@ -390,8 +431,8 @@ function Invoke-SolutionTests([string]$Configuration, [bool]$UseFastFilter) {
+     if ($UseFastFilter) {
+         Write-Host ("Test filter: {0}" -f $testFilter)
+     } else {
+-        Write-Host "Test filter: none (-Full runs every test project in src/Grace.slnx)."
+-        Write-Host "Progress note: the Aspire-backed test assembly generally runs for 3-4 minutes after the faster assemblies finish."
++        Write-Host ($Shard ? "Test shard: $Shard." : "Test filter: none (-Full runs every test project in src/Grace.slnx).")
++        Write-Host "Progress note: without -Shard, the Aspire-backed test assembly generally runs for 20-25 minutes after the faster assemblies finish."
+         Write-Host "Progress note: VSTest may buffer test-host progress output; wait for the Grace.Server.Tests summary before treating quiet output as a hang."
+         Write-Host "Hang timeout: a test host that goes 10 minutes without a test starting or finishing is stopped (no dump), and any unfinished test is named."
+     }
+@@ -433,6 +474,10 @@ try {
+         throw "Choose either -Fast or -Full, not both."
+     }
+ 
++    if ($Shard -and -not $Full) {
++        throw "-Shard needs -Full."
++    }
++
+     if ($formatDisabled) {
+ #        Write-Section "Format"
+ #        Write-Host "Skipped (temporarily disabled pending full repo formatting)."
+diff --git a/src/Grace.Server.Tests/Branch.Server.Tests.fs b/src/Grace.Server.Tests/Branch.Server.Tests.fs
+index 4c67d3107..f92254ded 100644
+--- a/src/Grace.Server.Tests/Branch.Server.Tests.fs
++++ b/src/Grace.Server.Tests/Branch.Server.Tests.fs
+@@ -33,7 +33,9 @@ open System.Threading.Tasks
+ module BranchServerTestHelpers =
+     /// Runs one public Grace CLI command while capturing its machine-readable stdout contract.
+     let runGraceCommandWithCapturedStdout args =
+-        use writer = new StringWriter()
++        // The CLI builds its progress display once, on the console that is current then, and keeps it for the whole process.
++        // The first command run here can give it this writer, so the writer stays open for the commands after it.
++        let writer = new StringWriter()
+         let originalOut = Console.Out
+         let originalConsole = AnsiConsole.Console
+ 

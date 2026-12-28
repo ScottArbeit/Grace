@@ -1,0 +1,1325 @@
+diff --git a/.github/workflows/pr-outcome.yml b/.github/workflows/pr-outcome.yml
+new file mode 100644
+index 000000000..d43cfb400
+--- /dev/null
++++ b/.github/workflows/pr-outcome.yml
+@@ -0,0 +1,147 @@
++name: PR outcome
++
++# Runs after Validate passes on a PR. It builds the PR with the current base branch and with the other PRs that are ready,
++# then says whether the PR can merge without Scott, needs his approval, or goes back to its worker. The result is a
++# commit status named "PR outcome" and one comment on the PR. CONTRIBUTING.md says who may merge on which result, and
++# scripts/pr-outcome.ps1 holds the rules. This is the trial in Issue #1563.
++#
++# GitHub always uses the workflow_run file from the default branch, and every job takes its scripts from there too. So a
++# PR can't change the rules it's judged by, and a change here takes effect only once it's on main.
++on:
++  workflow_run:
++    workflows: [Validate]
++    types: [completed]
++
++# Each commit of a PR keeps one run, and a newer run for that commit replaces it. The commit is in the group because
++# re-running Validate for an older commit would otherwise cancel the newest commit's run. An older commit's run can
++# therefore still be going when a newer one reports. The report job handles that.
++concurrency:
++  group: pr-outcome-${{ github.event.workflow_run.pull_requests[0].number || github.run_id }}-${{ github.event.workflow_run.head_sha }}
++  cancel-in-progress: true
++
++permissions: {}
++
++env:
++  PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
++  PR_HEAD: ${{ github.event.workflow_run.head_sha }}
++  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
++
++jobs:
++  start:
++    # A PR from a fork gets no outcome, so it needs Scott as before.
++    if: >-
++      ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' &&
++      github.event.workflow_run.head_repository.full_name == github.repository &&
++      github.event.workflow_run.pull_requests[0] != null }}
++    runs-on: ubuntu-latest
++    timeout-minutes: 5
++    # One PR at a time. When two PRs pass Validate together, the second one then sees that the first is pending.
++    concurrency:
++      group: pr-outcome-start
++      cancel-in-progress: false
++      queue: max
++    permissions:
++      contents: read
++      pull-requests: read
++      statuses: write
++    outputs:
++      ready: ${{ steps.start.outputs.ready }}
++      base: ${{ steps.start.outputs.base }}
++      others: ${{ steps.start.outputs.others }}
++    steps:
++      - uses: actions/checkout@v6
++        with:
++          ref: ${{ github.event.repository.default_branch }}
++          sparse-checkout: scripts
++          persist-credentials: false
++      - name: Mark the commit as pending and find the other ready PRs
++        id: start
++        shell: pwsh
++        env:
++          GH_TOKEN: ${{ github.token }}
++        run: ./scripts/pr-outcome.ps1 -Step Start -PullRequest $env:PR_NUMBER -Head $env:PR_HEAD -RunUrl $env:RUN_URL
++
++  # This job runs the PR's code, so its token can only read what Validate's token can.
++  build:
++    needs: start
++    if: needs.start.outputs.ready == 'true'
++    runs-on: ubuntu-latest
++    timeout-minutes: 45
++    permissions:
++      contents: read
++      packages: read
++    steps:
++      - uses: actions/checkout@v6
++        with:
++          ref: ${{ github.event.repository.default_branch }}
++          fetch-depth: 0
++          persist-credentials: false
++      - name: Setup .NET
++        uses: actions/setup-dotnet@v5
++        with:
++          global-json-file: global.json
++      - name: Build the PR with its base branch and with the other ready PRs
++        shell: pwsh
++        env:
++          BASE: ${{ needs.start.outputs.base }}
++          OTHERS: ${{ needs.start.outputs.others }}
++          NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
++        run: |
++          # The script moves this checkout to other commits, so run a copy of it from outside.
++          $script = Copy-Item ./scripts/build-pr-evidence.ps1 $env:RUNNER_TEMP -PassThru
++          & $script -Base $env:BASE -Head $env:PR_HEAD -OthersJson $env:OTHERS -OutputDirectory (Join-Path $env:RUNNER_TEMP "pr-build")
++      - uses: actions/upload-artifact@v7
++        with:
++          name: pr-build
++          path: ${{ runner.temp }}/pr-build
++          retention-days: 7
++
++  # This job can write to the PR. It never runs the PR's code, and reads the files from the other jobs as text.
++  report:
++    needs: [start, build]
++    # A failed build job still gets a report, which says that the build check didn't finish.
++    if: ${{ !cancelled() && needs.start.outputs.ready == 'true' }}
++    runs-on: ubuntu-latest
++    timeout-minutes: 10
++    # All of a PR's commits share one comment, so its reports run one at a time and none cancels another. Each one checks
++    # the PR's head after its turn comes. GitHub keeps up to 100 waiting, and may run them in any order.
++    concurrency:
++      group: pr-outcome-report-${{ github.event.workflow_run.pull_requests[0].number }}
++      cancel-in-progress: false
++      queue: max
++    permissions:
++      actions: read
++      contents: read
++      pull-requests: write
++      statuses: write
++    steps:
++      - uses: actions/checkout@v6
++        with:
++          ref: ${{ github.event.repository.default_branch }}
++          fetch-depth: 0
++          persist-credentials: false
++      # The report names whichever of these two is missing, so a failed download doesn't stop it.
++      - name: Download the build result
++        continue-on-error: true
++        uses: actions/download-artifact@v8
++        with:
++          name: pr-build
++          path: ${{ runner.temp }}/evidence
++      - name: Download the test times from Validate
++        continue-on-error: true
++        uses: actions/download-artifact@v8
++        with:
++          pattern: test-durations-*
++          merge-multiple: true
++          path: ${{ runner.temp }}/evidence
++          run-id: ${{ github.event.workflow_run.id }}
++          github-token: ${{ github.token }}
++      - name: Write the outcome
++        shell: pwsh
++        env:
++          GH_TOKEN: ${{ github.token }}
++          BASE: ${{ needs.start.outputs.base }}
++          VALIDATE_RUN_ID: ${{ github.event.workflow_run.id }}
++        run: |
++          ./scripts/pr-outcome.ps1 -Step Report -PullRequest $env:PR_NUMBER -Head $env:PR_HEAD -Base $env:BASE `
++            -EvidenceDirectory (Join-Path $env:RUNNER_TEMP "evidence") -ValidateRunId $env:VALIDATE_RUN_ID -RunUrl $env:RUN_URL
+diff --git a/.github/workflows/validate.yml b/.github/workflows/validate.yml
+index 496f0fd42..ba050d288 100644
+--- a/.github/workflows/validate.yml
++++ b/.github/workflows/validate.yml
+@@ -235,6 +235,22 @@ jobs:
+           GRACE_TEST_RESULTS_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+         run: pwsh ./scripts/validate.ps1 -Full -SkipFormat -SkipBuild -Configuration Release -ReportHostedTestNames
+ 
++      # The PR outcome workflow reads these times to see which of a PR's new tests ran and how long they took. That
++      # workflow reports missing times itself, so a problem here doesn't fail Validate.
++      - name: Save the test times
++        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
++        continue-on-error: true
++        shell: pwsh
++        run: ./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-full.json")
++      - name: Upload the test times
++        if: github.event_name == 'pull_request' && env.RUN_HOSTED_TESTS == 'true'
++        continue-on-error: true
++        uses: actions/upload-artifact@v7
++        with:
++          name: test-durations-full
++          path: ${{ runner.temp }}/test-durations-full.json
++          retention-days: 7
++
+       - name: Test every non-hosted project on fork pull requests
+         if: env.RUN_HOSTED_TESTS != 'true'
+         shell: pwsh
+@@ -281,6 +297,19 @@ jobs:
+             pwsh -NoProfile -File "./scripts/tests/diagnose-$kind-size.Tests.ps1"
+             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+           }
++      # See the same steps in the full job.
++      - name: Save the test times
++        if: github.event_name == 'pull_request'
++        continue-on-error: true
++        run: ./scripts/write-test-durations.ps1 -ResultsDirectory (Join-Path $env:RUNNER_TEMP "windows-cli") -OutputPath (Join-Path $env:RUNNER_TEMP "test-durations-windows.json")
++      - name: Upload the test times
++        if: github.event_name == 'pull_request'
++        continue-on-error: true
++        uses: actions/upload-artifact@v7
++        with:
++          name: test-durations-windows
++          path: ${{ runner.temp }}/test-durations-windows.json
++          retention-days: 7
+ 
+   # Main only: every push, nightly run, and manual run gets its own quick result for its exact commit: a Release build
+   # and every non-hosted test project, with no Docker, Aspire, or Azure credentials.
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index 9194300c9..e2ae98fc0 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -52,7 +52,7 @@ Environment variables, run modes, and test toggles are listed in `src/docs/ENVIR
+ | --- | --- |
+ | Ready to implement | The outcome, scope, and acceptance checks are clear. Resolve decisions that affect this slice. |
+ | Ready to publish | The PR delivers its agreed slice, focused checks pass, and the author has checked the diff. Start CI and independent review together. |
+-| Ready to merge | Required evidence, review, repairs, CI, and Scott's approval cover the exact head. |
++| Ready to merge | Required evidence, review, repairs, and CI cover the exact head. So does Scott's approval, unless the PR changes only tests. |
+ | Ready to close the issue | The work has landed where promised and all issue checks are satisfied, even if it took several PRs. |
+ 
+ Outside contributors use the GitHub fork and pull request flow. Include any AI prompts that helped with diagnosis or
+@@ -208,8 +208,21 @@ they allow in a short HTML report.
+ ## Merge and cleanup
+ 
+ Require a completed review, verified repairs, all evidence for this PR, and green `Validate` on the final head.
+-Windows-only changes also require green `windows-hosted` on that head. Scott approves every merge for the exact
+-head he reviewed. A new head needs his approval.
++Windows-only changes also require green `windows-hosted` on that head.
++
++After `Validate` passes on a PR from a branch in this repository, the `PR outcome` workflow builds it with its current
++base branch and with the other ready PRs. It posts a commit status and a comment, which decide who approves the merge.
++"Tests only" means that every changed file is in a test project or `scripts/tests`, and that a changed project file
++changed only its list of source files. A new package or build setting needs Scott.
++
++| `PR outcome` on the exact head | What to do |
++| --- | --- |
++| Success, tests only | The thread that coordinates the PR merges that head once its review passes. It doesn't need Scott's approval. |
++| Success, needs Scott's approval | Scott approves the merge for the exact head he reviewed. A new head needs his approval. |
++| Failure | Do what the comment says. If the comment is wrong, ask Scott. |
++| None, or still pending | Scott approves the merge, as he does for a PR from a fork. |
++
++After the merge:
+ 
+ 1. Confirm the target branch contains the change. Close the issue only after verifying all its checks on the
+    intended branch. Otherwise keep it open, update dependencies, and advance the next slice.
+diff --git a/scripts/build-pr-evidence.ps1 b/scripts/build-pr-evidence.ps1
+new file mode 100644
+index 000000000..b3a462b58
+--- /dev/null
++++ b/scripts/build-pr-evidence.ps1
+@@ -0,0 +1,161 @@
++<#
++.SYNOPSIS
++Builds a PR on the current tip of its base branch, then again with the PRs that are ready to merge.
++
++.DESCRIPTION
++Validate tests a PR on the base branch as it was when the PR was pushed, and never tests two open PRs together. PRs
++#1472 and #1473 each passed alone and didn't compile together. This script finds that before either one merges.
++
++When the PR touches a project the CLI is built from, the script also saves the help of every CLI command before and
++after the PR, and writes the difference to cli-help.diff.
++
++The results go to build.json and cli-help.diff in the output directory. The script exits 0 when the PR doesn't merge or
++build, because that's a result. It moves the current checkout to other commits, so run it in a disposable worktree.
++
++.EXAMPLE
++./scripts/build-pr-evidence.ps1 -Base origin/main -Head 8a019618 -OthersJson '[{"number":1472,"head":"<sha>"}]' -OutputDirectory ../evidence
++#>
++[CmdletBinding()]
++param(
++    [Parameter(Mandatory)][string]$Base,
++    [Parameter(Mandatory)][string]$Head,
++
++    # The other PRs, as a JSON array of { number, head }.
++    [string]$OthersJson = "[]",
++    [Parameter(Mandatory)][string]$OutputDirectory
++)
++
++Set-StrictMode -Version Latest
++$ErrorActionPreference = "Stop"
++$PSNativeCommandUseErrorActionPreference = $false
++
++$OutputDirectory = (New-Item -ItemType Directory -Force -Path $OutputDirectory).FullName
++$others = @($OthersJson | ConvertFrom-Json)
++
++# Runs git and stops the script if it fails.
++function Invoke-Git {
++    git -c user.name=pr-outcome -c user.email=pr-outcome@users.noreply.github.com -c advice.detachedHead=false @args
++    if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed with exit code $LASTEXITCODE." }
++}
++
++# Merges a commit into the checkout. Returns false, and leaves the checkout as it was, when they conflict.
++function Merge-Commit([string]$Commit) {
++    git -c user.name=pr-outcome -c user.email=pr-outcome@users.noreply.github.com merge --quiet --no-edit $Commit | Out-Host
++    if ($LASTEXITCODE -eq 0) { return $true }
++    Invoke-Git merge --abort | Out-Host
++    $false
++}
++
++# Builds a project or solution. Returns its first ten distinct compile errors, with paths relative to the repository and
++# long ones cut short, or an empty list when it builds. A build that fails without an error in a source file runs once
++# more, because MSBuild can crash and a package download can fail.
++function Get-BuildError([string]$Path) {
++    foreach ($attempt in 1, 2) {
++        $output = @(dotnet build $Path --configuration Release 2>&1 | ForEach-Object { "$_" })
++        if ($LASTEXITCODE -eq 0) { return }
++        $output | Select-Object -Last 40 | Out-Host
++        if (@($output -match '\.(fs|fsi|cs)\(\d+,\d+\): error ').Count -gt 0) { break }
++    }
++    $root = [regex]::Escape((Get-Location).Path + [System.IO.Path]::DirectorySeparatorChar)
++    $errors = @($output -match '\berror\b[^:]*:' -replace $root, '' -replace '\s*\[[^\]]+\]$', '' | ForEach-Object Trim | Select-Object -Unique -First 10)
++    if ($errors.Count -gt 0) { $errors -replace '\p{Cc}+', ' ' -replace '^(.{300}).+$', '$1...' } else { "The build failed without naming an error." }
++}
++
++# Saves the help text of every CLI command, one file for each command.
++function Save-CliHelp([string]$Directory) {
++    $null = New-Item -ItemType Directory -Force -Path $Directory
++    $cli = (Resolve-Path "src/Grace.CLI/bin/Release/net*/grace.dll").Path
++    $commands = @("")
++    while ($commands.Count -gt 0) {
++        # Each level of commands is read at once, because the CLI takes about half a second to start.
++        $commands = @($commands | ForEach-Object -ThrottleLimit 8 -Parallel {
++            $command = $_
++            $words = @($command.Split(" ", [StringSplitOptions]::RemoveEmptyEntries))
++            $help = @(dotnet $using:cli @words --help 2>&1 | ForEach-Object { "$_".TrimEnd() })
++            $name = "grace $command".Trim()
++
++            # The help of "grace workitem attachments" wrongly lists the commands of "grace workitem". Asking for one of
++            # those gets the parent's help again, so without this check the search would never end.
++            $usage = $help[[array]::IndexOf($help, "Usage:") + 1].Trim()
++            if ($usage -ne $name -and -not $usage.StartsWith("$name ")) { return }
++            $help | Set-Content -LiteralPath (Join-Path $using:Directory "$name.txt")
++
++            # Commands start with a lowercase letter. The headings that group them start with a capital.
++            $start = [array]::IndexOf($help, "Commands:")
++            if ($start -ge 0) {
++                $help | Select-Object -Skip ($start + 1) | Where-Object { $_ -cmatch '^ {2,4}([a-z][a-z0-9-]*)( |$)' } |
++                    ForEach-Object { "$command $(($_.Trim() -split ' ')[0])".Trim() }
++            }
++        })
++    }
++}
++
++$result = [ordered]@{
++    base              = $null
++    mergesWithBase    = $false
++    built             = $false
++    errorsWithBase    = @()
++    others            = @()
++    errorsWithOthers  = @()
++    othersBuildAlone  = $null
++    commandsWithHelp  = 0
++}
++
++Invoke-Git checkout --quiet --detach $Base
++$result.base = Invoke-Git rev-parse HEAD
++$paths = @(Invoke-Git diff --no-renames --name-only "$Base...$Head")
++$touchesBuild = @($paths -match '^(src/|global\.json$)').Count -gt 0
++$touchesCli = @($paths -match '^src/Grace\.(CLI|SDK|Shared|Types)/').Count -gt 0
++$before = Join-Path ([System.IO.Path]::GetTempPath()) "cli-help-$([guid]::NewGuid().ToString('N'))"
++$after = "$before-after"
++
++if ($touchesCli) {
++    $baseErrors = @(Get-BuildError "src/Grace.CLI")
++    if ($baseErrors.Count -gt 0) { throw "The base branch doesn't build: $($baseErrors[0])" }
++    Save-CliHelp $before
++}
++
++$result.mergesWithBase = Merge-Commit $Head
++if ($result.mergesWithBase -and $touchesBuild) {
++    $result.errorsWithBase = @(Get-BuildError "src/Grace.slnx")
++    $result.built = $true
++}
++
++if ($result.mergesWithBase -and $result.errorsWithBase.Count -eq 0) {
++    if ($touchesCli) {
++        Save-CliHelp $after
++        $result.commandsWithHelp = @(Get-ChildItem -LiteralPath $after -File).Count
++
++        # Paths in the difference start at the command's name, such as "grace branch create.txt".
++        Push-Location (Split-Path $before)
++        try {
++            $difference = @(git diff --no-index --no-prefix --unified=1 -- (Split-Path $before -Leaf) (Split-Path $after -Leaf))
++        } finally {
++            Pop-Location
++        }
++        # An empty file says that the help is the same. Set-Content writes no file when it gets no lines.
++        [System.IO.File]::WriteAllLines((Join-Path $OutputDirectory "cli-help.diff"), [string[]]@($difference -replace "cli-help-[0-9a-f]{32}(-after)?/", ""))
++    }
++
++    if ($touchesBuild -and $others.Count -gt 0) {
++        $result.others = @(foreach ($other in $others) {
++            [ordered]@{ number = $other.number; merged = (Merge-Commit $other.head) }
++        })
++        $merged = @($result.others | Where-Object { $_.merged } | ForEach-Object { $_.number })
++        if ($merged.Count -gt 0) { $result.errorsWithOthers = @(Get-BuildError "src/Grace.slnx") }
++
++        # One of the others can be at fault, because a PR whose own check is still running counts as ready.
++        if ($result.errorsWithOthers.Count -gt 0) {
++            Invoke-Git checkout --quiet --detach $Base
++            $mergedAgain = @($others | Where-Object number -in $merged | ForEach-Object { Merge-Commit $_.head })
++            $result.othersBuildAlone = $mergedAgain -notcontains $false -and @(Get-BuildError "src/Grace.slnx").Count -eq 0
++        }
++    }
++}
++
++# This is the last step, so a run that failed earlier has no build.json and can't be mistaken for a conflict.
++ConvertTo-Json -InputObject $result -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory "build.json")
++Get-Content -LiteralPath (Join-Path $OutputDirectory "build.json") | Write-Host
++
++# A failed build or merge leaves its exit code behind, and a GitHub step would fail because of it.
++exit 0
+diff --git a/scripts/pr-outcome.ps1 b/scripts/pr-outcome.ps1
+new file mode 100644
+index 000000000..3c75c5a43
+--- /dev/null
++++ b/scripts/pr-outcome.ps1
+@@ -0,0 +1,470 @@
++<#
++.SYNOPSIS
++Decides whether a PR can merge without Scott, needs his approval, or goes back to its worker, and says why.
++
++.DESCRIPTION
++The PR outcome workflow runs this from main after Validate passes on a PR. Issue #1563 describes the trial.
++
++- A PR that changes only tests is ready when nothing is wrong with it. It still needs its independent review.
++- Any other PR needs Scott's approval. The comment asks him what the rules below found, or says they found nothing.
++- Either kind goes back to its worker when something is wrong or evidence is missing.
++
++-Step Start marks the commit as pending and lists the other PRs that are ready, so that build-pr-evidence.ps1 can build
++them together. -Step Report reads the evidence, then writes the PR outcome commit status and one comment on the PR. The
++last line of the comment holds the same result as JSON, for comparing the rules with what Scott decided.
++
++The evidence comes from jobs that ran the PR's code, so this script treats all of it as text.
++
++.EXAMPLE
++./scripts/pr-outcome.ps1 -Step Report -PullRequest 1522 -Base origin/main -Head 8a019618 -EvidenceDirectory evidence -DryRun
++
++Prints the result without writing to GitHub.
++#>
++[CmdletBinding()]
++param(
++    [Parameter(Mandatory)][ValidateSet("Start", "Report")][string]$Step,
++    [Parameter(Mandatory)][int]$PullRequest,
++    [Parameter(Mandatory)][string]$Head,
++
++    # Report only: the commit of the base branch that the PR was built on.
++    [string]$Base,
++
++    # Report only: the folder that holds build.json, cli-help.diff, test-durations-full.json and test-durations-windows.json.
++    [string]$EvidenceDirectory = "evidence",
++
++    # Report only: the Validate run that passed, for its duration.
++    [long]$ValidateRunId,
++    [string]$RunUrl = "https://github.com/ScottArbeit/Grace/actions",
++    [string]$Repository = "ScottArbeit/Grace",
++    [switch]$DryRun
++)
++
++Set-StrictMode -Version Latest
++$ErrorActionPreference = "Stop"
++$PSNativeCommandUseErrorActionPreference = $false
++
++$statusName = "PR outcome"
++$commentMarker = "<!-- pr-outcome -->"
++$slowTestSeconds = 60
++$largeChangeLines = 500
++
++# Calls the GitHub API and returns the parsed response. A body makes it a write.
++function Invoke-GitHub([string]$Path, [object]$Body, [string]$Method = "POST") {
++    $response = if ($null -eq $Body) { gh api $Path } else { ConvertTo-Json -InputObject $Body -Depth 5 | gh api $Path --method $Method --input - }
++    if ($LASTEXITCODE -ne 0) { throw "GitHub API call $Path failed with exit code $LASTEXITCODE." }
++    $response | ConvertFrom-Json
++}
++
++# Sets the PR outcome status on the PR's commit. GitHub allows 140 characters in a description.
++function Set-Outcome([string]$State, [string]$Description, [string]$Url) {
++    if ($Description.Length -gt 140) { $Description = $Description.Substring(0, 137) + "..." }
++    if ($DryRun) { Write-Host "Status: $State, $Description"; return }
++    Invoke-GitHub "repos/$Repository/statuses/$Head" @{ state = $State; context = $statusName; description = $Description; target_url = $Url }
++}
++
++# Marks the commit as pending, then writes the base commit and the other ready PRs to GITHUB_OUTPUT. A PR counts as
++# ready when its outcome is a success, or when its own check started before this one and is still running. That way, two
++# PRs that don't build together can't both pass, and the later one goes back.
++function Start-Outcome {
++    $pr = Invoke-GitHub "repos/$Repository/pulls/$PullRequest"
++    if ($pr.state -ne "open" -or $pr.head.sha -ne $Head) {
++        Write-Host "PR #$PullRequest is closed or has a newer commit than $Head. Nothing to report."
++        "ready=false" >> $env:GITHUB_OUTPUT
++        return
++    }
++
++    $pending = Set-Outcome "pending" "Checking the build with other ready PRs" $RunUrl
++    $started = if ($DryRun) { [datetime]::UtcNow } else { $pending.created_at }
++
++    $query = @'
++query($owner: String!, $name: String!, $base: String!, $status: String!) {
++  repository(owner: $owner, name: $name) {
++    pullRequests(states: OPEN, baseRefName: $base, first: 100) {
++      nodes { number isDraft isCrossRepository headRefOid commits(last: 1) { nodes { commit { status { context(name: $status) { state createdAt } } } } } }
++    }
++  }
++}
++'@
++    $owner, $name = $Repository.Split("/")
++    $response = Invoke-GitHub "graphql" @{ query = $query; variables = @{ owner = $owner; name = $name; base = $pr.base.ref; status = $statusName } }
++    $others = @(foreach ($other in $response.data.repository.pullRequests.nodes | Sort-Object number) {
++        $status = $other.commits.nodes[0].commit.status
++        if ($other.number -eq $PullRequest -or $other.isDraft -or $other.isCrossRepository -or $null -eq $status -or $null -eq $status.context) { continue }
++        $since = $status.context.createdAt
++        $startedFirst = $since -lt $started -or ($since -eq $started -and $other.number -lt $PullRequest)
++        # A check that started long ago and never finished has failed in some other way.
++        $running = $status.context.state -eq "PENDING" -and $startedFirst -and $since -gt $started.AddHours(-2)
++        if ($status.context.state -eq "SUCCESS" -or $running) { [ordered]@{ number = $other.number; head = $other.headRefOid } }
++    })
++
++    $outputs = @(
++        "ready=true"
++        "base=$((Invoke-GitHub "repos/$Repository/commits/$($pr.base.ref)").sha)"
++        "others=$(ConvertTo-Json -InputObject $others -Compress)"
++    )
++    $outputs | Write-Host
++    if ($env:GITHUB_OUTPUT) { $outputs >> $env:GITHUB_OUTPUT }
++}
++
++# Reads the PR's changed files, each with its added and removed lines. A rename counts as both of its paths. Fails when
++# the diff is missing a file that git lists, because a file nobody saw could make a PR look like a test change.
++function Get-ChangedFile {
++    $diff = @(git -c core.quotePath=false diff --no-renames --no-color --unified=0 "$Base...$Head")
++    if ($LASTEXITCODE -ne 0) { throw "git diff failed with exit code $LASTEXITCODE." }
++    $files = [System.Collections.Generic.List[object]]::new()
++    $inHeader = $false
++    foreach ($line in $diff) {
++        if ($line -cmatch '^diff --git a/(.+) b/\1$') {
++            $file = [pscustomobject]@{ Path = $Matches[1]; Added = [System.Collections.Generic.List[string]]::new(); Removed = [System.Collections.Generic.List[string]]::new() }
++            $files.Add($file)
++            $inHeader = $true
++        } elseif ($line.StartsWith("@@")) {
++            $inHeader = $false
++        } elseif (-not $inHeader -and $line.StartsWith("+")) {
++            $file.Added.Add($line.Substring(1))
++        } elseif (-not $inHeader -and $line.StartsWith("-")) {
++            $file.Removed.Add($line.Substring(1))
++        }
++    }
++
++    # With -z, git separates paths with a NUL and never quotes them. The diff quotes a path that has a quote in it.
++    $listed = @((git diff --no-renames --name-only -z "$Base...$Head") -join "`n" -split "`0" | Where-Object { $_ })
++    if ($LASTEXITCODE -ne 0) { throw "git diff failed with exit code $LASTEXITCODE." }
++    $read = @($files | ForEach-Object Path)
++    $unread = @($listed | Where-Object { $_ -cnotin $read })
++    if ($unread.Count -gt 0 -or $listed.Count -ne $read.Count) { throw "The diff couldn't be read for every changed file: $($unread -join ', ')" }
++    $files
++}
++
++# A file is a test when it belongs to a test project or scripts/tests. In a test project's own project file, only the
++# list of source files may change, because a new package or build setting is more than a test change. A project file whose
++# changes git can't show, such as one saved as UTF-16, doesn't count as a test.
++function Test-IsTest([object]$File) {
++    if ($File.Path -notmatch '^(src/[^/]+\.Tests/|scripts/tests/)') { return $false }
++    if ($File.Path -notmatch '\.(fsproj|csproj|props|targets)$') { return $true }
++    $changed = @(@($File.Added) + @($File.Removed) | Where-Object { $_.Trim() })
++    $changed.Count -gt 0 -and @($changed | Where-Object { $_ -notmatch '^\s*<Compile (Include|Remove)="[^"]+"\s*/>\s*$' }).Count -eq 0
++}
++
++# Drops blank lines and comments.
++function Select-Code([string[]]$Lines) {
++    $Lines | Where-Object { $_.Trim() -and $_ -notmatch '^\s*(//|\(\*)' }
++}
++
++# Finds what Scott usually wants to decide in a change to anything other than tests. Each question has the lines or files
++# that raised it. These rules read only the diff, so they miss a cost or a permission that existing code decides.
++function Get-Question([object[]]$Files, [object[]]$Tests) {
++    $paths = @($Files | ForEach-Object Path)
++    $production = @($Files | Where-Object { $_.Path -match '^src/' -and $_.Path -notmatch '^src/(docs|OpenAPI)/|\.md$' })
++    $added = @(foreach ($file in $production) { Select-Code $file.Added })
++    $removed = @(foreach ($file in $production) { Select-Code $file.Removed })
++
++    # Names a rule's question and the evidence for it, when there is any.
++    function New-Question([string]$Id, [string]$Text, [string[]]$Evidence) {
++        if ($Evidence.Count -gt 0) { [pscustomobject]@{ Id = $Id; Text = $Text; Evidence = $Evidence } }
++    }
++
++    # Lists a file set's changed code lines that match a pattern, as a short diff.
++    function Get-ChangedLine([string]$PathPattern, [string]$LinePattern) {
++        foreach ($file in $production | Where-Object Path -match $PathPattern) {
++            $lines = @(
++                Select-Code $file.Removed | Where-Object { $_ -cmatch $LinePattern } | ForEach-Object { "- $($_.Trim())" }
++                Select-Code $file.Added | Where-Object { $_ -cmatch $LinePattern } | ForEach-Object { "+ $($_.Trim())" }
++            )
++            if ($lines.Count -gt 0) { "# $($file.Path)"; $lines }
++        }
++    }
++
++    $typePart = '^\s*((type|and)\s+[A-Z]\w*|(\[<.*>\]\s*)?[A-Z]\w*\s*:\s*\S.*|\|\s*[A-Z]\w*(\s+of\s.+)?\s*$)'
++    New-Question "types" "Are these the saved or sent types you want?" @(Get-ChangedLine '^src/Grace\.Types/' $typePart)
++
++    New-Question "permissions" "Is this the access you want callers to have?" @(
++        Get-ChangedLine '^src/(Grace\.Server/Security/|Grace\.(Shared|Types)/Authorization\.)' '\S')
++
++    New-Question "public-api" "Do you want this change to the public API?" @($paths | Where-Object { $_ -match '^src/OpenAPI/.+\.ya?ml$' })
++
++    $azureCall = '\b((Create|Upsert|Replace|Patch|Delete|Read)ItemAsync|GetItemQueryIterator|ReadNextAsync|Upload(Blob)?Async|Download(Content|Streaming|To)?Async|Open(Read|Write)Async|DeleteIfExistsAsync|CreateIfNotExistsAsync|(Get|Set)(Properties|Metadata)Async|ExistsAsync|SendMessages?Async|(Write|Clear)StateAsync|SaveChangesAsync|ExecuteNonQueryAsync)\b'
++    if (@($added -cmatch $azureCall).Count -gt @($removed -cmatch $azureCall).Count) {
++        New-Question "azure-calls" "Is this extra Azure I/O acceptable? These calls are read from the code, not measured." @(Get-ChangedLine '^src/' $azureCall)
++    }
++
++    $setting = '"grace__\w+"'
++    $oldSettings = @([regex]::Matches($removed -join "`n", $setting) | ForEach-Object Value)
++    New-Question "server-setting" "Do we need this new setting?" @([regex]::Matches($added -join "`n", $setting) | ForEach-Object Value | Where-Object { $_ -notin $oldSettings } | Select-Object -Unique)
++
++    New-Question "rules" "Do you want this change to CI or to our working rules?" @(
++        $paths | Where-Object { $_ -match '^(\.github/|\.codex/|\.claude/|AGENTS\.md$|CONTRIBUTING\.md$|scripts/(validate|main-hosted|pr-outcome|build-pr-evidence|write-test-durations))' })
++
++    $size = $added.Count + $removed.Count
++    if ($size -gt $largeChangeLines) {
++        New-Question "size" "Is this the design you want? It changes $size lines of production code." @(
++            $production | Sort-Object { $_.Added.Count + $_.Removed.Count } -Descending | Select-Object -First 5 | ForEach-Object { "$($_.Path) +$($_.Added.Count) -$($_.Removed.Count)" })
++    }
++
++    $testAttribute = '\[<\s*(Test|TestCase|TestCaseSource|Property)\b'
++    $lost = @($Tests | ForEach-Object Removed | Where-Object { $_ -match $testAttribute }).Count - @($Tests | ForEach-Object Added | Where-Object { $_ -match $testAttribute }).Count
++    if ($lost -gt 0) { New-Question "tests-removed" "Is it right to remove these tests? The PR removes $lost more than it adds." @($Tests | Where-Object { $_.Removed -match $testAttribute } | ForEach-Object Path) }
++}
++
++# Lists the tests in F# or C# source as "Class.method". A test is the first member, function or method after a test
++# attribute, and its class is the nearest type or module above it that is indented less. A test case with a TestName is
++# listed by that name, as CI does. Cases that a TestCaseSource names with SetName aren't found, so such a test can be
++# reported as having no result.
++function Get-TestName([string[]]$Source) {
++    $scopes = [System.Collections.Generic.Stack[object]]::new()
++    $root = ""
++    $isTest = $false
++    $cases = 0
++    $caseNames = @()
++    foreach ($line in $Source) {
++        if (-not $line.Trim()) { continue }
++        $indent = $line.Length - $line.TrimStart().Length
++        if ($line -cmatch '^\s*(?:\[<.*?\b(?:Test|TestCase|TestCaseSource|Property|Theory)\b|\[(?:Test|TestCase|TestCaseSource|Property|Theory)\b)') { $isTest = $true }
++        if ($isTest) {
++            $cases += [regex]::Matches($line, '\bTestCase\(').Count
++            $caseNames += @([regex]::Matches($line, '\bTestName\s*=\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
++        }
++
++        # A module that names its whole file has no "=", and its contents aren't indented.
++        if ($line -cmatch '^module\s+(?:\w+\s+)*?(?:[\w.]+\.)?(\w+)\s*$') { $root = $Matches[1]; continue }
++        if ($line -cmatch '^\s*(?:type|module|and|(?:\w+\s+)*class)\s+(?:(?:private|internal|public|rec)\s+)*(\w+)') {
++            while ($scopes.Count -gt 0 -and $scopes.Peek().Indent -ge $indent) { $null = $scopes.Pop() }
++            $scopes.Push([pscustomobject]@{ Indent = $indent; Name = $Matches[1] })
++            $isTest = $false
++            $cases = 0
++            $caseNames = @()
++            continue
++        }
++
++        if (-not $isTest) { continue }
++        $code = $line -replace '^\s*(?:\[<.*?>\]\s*)+', ''
++        $isFSharp = $code -cmatch '^\s*(?:static\s+)?(?:member|let|override)\s+(?:(?:private|internal|public|inline|rec)\s+)*(?:\w+\.)?(?:``(?<name>.+?)``|(?<name>\w+))'
++        if ($isFSharp -or $code -cmatch '^\s*(?:public|internal)\s+(?:[\w<>\[\],?.]+\s+)+(?<name>\w+)\s*\(') {
++            $names = @($caseNames)
++            if ($caseNames.Count -eq 0 -or $cases -gt $caseNames.Count) { $names += $Matches.name }
++            $scope = $scopes | Where-Object Indent -LT $indent | Select-Object -First 1
++            $names | ForEach-Object { "$($scope ? $scope.Name : $root).$_" }
++            $isTest = $false
++            $cases = 0
++            $caseNames = @()
++        }
++    }
++}
++
++# Finds the tests that this PR adds, and what happened to each of them in CI. A test without a result didn't run.
++function Get-NewTestResult([object[]]$Tests, [object[]]$Results) {
++    $mergeBase = git merge-base $Base $Head
++    if ($LASTEXITCODE -ne 0) { throw "git merge-base failed with exit code $LASTEXITCODE." }
++    $getTests = {
++        param($Commit)
++        foreach ($file in $Tests | Where-Object Path -match '\.(fs|cs)$') {
++            # The file doesn't exist on one side when the PR adds or deletes it.
++            $source = @(git show "${Commit}:$($file.Path)" 2>$null)
++            if ($LASTEXITCODE -eq 0) { Get-TestName $source }
++        }
++    }
++    $old = @(& $getTests $mergeBase)
++    $new = @(& $getTests $Head | Where-Object { $_ -cnotin $old } | Select-Object -Unique)
++    if ($new.Count -eq 0) { return }
++
++    # CI names a class with its namespace and any outer types, and adds a parameterized class's arguments.
++    $byName = $Results | Group-Object -AsHashTable -AsString -Property { (($_.class -replace '\(.*$').Split([char[]]'.+')[-1], $_.method) -join "." }
++    foreach ($name in $new) {
++        # write-test-durations.ps1 cuts names here too. The same test can run on Linux and Windows, and counts as run if
++        # either one ran it.
++        $key = $name -replace '(?<=\S)[(<].*$'
++        $found = @(if ($byName.ContainsKey($key)) { $byName[$key] })
++        [pscustomobject]@{
++            Name = $name -replace '`', ''
++            Outcome = @("Passed", "OwnProcess" | Where-Object { $_ -in @($found | ForEach-Object outcome) }) + "NotRun" | Select-Object -First 1
++            Seconds = ($found | ForEach-Object seconds | Measure-Object -Maximum).Maximum
++        }
++    }
++}
++# Compares the time of this run's full job with recent PR runs. Returns nothing when GitHub can't say.
++function Get-FullJobTime {
++    if (-not $ValidateRunId) { return }
++    try {
++        $getMinutes = {
++            param($Id)
++            $job = (Invoke-GitHub "repos/$Repository/actions/runs/$Id/jobs").jobs | Where-Object name -eq "full"
++            if ($job -and $job.status -eq "completed") { ($job.completed_at - $job.started_at).TotalMinutes }
++        }
++        $recent = (Invoke-GitHub "repos/$Repository/actions/workflows/validate.yml/runs?event=pull_request&status=success&per_page=11").workflow_runs.id
++        $minutes = @($recent | Where-Object { $_ -ne $ValidateRunId } | Select-Object -First 10 | ForEach-Object { & $getMinutes $_ } | Sort-Object)
++        $current = & $getMinutes $ValidateRunId
++        if ($null -eq $current) { return }
++        "The ``full`` job took {0:0} minutes. The median of the {1} PR runs before it was {2:0}." -f $current, $minutes.Count, $minutes[[int][math]::Floor($minutes.Count / 2)]
++    } catch {
++        Write-Host "The full job's time couldn't be read: $_"
++    }
++}
++
++# Wraps text in a code block that the text can't close. GitHub accepts 65,536 characters in a comment, so long text is cut
++# and goes to this run's log in full.
++function Format-Block([string[]]$Lines, [string]$Language, [int]$MaxLength = 4000) {
++    $text = $Lines -join "`n"
++    if ($text.Length -gt $MaxLength) {
++        Write-Host $text
++        $text = $text.Substring(0, $MaxLength) + "`n... The rest is in the log of this run's report job."
++    }
++    "``````````$Language`n$($text -replace '`{5,}', '````')`n``````````"
++}
++
++# Works out the result, then writes the status and the comment.
++function Write-Outcome {
++    $files = @(Get-ChangedFile)
++    $tests = @($files | Where-Object { Test-IsTest $_ })
++    $others = @($files | Where-Object { -not (Test-IsTest $_) })
++    $testsOnly = $files.Count -gt 0 -and $others.Count -eq 0
++    $questions = @(if (-not $testsOnly) { Get-Question $others $tests })
++    $problems = [System.Collections.Generic.List[object]]::new()
++    $facts = [System.Collections.Generic.List[string]]::new()
++
++    # Records a reason to send the PR back, with optional lines to show under it.
++    function Add-Problem([string]$Id, [string]$Text, [string[]]$Lines) { $problems.Add([pscustomobject]@{ Id = $Id; Text = $Text; Lines = $Lines }) }
++
++    $buildPath = Join-Path $EvidenceDirectory "build.json"
++    if (-not (Test-Path -LiteralPath $buildPath)) {
++        Add-Problem "no-build-result" "The build check didn't finish, so this hasn't been built on the base branch as it is now. [Open the run]($RunUrl)."
++    } else {
++        $build = Get-Content -LiteralPath $buildPath -Raw | ConvertFrom-Json
++        $together = @($build.others | Where-Object merged | ForEach-Object { "#$([int]$_.number)" }) -join ", "
++        $conflicting = @($build.others | Where-Object { -not $_.merged } | ForEach-Object { "#$([int]$_.number)" }) -join ", "
++        if (-not $build.mergesWithBase) {
++            Add-Problem "conflict" "It conflicts with the base branch."
++        } elseif ($build.errorsWithBase.Count -gt 0) {
++            Add-Problem "build" "It doesn't build on the base branch as it is now." $build.errorsWithBase
++        } elseif ($build.errorsWithOthers.Count -gt 0 -and $build.othersBuildAlone) {
++            Add-Problem "build-with-others" "It builds alone, but not together with these PRs, which were ready first: $together." $build.errorsWithOthers
++        } elseif ($build.errorsWithOthers.Count -gt 0) {
++            Add-Problem "others-dont-build" "It builds alone. These other PRs don't build together even without it, so it couldn't be checked with them: $together. Nothing here needs a fix. When their own outcomes are in, choose **Re-run all jobs** on [this run]($RunUrl)." $build.errorsWithOthers
++        } elseif (-not $build.built) {
++            $facts.Add("It merges with the base branch as it is now. It changes nothing that the build uses, so it wasn't built.")
++        } else {
++            $facts.Add("It builds on the base branch as it is now$(if ($together) { ", and together with the other ready PRs ($together)" }).")
++        }
++        if ($conflicting) { $facts.Add("It conflicts with these ready PRs, so they weren't built together: $conflicting. Whichever merges second needs an update.") }
++
++        $helpPath = Join-Path $EvidenceDirectory "cli-help.diff"
++        if (Test-Path -LiteralPath $helpPath) {
++            $help = @(Get-Content -LiteralPath $helpPath)
++            $changed = @($help -match '^diff --git ').Count
++            if ($changed -eq 0) {
++                $facts.Add("The help text of all $($build.commandsWithHelp) CLI commands is the same before and after.")
++            } else {
++                $shown = @($help | Where-Object { $_ -notmatch '^(index|---|\+\+\+|new file|deleted file) ' } | ForEach-Object { $_ -replace '^diff --git (.+)\.txt \1\.txt$', '# $1' -replace '^@@.*$', '' })
++                $facts.Add("The help text of $changed CLI commands changed.`n`n  <details><summary>Before and after</summary>`n`n$(Format-Block $shown 'diff' 15000)`n`n  </details>`n")
++            }
++        }
++    }
++
++    # Each of Validate's two test jobs saves its own file.
++    $durations = [ordered]@{}
++    foreach ($job in "full", "windows") {
++        $path = Join-Path $EvidenceDirectory "test-durations-$job.json"
++        $durations[$job] = @(if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json })
++    }
++    $missing = @($durations.Keys | Where-Object { $durations[$_].Count -eq 0 })
++    if ($missing.Count -gt 0) {
++        Add-Problem "no-test-times" "``Validate`` saved no test times for this commit from: $($missing -join ', '). Merge the base branch and push."
++    } else {
++        $newTests = @(Get-NewTestResult $tests @($durations.full + $durations.windows))
++        foreach ($slow in $newTests | Where-Object Seconds -GT $slowTestSeconds) {
++            Add-Problem "slow-test" "The new test ``$($slow.Name)`` takes $([math]::Round($slow.Seconds)) seconds. The limit is $slowTestSeconds."
++        }
++        $ran = @($newTests | Where-Object Outcome -eq "Passed")
++        $ownProcess = @($newTests | Where-Object Outcome -eq "OwnProcess")
++        $notRun = @($newTests | Where-Object Outcome -eq "NotRun")
++        if ($ran.Count -gt 0) { $facts.Add(("New tests that passed in CI: {0}, in {1:0.0} seconds." -f $ran.Count, ($ran.Seconds | Measure-Object -Sum).Sum)) }
++        if ($ownProcess.Count -gt 0) { $facts.Add("New grain tests that passed in their own process, untimed: $($ownProcess.Count).") }
++        if ($notRun.Count -gt 0) {
++            $facts.Add("**New tests without a result in CI: $($notRun.Count).**`n`n$(Format-Block $notRun.Name 'text' 10000)`n")
++        }
++    }
++
++    # The list's lines hold one type name each. A name that only moved is on a removed line too.
++    $getLosses = { param($Lines) $Lines | Where-Object { $_ -match '^\s*(?:set \[ )?"([\w<>, \[\]]+)"(?: \])?\s*$' } | ForEach-Object { $Matches[1] } }
++    $lossList = $files | Where-Object Path -eq "src/Grace.Server.Unit.Tests/ActorMessages.Serialization.Tests.fs"
++    if ($lossList) {
++        $removedLosses = @(& $getLosses $lossList.Removed)
++        $addedLosses = @(& $getLosses $lossList.Added | Where-Object { $_ -cnotin $removedLosses })
++        if ($addedLosses.Count -gt 0) {
++            Add-Problem "known-loss" "It adds to ``knownLosses``, the list of types that lose data between actors: ``$($addedLosses -join ', ')``. Fix the type instead."
++        }
++    }
++
++    $jobTime = Get-FullJobTime
++    if ($jobTime) { $facts.Add($jobTime) }
++
++    $result, $headline, $description =
++        if ($problems.Count -gt 0) {
++            "back", "Back to the worker", ("Back to the worker: " + $problems[0].Text.Split(" [")[0].Replace([string][char]96, ""))
++        } elseif ($testsOnly) {
++            "ready", "Tests only, ready to merge after its review", "Tests only. Can merge once its review passes. Doesn't need Scott's approval."
++        } elseif ($questions.Count -gt 0) {
++            "ask", "Needs Scott's approval", "Needs Scott's approval. Questions for Scott: $($questions.Count)."
++        } else {
++            "ask", "Needs Scott's approval", "Needs Scott's approval. The rules found nothing for Scott to decide."
++        }
++
++    $body = @(
++        $commentMarker
++        "### $headline"
++        ""
++        foreach ($problem in $problems) {
++            "- $($problem.Text)"
++            if ($problem.Lines) { ""; Format-Block $problem.Lines "text"; "" }
++        }
++        if ($testsOnly -and $result -eq "ready") { "Every changed file is a test, so this doesn't need Scott's approval." }
++        if (-not $testsOnly) {
++            if ($problems.Count -gt 0) { "" }
++            if ($questions.Count -gt 0) { "**Questions for Scott**" } else { "The rules found nothing for Scott to decide. Scott still approves this merge during the trial." }
++            ""
++            foreach ($question in $questions) {
++                "- $($question.Text)"
++                ""
++                "  <details><summary>What raised this</summary>"
++                ""
++                Format-Block $question.Evidence "diff"
++                ""
++                "  </details>"
++                ""
++            }
++        }
++        ""
++        if ($facts.Count -gt 0) {
++            "**What the checks found**"
++            ""
++            foreach ($fact in $facts) { "- $fact" }
++            ""
++        }
++        "Commit $Head on base $Base. [Run]($RunUrl). Rules: ``scripts/pr-outcome.ps1``, Issue #1563."
++        "<!-- pr-outcome-json $(ConvertTo-Json -Compress -InputObject ([ordered]@{ head = $Head; base = $Base; testsOnly = $testsOnly; result = $result; questions = @($questions | ForEach-Object Id); problems = @($problems | ForEach-Object Id) })) -->"
++    ) -join "`n"
++
++    if ($DryRun) {
++        Set-Outcome ($result -eq "back" ? "failure" : "success") $description $RunUrl
++        Write-Output $body
++        return
++    }
++
++    # All of a PR's commits share one comment, and a push doesn't stop an older commit's run. The workflow runs one report
++    # at a time for each PR, so no other report can write after this check. A PR that merged still gets its result.
++    if ((Invoke-GitHub "repos/$Repository/pulls/$PullRequest").head.sha -ne $Head) {
++        Write-Host "PR #$PullRequest has a newer commit than $Head. Nothing to report."
++        return
++    }
++
++    $comments = @(Invoke-GitHub "repos/$Repository/issues/$PullRequest/comments?per_page=100")
++    $existing = $comments | Where-Object { $_.user.login -eq "github-actions[bot]" -and $_.body.StartsWith($commentMarker) } | Select-Object -First 1
++    $comment = if ($existing) {
++        Invoke-GitHub "repos/$Repository/issues/comments/$($existing.id)" @{ body = $body } "PATCH"
++    } else {
++        Invoke-GitHub "repos/$Repository/issues/$PullRequest/comments" @{ body = $body }
++    }
++    $null = Set-Outcome ($result -eq "back" ? "failure" : "success") $description $comment.html_url
++    Write-Host "$description $($comment.html_url)"
++}
++
++if ($Step -eq "Start") { Start-Outcome } else { Write-Outcome }
+diff --git a/scripts/write-test-durations.ps1 b/scripts/write-test-durations.ps1
+new file mode 100644
+index 000000000..e292cb3ee
+--- /dev/null
++++ b/scripts/write-test-durations.ps1
+@@ -0,0 +1,74 @@
++<#
++.SYNOPSIS
++Writes the name, outcome, and time of every test method in a folder of VSTest TRX files.
++
++.DESCRIPTION
++Validate uploads this file so that pr-outcome.ps1 can tell which new tests ran and how long they took. The TRX files
++themselves stay on the runner, because this repository is public and test output, messages, and arguments can hold
++values that shouldn't leave it. This file has only class and method names, outcomes, and seconds.
++
++A method with several cases gets one entry with their total time. Its outcome is Failed if any case failed, otherwise
++Passed if any case passed. Grain tests that InProcessGrainProcessTests runs in a child process are OwnProcess, because
++this run skips them and the child's result counts instead.
++
++.EXAMPLE
++./scripts/write-test-durations.ps1 -ResultsDirectory TestResults/validate-full -OutputPath test-durations.json
++#>
++[CmdletBinding()]
++param(
++    [Parameter(Mandatory)][string]$ResultsDirectory,
++    [Parameter(Mandatory)][string]$OutputPath
++)
++
++Set-StrictMode -Version Latest
++$ErrorActionPreference = "Stop"
++
++# The start of ActorTestHarness.InProcessGrainsOnly, the reason those grain tests give for being skipped.
++$ownProcessReason = "Run only through InProcessGrainProcessTests"
++
++$methods = @{}
++foreach ($file in Get-ChildItem -LiteralPath $ResultsDirectory -Recurse -File -Filter "*.trx") {
++    [xml]$trx = Get-Content -LiteralPath $file.FullName -Raw
++    $namespace = [System.Xml.XmlNamespaceManager]::new($trx.NameTable)
++    $namespace.AddNamespace("t", "http://microsoft.com/schemas/VisualStudio/TeamTest/2010")
++
++    # NUnit puts a test case's arguments, or a generic method's types, directly after the name. A "(" or "<" after a
++    # space belongs to the name itself.
++    $names = @{}
++    foreach ($test in $trx.SelectNodes("//t:TestDefinitions/t:UnitTest", $namespace)) {
++        $method = $test.SelectSingleNode("t:TestMethod", $namespace)
++        $names[$test.GetAttribute("id")] = ($method.GetAttribute("className"), $method.GetAttribute("name") -replace '(?s)(?<=\S)[(<].*$') -join "`t"
++    }
++
++    foreach ($result in $trx.SelectNodes("//t:Results/t:UnitTestResult", $namespace)) {
++        $name = $names[$result.GetAttribute("testId")]
++        if (-not $name) { continue }
++
++        $message = $result.SelectSingleNode("t:Output/t:ErrorInfo/t:Message", $namespace)
++        $outcome = switch ($result.GetAttribute("outcome")) {
++            "Passed" { "Passed" }
++            "NotExecuted" { if ($null -ne $message -and $message.InnerText.Contains($ownProcessReason)) { "OwnProcess" } else { "Skipped" } }
++            default { "Failed" }
++        }
++
++        $duration = [timespan]::Zero
++        $null = [timespan]::TryParse($result.GetAttribute("duration"), [cultureinfo]::InvariantCulture, [ref]$duration)
++        if (-not $methods.ContainsKey($name)) { $methods[$name] = @{ Outcomes = @(); Seconds = 0.0 } }
++        $methods[$name].Outcomes += $outcome
++        $methods[$name].Seconds += $duration.TotalSeconds
++    }
++}
++
++$entries = @(foreach ($name in $methods.Keys | Sort-Object) {
++    $outcomes = $methods[$name].Outcomes
++    $class, $method = $name -split "`t"
++    [ordered]@{
++        class   = $class
++        method  = $method
++        outcome = "Failed", "Passed", "OwnProcess", "Skipped" | Where-Object { $_ -in $outcomes } | Select-Object -First 1
++        seconds = [math]::Round($methods[$name].Seconds, 2)
++    }
++})
++
++ConvertTo-Json -InputObject $entries -Compress | Set-Content -LiteralPath $OutputPath
++Write-Host "Wrote $($entries.Count) test methods to $OutputPath."
+diff --git a/src/Grace.Server.Unit.Tests/ActorMessages.Serialization.Tests.fs b/src/Grace.Server.Unit.Tests/ActorMessages.Serialization.Tests.fs
+new file mode 100644
+index 000000000..22fef8243
+--- /dev/null
++++ b/src/Grace.Server.Unit.Tests/ActorMessages.Serialization.Tests.fs
+@@ -0,0 +1,347 @@
++namespace Grace.Server.Tests
++
++open FSharp.Reflection
++open Grace.Actors.Interfaces
++open Grace.Shared
++open Grace.Types.DirectoryVersion
++open Microsoft.Extensions.DependencyInjection
++open NodaTime
++open NUnit.Framework
++open Orleans
++open Orleans.Serialization
++open Orleans.Serialization.NodaTime
++open System
++open System.Collections
++open System.Collections.Generic
++open System.Reflection
++open System.Text.Json
++open System.Threading.Tasks
++
++/// Builds filled-in sample values of any type that appears in an actor interface.
++module private ActorMessageSamples =
++
++    /// Collections stop at this depth so a type that contains itself gives a finite sample.
++    let maxDepth = 6
++
++    let mutable private counter = 0
++
++    /// Returns a different number each time, so a value that lands in the wrong field is visible.
++    let private next () =
++        counter <- counter + 1
++        counter
++
++    /// Samples of types that have no parts of their own. No sample equals its type's default value.
++    let private simpleSamples: IDictionary<Type, unit -> obj> =
++        dict [ typeof<string>, (fun () -> box $"text{next ()}")
++               typeof<obj>, (fun () -> box $"text{next ()}")
++               typeof<Guid>, (fun () -> box (Guid.NewGuid()))
++               typeof<bool>, (fun () -> box true)
++               typeof<byte>, (fun () -> box 7uy)
++               typeof<int>, (fun () -> box (next ()))
++               typeof<int64>, (fun () -> box (int64 (next ())))
++               typeof<uint32>, (fun () -> box (uint32 (next ())))
++               typeof<uint64>, (fun () -> box (uint64 (next ())))
++               typeof<float>, (fun () -> box (float (next ())))
++               typeof<decimal>, (fun () -> box (decimal (next ())))
++               typeof<unit>, (fun () -> box ())
++               typeof<Instant>, (fun () -> box (Instant.FromUnixTimeSeconds(1_700_000_000L + int64 (next ()))))
++               typeof<Duration>, (fun () -> box (Duration.FromSeconds(int64 (next ()))))
++               typeof<DateTime>, (fun () -> box (DateTime(2026, 12, 24, 0, 0, next () % 60, DateTimeKind.Utc)))
++               typeof<Uri>, (fun () -> box (Uri $"https://example.test/{next ()}")) ]
++
++    let private listInterfaces =
++        [
++            typedefof<IReadOnlyList<_>>
++            typedefof<IEnumerable<_>>
++            typedefof<IList<_>>
++            typedefof<ICollection<_>>
++            typedefof<IReadOnlyCollection<_>>
++        ]
++
++    let private dictionaryInterfaces =
++        [
++            typedefof<IReadOnlyDictionary<_, _>>
++            typedefof<IDictionary<_, _>>
++        ]
++
++    /// Fills in one value of the type, with one item in each collection.
++    let rec create depth (sampleType: Type) : obj =
++        let definition = if sampleType.IsGenericType then sampleType.GetGenericTypeDefinition() else null
++
++        let arguments =
++            if sampleType.IsGenericType then
++                sampleType.GetGenericArguments()
++            else
++                Array.empty
++
++        let itemCount = if depth < maxDepth then 1 else 0
++        let part partType = create (depth + 1) partType
++
++        /// Holds one item, or none once the sample is deep enough.
++        let items (itemType: Type) =
++            let array = Array.CreateInstance(itemType, itemCount)
++            if itemCount = 1 then array.SetValue(part itemType, 0)
++            array
++
++        if simpleSamples.ContainsKey sampleType then
++            simpleSamples[sampleType]()
++        elif sampleType.IsEnum then
++            let values = Enum.GetValues sampleType
++            values.GetValue(values.Length - 1)
++        elif sampleType.IsArray then
++            box (items (sampleType.GetElementType()))
++        elif definition = typedefof<Nullable<_>> then
++            part arguments[0]
++        elif definition = typedefof<option<_>> then
++            let cases = FSharpType.GetUnionCases sampleType
++
++            if itemCount = 0 then
++                FSharpValue.MakeUnion(cases[0], Array.empty)
++            else
++                FSharpValue.MakeUnion(cases[1], [| part arguments[0] |])
++        elif definition = typedefof<list<_>> then
++            let cases = FSharpType.GetUnionCases sampleType
++            let empty = FSharpValue.MakeUnion(cases[0], Array.empty)
++
++            if itemCount = 0 then
++                empty
++            else
++                FSharpValue.MakeUnion(cases[1], [| part arguments[0]; empty |])
++        elif definition = typedefof<Dictionary<_, _>>
++             || List.contains definition dictionaryInterfaces then
++            let dictionary = Activator.CreateInstance(typedefof<Dictionary<_, _>>.MakeGenericType arguments) :?> IDictionary
++
++            if itemCount = 1 then dictionary.Add(part arguments[0], part arguments[1])
++
++            box dictionary
++        elif definition = typedefof<List<_>>
++             || List.contains definition listInterfaces then
++            Activator.CreateInstance(typedefof<List<_>>.MakeGenericType arguments, items arguments[0])
++        elif definition = typedefof<HashSet<_>>
++             || definition = typedefof<Set<_>> then
++            Activator.CreateInstance(sampleType, items arguments[0])
++        elif definition = typedefof<Map<_, _>> then
++            Activator.CreateInstance(sampleType, items (typedefof<Tuple<_, _>>.MakeGenericType arguments))
++        elif FSharpType.IsTuple sampleType then
++            FSharpValue.MakeTuple(
++                FSharpType.GetTupleElements sampleType
++                |> Array.map part,
++                sampleType
++            )
++        elif FSharpType.IsRecord(sampleType, true) then
++            let fields = FSharpType.GetRecordFields(sampleType, true)
++
++            FSharpValue.MakeRecord(
++                sampleType,
++                fields
++                |> Array.map (fun field -> part field.PropertyType),
++                true
++            )
++        elif FSharpType.IsUnion(sampleType, true) then
++            // Search from the last case. When Orleans loses a union's tag, the value turns into the first case.
++            let cases =
++                FSharpType.GetUnionCases(sampleType, true)
++                |> Array.rev
++
++            let fieldCount (unionCase: UnionCaseInfo) = unionCase.GetFields().Length
++
++            let chosen =
++                if itemCount = 1 then
++                    Array.maxBy fieldCount cases
++                else
++                    Array.minBy fieldCount cases
++
++            createCase depth chosen
++        elif depth > 2 * maxDepth then
++            failwith $"{sampleType} needs a sample that never ends."
++        elif sampleType.IsAbstract then
++            failwith $"{sampleType} needs a sample. Add one to ActorMessageSamples."
++        else
++            let instance = Activator.CreateInstance sampleType
++
++            for property in sampleType.GetProperties(BindingFlags.Public ||| BindingFlags.Instance) do
++                if property.CanWrite
++                   && property.GetIndexParameters().Length = 0 then
++                    property.SetValue(instance, part property.PropertyType)
++
++            instance
++
++    /// Fills in one value of the given union case.
++    and createCase depth (unionCase: UnionCaseInfo) =
++        let fields =
++            unionCase.GetFields()
++            |> Array.map (fun field -> create (depth + 1) field.PropertyType)
++
++        FSharpValue.MakeUnion(unionCase, fields, true)
++
++    /// Returns a sample for each case of a union, and one sample of any other type. The cases of a generic union hold each
++    /// sample of the type inside, so Result<DiffDto, GraceError> option gives None, Some(Ok ...) and Some(Error ...).
++    let rec all (messageType: Type) : obj array =
++        if FSharpType.IsUnion(messageType, true) then
++            FSharpType.GetUnionCases(messageType, true)
++            |> Array.collect (fun unionCase ->
++                match unionCase.GetFields() with
++                | [| field |] when messageType.IsGenericType ->
++                    all field.PropertyType
++                    |> Array.map (fun value -> FSharpValue.MakeUnion(unionCase, [| value |], true))
++                | _ -> [| createCase 0 unionCase |])
++        else
++            [| create 0 messageType |]
++
++/// Checks that every value Grace actors send each other arrives unchanged. Orleans copies arguments and results within
++/// one server and serializes them between servers. A type that has [<GenerateSerializer>] and no [<Id>] on its fields
++/// arrives empty, with no error. Issue #1383 and PRs #1474, #1494 and #1495 fixed earlier cases of that.
++[<Parallelizable(ParallelScope.All)>]
++type ActorMessageSerializationTests() =
++
++    /// Types that lose data today. Issue #1562 covers the ApprovalRequest types. When you fix a type, remove it from this
++    /// list. Don't add to the list. Give the new type [<Id>] on each field, or leave out [<GenerateSerializer>] so that
++    /// Orleans uses Grace's JSON serializer.
++    let knownLosses =
++        set [ "Appearance"
++              "ApprovalRequest"
++              "ApprovalRequestCommand"
++              "ApprovalRequestDecision"
++              "ApprovalRequestIndexCommand"
++              "ContentBlockMetadataCommand"
++              "ContentBlockRangePresence"
++              "FSharpOption<ApprovalRequest>"
++              "FSharpOption<ConflictInspection>"
++              "FSharpOption<PolicySnapshot>"
++              "FSharpOption<ReviewNotes>"
++              "IReadOnlyList<ApprovalRequestEvent>"
++              "IReadOnlyList<ContentBlockMetadataEvent>"
++              "IReadOnlyList<ManifestContributionWorkflowEvent>"
++              "IReadOnlyList<PolicyAcknowledgement>"
++              "IReadOnlyList<PolicySnapshot>"
++              "List<FileVersion>"
++              "ObjectStorageProvider"
++              "PromotionQueue"
++              "ReferenceType"
++              "ReminderState"
++              "ReminderTypes" ]
++
++    /// Builds Orleans serialization with the registration Grace.Server uses.
++    let buildServiceProvider () =
++        let services = ServiceCollection()
++
++        services.AddSerializer (fun builder ->
++            builder.AddAssembly(typeof<DirectoryVersionDto>.Assembly)
++            |> ignore
++
++            builder.AddAssembly(Assembly.Load "Grace.Orleans.CodeGen")
++            |> ignore
++
++            builder.AddNodaTimeSerializers() |> ignore
++
++            builder.AddJsonSerializer(
++                isSupported =
++                    (fun candidateType ->
++                        not (String.IsNullOrEmpty candidateType.Namespace)
++                        && candidateType.Namespace.StartsWith("Grace", StringComparison.InvariantCulture)),
++                jsonSerializerOptions = Constants.JsonSerializerOptions
++            )
++            |> ignore)
++        |> ignore
++
++        services.BuildServiceProvider()
++
++    /// Finds each type that an actor interface takes or returns, with one method that uses it.
++    let messageTypes () =
++        /// Removes the Task around a result.
++        let withoutTask (resultType: Type) =
++            if resultType.IsGenericType
++               && (resultType.GetGenericTypeDefinition() = typedefof<Task<_>>
++                   || resultType.GetGenericTypeDefinition() = typedefof<ValueTask<_>>) then
++                resultType.GetGenericArguments()[0]
++            else
++                resultType
++
++        typeof<IBranchActor>.Assembly.GetTypes ()
++        |> Array.filter (fun candidate ->
++            candidate.IsInterface
++            && typeof<IGrain>.IsAssignableFrom candidate)
++        |> Array.collect (fun actorInterface ->
++            actorInterface.GetMethods()
++            |> Array.collect (fun actorMethod ->
++                [|
++                    yield withoutTask actorMethod.ReturnType
++
++                    for parameter in actorMethod.GetParameters() do
++                        yield parameter.ParameterType
++                |]
++                |> Array.map (fun messageType -> messageType, $"{actorInterface.Name}.{actorMethod.Name}")))
++        |> Array.filter (fun (messageType, _) ->
++            messageType <> typeof<Task>
++            && messageType <> typeof<ValueTask>
++            && not messageType.ContainsGenericParameters)
++        |> Array.distinctBy fst
++
++    /// Names a type the way F# source does, without namespaces.
++    let rec displayName (messageType: Type) =
++        if messageType.IsArray then
++            $"{displayName (messageType.GetElementType())}[]"
++        elif messageType.IsGenericType then
++            let arguments =
++                messageType.GetGenericArguments()
++                |> Array.map displayName
++                |> String.concat ", "
++
++            $"{messageType.Name.Split('`')[0]}<{arguments}>"
++        else
++            messageType.Name
++
++    /// Every actor argument and result survives a copy and a round trip, apart from the known losses.
++    [<Test>]
++    member _.ActorMessagesArriveUnchanged() =
++        use serviceProvider = buildServiceProvider ()
++        let serializer = serviceProvider.GetRequiredService<Serializer>()
++        let copier = serviceProvider.GetRequiredService<DeepCopier>()
++        let types = messageTypes ()
++
++        /// Shows a value as the JSON that Grace itself would store or send.
++        let show (messageType: Type) (value: obj) =
++            try
++                JsonSerializer.Serialize(value, messageType, Constants.JsonSerializerOptions)
++            with
++            | ex -> $"unreadable: {ex.Message}"
++
++        /// Sends a value through Orleans and shows what arrives.
++        let received messageType (send: unit -> obj) =
++            try
++                show messageType (send ())
++            with
++            | ex -> $"{ex.GetType().Name}: {ex.Message}"
++
++        let losses =
++            types
++            |> Array.choose (fun (messageType, usedBy) ->
++                ActorMessageSamples.all messageType
++                |> Array.tryPick (fun sent ->
++                    let expected = show messageType sent
++                    Assert.That(expected, Does.Not.StartWith("unreadable"), $"The sample of {messageType} can't be shown.")
++
++                    [
++                        "copied within one server", (fun () -> copier.Copy<obj> sent)
++                        "sent between servers", (fun () -> serializer.Deserialize<obj>(serializer.SerializeToArray<obj> sent))
++                    ]
++                    |> List.tryPick (fun (path, send) ->
++                        let actual = received messageType send
++
++                        if actual = expected then
++                            None
++                        else
++                            Some(displayName messageType, $"{displayName messageType} ({usedBy}) changed when {path}.\nSent: {expected}\nReceived: {actual}"))))
++
++        let lossyNames = losses |> Array.map fst |> set
++        TestContext.Out.WriteLine $"Checked {types.Length} types. {lossyNames.Count} lose data."
++
++        let unexpected =
++            losses
++            |> Array.filter (fun (name, _) -> not (knownLosses.Contains name))
++            |> Array.map snd
++
++        use scope = Assert.EnterMultipleScope()
++        Assert.That(types.Length, Is.GreaterThan 100, "The actor interfaces were not found.")
++        Assert.That(unexpected.Length, Is.Zero, String.Join("\n\n", unexpected))
++        Assert.That(Set.difference knownLosses lossyNames, Is.Empty, "These types no longer lose data. Remove them from knownLosses.")
+diff --git a/src/Grace.Server.Unit.Tests/Grace.Server.Unit.Tests.fsproj b/src/Grace.Server.Unit.Tests/Grace.Server.Unit.Tests.fsproj
+index 4e46ff524..fac77c8a0 100644
+--- a/src/Grace.Server.Unit.Tests/Grace.Server.Unit.Tests.fsproj
++++ b/src/Grace.Server.Unit.Tests/Grace.Server.Unit.Tests.fsproj
+@@ -68,6 +68,7 @@
+     <Compile Include="MissingDirectoryVersionChecks.Tests.fs" />
+     <Compile Include="ContentBlockMetadata.Actor.Tests.fs" />
+     <Compile Include="RepositoryContentCounter.Actor.Tests.fs" />
++    <Compile Include="ActorMessages.Serialization.Tests.fs" />
+     <Compile Include="PromotionSet.Serialization.Tests.fs" />
+     <Compile Include="StorageAuthorizationResources.Unit.Tests.fs" />
+     <Compile Include="ContentBlockMetadata.Persistence.Actor.Tests.fs" />
