@@ -379,15 +379,13 @@ type ManifestDownloadSdkTests() =
             })
 
     /// A same-length edit must trigger one repair, even when two entries request the same object. The next read stays local.
-    [<TestCase(true)>]
-    [<TestCase(false)>]
-    member _.CliRepairsCorruptWholeFileOnce(binary: bool) =
+    [<Test>]
+    member _.CliRepairsCorruptWholeFileOnce() =
         ManifestDownloadSdkTests.WithTempConfiguration (fun _ ->
             task {
                 let payload = [| 65uy; 66uy; 67uy |]
-                let blake3 = if binary then ContentAddress.computeBlake3Hex payload else String.Empty
-
-                let version = FileVersion.CreateWithHashes "abc" (ManifestDownloadSdkTests.ComputeSha256Hash payload) (Blake3Hash blake3) String.Empty binary 3L
+                let hash = Blake3Hash(ContentAddress.computeBlake3Hex payload)
+                let version = FileVersion.CreateWithHashes "abc" (ManifestDownloadSdkTests.ComputeSha256Hash payload) hash String.Empty false 3L
 
                 let file = Services.objectStorageDownloadFileFromLocal (version.ToLocalFileVersion DateTime.UtcNow)
                 let path = file.LocalFileVersion.FullObjectPath

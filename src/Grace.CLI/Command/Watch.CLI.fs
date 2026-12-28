@@ -284,9 +284,6 @@ module Watch =
     /// Clears process-local self-reference evidence between focused Watch test lifetimes.
     let internal resetLocalCurrentBranchReferenceEchoLedgerForWatchTests () = localCurrentBranchReferenceEchoLedger.Clear()
 
-    /// Reports retained production-ledger entries for false-positive-resistant coordinator tests.
-    let internal localCurrentBranchReferenceEchoLedgerCountForWatchTests () = localCurrentBranchReferenceEchoLedger.Count
-
     /// Provides the fallback path comparison until the repository volume can be probed.
     let private defaultWatchPathComparison () =
         if OperatingSystem.IsWindows() then
@@ -807,9 +804,6 @@ module Watch =
     let private localStatusRevisionGate = new SemaphoreSlim(1, 1)
     let private watchStatusPublishLock = obj ()
     let mutable private lastPublishedHasPendingWatchWork: bool option = None
-
-    /// Coordinates file deleted behavior for this CLI command path.
-    let fileDeleted filePath = logToConsole $"In Delete: filePath: {filePath}"
 
     /// Evaluates is not directory against parsed options and command state.
     let isNotDirectory path = not <| Directory.Exists(path)
