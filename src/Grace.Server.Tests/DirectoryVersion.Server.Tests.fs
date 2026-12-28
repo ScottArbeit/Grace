@@ -236,9 +236,7 @@ module DirectoryVersionServerTestHelpers =
             |]
 
         candidates
-        |> Array.groupBy (fun directoryVersion ->
-            (string directoryVersion.Sha256Hash)
-                .Substring(0, 2))
+        |> Array.groupBy (fun directoryVersion -> (string directoryVersion.Sha256Hash).Substring(0, 2))
         |> Array.choose (fun (sharedPrefix, matches) -> if matches.Length >= 2 then Some(matches[0], matches[1], sharedPrefix) else None)
 
     /// The ambiguity test needs only the first pair.
@@ -764,11 +762,11 @@ type DirectoryVersionServer() =
                 let event = first["Event"]
                 event["created"]
 
-            let storedJson = storedDocuments[ 0 ].ToJsonString()
+            let storedJson = storedDocuments[0].ToJsonString()
             let storedCreated = createdEventOf storedDocuments[0]
 
             Assert.That(storedCreated.AsObject().ContainsKey("Size"), Is.True, storedJson)
-            Assert.That(storedCreated[ "Size" ].GetValue<int64>(), Is.EqualTo(0L), storedJson)
+            Assert.That(storedCreated["Size"].GetValue<int64>(), Is.EqualTo(0L), storedJson)
 
             /// Copies the server-written grain document to a never-activated DirectoryVersionId, so the next read
             /// activates that grain from Cosmos storage rather than from memory.
@@ -784,26 +782,17 @@ type DirectoryVersionServer() =
                         |> Seq.toArray do
                         copy.Remove(systemProperty) |> ignore
 
-                    copy["id"] <- JsonValue.Create(
-                        copy["id"]
-                            .GetValue<string>()
-                            .Replace($"{childId}", $"{copyId}")
-                            .Replace($"{childId:N}", $"{copyId:N}")
-                    )
+                    copy["id"] <- JsonValue.Create(copy["id"].GetValue<string>().Replace($"{childId}", $"{copyId}").Replace($"{childId:N}", $"{copyId:N}"))
 
                     let created = (createdEventOf copy).AsObject()
                     created["DirectoryVersionId"] <- JsonValue.Create($"{copyId}")
 
-                    if removeSize then created.Remove("Size") |> ignore
+                    if removeSize then
+                        created.Remove("Size") |> ignore
 
                     copy["PartitionKey3"] <- JsonValue.Create($"{copyId:N}")
 
-                    let partitionKey =
-                        PartitionKeyBuilder()
-                            .Add(repositoryId)
-                            .Add(Grace.Actors.Constants.StateName.DirectoryVersion)
-                            .Add($"{copyId:N}")
-                            .Build()
+                    let partitionKey = PartitionKeyBuilder().Add(repositoryId).Add(Grace.Actors.Constants.StateName.DirectoryVersion).Add($"{copyId:N}").Build()
 
                     let! _ = container.UpsertItemAsync<JsonNode>(copy, partitionKey)
                     return copyId
@@ -913,9 +902,7 @@ type DirectoryVersionServer() =
                     let! body = response.Content.ReadAsStringAsync()
 
                     if response.IsSuccessStatusCode then
-                        return
-                            (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body)
-                                .ReturnValue
+                        return (deserialize<GraceReturnValue<Reference.ReferenceDto array>> body).ReturnValue
                     else
                         return Array.empty
                 }
@@ -936,10 +923,7 @@ type DirectoryVersionServer() =
                     let! body = response.Content.ReadAsStringAsync()
                     Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-                    return
-                        (deserialize<GraceReturnValue<Reference.ReferenceDto>> body)
-                            .ReturnValue
-                            .ReferenceId
+                    return (deserialize<GraceReturnValue<Reference.ReferenceDto>> body).ReturnValue.ReferenceId
                 }
 
             /// Status and body of a response, with the correlation ID removed, so a hidden answer can be compared with
@@ -1079,11 +1063,7 @@ type DirectoryVersionServer() =
 
             // Deleting the Branch hides its content from everyone at once, whatever their role; /branch/get keeps
             // returning the deleted Branch, as it does for any caller who could see it.
-            for who, client in
-                [
-                    "creator", creatorClient
-                    "reviewer", reviewerClient
-                ] do
+            for who, client in [ "creator", creatorClient; "reviewer", reviewerClient ] do
                 let! seen = observeAsync client
                 Assert.That(seen.Listed, Is.False, $"{who} after the Branch is deleted: /repository/getBranches")
                 Assert.That(seen.Directory, Is.EqualTo(seen.MissingDirectory), $"{who} after the Branch is deleted: /directory/get")
@@ -1189,14 +1169,7 @@ type DirectoryVersionServer() =
                     use! blake3 = DirectoryVersionServerTestHelpers.getByBlake3HashResponseAsync client repositoryId directoryVersion.Blake3Hash
 
                     let! answers =
-                        [
-                            get
-                            recursive
-                            batch
-                            zip
-                            sha256
-                            blake3
-                        ]
+                        [ get; recursive; batch; zip; sha256; blake3 ]
                         |> List.map answerOf
                         |> System.Threading.Tasks.Task.WhenAll
 
@@ -1219,8 +1192,7 @@ type DirectoryVersionServer() =
 
                     for route, (status, error) in List.zip routes (List.ofArray answers) do
                         // Direct ZIP serves only root DirectoryVersions; any other is missing there for everyone.
-                        if route = "getZipFile"
-                           && directoryVersion.RelativePath <> "/" then
+                        if route = "getZipFile" && directoryVersion.RelativePath <> "/" then
                             Assert.That((status, error), Is.EqualTo((HttpStatusCode.BadRequest, missingMessage)), $"{who}: /directory/{route}")
                         else
                             Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{who}: /directory/{route} {directoryVersion.RelativePath} {error}")
@@ -1264,10 +1236,7 @@ type DirectoryVersionServer() =
                 DirectoryVersionServerTestHelpers.getByDirectoryIdsResponseAsync
                     outsiderClient
                     repositoryId
-                    [
-                        leaf.DirectoryVersionId
-                        privateRoot.DirectoryVersionId
-                    ]
+                    [ leaf.DirectoryVersionId; privateRoot.DirectoryVersionId ]
 
             do! DirectoryVersionServerTestHelpers.assertBadRequestGraceError missingMessage mixedBatch
 
@@ -1422,8 +1391,7 @@ type DirectoryVersionServer() =
                         ]
                         |> List.exists (fun hash -> hash.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
 
-                    if visible.Sha256Hash = hidden.Sha256Hash
-                       || hasOtherMatch then
+                    if visible.Sha256Hash = hidden.Sha256Hash || hasOtherMatch then
                         None
                     else
                         Some(visible, hidden, publicRoot, privateRoot, prefix))
