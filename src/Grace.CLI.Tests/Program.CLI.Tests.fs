@@ -1884,6 +1884,75 @@ module HelpDoesNotReadConfigTests =
             .GetString()
         |> should equal "Limit must be positive."
 
+    /// Turning recording on and off must preserve unlimited history and entries older than the default 90 days.
+    [<Test>]
+    let ``history on and off preserve zero limits and old entries through later commands`` () =
+        withTempDir (fun root ->
+            TestUserDirectory.using root (fun () ->
+                let configPath = UserConfiguration.getUserConfigurationPath ()
+                let historyPath = HistoryStorage.getHistoryFilePath ()
+                configPath |> should equal (Path.Combine(root, "userconfig.json"))
+                historyPath |> should equal (Path.Combine(root, "history.jsonl"))
+                HistoryStorage.getHistoryLockPath () |> should equal (Path.Combine(root, "history.lock"))
+
+                File.WriteAllText(configPath, """{"History":{"Enabled":false,"RetentionDays":0,"MaxEntries":0,"MaxFileBytes":0}}""")
+
+                let old: HistoryStorage.HistoryEntry =
+                    {
+                        id = Guid.NewGuid()
+                        timestampUtc = (getCurrentInstant ()).Minus(NodaTime.Duration.FromDays(120.0))
+                        argvOriginal = [| "branch"; "status" |]
+                        argvNormalized = [| "branch"; "status" |]
+                        commandLine = "branch status"
+                        cwd = root
+                        repoRoot = None
+                        repoName = None
+                        repoBranch = None
+                        graceVersion = "0.1"
+                        exitCode = 0
+                        durationMs = 10L
+                        parseSucceeded = true
+                        redactions = []
+                        source = None
+                    }
+
+                let options = JsonSerializerOptions(Constants.JsonSerializerOptions, WriteIndented = false)
+                File.WriteAllLines(historyPath, [| JsonSerializer.Serialize(old, options) |])
+
+                /// Check the command result and reload the settings from disk after each save.
+                let toggle command enabled =
+                    let exitCode, output = runWithCapturedOutput [| "--output"; "Json"; "history"; command |]
+                    exitCode |> should equal 0
+                    assertGraceEnvelope output |> ignore
+                    let saved = UserConfiguration.loadUserConfiguration ()
+                    saved.WasCorrupt |> should equal false
+                    let history = saved.Configuration.History
+                    history.Enabled |> should equal enabled
+                    (history.RetentionDays, history.MaxEntries, history.MaxFileBytes) |> should equal (0, 0, 0L)
+
+                /// Help runs locally and still goes through invocation recording.
+                let runHelp args =
+                    let exitCode, _ = runWithCapturedOutput args
+                    exitCode |> should equal 0
+
+                /// Read the saved lines directly so missing recordings cannot pass the retention check.
+                let readEntries () =
+                    File.ReadAllLines(historyPath)
+                    |> Array.map (fun line -> JsonSerializer.Deserialize<HistoryStorage.HistoryEntry>(line, options))
+
+                let branchHelp = [| "branch"; "--help" |]
+                let repositoryHelp = [| "repository"; "--help" |]
+                toggle "on" true
+                runHelp branchHelp
+                runHelp repositoryHelp
+                let entries = readEntries ()
+                entries |> Array.map (fun entry -> entry.id) |> should contain old.id
+                entries |> Array.map (fun entry -> entry.argvOriginal) |> should equal [| old.argvOriginal; branchHelp; repositoryHelp |]
+
+                toggle "off" false
+                runHelp branchHelp
+                readEntries () |> should equal entries))
+
     /// Verifies that history on off and delete json emit grace envelopes.
     [<Test>]
     let ``history on off and delete json emit Grace envelopes`` () =
