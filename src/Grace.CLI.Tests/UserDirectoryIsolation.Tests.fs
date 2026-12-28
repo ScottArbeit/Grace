@@ -56,9 +56,7 @@ module UserDirectoryIsolationTests =
                 Some(Path.Combine(fictional, "home"))
                 Some(Path.GetPathRoot fictional)
             ] do
-            assertRefused (fun () ->
-                TestUserDirectory.verifyOutside real refused
-                |> ignore)
+            assertRefused (fun () -> TestUserDirectory.verifyOutside real refused |> ignore)
 
         for accepted in
             [
@@ -73,9 +71,7 @@ module UserDirectoryIsolationTests =
     let ``the developer's own directory is refused`` () =
         let realDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Constants.GraceConfigDirectory)
 
-        assertRefused (fun () ->
-            TestUserDirectory.verify (Some realDirectory)
-            |> ignore)
+        assertRefused (fun () -> TestUserDirectory.verify (Some realDirectory) |> ignore)
 
     /// Runs an action with HOME and USERPROFILE set to a made-up profile, then restores both.
     let private withProfileVariables (profile: string) (action: unit -> unit) =
@@ -119,9 +115,7 @@ module UserDirectoryIsolationTests =
         withProfileVariables throwawayProfile (fun () ->
             Assert.That(TestUserDirectory.verify (Some throwaway), Is.EqualTo(throwaway))
 
-            assertRefused (fun () ->
-                TestUserDirectory.verify (Some realDirectory)
-                |> ignore))
+            assertRefused (fun () -> TestUserDirectory.verify (Some realDirectory) |> ignore))
 
     /// Verifies that nothing is accepted when the real profile's location is unknown.
     [<Test>]
@@ -139,9 +133,7 @@ module UserDirectoryIsolationTests =
         let calls = ResizeArray<string>()
         let previous = UserConfiguration.userGraceDirectoryOverride
 
-        assertRefused (fun () ->
-            TestUserDirectory.createProfile calls.Add refused
-            |> ignore)
+        assertRefused (fun () -> TestUserDirectory.createProfile calls.Add refused |> ignore)
 
         assertRefused (fun () -> TestUserDirectory.removeProfile calls.Add refused)
         assertRefused (fun () -> TestUserDirectory.using refused (fun () -> calls.Add "action"))
@@ -193,14 +185,7 @@ module UserDirectoryIsolationTests =
                 Some(Path.Combine(profile, ".grace") + separator)
                 Some(Path.Combine(profile, ".", ".grace"))
                 Some(Path.Combine(fictional, "other", "..", name, ".grace"))
-                Some(
-                    fictional
-                    + separator
-                    + separator
-                    + name
-                    + separator
-                    + ".grace"
-                )
+                Some(fictional + separator + separator + name + separator + ".grace")
                 Some(Path.Combine(fictional, "nested", name, ".grace"))
                 Some(Path.Combine(fictional, "run", ".grace"))
                 Some(Path.Combine(fictional, TestUserDirectory.ProfilePrefix + "synthetic", ".grace"))
@@ -208,9 +193,7 @@ module UserDirectoryIsolationTests =
                 Some(Path.Combine(Path.GetPathRoot fictional, name, ".grace"))
                 Some(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace"))
             ] do
-            assertRefused (fun () ->
-                TestUserDirectory.selectProfile fictional refused
-                |> ignore)
+            assertRefused (fun () -> TestUserDirectory.selectProfile fictional refused |> ignore)
 
         Assert.That(TestUserDirectory.selectProfile fictional (Some(Path.Combine(profile, ".grace"))), Is.EqualTo(profile))
 
@@ -325,12 +308,10 @@ public class StartupHook {
             let prepare (program: string) (args: string list) =
                 let info = ProcessStartInfo(program, WorkingDirectory = root, UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true)
                 info.Environment.Clear()
-                info.Environment[ "SystemRoot" ] <- Environment.GetEnvironmentVariable "SystemRoot"
-                info.Environment[ "PATH" ] <- native
+                info.Environment["SystemRoot"] <- Environment.GetEnvironmentVariable "SystemRoot"
+                info.Environment["PATH"] <- native
 
-                info.Environment[
-                    "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"
-                ] <- "true"
+                info.Environment["DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE"] <- "true"
 
                 for name in
                     [
@@ -343,7 +324,7 @@ public class StartupHook {
                         "TEMP"
                         "TMPDIR"
                     ] do
-                    info.Environment[ name ] <- home
+                    info.Environment[name] <- home
 
                 args |> List.iter info.ArgumentList.Add
                 info
@@ -358,29 +339,15 @@ public class StartupHook {
                     Assert.That(child.WaitForExit 5000, Is.True, "Synthetic host probe did not stop.")
                     Assert.Fail "Synthetic host probe timed out."
 
-                let result =
-                    output
-                        .WaitAsync(TimeSpan.FromSeconds 5.0)
-                        .Result.Trim()
+                let result = output.WaitAsync(TimeSpan.FromSeconds 5.0).Result.Trim()
 
                 Assert.That(child.ExitCode, Is.Zero, result)
                 result
 
             let compiler = Path.Combine(Environment.GetEnvironmentVariable "SystemRoot", @"Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 
-            for platform, file in
-                [
-                    "x64", "Parent.exe"
-                    "anycpu", "Child.dll"
-                ] do
-                run
-                    compiler
-                    [
-                        "/nologo"
-                        $"/platform:{platform}"
-                        $"/out:{file}"
-                        "Probe.cs"
-                    ]
+            for platform, file in [ "x64", "Parent.exe"; "anycpu", "Child.dll" ] do
+                run compiler [ "/nologo"; $"/platform:{platform}"; $"/out:{file}"; "Probe.cs" ]
                 |> ignore
 
             let parent = Path.Combine(root, "Parent.exe")
@@ -478,6 +445,7 @@ public class StartupHook {
             UserConfiguration.userGraceDirectoryOverride <- previous
 
         TestUserDirectory.requireRedirect ()
+
         TestUserDirectory.runGuarded UserConfiguration.userGraceDirectoryOverride standIn [||]
         |> ignore
 
@@ -509,15 +477,11 @@ public class StartupHook {
             let owned = TestUserDirectory.selectProfile root (Some selected)
             TestUserDirectory.claimProfile owned
 
-            child.Environment[
-                TestUserDirectory.RealProfileVariableName
-            ] <- home
+            child.Environment[TestUserDirectory.RealProfileVariableName] <- home
 
-            child.Environment[
-                TestUserDirectory.OwnedProfileVariableName
-            ] <- owned
+            child.Environment[TestUserDirectory.OwnedProfileVariableName] <- owned
 
-            child.Environment[ TestUserDirectory.VariableName ] <- selected
+            child.Environment[TestUserDirectory.VariableName] <- selected
 
             /// Reads the simulated environment without falling back to the parent process.
             let read name =
@@ -526,18 +490,13 @@ public class StartupHook {
                 | _ -> None
 
             Assert.That(TestUserDirectory.acceptFromParent home read, Is.EqualTo((owned, selected)))
-            child.Environment[ TestUserDirectory.VariableName ] <- original
+            child.Environment[TestUserDirectory.VariableName] <- original
 
-            assertRefused (fun () ->
-                TestUserDirectory.acceptFromParent home read
-                |> ignore)
+            assertRefused (fun () -> TestUserDirectory.acceptFromParent home read |> ignore)
 
-            child.Environment.Remove TestUserDirectory.VariableName
-            |> ignore
+            child.Environment.Remove TestUserDirectory.VariableName |> ignore
 
-            assertRefused (fun () ->
-                TestUserDirectory.acceptFromParent home read
-                |> ignore))
+            assertRefused (fun () -> TestUserDirectory.acceptFromParent home read |> ignore))
 
     /// Creates a link to a directory. Windows needs no special permission for a junction, unlike a symbolic link.
     let private createLink (path: string) (destination: string) =
@@ -546,19 +505,13 @@ public class StartupHook {
             mklink.WaitForExit()
             Assert.That(mklink.ExitCode, Is.Zero)
         else
-            Directory.CreateSymbolicLink(path, destination)
-            |> ignore
+            Directory.CreateSymbolicLink(path, destination) |> ignore
 
     /// Verifies that a run never takes over a directory that already exists, because it would later delete its files.
     [<Test>]
     let ``existing profile is refused and left alone`` () =
         withOwnedRoot (fun root ->
-            let profile =
-                Path.Combine(
-                    root,
-                    TestUserDirectory.ProfilePrefix
-                    + Guid.NewGuid().ToString("N")
-                )
+            let profile = Path.Combine(root, TestUserDirectory.ProfilePrefix + Guid.NewGuid().ToString("N"))
 
             let file = Path.Combine(profile, "keep.txt")
             Directory.CreateDirectory(profile) |> ignore
@@ -576,12 +529,7 @@ public class StartupHook {
             let competitors = 4
 
             for _ in 1..200 do
-                let profile =
-                    Path.Combine(
-                        root,
-                        TestUserDirectory.ProfilePrefix
-                        + Guid.NewGuid().ToString("N")
-                    )
+                let profile = Path.Combine(root, TestUserDirectory.ProfilePrefix + Guid.NewGuid().ToString("N"))
 
                 use start = new Barrier(competitors)
                 let winners = ConcurrentQueue<string>()
@@ -596,16 +544,15 @@ public class StartupHook {
                         let file = Path.Combine(profile, $"run-{id}.txt")
                         File.WriteAllText(file, string id)
                         winners.Enqueue file
-                    with
-                    | :? InvalidOperationException as refusal -> refusals.Enqueue refusal.Message
+                    with :? InvalidOperationException as refusal ->
+                        refusals.Enqueue refusal.Message
 
                 let threads =
                     [
                         for id in 1..competitors -> Thread((fun () -> compete id), IsBackground = true)
                     ]
 
-                threads
-                |> List.iter (fun thread -> thread.Start())
+                threads |> List.iter (fun thread -> thread.Start())
 
                 threads |> List.iter (fun thread -> thread.Join())
 
@@ -647,8 +594,7 @@ public class StartupHook {
             try
                 TestUserDirectory.checkRootWith { Device = device; Locate = locate } fictionalHome root
                 true
-            with
-            | :? InvalidOperationException as refusal ->
+            with :? InvalidOperationException as refusal ->
                 Assert.That(refusal.Message, Does.StartWith("Refusing to run Grace from a test"))
                 false
 
@@ -658,12 +604,7 @@ public class StartupHook {
     let private ordinaryDrive (_: string) = @"\Device\HarddiskVolume1"
 
     /// The made-up profile and the directories above it, in the order the check should look at them.
-    let private aboveFictionalHome =
-        [
-            Path.GetPathRoot fictional
-            fictional
-            fictionalHome
-        ]
+    let private aboveFictionalHome = [ Path.GetPathRoot fictional; fictional; fictionalHome ]
 
     /// Verifies that a temporary directory whose text already shows it is, or may be, in a .grace directory is refused before
     /// the check looks at anything on disk.
@@ -698,13 +639,7 @@ public class StartupHook {
     let ``temporary directory check stops at a link`` () =
         let link = Path.Combine(fictional, "link")
 
-        let expected =
-            aboveFictionalHome
-            @ [
-                Path.GetPathRoot fictional
-                fictional
-                link
-            ]
+        let expected = aboveFictionalHome @ [ Path.GetPathRoot fictional; fictional; link ]
 
         Assert.That(checkOnFictionalDisk [ link ] [] ordinaryDrive (Path.Combine(link, "temp")), Is.EqualTo((false, expected)))
 
@@ -714,9 +649,7 @@ public class StartupHook {
     let ``temporary directory check looks only at its parents`` () =
         let temporary = Path.Combine(fictionalHome, "temp")
 
-        let expected =
-            aboveFictionalHome
-            @ aboveFictionalHome @ [ temporary ]
+        let expected = aboveFictionalHome @ aboveFictionalHome @ [ temporary ]
 
         Assert.That(checkOnFictionalDisk [] [] ordinaryDrive temporary, Is.EqualTo((true, expected)))
 
@@ -728,24 +661,13 @@ public class StartupHook {
         let root = Path.GetPathRoot fictional
         let shortHome = Path.Combine(fictional, "FICTIO~1")
 
-        let shortNames =
-            [
-                "FICTIO~1", "fictional-user"
-                "GRACE~1", ".grace"
-            ]
+        let shortNames = [ "FICTIO~1", "fictional-user"; "GRACE~1", ".grace" ]
 
         let check = checkOnFictionalDisk [] shortNames ordinaryDrive
 
         Assert.That(check (Path.Combine(fictionalHome, "GRACE~1", "temp")), Is.EqualTo((false, aboveFictionalHome @ aboveFictionalHome)))
 
-        Assert.That(
-            check (Path.Combine(shortHome, "GRACE~1", "temp")),
-            Is.EqualTo(
-                (false,
-                 aboveFictionalHome
-                 @ [ root; fictional; shortHome ])
-            )
-        )
+        Assert.That(check (Path.Combine(shortHome, "GRACE~1", "temp")), Is.EqualTo((false, aboveFictionalHome @ [ root; fictional; shortHome ])))
 
         // The check goes on from the long name it was told, so it can compare the next parent with the profile.
         Assert.That(
@@ -753,12 +675,7 @@ public class StartupHook {
             Is.EqualTo(
                 (true,
                  aboveFictionalHome
-                 @ [
-                     root
-                     fictional
-                     shortHome
-                     Path.Combine(fictionalHome, "temp")
-                 ])
+                 @ [ root; fictional; shortHome; Path.Combine(fictionalHome, "temp") ])
             )
         )
 
@@ -786,12 +703,7 @@ public class StartupHook {
     let ``temporary directory reached through a link is refused`` () =
         withOwnedRoot (fun root ->
             /// Creates a directory in this test's directory.
-            let create (name: string) =
-                Directory
-                    .CreateDirectory(
-                        Path.Combine(root, name)
-                    )
-                    .FullName
+            let create (name: string) = Directory.CreateDirectory(Path.Combine(root, name)).FullName
 
             /// Creates a link in this test's directory.
             let link (name: string) (destination: string) =
@@ -823,19 +735,9 @@ public class StartupHook {
     [<Platform("Win")>]
     let ``temporary directory inside the real one is refused under another spelling`` () =
         withOwnedRoot (fun root ->
-            let outside =
-                Directory
-                    .CreateDirectory(
-                        Path.Combine(root, "temp")
-                    )
-                    .FullName
+            let outside = Directory.CreateDirectory(Path.Combine(root, "temp")).FullName
 
-            let inside =
-                Directory
-                    .CreateDirectory(
-                        Path.Combine(root, ".grace", "temp")
-                    )
-                    .FullName
+            let inside = Directory.CreateDirectory(Path.Combine(root, ".grace", "temp")).FullName
 
             Assert.DoesNotThrow(Action(fun () -> TestUserDirectory.checkRoot root (@"\\?\" + outside)))
             assertRefused (fun () -> TestUserDirectory.checkRoot root (@"\\?\" + inside)))
@@ -844,8 +746,7 @@ public class StartupHook {
     let private createRepository (directory: string) =
         let configDirectory = Path.Combine(directory, Constants.GraceConfigDirectory)
 
-        Directory.CreateDirectory configDirectory
-        |> ignore
+        Directory.CreateDirectory configDirectory |> ignore
 
         Configuration.saveConfigFile (Path.Combine(configDirectory, Constants.GraceConfigFileName)) (Configuration.GraceConfiguration())
 
@@ -873,8 +774,8 @@ public class StartupHook {
             let inspect directory =
                 match Configuration.tryInspectDirectoryConfiguration directory with
                 | Ok inspection -> Some inspection.RootDirectory
-                | Error (Configuration.ConfigurationFileNotFound _) -> None
-                | Error (Configuration.ConfigurationFileMalformed (_, message)) -> failwith message
+                | Error(Configuration.ConfigurationFileNotFound _) -> None
+                | Error(Configuration.ConfigurationFileMalformed(_, message)) -> failwith message
 
             try
                 Environment.CurrentDirectory <- repository
@@ -900,12 +801,7 @@ public class StartupHook {
             let previousDirectory = Environment.CurrentDirectory
             let previousLimit = AppContext.GetData RepositorySearch.RootSetting
 
-            let allowed =
-                Directory
-                    .CreateDirectory(
-                        Path.Combine(root, "allowed")
-                    )
-                    .FullName
+            let allowed = Directory.CreateDirectory(Path.Combine(root, "allowed")).FullName
 
             let directory = Directory.CreateDirectory(Path.Combine(root, Constants.GraceConfigDirectory))
             let uri = "https://ancestor.invalid"
@@ -917,9 +813,7 @@ public class StartupHook {
                 Configuration.resetConfiguration ()
                 AppContext.SetData(RepositorySearch.RootSetting, allowed)
 
-                Assert.Throws<InvalidOperationException> (fun () ->
-                    Grace.SDK.Common.resolveGraceServerUri ()
-                    |> ignore)
+                Assert.Throws<InvalidOperationException>(fun () -> Grace.SDK.Common.resolveGraceServerUri () |> ignore)
                 |> ignore
 
                 AppContext.SetData(RepositorySearch.RootSetting, root)
@@ -1002,7 +896,8 @@ public class StartupHook {
             finally
                 // Deletes the links first, so that deleting this test's directory can't follow one.
                 for link in [ linkOutside; linkInside ] do
-                    if Directory.Exists link then Directory.Delete link)
+                    if Directory.Exists link then
+                        Directory.Delete link)
 
     /// Verifies that a linked .grace directory or configuration file isn't followed out of the allowed directory.
     [<Test>]
@@ -1030,12 +925,7 @@ public class StartupHook {
         try
             UserConfiguration.userGraceDirectoryOverride <- None
 
-            let refusal =
-                Assert.Throws<InvalidOperationException>(
-                    Action (fun () ->
-                        UserConfiguration.getUserGraceDirectory ()
-                        |> ignore)
-                )
+            let refusal = Assert.Throws<InvalidOperationException>(Action(fun () -> UserConfiguration.getUserGraceDirectory () |> ignore))
 
             Assert.That(refusal.Message, Does.StartWith("Refusing to use the real user directory"))
         finally
@@ -1063,12 +953,7 @@ public class StartupHook {
         withOwnedRoot (fun root ->
             let real = Path.Combine(root, "home")
 
-            let profile =
-                Path.Combine(
-                    root,
-                    TestUserDirectory.ProfilePrefix
-                    + Guid.NewGuid().ToString("N")
-                )
+            let profile = Path.Combine(root, TestUserDirectory.ProfilePrefix + Guid.NewGuid().ToString("N"))
 
             let directory = Path.Combine(profile, Constants.GraceConfigDirectory)
             let link = Path.Combine(profile, "link")
@@ -1103,9 +988,7 @@ public class StartupHook {
                         real, Some real, Some profile, Some(Path.Combine(link, Constants.GraceConfigDirectory))
                         real, Some real, Some profile, Some(Path.Combine(profile, "..", "home", Constants.GraceConfigDirectory))
                     ] do
-                    assertRefused (fun () ->
-                        accept current originalReal owned selected
-                        |> ignore)
+                    assertRefused (fun () -> accept current originalReal owned selected |> ignore)
             finally
                 Directory.Delete link)
 
@@ -1129,18 +1012,15 @@ public class StartupHook {
 
     /// Checks the two Doctor results and says whether the malformed file was the one the test wrote.
     let private foundMalformedConfig (configPath: string) (report: System.Text.Json.JsonElement) =
-        let checks =
-            report
-                .GetProperty("ReturnValue")
-                .GetProperty("Checks")
+        let checks = report.GetProperty("ReturnValue").GetProperty("Checks")
 
         Assert.That(checks.GetArrayLength(), Is.EqualTo(2))
-        Assert.That(checks[ 0 ].GetProperty("Id").GetString(), Is.EqualTo("user-config.file.discover"))
-        Assert.That(checks[ 0 ].GetProperty("Status").GetString(), Is.EqualTo("Ok"))
-        Assert.That(checks[ 1 ].GetProperty("Id").GetString(), Is.EqualTo("user-config.file.parse"))
-        Assert.That(checks[ 1 ].GetProperty("Status").GetString(), Is.EqualTo("Failed"))
-        Assert.That(checks[ 1 ].GetProperty("Summary").GetString(), Does.StartWith("Could not parse user configuration:"))
-        checks[ 0 ].GetProperty("Summary").GetString() = $"Found user configuration at {configPath}."
+        Assert.That(checks[0].GetProperty("Id").GetString(), Is.EqualTo("user-config.file.discover"))
+        Assert.That(checks[0].GetProperty("Status").GetString(), Is.EqualTo("Ok"))
+        Assert.That(checks[1].GetProperty("Id").GetString(), Is.EqualTo("user-config.file.parse"))
+        Assert.That(checks[1].GetProperty("Status").GetString(), Is.EqualTo("Failed"))
+        Assert.That(checks[1].GetProperty("Summary").GetString(), Does.StartWith("Could not parse user configuration:"))
+        checks[0].GetProperty("Summary").GetString() = $"Found user configuration at {configPath}."
 
     /// A parse failure from another directory must not pass. Neither path is opened and no child starts.
     [<Test>]

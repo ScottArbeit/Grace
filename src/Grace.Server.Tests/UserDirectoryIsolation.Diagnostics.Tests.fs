@@ -13,8 +13,7 @@ module internal TestRunFolders =
     /// Passes each folder to remove. Without a throwaway user directory it fails before it calls resolve or remove, because
     /// the folders would then be inside the developer's real .grace directory.
     let removeWith (directory: string option) (resolve: unit -> string list) (remove: string -> unit) =
-        Grace.CLI.Tests.TestUserDirectory.verify directory
-        |> ignore
+        Grace.CLI.Tests.TestUserDirectory.verify directory |> ignore
 
         resolve () |> List.iter remove
 
@@ -22,12 +21,10 @@ module internal TestRunFolders =
     let remove (runId: string) =
         removeWith
             UserConfiguration.userGraceDirectoryOverride
-            (fun () ->
-                [
-                    Program.GetTestRunStateRoot runId
-                    Program.GetTestRunLogDirectory runId
-                ])
-            (fun folder -> if Directory.Exists folder then Directory.Delete(folder, true))
+            (fun () -> [ Program.GetTestRunStateRoot runId; Program.GetTestRunLogDirectory runId ])
+            (fun folder ->
+                if Directory.Exists folder then
+                    Directory.Delete(folder, true))
 
 /// Verifies that the hosted suite keeps out of the real per-user .grace directory. This sits outside the
 /// Grace.Server.Tests namespace, so the hosted suite's setup doesn't run for it.
@@ -57,7 +54,7 @@ module UserDirectoryIsolationDiagnosticsTests =
                 UserConfiguration.userGraceDirectoryOverride <- None
 
                 let! refusal =
-                    Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                    Assert.ThrowsAsync<InvalidOperationException>(fun () ->
                         let attempt = Grace.Server.Tests.AspireTestHost.startNewHostWithOperationsAsync operations false ""
                         attempt.WaitAsync(TimeSpan.FromSeconds 10.0) :> Task)
 
@@ -74,7 +71,7 @@ module UserDirectoryIsolationDiagnosticsTests =
         let realDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Constants.GraceConfigDirectory)
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(UserConfiguration.getUserGraceDirectory (), Is.Not.EqualTo(realDirectory).IgnoreCase)
 
                 for path in
@@ -83,15 +80,7 @@ module UserDirectoryIsolationDiagnosticsTests =
                         Program.GetTestRunStateRoot "synthetic"
                         Program.GetTestRunLogDirectory "synthetic"
                     ] do
-                    Assert.That(
-                        path,
-                        Does
-                            .Not
-                            .StartWith(
-                                realDirectory + string Path.DirectorySeparatorChar
-                            )
-                            .IgnoreCase
-                    ))
+                    Assert.That(path, Does.Not.StartWith(realDirectory + string Path.DirectorySeparatorChar).IgnoreCase))
         )
 
     /// Verifies the AppHost model's paths are inside the profile this run's launcher selected. It builds no AppHost.
@@ -112,10 +101,7 @@ module UserDirectoryIsolationDiagnosticsTests =
         let logs = Path.Combine(selected, "aspire", "logs", "test-runs")
         let run = Path.Combine(state, "synthetic")
 
-        let database, managed =
-            Program
-                .GetGraceCacheStoragePaths("synthetic", "unused-db", "unused-root", "unused-local")
-                .ToTuple()
+        let database, managed = Program.GetGraceCacheStoragePaths("synthetic", "unused-db", "unused-root", "unused-local").ToTuple()
 
         [
             "Aspire root", Path.Combine(selected, "aspire"), Program.LocalStateRoot
@@ -143,13 +129,7 @@ module UserDirectoryIsolationDiagnosticsTests =
                 Program.GetTestRunStateRoot "synthetic"
                 Program.GetTestRunLogDirectory "synthetic"
             ] do
-            Assert.That(
-                path,
-                Does.StartWith(
-                    Program.LocalStateRoot
-                    + string Path.DirectorySeparatorChar
-                )
-            )
+            Assert.That(path, Does.StartWith(Program.LocalStateRoot + string Path.DirectorySeparatorChar))
 
     /// Without a redirect, cleanup must fail before it works out a folder's path or removes anything. With one, it must
     /// remove every folder. The callbacks only record their calls, so this touches no files.
@@ -166,20 +146,10 @@ module UserDirectoryIsolationDiagnosticsTests =
                     [ "state"; "logs" ])
                 (fun folder -> calls.Add $"remove {folder}")
 
-        Assert.Throws<InvalidOperationException>(Action(fun () -> clean None))
-        |> ignore
+        Assert.Throws<InvalidOperationException>(Action(fun () -> clean None)) |> ignore
 
         Assert.That(calls, Is.Empty)
 
         clean (Some(Path.Combine(Path.GetTempPath(), "grace-tests-user-synthetic", Constants.GraceConfigDirectory)))
 
-        Assert.That(
-            calls,
-            Is.EqualTo(
-                [
-                    "resolve"
-                    "remove state"
-                    "remove logs"
-                ]
-            )
-        )
+        Assert.That(calls, Is.EqualTo([ "resolve"; "remove state"; "remove logs" ]))

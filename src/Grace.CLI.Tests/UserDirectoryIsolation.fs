@@ -18,13 +18,13 @@ module private WindowsPath =
     extern SafeFileHandle private CreateFileW(string path, uint32 access, uint32 share, nativeint security, uint32 disposition, uint32 flags, nativeint template)
 
     [<DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)>]
-    extern uint32 private GetFinalPathNameByHandleW(SafeFileHandle file, [<Out>] char [] path, uint32 length, uint32 flags)
+    extern uint32 private GetFinalPathNameByHandleW(SafeFileHandle file, [<Out>] char[] path, uint32 length, uint32 flags)
 
     [<DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)>]
-    extern uint32 private QueryDosDeviceW(string drive, [<Out>] char [] device, uint32 length)
+    extern uint32 private QueryDosDeviceW(string drive, [<Out>] char[] device, uint32 length)
 
     [<DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)>]
-    extern uint32 private GetTempPathW(uint32 length, [<Out>] char [] path)
+    extern uint32 private GetTempPathW(uint32 length, [<Out>] char[] path)
 
     /// Returns a directory's full path without short names or substituted drives, or None when it has no local drive path.
     let tryResolve (directory: string) =
@@ -40,9 +40,11 @@ module private WindowsPath =
             let length = int (GetFinalPathNameByHandleW(handle, buffer, uint32 buffer.Length, 0u))
             let path = String(buffer, 0, (if length < buffer.Length then length else 0))
             // A local path looks like \\?\C:\Users. A network path looks like \\?\UNC\server\share.
-            if path.StartsWith(@"\\?\", StringComparison.Ordinal)
-               && path.Length > 6
-               && path[5] = ':' then
+            if
+                path.StartsWith(@"\\?\", StringComparison.Ordinal)
+                && path.Length > 6
+                && path[5] = ':'
+            then
                 Some(path.Substring 4)
             else
                 None
@@ -67,9 +69,7 @@ module private WindowsPath =
     let device (drive: string) =
         let buffer = Array.zeroCreate<char> 32768
 
-        let length =
-            QueryDosDeviceW(drive, buffer, uint32 buffer.Length)
-            |> int
+        let length = QueryDosDeviceW(drive, buffer, uint32 buffer.Length) |> int
 
         String(buffer, 0, length).Split('\000')[0]
 
@@ -245,25 +245,12 @@ module internal TestUserDirectory =
                 else
                     path
 
-            if path.Length > 2
-               && Char.IsAsciiLetter path[0]
-               && path[1] = ':'
-               && path[2] = '\\' then
-                Some(
-                    path.Substring(0, 3),
-                    path
-                        .Substring(3)
-                        .Split('\\', StringSplitOptions.RemoveEmptyEntries)
-                )
+            if path.Length > 2 && Char.IsAsciiLetter path[0] && path[1] = ':' && path[2] = '\\' then
+                Some(path.Substring(0, 3), path.Substring(3).Split('\\', StringSplitOptions.RemoveEmptyEntries))
             else
                 None
         elif Path.IsPathFullyQualified path then
-            Some(
-                "/",
-                Path
-                    .GetFullPath(path)
-                    .Split('/', StringSplitOptions.RemoveEmptyEntries)
-            )
+            Some("/", Path.GetFullPath(path).Split('/', StringSplitOptions.RemoveEmptyEntries))
         else
             None
 
@@ -283,23 +270,21 @@ module internal TestUserDirectory =
         let mayBeShort (name: string) = isWindows && name.Contains '~'
 
         /// Says whether Windows reads this name as a different one. It drops a dot or space at the end, and a colon starts a stream.
-        let isUnclear (name: string) =
-            isWindows
-            && (name.EndsWith '.'
-                || name.EndsWith ' '
-                || name.Contains ':')
+        let isUnclear (name: string) = isWindows && (name.EndsWith '.' || name.EndsWith ' ' || name.Contains ':')
 
         /// Splits a path, or refuses it when its text isn't clear.
         let split (path: string) =
             match trySplit path with
-            | Some (drive, names) when not (Array.exists isUnclear names) -> drive, names
+            | Some(drive, names) when not (Array.exists isUnclear names) -> drive, names
             | _ -> refuse path "isn't a plain full path on a local drive"
 
         let profileDrive, profileNames = split realProfile
         let rootDrive, rootNames = split root
 
-        if rootNames
-           |> Array.exists (fun name -> name.Equals(Constants.GraceConfigDirectory, StringComparison.OrdinalIgnoreCase)) then
+        if
+            rootNames
+            |> Array.exists (fun name -> name.Equals(Constants.GraceConfigDirectory, StringComparison.OrdinalIgnoreCase))
+        then
             refuse root "is in a .grace directory"
 
         // .NET would look up a short name in the real profile's path whenever this module compares it with another path.
@@ -328,10 +313,7 @@ module internal TestUserDirectory =
                 (fun (parent: string) name ->
                     let directory = Path.Combine(parent, name)
 
-                    if
-                        mayBeShort name
-                        && parent.Equals(profile, StringComparison.OrdinalIgnoreCase)
-                    then
+                    if mayBeShort name && parent.Equals(profile, StringComparison.OrdinalIgnoreCase) then
                         refuse directory "may be a short name for .grace"
 
                     enter directory)
@@ -350,10 +332,7 @@ module internal TestUserDirectory =
                 else
                     // LinkTarget reads the link itself. Directory.Exists would look at what the link leads to.
                     fun directory ->
-                        if
-                            isNull (DirectoryInfo(directory).LinkTarget)
-                            && Directory.Exists directory
-                        then
+                        if isNull (DirectoryInfo(directory).LinkTarget) && Directory.Exists directory then
                             Some directory
                         else
                             None
@@ -366,10 +345,7 @@ module internal TestUserDirectory =
     let private tryReadId (profile: string) =
         let name = Path.GetFileName profile
 
-        if
-            not (isNull name)
-            && name.StartsWith(ProfilePrefix, StringComparison.Ordinal)
-        then
+        if not (isNull name) && name.StartsWith(ProfilePrefix, StringComparison.Ordinal) then
             match Guid.TryParseExact(name.Substring ProfilePrefix.Length, "N") with
             | true, id -> Some id
             | _ -> None
@@ -398,9 +374,10 @@ module internal TestUserDirectory =
     /// differs from the test run's is refused, because HOME changed and it could no longer tell which directory is real. It
     /// looks only at the run's own profile. The test run already checked the directories above it.
     let acceptFromParent (currentProfile: string) (read: string -> string option) =
-        if String.IsNullOrEmpty currentProfile
-           || read RealProfileVariableName
-              <> Some currentProfile then
+        if
+            String.IsNullOrEmpty currentProfile
+            || read RealProfileVariableName <> Some currentProfile
+        then
             invalidOp "Refusing to run Grace from a test: this process's user profile isn't the one the test run started with."
 
         match read OwnedProfileVariableName with
@@ -412,15 +389,11 @@ module internal TestUserDirectory =
     /// Requires every selected path, including those that the caller could not resolve.
     let private comparePaths paths observed =
         for name, expected, _ in paths do
-            if String.IsNullOrWhiteSpace expected
-               || Map.tryFind name observed <> Some expected then
+            if String.IsNullOrWhiteSpace expected || Map.tryFind name observed <> Some expected then
                 invalidOp $"Refusing to run Grace from a test: {name} differs from the selected path."
 
     /// Keeps each observed path separate so that a missing reading cannot silently skip a comparison.
-    let private readings paths =
-        paths
-        |> List.map (fun (name, _, actual) -> name, actual)
-        |> Map.ofList
+    let private readings paths = paths |> List.map (fun (name, _, actual) -> name, actual) |> Map.ofList
 
     /// Compares each path with a fake developer location and with an absent result. Never opens the fake profile.
     let checkRefusals paths =
@@ -439,10 +412,11 @@ module internal TestUserDirectory =
                     try
                         comparePaths paths changed
                         false
-                    with
-                    | :? InvalidOperationException as ex -> ex.Message.Contains($"{name} differs")
+                    with :? InvalidOperationException as ex ->
+                        ex.Message.Contains($"{name} differs")
 
-                if not refused then failwith $"Accepted a wrong or missing {name}."
+                if not refused then
+                    failwith $"Accepted a wrong or missing {name}."
 
     /// Reads paths without opening a token store, acquiring a lease or starting a command.
     let cliPaths (profile: string) (directory: string) (temporary: string) =
@@ -481,8 +455,7 @@ module internal TestUserDirectory =
         verifyOwned (Some temporary) |> ignore
 
         if temporary <> temporaryDirectory profile then
-            verifyInside (Some(temporaryDirectory profile)) (Some temporary)
-            |> ignore
+            verifyInside (Some(temporaryDirectory profile)) (Some temporary) |> ignore
 
         checkStartupPaths profile directory temporary
 
@@ -547,19 +520,19 @@ module internal TestUserDirectory =
 
     /// Fails unless this test process uses a throwaway user directory. Call it before building the Aspire AppHost, which
     /// creates its state directories as it is built.
-    let requireRedirect () =
-        verifyOwned UserConfiguration.userGraceDirectoryOverride
-        |> ignore
+    let requireRedirect () = verifyOwned UserConfiguration.userGraceDirectoryOverride |> ignore
 
     /// Finds the x64 host above the shared Microsoft.NETCore.App runtime. Never fall back to PATH.
     let x64Host (runtime: string) =
         let refuse () = invalidOp "Refusing to run Grace from a test: the x64 runtime has no usable x64 dotnet.exe for the startup hook."
         let framework = (DirectoryInfo runtime).Parent
 
-        if isNull framework
-           || framework.Name <> "Microsoft.NETCore.App"
-           || isNull framework.Parent
-           || framework.Parent.Name <> "shared" then
+        if
+            isNull framework
+            || framework.Name <> "Microsoft.NETCore.App"
+            || isNull framework.Parent
+            || framework.Parent.Name <> "shared"
+        then
             refuse ()
 
         let host = Path.GetFullPath("../../../dotnet.exe", runtime)
@@ -568,9 +541,7 @@ module internal TestUserDirectory =
             use stream = File.OpenRead host
             use image = new PEReader(stream)
 
-            if image.PEHeaders.CoffHeader.Machine
-               <> Machine.Amd64
-               || image.PEHeaders.IsDll then
+            if image.PEHeaders.CoffHeader.Machine <> Machine.Amd64 || image.PEHeaders.IsDll then
                 refuse ()
 
             host
@@ -586,16 +557,18 @@ module internal TestUserDirectory =
         let directory = verifyOwned UserConfiguration.userGraceDirectoryOverride
 
         // Bare dotnet can select native Arm64 when an x64 test host runs outside the x64 SDK directory.
-        if OperatingSystem.IsWindows()
-           && RuntimeInformation.OSArchitecture = Architecture.Arm64
-           && RuntimeInformation.ProcessArchitecture = Architecture.X64
-           && startInfo.FileName = "dotnet" then
+        if
+            OperatingSystem.IsWindows()
+            && RuntimeInformation.OSArchitecture = Architecture.Arm64
+            && RuntimeInformation.ProcessArchitecture = Architecture.X64
+            && startInfo.FileName = "dotnet"
+        then
             startInfo.FileName <- x64Host (RuntimeEnvironment.GetRuntimeDirectory())
 
-        startInfo.Environment[ VariableName ] <- directory
-        startInfo.Environment[ OwnedProfileVariableName ] <- Option.get ownedProfile
-        startInfo.Environment[ RealProfileVariableName ] <- realProfile
-        startInfo.Environment[ "DOTNET_STARTUP_HOOKS" ] <- Assembly.GetExecutingAssembly().Location
+        startInfo.Environment[VariableName] <- directory
+        startInfo.Environment[OwnedProfileVariableName] <- Option.get ownedProfile
+        startInfo.Environment[RealProfileVariableName] <- realProfile
+        startInfo.Environment["DOTNET_STARTUP_HOOKS"] <- Assembly.GetExecutingAssembly().Location
 
 namespace global
 
