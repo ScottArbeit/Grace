@@ -22,7 +22,7 @@ module internal StorageByteTime =
     /// with 0 bytes. The opening doesn't need a time, because the revision says which changes it already includes.
     type CounterOpening = { AtRevision: int64; RetainedBytes: int64 }
 
-    /// One counter's opening, when it is verified, and every row SQL has for that counter. Rows before the opening are needed
+    /// One counter's opening, when it is verified, and its recorded and pending changes. Rows before the opening are needed
     /// too, because they can move later changes.
     type CounterHistory = { Opening: CounterOpening option; Changes: StorageChange list }
 
@@ -106,7 +106,7 @@ module internal StorageByteTime =
     /// Calculates the counters' usage for `day` in UTC.
     ///
     /// `coverageVerified` means the caller has established that `counters` lists every counter, that the openings are valid for
-    /// this day, and that SQL has every change through the end of the day. When an opening was read after the day ended, SQL must
+    /// this day, and that the supplied history covers every change through the end of the day. When an opening was read after the day ended, the history must
     /// also have every change up to that opening's revision. Issue #1360 and Issue #1361 cover how to establish that. The day is
     /// unknown without it, or when any counter has no verified opening. A clock reversal alone never makes a day unknown.
     let calculateDay (day: DateOnly) coverageVerified (counters: CounterHistory list) =
@@ -128,3 +128,70 @@ module internal StorageByteTime =
             |> Known
         else
             Unknown
+
+    /// Identifies one counter by RepositoryId, StoragePoolId and ManifestAddress.
+    type CounterIdentity = Guid * string * string
+
+    /// Reconciles one manifest counter for provisional reporting. The caller supplies its RepositoryId, StoragePoolId,
+    /// ManifestAddress and pending changes together from the same snapshot. An opening must be verified for this day.
+    /// Matching balances alone cannot establish coverage because a missing add and release can cancel each other.
+    let reconcileDay
+        day
+        coverageVerified
+        (key: CounterIdentity)
+        logicalSize
+        (current: CounterOpening)
+        (opening: (CounterIdentity * CounterOpening) option)
+        (recorded: (CounterIdentity * StorageChange) list)
+        (pending: StorageChange list)
+        =
+        match opening with
+        | Some (openingKey, start) when coverageVerified && openingKey = key && List.forall (fun (rowKey, _) -> rowKey = key) recorded ->
+            let changes =
+                pending @ List.map snd recorded
+                |> List.distinct
+                |> List.sortBy (fun change -> change.Revision)
+
+            // Only zero crossings change retained bytes. While retained, other references can advance the revision.
+            let rec matches balance revision retained remaining =
+                match remaining with
+                | [] ->
+                    retained = balance.RetainedBytes
+                    && (logicalSize = 0L || retained > 0L || revision = balance.AtRevision)
+                | change :: _ when change.Revision <= revision -> false
+                | change :: rest ->
+                    if retained = 0L then
+                        change.Revision = revision + 1L
+                        && change.LogicalBytesDelta = logicalSize
+                        && matches balance change.Revision logicalSize rest
+                    else
+                        change.LogicalBytesDelta = -logicalSize
+                        && matches balance change.Revision 0L rest
+
+            let valid change =
+                change.Revision > 0L
+                && change.Revision <= current.AtRevision
+                && logicalSize > 0L
+                && (change.LogicalBytesDelta = logicalSize || change.LogicalBytesDelta = -logicalSize)
+
+            let included, later = changes |> List.partition (fun change -> change.Revision <= start.AtRevision)
+
+            // Earlier rows can shift later timestamps. Check any supplied rows against the verified opening.
+            let consistentOpening =
+                match included with
+                | [] -> true
+                | first :: rest ->
+                    let retained = if first.LogicalBytesDelta > 0L then logicalSize else 0L
+                    matches start first.Revision retained rest
+
+            if logicalSize >= 0L
+               && start.AtRevision >= 0L
+               && start.AtRevision <= current.AtRevision
+               && (start.RetainedBytes = 0L || (start.AtRevision > 0L && start.RetainedBytes = logicalSize))
+               && List.forall valid changes
+               && consistentOpening
+               && matches current start.AtRevision start.RetainedBytes later then
+                calculateDay day true [ { Opening = Some start; Changes = changes } ]
+            else
+                Unknown
+        | _ -> Unknown
