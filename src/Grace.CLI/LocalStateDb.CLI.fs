@@ -3044,9 +3044,7 @@ module LocalStateDb =
         let columns =
             "directory_version_id, relative_path, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference"
 
-        executeNonQueryWithParams
-            connection
-            $"""
+        executeNonQueryWithParams connection $"""
             DELETE FROM object_cache_directory_files
             WHERE directory_version_id = $directory_version_id
               AND relative_path NOT IN (SELECT relative_path FROM status_files WHERE directory_version_id = $directory_version_id);
@@ -3055,8 +3053,9 @@ module LocalStateDb =
             SELECT {columns} FROM status_files WHERE directory_version_id = $directory_version_id
             EXCEPT
             SELECT {columns} FROM object_cache_directory_files WHERE directory_version_id = $directory_version_id;
-            """
-            (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
+            """ (fun parameters ->
+            parameters.AddWithValue("$directory_version_id", directoryVersionId)
+            |> ignore)
 
     /// Applies object-cache directory metadata through the caller's already-open SQLite transaction.
     let private upsertObjectCacheRows (connection: SqliteConnection) (directoriesToUpsert: LocalDirectoryVersion array) (switchIndex: GraceIndex option) =
@@ -3121,14 +3120,19 @@ module LocalStateDb =
 
             let filesToInsert =
                 match switchIndex with
-                | Some index when index.TryGetValue(directory.DirectoryVersionId, &current) && obj.ReferenceEquals(current, directory) ->
+                | Some index when
+                    index.TryGetValue(directory.DirectoryVersionId, &current)
+                    && obj.ReferenceEquals(current, directory)
+                    ->
                     syncSwitchCacheFiles connection directoryVersionId
                     Seq.empty
                 | _ ->
                     executeNonQueryWithParams
                         connection
                         "DELETE FROM object_cache_directory_files WHERE directory_version_id = $directory_version_id;"
-                        (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
+                        (fun parameters ->
+                            parameters.AddWithValue("$directory_version_id", directoryVersionId)
+                            |> ignore)
 
                     directory.Files :> seq<LocalFileVersion>
 
