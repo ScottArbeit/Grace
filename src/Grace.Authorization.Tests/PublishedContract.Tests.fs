@@ -55,11 +55,13 @@ module SampleValues =
                 |> Array.map (fun values -> values[index % values.Length])
         ]
 
-    /// The one value a property allows, or samples of the type it is given.
+    /// The one value a property allows, text in the format it declares, or samples of its type.
     let private allowed (property: PropertyInfo) samples =
-        match property.GetCustomAttribute<AllowedValuesAttribute>() with
-        | null -> samples property.PropertyType
-        | values -> List.ofArray values.Values
+        match property.GetCustomAttribute<AllowedValuesAttribute>(), property.GetCustomAttribute<DataTypeAttribute>() with
+        | null, null -> samples property.PropertyType
+        | null, format when format.CustomDataType = "uri" -> [ box "https://example.invalid/" ]
+        | null, _ -> [ box (string (Guid.NewGuid())) ]
+        | values, _ -> List.ofArray values.Values
 
     /// Samples of a type. Below a depth of eight, options are None and collections are empty, so recursive types end.
     let rec ofType depth (sampled: Type) : obj list =

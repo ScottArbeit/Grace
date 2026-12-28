@@ -74,9 +74,10 @@ module PublishedSchema =
               "required"
               "additionalProperties"
               "items"
-              // These say nothing about whether the values compared here are accepted.
-              "description"
-              "format" ]
+              // Only the uuid and uri formats are compared.
+              "format"
+              // This says nothing about whether a value is accepted.
+              "description" ]
 
     /// The text of a JSON string, or of every item of an array.
     let private texts (node: JsonNode) =
@@ -133,6 +134,11 @@ module PublishedSchema =
                 match schema["pattern"], kind with
                 | null, _ -> ()
                 | pattern, "string" when not (Regex.IsMatch(string json, string pattern)) -> $"{path}: doesn't match {pattern}"
+                | _ -> ()
+
+                match string schema["format"], kind with
+                | "uuid", "string" when not (fst (Guid.TryParse(string json))) -> $"{path}: '{json}' isn't a UUID"
+                | "uri", "string" when not (Uri.IsWellFormedUriString(string json, UriKind.Absolute)) -> $"{path}: '{json}' isn't an absolute URI"
                 | _ -> ()
 
                 for keyword, isRight in
