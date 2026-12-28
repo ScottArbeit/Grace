@@ -16,6 +16,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
+open System.IO.Compression
 open System.Net
 open System.Net.Sockets
 open System.Text
@@ -490,6 +491,9 @@ module MaintenanceCliTests =
         | path when path.StartsWith("/blobs/", StringComparison.Ordinal) -> "blob"
         | _ -> "other"
 
+    /// The last body each loopback server received for each blob, by the blob's full address. Every server has its own port.
+    let private receivedBlobs = ConcurrentDictionary<string, byte array>()
+
     /// Gives `action` a repository with three files, and a function that runs the real CLI there against a loopback stand-in for
     /// Grace Server and its object storage and returns the exit code, stdout, and stderr.
     /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
@@ -543,6 +547,7 @@ module MaintenanceCliTests =
                                     response.StatusCode <- status
                                     serialize (GraceError.Create error "loopback")
                                 | None when route.StartsWith("/blobs/", StringComparison.Ordinal) ->
+                                    receivedBlobs[uri + route] <- content.ToArray()
                                     response.StatusCode <- 201
                                     response.Headers[ "ETag" ] <- "\"loopback\""
                                     response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
@@ -768,8 +773,8 @@ module MaintenanceCliTests =
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Not.Contain("failed to upload"))
 
-    /// A partial copy left by an interrupted run has the right name and the wrong bytes. The next run must replace it, because uploads read
-    /// their bytes from the object cache and object storage keeps the first upload of each name.
+    /// A cached file can have the right name and the wrong bytes. The next run must replace it, because uploads read their bytes from the
+    /// object cache and object storage keeps the first upload of each name. The damage keeps the file's size, so only its hash shows it.
     [<TestCase("Normal", "maintenance", "update-index")>]
     [<TestCase("Silent", "maintenance", "update-index")>]
     [<TestCase("Normal", "repository", "init")>]
@@ -786,9 +791,11 @@ module MaintenanceCliTests =
                     |> Array.exactlyOne
 
                 Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content")
-                File.WriteAllText(cachedFile, "second con")
+                File.WriteAllText(cachedFile, "damaged bytes!")
+                let blob = Current().ServerUri + "/blobs/second.txt"
+                receivedBlobs.TryRemove blob |> ignore
 
-                let _, output, error =
+                let exitCode, output, error =
                     run [ "--output"
                           outputMode
                           group
@@ -797,7 +804,14 @@ module MaintenanceCliTests =
                               "--directory"
                               root ]
 
-                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content", output + error))
+                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content", output + error)
+
+                use uploaded = new GZipStream(new MemoryStream(receivedBlobs[blob]), CompressionMode.Decompress)
+                use reader = new StreamReader(uploaded)
+                Assert.That(reader.ReadToEnd(), Is.EqualTo "second content", output + error)
+
+                // The stand-in server doesn't answer the requests that repository init makes after its uploads.
+                if group = "maintenance" then Assert.That(exitCode, Is.Zero, output + error))
 
     /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
     /// one JSON document that names the problem, or nothing for Silent.
