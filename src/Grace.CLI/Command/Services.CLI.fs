@@ -5195,8 +5195,8 @@ module Services =
 
         Path.GetFullPath(Path.Combine(objectDirectory.FullName, $"{Path.GetRandomFileName()}.gracetmp"))
 
-    /// Copies a file to the Object Directory, and returns a new FileVersion. The SHA-256 hash is computed and included in the object file name.
-    let copyToObjectDirectory (filePath: FilePath) : Task<FileVersion option> =
+    /// Captures the working file once and waits between attempts if a Windows reader blocks cache repair.
+    let internal copyToObjectDirectoryWithRetryDelay (wait: unit -> Task) (filePath: FilePath) : Task<FileVersion option> =
         task {
             try
                 if File.Exists(filePath) then
@@ -5275,27 +5275,28 @@ module Services =
                             // Another process, such as Watch, just put a file here. Its content is checked below like any other existing file's.
                             | :? IOException when File.Exists(objectFilePath) -> false
 
-                    if movedIntoPlace then
-                        //logToConsole $"After moving temp file to object storage..."
-                        let objectFilePathInfo = FileInfo(objectFilePath)
-                        //logToConsole $"After creating FileInfo; Exists: {objectFilePathInfo.Exists}; FullName = {objectFilePathInfo.FullName}..."
-                        //logToConsole $"Finished copyToObjectDirectory for {filePath}; isBinary: {isBinary}; moved temp file to object directory."
-                        return Some(createFileVersion objectFilePathInfo)
-                    else
-                        use objectFileStream = File.Open(objectFilePath, fileStreamOptionsRead)
-                        let! existingFileContentHash = computeBlake3ForFile objectFileStream
-                        let existingBlake3Hash = Blake3Hash $"{existingFileContentHash}"
-                        do! objectFileStream.DisposeAsync()
+                    let mutable ready = movedIntoPlace
+                    let mutable retries = 3
 
-                        if existingBlake3Hash <> blake3Hash then
-                            File.Move(tempFilePath, objectFilePath, true)
-                            let objectFilePathInfo = FileInfo(objectFilePath)
-                            return Some(createFileVersion objectFilePathInfo)
-                        else
-                            // The object already exists with matching SHA-256 and BLAKE3. Keep returning a version so
-                            // cache-hit changed files remain available to manifest upload/overlay callers.
-                            let objectFilePathInfo = FileInfo(objectFilePath)
-                            return Some(createFileVersion objectFilePathInfo)
+                    while not ready do
+                        try
+                            // Another process may have repaired the file while we waited.
+                            use objectFileStream = File.Open(objectFilePath, fileStreamOptionsRead)
+                            let! existingFileContentHash = computeBlake3ForFile objectFileStream
+                            do! objectFileStream.DisposeAsync()
+
+                            if Blake3Hash $"{existingFileContentHash}" <> blake3Hash then
+                                File.Move(tempFilePath, objectFilePath, true)
+
+                            ready <- true
+                        with
+                        | ex when retries > 0
+                                  && OperatingSystem.IsWindows()
+                                  && (ex.HResult = 0x80070020 || ex.HResult = 0x80070005) ->
+                            retries <- retries - 1
+                            do! wait ()
+
+                    return Some(createFileVersion (FileInfo objectFilePath))
                 //return result
                 else
                     let message = $"File {filePath} does not exist."
@@ -5311,6 +5312,9 @@ module Services =
 
                 return None
         }
+
+    /// Copies a file to the Object Directory and includes its SHA-256 hash in the object file name.
+    let copyToObjectDirectory (filePath: FilePath) = copyToObjectDirectoryWithRetryDelay (fun () -> Task.Delay(25)) filePath
 
     /// Coordinates copy updated files to object cache core behavior for this CLI command path.
     let private copyUpdatedFilesToObjectCacheCore (progressTask: ProgressTask option) (differences: List<FileSystemDifference>) =

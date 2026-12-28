@@ -813,6 +813,62 @@ module MaintenanceCliTests =
                 // The stand-in server doesn't answer the requests that repository init makes after its uploads.
                 if group = "maintenance" then Assert.That(exitCode, Is.Zero, output + error))
 
+    /// Release the Windows reader only after it blocks replacement. A peer can finish the repair while Grace waits.
+    [<TestCase("release")>]
+    [<TestCase("peer")>]
+    [<TestCase("hold")>]
+    let ``cache repair rechecks the file after a reader blocks replacement`` (scenario: string) =
+        if not (OperatingSystem.IsWindows()) then Assert.Ignore("Windows denies replacement while the reader is open.")
+
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "tracked.txt")
+
+            let scanned =
+                (Grace.CLI.Services.createLocalFileVersion (FileInfo path))
+                    .GetAwaiter()
+                    .GetResult()
+                |> Option.get
+
+            let cached = Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion
+            Directory.CreateDirectory(Path.GetDirectoryName cached) |> ignore
+            File.WriteAllText(cached, "damaged content")
+            use reader = File.OpenRead cached
+            let mutable waits = 0
+            let mutable peer: FileStream = null
+
+            /// Keep the peer's repaired file open so a blind second replacement would fail.
+            let wait () =
+                waits <- waits + 1
+
+                if waits = 1 && scenario <> "hold" then
+                    reader.Dispose()
+
+                    if scenario = "peer" then
+                        File.Copy(path, cached, true)
+                        peer <- File.OpenRead cached
+
+                Task.CompletedTask
+
+            let result =
+                try
+                    (Grace.CLI.Services.copyToObjectDirectoryWithRetryDelay wait path)
+                        .GetAwaiter()
+                        .GetResult()
+                finally
+                    if not (isNull peer) then peer.Dispose()
+
+            if scenario = "hold" then
+                Assert.That(waits, Is.EqualTo 3)
+                Assert.That(result.IsNone, Is.True)
+                Assert.That(File.ReadAllText cached, Is.EqualTo "damaged content")
+            else
+                Assert.That(waits, Is.EqualTo 1)
+                Assert.That(result.Value.Sha256Hash, Is.EqualTo scanned.Sha256Hash)
+                Assert.That(result.Value.Blake3Hash, Is.EqualTo scanned.Blake3Hash)
+                Assert.That(File.ReadAllText cached, Is.EqualTo "tracked content")
+
+            Assert.That(Directory.GetFiles(Current().ObjectDirectory, "*.gracetmp"), Is.Empty))
+
     /// A file edited after the scan no longer has the bytes its recorded hash names. Caching it under that hash would upload the wrong content.
     [<Test>]
     let ``a file edited after the scan is named and never cached under its old hash`` () =
