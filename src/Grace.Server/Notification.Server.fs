@@ -981,6 +981,7 @@ module Notification =
     /// publishing Watch connection is excluded. A read that fails withholds every candidate, and a decision that cannot
     /// run withholds its connection.
     let internal deliverCurrentBranchReference
+        (publication: Branch.WatchPublicationAttempt)
         (hubContext: IHubContext<NotificationHub, IGraceClientConnection>)
         (services: IServiceProvider)
         (correlationId: CorrelationId)
@@ -989,7 +990,7 @@ module Notification =
         (payload: Reference.CurrentBranchReferenceNotification)
         =
         task {
-            let sourceConnectionId = Branch.tryTakeWatchPublicationSourceConnection payload.RepositoryId payload.BranchId payload.ReferenceId
+            let sourceConnectionId = publication.SourceConnectionAt DateTimeOffset.UtcNow payload.RepositoryId payload.BranchId payload.ReferenceId
             let registered = currentBranchRecipients payload.RepositoryId payload.BranchId
 
             let candidates =
@@ -2226,7 +2227,7 @@ module Notification =
         //    hubContext
 
         /// Main processing for asynchronous event notifications received from the pub-sub system.
-        let handleEvent (graceEvent: GraceEvent) =
+        let private handleEventWithPublication publication (graceEvent: GraceEvent) =
             task {
                 let hubContext = hubContext.Value
 
@@ -2312,7 +2313,7 @@ module Notification =
                         /// Emits the same-branch notification after Reference replay and branch recomputation complete.
                         let emitCurrentBranchReference (branchDto: Branch.BranchDto) =
                             task {
-                                // Re-read just before delivery: branch recomputation and diffs run after the first read.
+                                // Re-read just before delivery in case the Reference changed since the first read.
                                 let! liveReferenceDto =
                                     if shouldNotifyCurrentBranchReference referenceType then
                                         getReferenceDto referenceId repositoryId correlationId
@@ -2339,7 +2340,16 @@ module Notification =
                                     if isNull hubContext then
                                         log.LogWarning("No SignalR hub context available; cannot notify current branch clients of reference.")
                                     else
-                                        let! _ = deliverCurrentBranchReference hubContext serviceProvider correlationId branchDto liveReferenceDto payload
+                                        let! _ =
+                                            deliverCurrentBranchReference
+                                                publication
+                                                hubContext
+                                                serviceProvider
+                                                correlationId
+                                                branchDto
+                                                liveReferenceDto
+                                                payload
+
                                         ()
                             }
 
@@ -2373,6 +2383,8 @@ module Notification =
                             let directoryVersionActorProxy = DirectoryVersion.CreateActorProxy directoryId repositoryId correlationId
                             let! exists = directoryVersionActorProxy.Exists correlationId
 
+                            do! emitCurrentBranchReference branchDto
+
                             if exists then
                                 // Create the zip file for this directory version.
                                 do! warmCommitZip directoryId (directoryVersionActorProxy.GetZipFileUri correlationId)
@@ -2387,8 +2399,6 @@ module Notification =
                                             latestTwoCommits[1].DirectoryId
                                             branchDto.RepositoryId
                                             correlationId
-
-                            do! emitCurrentBranchReference branchDto
 
                             if branchDto.ParentBranchId
                                <> Constants.DefaultParentBranchId then
@@ -2642,6 +2652,14 @@ module Notification =
             //return! setStatusCode StatusCodes.Status204NoContent next context
             }
 
+        /// Direct callers have no broker settlement, so successful handling completes their delivery.
+        let handleEvent (graceEvent: GraceEvent) =
+            task {
+                let publication = Branch.WatchPublicationAttempt()
+                do! handleEventWithPublication publication graceEvent
+                publication.Complete()
+            }
+
         /// Represents grace event subscription service used by Grace Server APIs and background services.
         type GraceEventSubscriptionService(loggerFactory: ILoggerFactory) =
             let subscriptionLog = loggerFactory.CreateLogger("Notification.Server.Subscription")
@@ -2669,6 +2687,8 @@ module Notification =
                         | :? JsonException -> Error "The message body is not valid GraceEvent JSON."
                         | :? NotSupportedException -> Error "The message body is not a supported GraceEvent."
 
+                    let publication = Branch.WatchPublicationAttempt()
+
                     let dependencies =
                         {
                             Parse = parse
@@ -2677,7 +2697,7 @@ module Notification =
                                     task {
                                         try
                                             cancellationToken.ThrowIfCancellationRequested()
-                                            do! handleEvent graceEvent
+                                            do! handleEventWithPublication publication graceEvent
                                         with
                                         | :? OperationCanceledException as ex -> return raise ex
                                         | ex ->
@@ -2691,7 +2711,7 @@ module Notification =
                                             return raise ex
                                     }
                                     :> Task
-                            Complete = fun cancellationToken -> args.CompleteMessageAsync(args.Message, cancellationToken)
+                            Complete = publication.CompleteAfter(fun cancellationToken -> args.CompleteMessageAsync(args.Message, cancellationToken))
                             Abandon = fun cancellationToken -> args.AbandonMessageAsync(args.Message, cancellationToken = cancellationToken)
                             DeadLetter =
                                 fun reason description cancellationToken -> args.DeadLetterMessageAsync(args.Message, reason, description, cancellationToken)
