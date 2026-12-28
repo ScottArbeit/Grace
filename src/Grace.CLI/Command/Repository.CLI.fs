@@ -480,8 +480,39 @@ module Repository =
     /// Restores the production repository-initialization publication path after deterministic failure tests.
     let internal resetBeforeRepositoryInitializationSaveForTests () = beforeRepositoryInitializationSave <- fun () -> ()
 
+    /// Supplies the remote calls through the first Save check so upload failures can be exercised offline.
+    type internal InitUploads =
+        {
+            IsEmpty: IsEmptyParameters -> Task<GraceResult<bool>>
+            GetMetadata: GetUploadMetadataForFilesParameters -> Task<GraceResult<List<UploadMetadata>>>
+            SaveFile: RepositoryId -> FileVersion -> Uri -> string -> Task<GraceResult<string>>
+            SaveDirectoryVersions: SaveDirectoryVersionsParameters -> Task<GraceResult<string>>
+            EnableSave: Parameters.Branch.EnableFeatureParameters -> Task<GraceResult<string>>
+        }
+
+    let private initUploads =
+        {
+            IsEmpty = Repository.IsEmpty
+            GetMetadata = Storage.GetUploadMetadataForFiles
+            SaveFile = Storage.SaveFileToObjectStorage
+            SaveDirectoryVersions = DirectoryVersion.SaveDirectoryVersions
+            EnableSave = Grace.SDK.Branch.EnableSave
+        }
+
+    /// Include the SDK messages in the failure when progress hasn't already shown them.
+    let private failInitUpload parseResult summary (errors: seq<GraceError>) =
+        if json parseResult || minimal parseResult then
+            let details =
+                errors
+                |> Seq.map (fun error -> error.Error)
+                |> String.concat Environment.NewLine
+
+            invalidOp $"{summary}{Environment.NewLine}{details}"
+        else
+            invalidOp summary
+
     /// Routes the init command from parsed options through validation, the SDK call, and result rendering.
-    let private initHandler (parseResult: ParseResult) (parameters: InitParameters) =
+    let internal initHandler (uploads: InitUploads) (parseResult: ParseResult) (parameters: InitParameters) =
         task {
             try
                 if parseResult |> verbose then printParseResult parseResult
@@ -507,7 +538,7 @@ module Repository =
                                 CorrelationId = parameters.CorrelationId
                             )
 
-                        let! repositoryIsEmpty = Repository.IsEmpty isEmptyParameters
+                        let! repositoryIsEmpty = uploads.IsEmpty isEmptyParameters
 
                         match repositoryIsEmpty with
                         | Ok isEmpty ->
@@ -601,7 +632,8 @@ module Repository =
                                                     // Ensure all files are uploaded to object storage.
                                                     t5.StartTask()
                                                     let incrementAmount = 100.0 / double fileVersions.Count
-                                                    let mutable fileUploadFailed = false
+                                                    let metadataErrors = ConcurrentQueue<GraceError>()
+                                                    let fileErrors = ConcurrentQueue<GraceError>()
 
                                                     match Current().ObjectStorageProvider with
                                                     | ObjectStorageProvider.Unknown -> ()
@@ -610,7 +642,6 @@ module Repository =
                                                         let chunkSize = 32
                                                         let fileVersionGroups = fileVersions.Chunk(chunkSize)
                                                         let succeeded = ConcurrentQueue<GraceReturnValue<string>>()
-                                                        let errors = ConcurrentQueue<GraceError>()
 
                                                         // Loop through the groups of file versions, and upload files that aren't already in object storage.
                                                         do!
@@ -635,8 +666,7 @@ module Repository =
                                                                                          |> Seq.toArray)
                                                                                 )
 
-                                                                            let! graceResult =
-                                                                                Storage.GetUploadMetadataForFiles getUploadMetadataForFilesParameters
+                                                                            let! graceResult = uploads.GetMetadata getUploadMetadataForFilesParameters
 
                                                                             match graceResult with
                                                                             | Ok graceReturnValue ->
@@ -666,7 +696,7 @@ module Repository =
                                                                                                             .ToFileVersion
 
                                                                                                     let! result =
-                                                                                                        Storage.SaveFileToObjectStorage
+                                                                                                        uploads.SaveFile
                                                                                                             repositoryId
                                                                                                             fileVersion
                                                                                                             (upload.BlobUriWithSasToken)
@@ -677,13 +707,13 @@ module Repository =
 
                                                                                                     match result with
                                                                                                     | Ok result -> succeeded.Enqueue(result)
-                                                                                                    | Error error -> errors.Enqueue(error)
+                                                                                                    | Error error -> fileErrors.Enqueue(error)
                                                                                                 }
                                                                                             ))
                                                                                     )
 
                                                                             | Error error ->
-                                                                                fileUploadFailed <- true
+                                                                                metadataErrors.Enqueue(error)
 
                                                                                 if showProgress then
                                                                                     AnsiConsole.Write((new Panel($"{error}")).BorderColor(Color.Red3))
@@ -691,28 +721,22 @@ module Repository =
                                                                     ))
                                                             )
 
-                                                        // Print out any errors that occurred.
-                                                        if errors |> Seq.isEmpty then
-                                                            ()
-                                                        else
-                                                            fileUploadFailed <- true
-                                                            if showProgress then AnsiConsole.MarkupLine($"{errors.Count} errors occurred.")
+                                                        if showProgress && not fileErrors.IsEmpty then
+                                                            AnsiConsole.MarkupLine($"{fileErrors.Count} errors occurred.")
 
-                                                            let mutable error = GraceError.Create String.Empty String.Empty
-
-                                                            while not <| errors.IsEmpty do
-                                                                if errors.TryDequeue(&error) then
-                                                                    if showProgress then
-                                                                        AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
-
-                                                            ()
+                                                            for error in fileErrors do
+                                                                AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
                                                     | AWSS3 -> ()
                                                     | GoogleCloudStorage -> ()
 
                                                     t5.Value <- 100.0
 
-                                                    if fileUploadFailed then
-                                                        invalidOp "Repository initialization could not upload every file."
+                                                    if not metadataErrors.IsEmpty
+                                                       || not fileErrors.IsEmpty then
+                                                        failInitUpload
+                                                            parseResult
+                                                            "Repository initialization could not upload every file."
+                                                            (Seq.append metadataErrors fileErrors)
 
                                                     // Ensure all directory versions are uploaded to Grace Server.
                                                     t6.StartTask()
@@ -757,7 +781,7 @@ module Repository =
                                                                                     .Select(fun dv -> dv.ToDirectoryVersion)
                                                                                     .ToList()
 
-                                                                            let! sdvResult = DirectoryVersion.SaveDirectoryVersions saveParameters
+                                                                            let! sdvResult = uploads.SaveDirectoryVersions saveParameters
 
                                                                             match sdvResult with
                                                                             | Ok result ->
@@ -778,19 +802,12 @@ module Repository =
                                                     if showProgress then
                                                         AnsiConsole.MarkupLine($"[{Colors.Important}]succeeded: {succeeded.Count}; errors: {errors.Count}.[/]")
 
-                                                    let directoryUploadFailed = not errors.IsEmpty
-                                                    let mutable error = GraceError.Create String.Empty String.Empty
-
-                                                    while not <| errors.IsEmpty do
-                                                        errors.TryDequeue(&error) |> ignore
-
-                                                        if error.Error.Contains("TRetval") then logToConsole $"********* {error.Error}"
-
-                                                        if showProgress then
+                                                        for error in errors do
+                                                            if error.Error.Contains("TRetval") then logToConsole $"********* {error.Error}"
                                                             AnsiConsole.MarkupLine($"[{Colors.Error}]{error.Error.EscapeMarkup()}[/]")
 
-                                                    if directoryUploadFailed then
-                                                        invalidOp "Repository initialization could not publish every directory version."
+                                                    if not errors.IsEmpty then
+                                                        failInitUpload parseResult "Repository initialization could not publish every directory version." errors
 
                                                     let rootDirectoryVersion =
                                                         graceStatus.Index.Values.First (fun directoryVersion ->
@@ -810,7 +827,7 @@ module Repository =
                                                             CorrelationId = getCorrelationId parseResult
                                                         )
 
-                                                    match! Grace.SDK.Branch.EnableSave enableSaveParameters with
+                                                    match! uploads.EnableSave enableSaveParameters with
                                                     | Error error -> invalidOp $"Repository initialization could not enable its first Save: {error.Error}"
                                                     | Ok _ -> ()
 
@@ -923,7 +940,7 @@ module Repository =
                         initParameters.GraceConfig <- parseResult.GetValue(Options.graceConfig)
                         initParameters.CorrelationId <- getCorrelationId parseResult
 
-                        let! result = initHandler parseResult initParameters
+                        let! result = initHandler initUploads parseResult initParameters
                         return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 

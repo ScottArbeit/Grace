@@ -112,6 +112,19 @@ module Config =
 
             reraise ()
 
+    /// Keep the unit result for a skipped write and put the explanation inside the JSON envelope.
+    let private skippedWrite parseResult graceConfigPath correlationId =
+        let message =
+            $"Found existing Grace configuration file at {graceConfigPath}. Nothing was written. Specify {OptionName.Overwrite} if you'd like to overwrite it."
+
+        let result = GraceReturnValue.Create () correlationId
+
+        if json parseResult then result.enhance ("Message", message) |> ignore
+        elif hasOutput parseResult then printfn $"{message}{Environment.NewLine}"
+        elif minimal parseResult then printfn "%s" message
+
+        Ok result
+
     /// Creates a default graceconfig.json under the directory. An existing file is left alone unless overwrite is set.
     /// Holds the Connect lease for that directory from before it reads the configuration until the new file is in place.
     /// Tests use beforeSave to run code after the checks pass and before the file is written.
@@ -131,19 +144,14 @@ module Config =
 
                 match! describeWriteRefusal root graceConfigPath (configurationExists && overwrite) with
                 | Some reason -> return Error(GraceError.Create reason (getCorrelationId parseResult))
-                | None when configurationExists && not overwrite ->
-                    if parseResult |> hasOutput then
-                        printfn
-                            $"Found existing Grace configuration file at {graceConfigPath}. Specify {OptionName.Overwrite} if you'd like to overwrite it.{Environment.NewLine}"
-
-                    return Ok()
+                | None when configurationExists && not overwrite -> return skippedWrite parseResult graceConfigPath (getCorrelationId parseResult)
                 | None ->
                     if parseResult |> hasOutput then
                         printfn $"Writing new Grace configuration file at {graceConfigPath}.{Environment.NewLine}"
 
                     beforeSave ()
                     saveDefaultConfiguration graceConfigPath configurationExists
-                    return Ok()
+                    return Ok(GraceReturnValue.Create () (getCorrelationId parseResult))
             with
             | ex -> return Error(GraceError.Create ex.Message (getCorrelationId parseResult))
         }
@@ -164,10 +172,7 @@ module Config =
 
                     let! result = writeDefaultConfiguration ignore parseResult directory overwrite cancellationToken
 
-                    return
-                        result
-                        |> Result.map (fun () -> GraceReturnValue.Create () (getCorrelationId parseResult))
-                        |> renderOutput parseResult
+                    return result |> renderOutput parseResult
                 | Error error -> return (Error error) |> renderOutput parseResult
             }
 

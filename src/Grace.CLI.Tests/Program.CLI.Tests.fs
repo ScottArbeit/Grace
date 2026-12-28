@@ -1962,6 +1962,171 @@ module HelpDoesNotReadConfigTests =
             assertGraceErrorEnvelopeOnCleanStreams standardOut standardError
             |> should contain "graceconfig.json")
 
+    /// Checks that a skipped write reports what happened without changing the file or the success result.
+    [<TestCase("Json")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Normal")>]
+    [<TestCase("Verbose")>]
+    [<TestCase("Silent")>]
+    let ``config write reports an existing file without overwriting it`` format =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+            let path = Path.Combine(root, ".grace", "graceconfig.json")
+            let original = File.ReadAllBytes(path)
+
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "config"
+                        "write"
+                        "--directory"
+                        root
+                        "--output"
+                        format
+                    |]
+                )
+
+            parsed.Errors.Count |> should equal 0
+
+            let stdout, stderr =
+                captureStdoutAndStderr (fun () ->
+                    let exitCode =
+                        Config
+                            .Write()
+                            .InvokeAsync(parsed, Threading.CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult()
+
+                    exitCode |> should equal 0)
+
+            stderr |> should equal String.Empty
+            File.ReadAllBytes(path) |> should equal original
+
+            match format with
+            | "Silent" -> stdout |> should equal String.Empty
+            | "Json" ->
+                use document = parseJsonOutput stdout
+                let result = document.RootElement
+
+                result.GetProperty("ReturnValue").ValueKind
+                |> should equal JsonValueKind.Null
+
+                let messages =
+                    result.GetProperty("Properties").EnumerateArray()
+                    |> Seq.filter (fun item -> item.GetProperty("Key").GetString() = "Message")
+                    |> Seq.map (fun item -> item.GetProperty("Value").GetString())
+                    |> String.concat ""
+
+                messages |> should contain "Nothing was written"
+                messages |> should contain "graceconfig.json"
+            | _ ->
+                stdout |> should contain "Nothing was written"
+                stdout |> should contain path
+                stdout |> should contain "--overwrite")
+
+    /// Exercises the upload loops with one local file and synthetic replies. No request can leave the test.
+    [<TestCase("metadata", "Json")>]
+    [<TestCase("metadata", "Minimal")>]
+    [<TestCase("file", "Json")>]
+    [<TestCase("file", "Minimal")>]
+    [<TestCase("file", "Normal")>]
+    [<TestCase("file", "Verbose")>]
+    [<TestCase("directory", "Json")>]
+    [<TestCase("directory", "Minimal")>]
+    [<TestCase("directory", "Silent")>]
+    [<TestCase("TRetval", "Json")>]
+    [<TestCase("TRetval", "Silent")>]
+    let ``repository init reports the failed upload`` stage format =
+        withTempDir (fun root ->
+            writeValidConfigWithDeterministicIds root
+            let config = Current()
+            config.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
+            File.WriteAllText(Path.Combine(root, "sample.txt"), "sample")
+
+            let parsed =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "repository"
+                        "init"
+                        "--directory"
+                        root
+                        "--output"
+                        format
+                    |]
+                )
+
+            parsed.Errors.Count |> should equal 0
+            let correlationId = Common.getCorrelationId parsed
+            let detail = $"Rejected [{stage}] upload"
+            let calls = Collections.Concurrent.ConcurrentQueue<string>()
+
+            /// Records the failing operation so an earlier error cannot satisfy the output assertion.
+            let reject operation =
+                calls.Enqueue(operation)
+                returnTask (Error(GraceError.Create detail correlationId))
+
+            let uploads: Command.Repository.InitUploads =
+                {
+                    IsEmpty = fun _ -> returnTask (Ok(GraceReturnValue.Create true correlationId))
+                    GetMetadata =
+                        fun request ->
+                            if stage = "metadata" then
+                                reject "metadata"
+                            else
+                                let uploads = List<Parameters.Storage.UploadMetadata>()
+
+                                if stage = "file" then
+                                    let file = Array.exactlyOne request.FileVersions
+
+                                    uploads.Add(
+                                        {
+                                            RelativePath = file.RelativePath
+                                            Sha256Hash = file.Sha256Hash
+                                            Blake3Hash = file.Blake3Hash
+                                            BlobUriWithSasToken = Uri("https://example.invalid/sample.txt")
+                                            ContentReference = FileContentReference.WholeFileContent
+                                        }
+                                    )
+
+                                returnTask (Ok(GraceReturnValue.Create uploads correlationId))
+                    SaveFile = fun _ _ _ _ -> reject "file"
+                    SaveDirectoryVersions = fun _ -> reject "directory"
+                    EnableSave = fun _ -> reject "unexpected Save"
+                }
+
+            let parameters = Parameters.Repository.InitParameters(RepositoryId = string config.RepositoryId, CorrelationId = correlationId)
+
+            let stdout, stderr =
+                try
+                    captureStdoutAndStderr (fun () ->
+                        let result =
+                            (Command.Repository.initHandler uploads parsed parameters)
+                                .GetAwaiter()
+                                .GetResult()
+
+                        Common.renderOutput parsed result
+                        |> should equal -1)
+                finally
+                    // Match LocalStateDb.openConnection so Windows releases only this test's database before cleanup.
+                    let builder = Microsoft.Data.Sqlite.SqliteConnectionStringBuilder()
+                    builder.DataSource <- config.GraceStatusFile
+                    builder.Mode <- Microsoft.Data.Sqlite.SqliteOpenMode.ReadWriteCreate
+                    builder.Pooling <- true
+                    builder.DefaultTimeout <- 30
+                    use connection = new Microsoft.Data.Sqlite.SqliteConnection(builder.ToString())
+                    Microsoft.Data.Sqlite.SqliteConnection.ClearPool(connection)
+
+            let expectedCall = if stage = "TRetval" then "directory" else stage
+            calls.ToArray() |> should equal [| expectedCall |]
+            stderr |> should equal String.Empty
+
+            match format with
+            | "Silent" -> stdout |> should equal String.Empty
+            | "Json" ->
+                assertJsonErrorOutput stdout
+                |> should contain detail
+            | _ -> stdout |> should contain detail)
+
     /// Verifies that repository init json invalid directory emits clean grace envelope.
     [<Test>]
     let ``repository init json invalid directory emits clean Grace envelope`` () =
@@ -3323,7 +3488,7 @@ module HelpDoesNotReadConfigTests =
                     WorkingDirectoryUpdateCoordination.Lease.dispose connectLease
 
             match write.GetAwaiter().GetResult() with
-            | Ok () -> Assert.Fail("The overwrite replaced a configuration that Connect had just saved.")
+            | Ok _ -> Assert.Fail("The overwrite replaced a configuration that Connect had just saved.")
             | Error error ->
                 error.Error
                 |> should contain "is connected to a Repository"
@@ -3347,7 +3512,7 @@ module HelpDoesNotReadConfigTests =
             let write = Config.writeDefaultConfiguration startConnect parseResult workingCopy true CancellationToken.None
 
             match write.GetAwaiter().GetResult() with
-            | Ok () -> ()
+            | Ok _ -> ()
             | Error error -> Assert.Fail(error.Error)
 
             match connect.Value with
