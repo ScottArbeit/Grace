@@ -1713,6 +1713,58 @@ module CurrentStateCaptureCliTests =
             createdSave |> should equal true
         | Error error -> Assert.Fail($"Expected implicit Save success, got: {error.Error}")
 
+    /// Exercise the last point before cache writes, including a repair and both rename orders.
+    [<TestCase("collision", false)>]
+    [<TestCase("directory", false)>]
+    [<TestCase("repair", true)>]
+    [<TestCase("addFirst", true)>]
+    [<TestCase("deleteFirst", true)>]
+    let SiblingPreflight (scenario: string, allowed: bool) =
+        let status = graceStatus rootDirectoryId rootSha
+        let files = status.Index[rootDirectoryId].Files
+        files.Add(fileVersion "Foo.fs" "existing")
+        if scenario = "repair" then files.Add(fileVersion "foo.fs" "other")
+
+        let kind =
+            if scenario = "directory" then
+                FileSystemEntryType.Directory
+            else
+                FileSystemEntryType.File
+
+        let add = FileSystemDifference.Create DifferenceType.Add kind "foo.fs"
+        let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "Foo.fs"
+
+        let changes =
+            match scenario with
+            | "repair" -> [ remove ]
+            | "addFirst" -> [ add; remove ]
+            | "deleteFirst" -> [ remove; add ]
+            | _ -> [ add ]
+
+        let mutable cached = false
+
+        let operations =
+            { defaultOperations (branch true ReferenceDto.Default) with
+                ReadGraceStatus = fun () -> Task.FromResult(status)
+                ScanForDifferences = fun _ -> Task.FromResult(List<FileSystemDifference>(changes))
+                CopyUpdatedFilesToObjectCache =
+                    fun _ ->
+                        cached <- true
+                        Task.FromResult(Seq.empty<LocalFileVersion>)
+                UploadFileVersions = fun _ -> Task.FromResult(Error(GraceError.Create "Reached upload" correlationId))
+            }
+
+        let result =
+            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
+                .Result
+
+        Assert.That(cached, Is.EqualTo(allowed), "Unexpected cache write decision")
+
+        match result with
+        | Error error when allowed -> Assert.That(error.Error, Is.EqualTo("Reached upload"))
+        | Error error -> Assert.That(error.Error, Does.Contain("colliding"))
+        | Ok _ -> Assert.Fail("Unexpected Save.")
+
     /// Verifies that local changes auto create save with annotate message.
     [<Test>]
     let ``local changes auto-create save with annotate message`` () =

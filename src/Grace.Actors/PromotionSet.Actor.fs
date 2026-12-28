@@ -1548,7 +1548,15 @@ module PromotionSet =
 
                 let computedDirectoryMetadata = Dictionary<RelativePath, ComputedDirectoryMetadata>(StringComparer.OrdinalIgnoreCase)
                 let directoryVersionsToCreate = ResizeArray<DirectoryVersion>()
-                let mutable materializationError: GraceError option = Option.None
+                // Check the complete result before building or creating any DirectoryVersion.
+                let mutable materializationError =
+                    Seq.append
+                        orderedDirectoryPaths
+                        (mergedFileValues
+                         |> Seq.map (fun file -> file.RelativePath))
+                    |> tryFindRepositoryPathCollision
+                    |> Option.map (fun message -> GraceError.Create message this.correlationId)
+
                 let mutable buildIndex = 0
 
                 while buildIndex < orderedDirectoryPaths.Length

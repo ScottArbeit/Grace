@@ -1808,7 +1808,8 @@ module Branch =
                                         localDifferences <- differences
                                         //logToAnsiConsole Colors.Verbose $"differences: {serialize differences}"
                                         stopOnFileErrors ()
-                                        let! newFileVersions = copyUpdatedFilesToObjectCache t1 differences
+
+                                        let! newFileVersions = copyUpdatedFilesToObjectCache t1 previousGraceStatus differences
                                         stopOnFileErrors ()
                                         //logToAnsiConsole Colors.Verbose $"newFileVersions: {serialize newFileVersions}"
                                         t1.Value <- 100.0

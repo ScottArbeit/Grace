@@ -217,7 +217,7 @@ module Services =
         Task.FromResult(Option.defaultWith unexpected editPending)
 
     /// Supply a changed file without using an object cache.
-    let copyUpdatedFilesToObjectCache _ changed =
+    let copyUpdatedFilesToObjectCache _ _ changed =
         Task.FromResult [| if changed then
                                LocalFileVersion.CreateWithHashes
                                    "from-diff.txt"
