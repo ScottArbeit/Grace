@@ -216,6 +216,13 @@ type WorkItemSummaryRetrySiloTests() =
                                         )
                                     )
 
+                                    let link =
+                                        (silo.Storage.Stored<List<WorkItemEvent>>(workItemGrainId))
+                                            .Value
+                                        |> Seq.last
+
+                                    Assert.That(link.Metadata.Properties["ObservedArtifactLength"], Is.EqualTo "5", "The upload's confirmed length")
+
                                     Assert.That(attempts, Is.EqualTo(refusals + 1), "Artifact save attempts")
 
                                     let! artifact =
