@@ -26,8 +26,7 @@ type ConfigurationSharedTests() =
         let initial = AppContext.GetData searchRoot
         Assert.That(initial, Is.EqualTo("none"))
 
-        Directory.CreateDirectory(Path.GetDirectoryName configurationPath)
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName configurationPath) |> ignore
 
         try
             File.WriteAllText(configurationPath, contents)
@@ -51,21 +50,11 @@ type ConfigurationSharedTests() =
         assembly.GetType("Grace.Shared.Client.Configuration", throwOnError = true)
 
     /// Reads the color for important text from a loaded Configuration module.
-    let importantColor (configurationModule: Type) =
-        configurationModule
-            .GetNestedType("Colors")
-            .GetProperty("Important")
-            .GetValue(null)
-        :?> string
+    let importantColor (configurationModule: Type) = configurationModule.GetNestedType("Colors").GetProperty("Important").GetValue(null) :?> string
 
     /// Calls Current() and returns the exception that its caller would catch.
     let currentFailure (configurationModule: Type) =
-        let reflected =
-            Assert.Throws<TargetInvocationException> (fun () ->
-                configurationModule
-                    .GetMethod("Current")
-                    .Invoke(null, Array.empty)
-                |> ignore)
+        let reflected = Assert.Throws<TargetInvocationException>(fun () -> configurationModule.GetMethod("Current").Invoke(null, Array.empty) |> ignore)
 
         reflected.InnerException
 
@@ -74,7 +63,7 @@ type ConfigurationSharedTests() =
         let configurationModule = loadConfigurationModule ()
         let failure = currentFailure configurationModule
 
-        Assert.Multiple (fun () ->
+        Assert.Multiple(fun () ->
             Assert.That(failure, Is.TypeOf<InvalidOperationException>())
             Assert.That(failure.Message, Does.Contain(configurationPath: string))
             Assert.That(failure.Message, Does.Not.Contain("Stack trace"))
@@ -144,17 +133,9 @@ type ConfigurationSharedTests() =
 
             File.WriteAllText(path, """{"Prefetch":["main"]}""")
 
-            let corrected =
-                configurationModule
-                    .GetMethod("Current")
-                    .Invoke(null, Array.empty)
+            let corrected = configurationModule.GetMethod("Current").Invoke(null, Array.empty)
 
-            let prefetch =
-                corrected
-                    .GetType()
-                    .GetProperty("Prefetch")
-                    .GetValue(corrected)
-                :?> string array
+            let prefetch = corrected.GetType().GetProperty("Prefetch").GetValue(corrected) :?> string array
 
             Assert.That(prefetch, Is.EqualTo([| "main" |])))
 
@@ -164,5 +145,4 @@ type ConfigurationSharedTests() =
         withConfigurationFile (Utilities.serialize (GraceConfiguration())) (fun configurationPath ->
             use _ = new FileStream(configurationPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
 
-            assertUnreadableConfiguration configurationPath
-            |> ignore)
+            assertUnreadableConfiguration configurationPath |> ignore)

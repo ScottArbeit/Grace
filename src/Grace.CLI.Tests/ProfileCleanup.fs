@@ -33,10 +33,10 @@ module internal ProfileCleanup =
         let neededFor =
             if failedTests > 0 then
                 Some $"failed tests: {failedTests}"
-            elif Directory.Exists aspireRuns
-                 && Directory.EnumerateFileSystemEntries aspireRuns
-                    |> Seq.isEmpty
-                    |> not then
+            elif
+                Directory.Exists aspireRuns
+                && Directory.EnumerateFileSystemEntries aspireRuns |> Seq.isEmpty |> not
+            then
                 Some "Aspire left state for a run it didn't clean up"
             else
                 None

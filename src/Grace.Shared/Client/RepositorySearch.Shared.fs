@@ -26,15 +26,13 @@ module internal RepositorySearch =
             if isNull root then
                 separator
             else
-                root.TrimEnd(Path.DirectorySeparatorChar)
-                + separator
+                root.TrimEnd(Path.DirectorySeparatorChar) + separator
 
         /// Says whether this entry exists and is a link of any kind.
         let isLink (entry: string) =
             let attributes = FileInfo(entry).Attributes
 
-            int attributes <> -1
-            && attributes.HasFlag FileAttributes.ReparsePoint
+            int attributes <> -1 && attributes.HasFlag FileAttributes.ReparsePoint
 
         if
             String.IsNullOrEmpty root
@@ -44,13 +42,9 @@ module internal RepositorySearch =
         then
             false
         else
-            let parts =
-                path
-                    .Substring(prefix.Length)
-                    .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            let parts = path.Substring(prefix.Length).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
 
-            if parts
-               |> Array.exists (fun part -> part = "" || part = "." || part = "..") then
+            if parts |> Array.exists (fun part -> part = "" || part = "." || part = "..") then
                 false
             else
                 // Checks from the top and stops at the first link, so it never looks through one.

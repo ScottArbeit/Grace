@@ -23,10 +23,7 @@ module LibraryHttp =
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-            return
-                (deserialize<GraceReturnValue<'T>> body)
-                    .ReturnValue,
-                body
+            return (deserialize<GraceReturnValue<'T>> body).ReturnValue, body
         }
 
     /// Sets the explicit repository scope used by every Library operation.
@@ -37,13 +34,9 @@ module LibraryHttp =
 
     /// Recovers the exact storage placement supplied in the server's upload URI.
     let placement (uri: Uri) etag : ContentBlockStoragePlacement =
-        let segments =
-            uri.AbsolutePath.Trim('/').Split('/')
-            |> Array.map Uri.UnescapeDataString
+        let segments = uri.AbsolutePath.Trim('/').Split('/') |> Array.map Uri.UnescapeDataString
 
-        let pathStyle =
-            uri.Host = "localhost"
-            || (IPAddress.TryParse(uri.Host) |> fst)
+        let pathStyle = uri.Host = "localhost" || (IPAddress.TryParse(uri.Host) |> fst)
 
         let account =
             uri.Fragment.TrimStart('#').Split('&')
@@ -166,7 +159,7 @@ module LibraryContentReuseServerTests =
     /// Builds bytes larger than the largest Rabin chunk (128 KiB), so the CLI's layout always has more blocks than the
     /// one block an HTTP client sends.
     let private bytesFor (seed: int) =
-        let bytes = Array.zeroCreate<byte> (300 * 1024)
+        let bytes = Array.zeroCreate<byte>(300 * 1024)
         Random(seed).NextBytes bytes
         bytes
 
@@ -262,17 +255,18 @@ module LibraryContentReuseServerTests =
                 let events =
                     try
                         Ok(JsonSerializer.Deserialize<List<ContentBlockMetadataEvent>>(stateJson, Constants.JsonSerializerOptions))
-                    with
-                    | ex -> Error $"ContentBlockMetadata document {documentId} could not be decoded: {ex.Message}"
+                    with ex ->
+                        Error $"ContentBlockMetadata document {documentId} could not be decoded: {ex.Message}"
 
                 match events with
                 | Error message -> Error message
                 | Ok events when isNull events || events.Count = 0 -> Error $"ContentBlockMetadata document {documentId} holds no events."
                 | Ok events ->
-                    match (events
-                           |> Seq.fold (fun dto metadataEvent -> ContentBlockMetadataDto.UpdateDto metadataEvent dto) ContentBlockMetadataDto.Empty)
-                        .Metadata
-                        with
+                    match
+                        (events
+                         |> Seq.fold (fun dto metadataEvent -> ContentBlockMetadataDto.UpdateDto metadataEvent dto) ContentBlockMetadataDto.Empty)
+                            .Metadata
+                    with
                     | Some metadata -> Ok metadata
                     | None -> Error $"ContentBlockMetadata document {documentId} folds to no metadata."
 
@@ -280,18 +274,12 @@ module LibraryContentReuseServerTests =
 
         let matching =
             streams
-            |> Array.filter (fun (documentId, _) ->
-                not (isNull documentId)
-                && documentId.EndsWith(suffix, StringComparison.Ordinal))
+            |> Array.filter (fun (documentId, _) -> not (isNull documentId) && documentId.EndsWith(suffix, StringComparison.Ordinal))
 
         match matching with
         | [| documentId, stateJson |] ->
             match decode (documentId, stateJson) with
-            | Ok metadata when
-                metadata.StoragePoolId = storagePoolId
-                && metadata.ContentBlockAddress = address
-                ->
-                Ok metadata
+            | Ok metadata when metadata.StoragePoolId = storagePoolId && metadata.ContentBlockAddress = address -> Ok metadata
             | Ok metadata ->
                 Error
                     $"ContentBlockMetadata document {documentId} holds block {metadata.ContentBlockAddress} in storage pool {metadata.StoragePoolId}, not block {address} in storage pool {storagePoolId}."
@@ -388,18 +376,9 @@ module LibraryContentReuseServerTests =
                 Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
                 use document = JsonDocument.Parse body
 
-                let manifestClass =
-                    document
-                        .RootElement
-                        .GetProperty("ReturnValue")
-                        .GetProperty("ContentClasses")[0]
+                let manifestClass = document.RootElement.GetProperty("ReturnValue").GetProperty("ContentClasses")[0]
 
-                return
-                    Some(
-                        manifestClass
-                            .GetProperty("RetainedLogicalBytes")
-                            .GetInt64()
-                    )
+                return Some(manifestClass.GetProperty("RetainedLogicalBytes").GetInt64())
         }
 
     /// Reads the repository's retained manifest bytes, retrying a 503 for up to 30 seconds; None means the meter never
@@ -443,10 +422,9 @@ module LibraryContentReuseServerTests =
                     if Array.isEmpty metadata.Ranges then
                         -1
                     else
-                        metadata.Ranges
-                        |> Array.sumBy (fun range -> range.ActiveManifestCount))
+                        metadata.Ranges |> Array.sumBy (fun range -> range.ActiveManifestCount))
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(unused.Blocks.Count, Is.GreaterThan(1), "The CLI's layout splits the bytes.")
                 Assert.That(unused.ManifestAddress, Is.Not.EqualTo(stored.ManifestAddress))
                 Assert.That(first.Outcome, Is.EqualTo(OutcomeKind.Accepted), serialize first)
@@ -474,7 +452,7 @@ module LibraryContentReuseServerTests =
             let! second, _ = createFileAsync repository "notes.txt" bytesB (LibraryHttp.rabinLayout bytesB)
             let original = first.Change.Value.Item
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(first.Outcome, Is.EqualTo(OutcomeKind.Accepted), serialize first)
                 Assert.That(second.Outcome, Is.EqualTo(OutcomeKind.ConflictCopy), serialize second)
 
@@ -497,23 +475,18 @@ module LibraryContentReuseServerTests =
         let client = new HttpClient()
         let builder = WebApplication.CreateBuilder()
         // Kestrel binds loopback port 0 itself, so no other process can take the port between choosing and binding it.
-        do
-            builder.WebHost.UseUrls("http://127.0.0.1:0")
-            |> ignore
+        do builder.WebHost.UseUrls("http://127.0.0.1:0") |> ignore
 
         let app = builder.Build()
 
         /// Forwards one request with its body and headers, replacing only the caller identity.
         let forwardAsync (context: Microsoft.AspNetCore.Http.HttpContext) =
             task {
-                let relative =
-                    context.Request.Path.ToString()
-                    + context.Request.QueryString.ToString()
+                let relative = context.Request.Path.ToString() + context.Request.QueryString.ToString()
 
                 use forward = new HttpRequestMessage(HttpMethod(context.Request.Method), Uri(Uri(serverBaseAddress), relative))
 
-                if context.Request.Method <> "GET"
-                   && context.Request.Method <> "HEAD" then
+                if context.Request.Method <> "GET" && context.Request.Method <> "HEAD" then
                     use buffer = new MemoryStream()
                     do! context.Request.Body.CopyToAsync(buffer)
                     forward.Content <- new ByteArrayContent(buffer.ToArray())
@@ -531,8 +504,7 @@ module LibraryContentReuseServerTests =
                             forward.Content.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray())
                             |> ignore
 
-                forward.Headers.Remove("x-grace-user-id")
-                |> ignore
+                forward.Headers.Remove("x-grace-user-id") |> ignore
 
                 forward.Headers.TryAddWithoutValidation("x-grace-user-id", principalId)
                 |> ignore
@@ -543,11 +515,11 @@ module LibraryContentReuseServerTests =
 
                 for header in response.Headers do
                     if not (header.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) then
-                        context.Response.Headers[ header.Key ] <- Microsoft.Extensions.Primitives.StringValues(header.Value |> Seq.toArray)
+                        context.Response.Headers[header.Key] <- Microsoft.Extensions.Primitives.StringValues(header.Value |> Seq.toArray)
 
                 for header in response.Content.Headers do
                     if not (header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) then
-                        context.Response.Headers[ header.Key ] <- Microsoft.Extensions.Primitives.StringValues(header.Value |> Seq.toArray)
+                        context.Response.Headers[header.Key] <- Microsoft.Extensions.Primitives.StringValues(header.Value |> Seq.toArray)
 
                 context.Response.ContentLength <- Nullable(int64 bytes.Length)
                 do! context.Response.Body.WriteAsync(bytes)
@@ -559,12 +531,7 @@ module LibraryContentReuseServerTests =
 
         /// The address Kestrel actually bound, read once it has started.
         let boundAddress =
-            app
-                .Services
-                .GetRequiredService<IServer>()
-                .Features
-                .Get<IServerAddressesFeature>()
-                .Addresses
+            app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>().Addresses
             |> Seq.exactlyOne
 
         /// The address a CLI copy uses as its server.
@@ -574,11 +541,7 @@ module LibraryContentReuseServerTests =
             member _.Dispose() =
                 app.StopAsync().GetAwaiter().GetResult()
 
-                app
-                    .DisposeAsync()
-                    .AsTask()
-                    .GetAwaiter()
-                    .GetResult()
+                app.DisposeAsync().AsTask().GetAwaiter().GetResult()
 
                 client.Dispose()
 
@@ -586,8 +549,7 @@ module LibraryContentReuseServerTests =
     let private configureWorkingCopy root (repositoryId: Guid) serverUri =
         let graceDirectory = Directory.CreateDirectory(Path.Combine(root, Constants.GraceConfigDirectory))
 
-        Directory.CreateDirectory(Path.Combine(root, "Library"))
-        |> ignore
+        Directory.CreateDirectory(Path.Combine(root, "Library")) |> ignore
 
         let configuration = GraceConfiguration()
         configuration.OwnerId <- Guid.Parse ownerId
@@ -609,9 +571,7 @@ module LibraryContentReuseServerTests =
             startInfo.RedirectStandardError <- true
             startInfo.UseShellExecute <- false
 
-            startInfo.Environment[
-                Constants.EnvironmentVariables.GraceServerUri
-            ] <- serverUri
+            startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- serverUri
 
             Grace.CLI.Tests.TestUserDirectory.addTo startInfo
             startInfo.ArgumentList.Add(cliAssembly)
@@ -622,7 +582,8 @@ module LibraryContentReuseServerTests =
             startInfo.ArgumentList.Add("Json")
             use cliProcess = new Process(StartInfo = startInfo)
 
-            if not (cliProcess.Start()) then invalidOp "Grace CLI process did not start."
+            if not (cliProcess.Start()) then
+                invalidOp "Grace CLI process did not start."
 
             let standardOutput = cliProcess.StandardOutput.ReadToEndAsync()
             let standardError = cliProcess.StandardError.ReadToEndAsync()
@@ -630,8 +591,7 @@ module LibraryContentReuseServerTests =
 
             try
                 do! cliProcess.WaitForExitAsync(timeout.Token)
-            with
-            | :? OperationCanceledException ->
+            with :? OperationCanceledException ->
                 cliProcess.Kill(entireProcessTree = true)
                 invalidOp $"Grace CLI timed out: library sync {verb}"
 
@@ -676,9 +636,7 @@ module LibraryContentReuseServerTests =
 
             let cliCreate =
                 Grace.CLI.LibraryLocalState.readOperations localDb repositoryId
-                |> Array.find (fun operation ->
-                    operation.Direction = "local"
-                    && operation.SourcePath = "Library/notes.txt")
+                |> Array.find (fun operation -> operation.Direction = "local" && operation.SourcePath = "Library/notes.txt")
 
             let liveItems =
                 Grace.CLI.LibraryLocalState.readItems localDb repositoryId
@@ -689,7 +647,7 @@ module LibraryContentReuseServerTests =
                 Directory.GetFiles(library, "*", SearchOption.AllDirectories)
                 |> Array.map (fun path -> Path.GetRelativePath(library, path))
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(LibraryHttp.rabinLayout bytes, Has.Length.GreaterThan(1), "The CLI's layout splits the bytes.")
                 Assert.That(files, Is.EqualTo<string array>([| "notes.txt" |]), "No conflict copy.")
                 Assert.That(File.ReadAllBytes(Path.Combine(library, "notes.txt")), Is.EqualTo(bytes))
@@ -789,9 +747,9 @@ module ReferenceLibraryAnchorServerTests =
                         id.Contains($"{referenceId:N}", StringComparison.OrdinalIgnoreCase)
                         || id.Contains($"{referenceId:D}", StringComparison.OrdinalIgnoreCase)
                     then
-                        for referenceEvent in deserialize<List<ReferenceEvent>> (document.GetProperty("State").GetRawText()) do
+                        for referenceEvent in deserialize<List<ReferenceEvent>>(document.GetProperty("State").GetRawText()) do
                             match referenceEvent.Event with
-                            | ReferenceEventType.Created (_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> anchors.Add libraryAnchor
+                            | ReferenceEventType.Created(_, _, _, _, _, _, _, _, _, _, _, libraryAnchor) -> anchors.Add libraryAnchor
                             | _ -> ()
 
             Assert.That(anchors.Count, Is.EqualTo(1), $"Reference {referenceId} should have exactly one stored Created event.")
@@ -874,7 +832,7 @@ module ReferenceLibraryAnchorServerTests =
             getBranch.CorrelationId <- generateCorrelationId ()
             let! _, branchBody = LibraryHttp.post<BranchDto> "/branch/get" getBranch
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(added.Outcome, Is.EqualTo(OutcomeKind.Accepted), serialize added)
                 Assert.That(secondVersion, Is.Not.EqualTo(firstVersion))
                 Assert.That(beforeChange, Is.EqualTo(Include({ CommittedCursor = 0L; CatalogVersion = firstVersion }: LibraryAnchor)))
@@ -883,13 +841,7 @@ module ReferenceLibraryAnchorServerTests =
                 Assert.That(branch.LatestPromotion.ReferenceType, Is.EqualTo(ReferenceType.Promotion))
                 Assert.That(firstPromotionAnchor, Is.EqualTo(Skippable<LibraryAnchor>.Skip), "The first promotion never read the catalog.")
 
-                for body in
-                    [
-                        beforeBody
-                        afterBody
-                        afterCatalogBody
-                        branchBody
-                    ] do
+                for body in [ beforeBody; afterBody; afterCatalogBody; branchBody ] do
                     Assert.That(body, Does.Not.Contain("LibraryAnchor").IgnoreCase)
                     Assert.That(body, Does.Not.Contain("CommittedCursor").IgnoreCase))
         }

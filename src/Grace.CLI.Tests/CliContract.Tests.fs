@@ -20,7 +20,7 @@ type CliContractTests() =
         let single = Array.zeroCreate<OpCode> 256
         let multi = Array.zeroCreate<OpCode> 256
 
-        for field in typeof<OpCodes>.GetFields (BindingFlags.Public ||| BindingFlags.Static) do
+        for field in typeof<OpCodes>.GetFields(BindingFlags.Public ||| BindingFlags.Static) do
             if field.FieldType = typeof<OpCode> then
                 let opCode = field.GetValue(null) :?> OpCode
                 let value = uint16 opCode.Value
@@ -36,20 +36,14 @@ type CliContractTests() =
     let cliTestsRoot = __SOURCE_DIRECTORY__
     let repoRoot = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", ".."))
 
-    let relativePath (path: string) =
-        Path
-            .GetRelativePath(repoRoot, path)
-            .Replace('\\', '/')
+    let relativePath (path: string) = Path.GetRelativePath(repoRoot, path).Replace('\\', '/')
 
     /// Verifies that every top-level command and every grouped command subcommand appears in HelpSections without falling into "Other".
     [<Test>]
     member _.EveryTopLevelAndGroupedCommandAppearsInHelpSections() =
         let fullRoot = GraceCommand.fullRootCommand.Value
 
-        let rootDeclared =
-            fullRoot.Subcommands
-            |> Seq.map (fun command -> command.Name)
-            |> Set.ofSeq
+        let rootDeclared = fullRoot.Subcommands |> Seq.map (fun command -> command.Name) |> Set.ofSeq
 
         let rootMapped =
             GraceCommand.rootHelpSections
@@ -81,10 +75,7 @@ type CliContractTests() =
                     |> Seq.map (fun subcommand -> subcommand.Name)
                     |> Set.ofSeq
 
-                let mapped =
-                    entry.Value
-                    |> List.collect (fun section -> section.CommandNames)
-                    |> Set.ofList
+                let mapped = entry.Value |> List.collect (fun section -> section.CommandNames) |> Set.ofList
 
                 let missing = Set.difference declared mapped
                 let stale = Set.difference mapped declared
@@ -107,43 +98,44 @@ type CliContractTests() =
             [
                 let path = prefix @ [ command.Name ]
 
-                if command.Arguments.Count > 0 then yield String.Join(" ", path)
+                if command.Arguments.Count > 0 then
+                    yield String.Join(" ", path)
 
                 for subcommand in command.Subcommands do
                     yield! collectPositionalCommands path subcommand
             ]
 
-        let actual =
-            fullRoot.Subcommands
-            |> Seq.collect (collectPositionalCommands [])
-            |> Set.ofSeq
+        let actual = fullRoot.Subcommands |> Seq.collect (collectPositionalCommands []) |> Set.ofSeq
 
         // Legacy/ergonomic shortcuts already shipped; new commands should use named options instead of extending this list.
         let expectedAllowlist =
-            set [ "authenticate token revoke"
-                  "authorize can"
-                  "connect"
-                  "history run"
-                  "history search"
-                  "library add"
-                  "library get"
-                  "library remove"
-                  "library rename"
-                  "workitem attachments add"
-                  "workitem attachments delete"
-                  "workitem attachments download"
-                  "workitem attachments list"
-                  "workitem attachments show"
-                  "workitem attachments undelete"
-                  "workitem description clear"
-                  "workitem description set"
-                  "workitem link prset"
-                  "workitem link ref"
-                  "workitem links list"
-                  "workitem links remove prset"
-                  "workitem links remove ref"
-                  "workitem set-status"
-                  "workitem show" ]
+            set
+                [
+                    "authenticate token revoke"
+                    "authorize can"
+                    "connect"
+                    "history run"
+                    "history search"
+                    "library add"
+                    "library get"
+                    "library remove"
+                    "library rename"
+                    "workitem attachments add"
+                    "workitem attachments delete"
+                    "workitem attachments download"
+                    "workitem attachments list"
+                    "workitem attachments show"
+                    "workitem attachments undelete"
+                    "workitem description clear"
+                    "workitem description set"
+                    "workitem link prset"
+                    "workitem link ref"
+                    "workitem links list"
+                    "workitem links remove prset"
+                    "workitem links remove ref"
+                    "workitem set-status"
+                    "workitem show"
+                ]
 
         let unexpected = Set.difference actual expectedAllowlist
         let removed = Set.difference expectedAllowlist actual
@@ -174,13 +166,14 @@ type CliContractTests() =
             ||| BindingFlags.DeclaredOnly
 
         let isParseResultGetResultByString (callee: MethodBase) =
-            if not (isNull callee)
-               && callee.DeclaringType = typeof<ParseResult>
-               && callee.Name = "GetResult" then
+            if
+                not (isNull callee)
+                && callee.DeclaringType = typeof<ParseResult>
+                && callee.Name = "GetResult"
+            then
                 let parameters = callee.GetParameters()
 
-                parameters.Length = 1
-                && parameters[0].ParameterType = typeof<string>
+                parameters.Length = 1 && parameters[0].ParameterType = typeof<string>
             else
                 false
 
@@ -196,10 +189,7 @@ type CliContractTests() =
                     false
                 else
                     let typeArgs =
-                        if
-                            not (isNull methodBase.DeclaringType)
-                            && methodBase.DeclaringType.IsGenericType
-                        then
+                        if not (isNull methodBase.DeclaringType) && methodBase.DeclaringType.IsGenericType then
                             methodBase.DeclaringType.GetGenericArguments()
                         else
                             Array.empty
@@ -225,14 +215,17 @@ type CliContractTests() =
                             else
                                 singleByteOpCodes[int b]
 
-                        if opCode = OpCodes.Call
-                           || opCode = OpCodes.Callvirt
-                           || opCode = OpCodes.Ldftn
-                           || opCode = OpCodes.Ldvirtftn then
+                        if
+                            opCode = OpCodes.Call
+                            || opCode = OpCodes.Callvirt
+                            || opCode = OpCodes.Ldftn
+                            || opCode = OpCodes.Ldvirtftn
+                        then
                             let metadataToken = BitConverter.ToInt32(il, pos)
                             let callee = methodBase.Module.ResolveMethod(metadataToken, typeArgs, methodArgs)
 
-                            if isParseResultGetResultByString callee then found <- true
+                            if isParseResultGetResultByString callee then
+                                found <- true
 
                         match opCode.OperandType with
                         | OperandType.InlineNone -> ()
@@ -284,11 +277,7 @@ type CliContractTests() =
 
         Assert.That(
             callers,
-            Is.EqualTo(
-                [|
-                    "Grace.CLI.Services.tryFindSymbolResultByName"
-                |]
-            ),
+            Is.EqualTo([| "Grace.CLI.Services.tryFindSymbolResultByName" |]),
             $"""Use Services.getResultByName instead of raw ParseResult.GetResult(name). Found callers: {String.Join(", ", callers)}"""
         )
 
@@ -304,12 +293,7 @@ type CliContractTests() =
                     let line = lines[index]
 
                     if
-                        not
-                            (
-                                line
-                                    .TrimStart()
-                                    .StartsWith("//", StringComparison.Ordinal)
-                            )
+                        not (line.TrimStart().StartsWith("//", StringComparison.Ordinal))
                         && Regex.IsMatch(line, @"\bConfiguration\.Current\s*\(")
                     then
                         yield $"{relativePath historyPath}:{index + 1}: {line.Trim()}"
@@ -350,12 +334,7 @@ type CliContractTests() =
                 let line = lines[index]
 
                 if
-                    not
-                        (
-                            line
-                                .TrimStart()
-                                .StartsWith("//", StringComparison.Ordinal)
-                        )
+                    not (line.TrimStart().StartsWith("//", StringComparison.Ordinal))
                     && forbiddenPattern.IsMatch(line)
                 then
                     violations.Add($"{relativePath path}:{index + 1}: forbidden stateful API in pure parsing test: {line.Trim()}")

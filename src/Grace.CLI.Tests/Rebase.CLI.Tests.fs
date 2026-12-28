@@ -137,7 +137,10 @@ module RebaseTests =
                 task {
                     let buffer = Array.zeroCreate<char> length
                     let! read = reader.ReadBlockAsync(Memory(buffer), cancellationToken)
-                    if read < length then invalidOp "The request ended early."
+
+                    if read < length then
+                        invalidOp "The request ended early."
+
                     body.AddRange buffer
                 }
 
@@ -200,10 +203,7 @@ module RebaseTests =
         }
 
         /// Counts the requests received for one route.
-        member this.Count route =
-            this.Requests
-            |> Seq.filter (fun request -> request = route)
-            |> Seq.length
+        member this.Count route = this.Requests |> Seq.filter (fun request -> request = route) |> Seq.length
 
     /// Runs an action in a temporary Repository in which the parent branch changed every file. `answerBlob` receives a file name and
     /// its stored bytes, and returns the status and bytes that object storage sends.
@@ -325,7 +325,11 @@ module RebaseTests =
                         else
                             beforeRoot
 
-                    HttpStatusCode.OK, envelope [| { DirectoryVersionDto.Default with DirectoryVersion = directory.ToDirectoryVersion } |]
+                    HttpStatusCode.OK,
+                    envelope
+                        [|
+                            { DirectoryVersionDto.Default with DirectoryVersion = directory.ToDirectoryVersion }
+                        |]
                 | "/storage/getdownloaduri" ->
                     let parameters = deserialize<GetDownloadUriParameters> body
                     HttpStatusCode.OK, Encoding.UTF8.GetBytes($"{uri}/blob/{parameters.RelativePath}")
@@ -349,12 +353,12 @@ module RebaseTests =
 
                                 match! readRequest stream stop.Token with
                                 | None -> ()
-                                | Some (route, body) ->
+                                | Some(route, body) ->
                                     requests.Enqueue(route.ToLowerInvariant())
                                     let status, content = answer route body
                                     do! writeResponse stream (route.StartsWith("/blob/", StringComparison.Ordinal)) status content
-                        with
-                        | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                        with :? OperationCanceledException when stop.IsCancellationRequested ->
+                            ()
                     finally
                         // If the server fails, the command under test gets a refused connection instead of waiting for an answer.
                         listener.Stop()
@@ -375,13 +379,12 @@ module RebaseTests =
                 Environment.CurrentDirectory <- originalDirectory
                 resetConfiguration ()
                 SqliteConnection.ClearAllPools()
-                if Directory.Exists root then Directory.Delete(root, true)
+
+                if Directory.Exists root then
+                    Directory.Delete(root, true)
 
     /// Reads the root DirectoryVersion recorded in Grace Status.
-    let private readStatusRoot () =
-        (Services.readGraceStatusFile ()).GetAwaiter()
-            .GetResult()
-            .RootDirectoryId
+    let private readStatusRoot () = (Services.readGraceStatusFile ()).GetAwaiter().GetResult().RootDirectoryId
 
     /// A failed download must leave everything as it was, so that the same command can be run again. The two failures are a blob that
     /// can't be read and a blob that turns out to be damaged while it is being unpacked, which used to leave part of the file in the object cache.
@@ -405,7 +408,7 @@ module RebaseTests =
 
             let exitCode, output = runGrace [| "branch"; "rebase" |]
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(exitCode, Is.Not.Zero, $"Rebase reported success after a failed download. {output}")
                 Assert.That(output, Does.Contain "two.txt")
                 Assert.That((readWorkingFiles root = fixture.Before), Is.True, "Rebase changed the working directory.")
@@ -419,7 +422,7 @@ module RebaseTests =
             let exitCode, output = runGrace [| "branch"; "rebase" |]
             Assert.That(exitCode, Is.Zero, output)
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That((readWorkingFiles root = fixture.After), Is.True, "The working directory does not match the parent branch.")
                 Assert.That(readStatusRoot (), Is.Not.EqualTo statusRoot)
                 Assert.That(fixture.Count "/branch/save", Is.EqualTo 1)
@@ -464,7 +467,7 @@ module RebaseTests =
             let cachedFiles () = Directory.GetFiles(fixture.Configuration.ObjectDirectory, "*", SearchOption.AllDirectories)
 
             match download () with
-            | Ok () -> Assert.Fail "Grace accepted a download with the wrong content."
+            | Ok() -> Assert.Fail "Grace accepted a download with the wrong content."
             | Error error -> Assert.That(error, Does.Contain "The downloaded content of one.txt does not match its hash.")
 
             Assert.That(cachedFiles (), Is.Empty)
@@ -472,7 +475,7 @@ module RebaseTests =
             content.Value <- expected
 
             match download () with
-            | Ok () -> ()
+            | Ok() -> ()
             | Error error -> Assert.Fail error
 
             let cachedPath = Services.getLocalObjectCachePathForFileVersion fileVersion
@@ -482,61 +485,59 @@ module RebaseTests =
     /// After one download fails, the running ones finish and no more start. A long list would otherwise keep the user waiting for an error.
     [<Test>]
     let ``downloads stop starting after one fails and the running ones finish`` () =
-        withRebase
-            (fun _ blob -> HttpStatusCode.OK, blob)
-            (fun fixture ->
-                let started = ref 0
-                let running = ref 0
-                let failed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        withRebase (fun _ blob -> HttpStatusCode.OK, blob) (fun fixture ->
+            let started = ref 0
+            let running = ref 0
+            let failed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                let files =
-                    [|
-                        for index in 1..500 ->
-                            LocalFileVersion.CreateWithHashes
-                                (RelativePath $"file-{index}.txt")
-                                (Sha256Hash $"{index:x64}")
-                                (Blake3Hash $"{index:x64}")
-                                false
-                                1L
-                                (getCurrentInstant ())
-                                true
-                                DateTime.UtcNow
-                            |> Services.objectStorageDownloadFileFromLocal
-                    |]
+            let files =
+                [|
+                    for index in 1..500 ->
+                        LocalFileVersion.CreateWithHashes
+                            (RelativePath $"file-{index}.txt")
+                            (Sha256Hash $"{index:x64}")
+                            (Blake3Hash $"{index:x64}")
+                            false
+                            1L
+                            (getCurrentInstant ())
+                            true
+                            DateTime.UtcNow
+                        |> Services.objectStorageDownloadFileFromLocal
+                |]
 
-                /// Fails the first file, and keeps every other download running until then.
-                let download (_: GetDownloadUriParameters) (fileVersion: FileVersion) (correlationId: string) =
-                    task {
-                        Interlocked.Increment started |> ignore
-                        Interlocked.Increment running |> ignore
+            /// Fails the first file, and keeps every other download running until then.
+            let download (_: GetDownloadUriParameters) (fileVersion: FileVersion) (correlationId: string) =
+                task {
+                    Interlocked.Increment started |> ignore
+                    Interlocked.Increment running |> ignore
 
-                        try
-                            if string fileVersion.RelativePath = "file-1.txt" then
-                                failed.SetResult()
-                                return Error(GraceError.Create "made-up failure" correlationId)
-                            else
-                                do! failed.Task
-                                // Leaves the loop ample time to see the failure before it could start the rest of the list.
-                                do! Task.Delay 50
-                                return Ok(GraceReturnValue.Create "downloaded" correlationId)
-                        finally
-                            Interlocked.Decrement running |> ignore
-                    }
+                    try
+                        if string fileVersion.RelativePath = "file-1.txt" then
+                            failed.SetResult()
+                            return Error(GraceError.Create "made-up failure" correlationId)
+                        else
+                            do! failed.Task
+                            // Leaves the loop ample time to see the failure before it could start the rest of the list.
+                            do! Task.Delay 50
+                            return Ok(GraceReturnValue.Create "downloaded" correlationId)
+                    finally
+                        Interlocked.Decrement running |> ignore
+                }
 
-                let result =
-                    (Services.downloadFilesFromObjectStorageWithClients
-                        ManifestDownload.downloadFile
-                        download
-                        (GetDownloadUriParameters())
-                        files
-                        "stop-after-failure")
-                        .GetAwaiter()
-                        .GetResult()
+            let result =
+                (Services.downloadFilesFromObjectStorageWithClients
+                    ManifestDownload.downloadFile
+                    download
+                    (GetDownloadUriParameters())
+                    files
+                    "stop-after-failure")
+                    .GetAwaiter()
+                    .GetResult()
 
-                Assert.Multiple (fun () ->
-                    match result with
-                    | Ok () -> Assert.Fail "A failed download was reported as success."
-                    | Error error -> Assert.That(error, Does.Contain "file-1.txt")
+            Assert.Multiple(fun () ->
+                match result with
+                | Ok() -> Assert.Fail "A failed download was reported as success."
+                | Error error -> Assert.That(error, Does.Contain "file-1.txt")
 
-                    Assert.That(running.Value, Is.Zero, "Downloads were still running when the result was returned.")
-                    Assert.That(started.Value, Is.LessThan files.Length, "Every remaining download still started after the failure.")))
+                Assert.That(running.Value, Is.Zero, "Downloads were still running when the result was returned.")
+                Assert.That(started.Value, Is.LessThan files.Length, "Every remaining download still started after the failure.")))
