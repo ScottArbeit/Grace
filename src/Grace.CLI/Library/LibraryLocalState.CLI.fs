@@ -251,6 +251,57 @@ module internal LibraryLocalState =
 
         items.ToArray()
 
+    /// Loads one materialized item by its primary key on the caller's connection, so a walk up its parents opens the
+    /// database once.
+    let tryReadItemWith (connection: SqliteConnection) (repositoryId: Guid) (itemId: Guid) =
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT item_json FROM library_items WHERE repository_id=$repository AND item_id=$item;"
+
+        command.Parameters.AddWithValue("$repository", repositoryId.ToString("D"))
+        |> ignore
+
+        command.Parameters.AddWithValue("$item", itemId.ToString("D"))
+        |> ignore
+
+        use reader = command.ExecuteReader()
+
+        if reader.Read() then
+            Some(deserialize<LibraryItemDto> (reader.GetString(0)))
+        else
+            None
+
+    /// Converts the current row of an operation query, rejecting a row whose routing columns disagree with its JSON.
+    /// The query must select operation_json, direction, terminal, echo_pending and created_at_ticks, in that order.
+    let private operationFromRow (reader: SqliteDataReader) =
+        let operation = deserialize<PendingOperation> (reader.GetString(0))
+
+        if reader.GetString(1) <> operation.Direction
+           || (reader.GetInt64(2) <> 0L) <> operation.Terminal
+           || (reader.GetInt64(3) <> 0L)
+              <> operation.EchoPending
+           || reader.GetInt64(4) <> operation.CreatedAtTicks then
+            invalidOp "Library operation routing columns disagree with its typed state."
+
+        operation
+
+    /// Loads one operation by its primary key and checks only that row. Opens the database on every call, so a caller
+    /// that checks again sees what another process changed.
+    let tryReadOperation dbPath (repositoryId: Guid) (operationId: Guid) =
+        use connection = openConnection dbPath
+        use command = connection.CreateCommand()
+
+        command.CommandText <-
+            "SELECT operation_json,direction,terminal,echo_pending,created_at_ticks FROM library_operations WHERE repository_id=$repository AND operation_id=$operation;"
+
+        command.Parameters.AddWithValue("$repository", repositoryId.ToString("D"))
+        |> ignore
+
+        command.Parameters.AddWithValue("$operation", operationId.ToString("D"))
+        |> ignore
+
+        use reader = command.ExecuteReader()
+        if reader.Read() then Some(operationFromRow reader) else None
+
     /// Loads operation facts on the caller's connection, including the active completion transaction when supplied.
     let private readOperationsWith (connection: SqliteConnection) transaction (repositoryId: Guid) =
         use command = connection.CreateCommand()
@@ -268,16 +319,7 @@ module internal LibraryLocalState =
         let operations = ResizeArray<PendingOperation>()
 
         while reader.Read() do
-            let operation = deserialize<PendingOperation> (reader.GetString(0))
-
-            if reader.GetString(1) <> operation.Direction
-               || (reader.GetInt64(2) <> 0L) <> operation.Terminal
-               || (reader.GetInt64(3) <> 0L)
-                  <> operation.EchoPending
-               || reader.GetInt64(4) <> operation.CreatedAtTicks then
-                invalidOp "Library operation routing columns disagree with its typed state."
-
-            operations.Add operation
+            operations.Add(operationFromRow reader)
 
         operations.ToArray()
 
