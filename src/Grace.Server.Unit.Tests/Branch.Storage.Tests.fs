@@ -348,6 +348,39 @@ type BranchStorageTests() =
                 Assert.That(sender.Accepted, Is.Empty)
             })
 
+    /// Another request can append the same setting at the expected position without confirming this write.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnableSaveDoesNotConfirmAnotherCorrelationIdAfterLostReply() =
+        withSaveHistory [] (fun stored activate sender ->
+            task {
+                let! actor = activate ignore
+
+                stored.AfterCommit <-
+                    fun events ->
+                        let competing = List<BranchEvent>(events)
+                        let appended = competing[2]
+                        competing[2] <- { appended with Metadata = { appended.Metadata with CorrelationId = "other" } }
+                        stored.Document <- Some(box (JsonSerializer.Serialize(competing, BranchStorage.options)))
+                        raise (TimeoutException("Lost write reply."))
+
+                let! result = actor.Handle (BranchCommand.EnableSave false) (EventMetadata.New "attempt" "user:test")
+
+                match result with
+                | Error error ->
+                    Assert.That(error.CorrelationId, Is.EqualTo "attempt")
+                    Assert.That(error.Error, Does.Contain "could not confirm")
+                    Assert.That(error.Error, Does.Contain "Do not resend")
+                | Ok _ -> Assert.Fail("The reloaded setting belongs to another request.")
+
+                let! reloaded = actor.GetEvents "verify"
+                Assert.That(reloaded.Count, Is.EqualTo 3)
+                Assert.That(reloaded[2].Event, Is.EqualTo(BranchEventType.EnabledSave false))
+                Assert.That(reloaded[2].Metadata.CorrelationId, Is.EqualTo "other")
+                Assert.That(stored.Writes, Is.EqualTo 1)
+                Assert.That(stored.RejectedWrites, Is.Zero)
+                Assert.That(sender.Accepted, Is.Empty)
+            })
+
     /// A failed reload leaves the actor unable to tell whether its write committed. It must retire without resending.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.EnableSaveRetiresAfterLostReplyAndFailedReload() =
