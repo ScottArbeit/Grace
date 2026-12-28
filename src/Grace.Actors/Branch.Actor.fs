@@ -199,6 +199,26 @@ module Branch =
         | Rebased _ -> false
         | _ -> true
 
+    /// Branch stream writes report refusals as Cosmos exceptions, which the Orleans storage bridge can wrap.
+    /// A timeout or service failure can follow a committed write, so leave those outcomes for the reload.
+    let rec private writeWasRefused (error: exn) =
+        match error with
+        | :? Orleans.Storage.InconsistentStateException -> true
+        | :? Microsoft.Azure.Cosmos.CosmosException as cosmos ->
+            match cosmos.StatusCode with
+            | Net.HttpStatusCode.BadRequest
+            | Net.HttpStatusCode.Unauthorized
+            | Net.HttpStatusCode.Forbidden
+            | Net.HttpStatusCode.NotFound
+            | Net.HttpStatusCode.Conflict
+            | Net.HttpStatusCode.PreconditionFailed
+            | Net.HttpStatusCode.RequestEntityTooLarge
+            | Net.HttpStatusCode.TooManyRequests -> true
+            | _ -> false
+        | :? OrleansException -> writeWasRefused error.InnerException
+        | :? AggregateException as aggregate when aggregate.InnerExceptions.Count = 1 -> writeWasRefused aggregate.InnerException
+        | _ -> false
+
     /// Appends one Branch event and reloads durable state when the write outcome is not acknowledged.
     let internal persistBranchEventWithDurableRecovery (state: IPersistentState<List<BranchEvent>>) branchEvent =
         task {
@@ -1336,9 +1356,7 @@ module Branch =
                                 | _ -> return! persistBranchEventWithDurableRecovery state branchEvent
                             }
 
-                        // A rejected ETag is a definite failure, even if another write saved the same setting.
-                        let needsConfirmation (writeError: exn) =
-                            branchEvent.Event.IsEnabledSave && not (writeError :? Orleans.Storage.InconsistentStateException)
+                        let needsConfirmation writeError = branchEvent.Event.IsEnabledSave && not (writeWasRefused writeError)
 
                         match outcome with
                         | Persisted -> ()

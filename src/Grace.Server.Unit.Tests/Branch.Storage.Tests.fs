@@ -220,15 +220,65 @@ type BranchStorageTests() =
                 | _ -> Assert.Fail("Expected the winning EnabledSave event.")
             })
 
+    /// The Branch stream writer raises a CosmosException. Orleans can wrap it before the actor sees it.
+    [<TestCase(Net.HttpStatusCode.PreconditionFailed, false, false)>]
+    [<TestCase(Net.HttpStatusCode.PreconditionFailed, true, false)>]
+    [<TestCase(Net.HttpStatusCode.PreconditionFailed, true, true)>]
+    [<TestCase(Net.HttpStatusCode.Conflict, true, false)>]
+    [<TestCase(Net.HttpStatusCode.NotFound, true, false)>]
+    [<TestCase(Net.HttpStatusCode.BadRequest, true, false)>]
+    [<TestCase(Net.HttpStatusCode.Unauthorized, true, false)>]
+    [<TestCase(Net.HttpStatusCode.Forbidden, true, false)>]
+    [<TestCase(Net.HttpStatusCode.RequestEntityTooLarge, true, false)>]
+    [<TestCase(Net.HttpStatusCode.TooManyRequests, true, false)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnableSaveReportsCosmosRefusal(status: Net.HttpStatusCode, wrapped: bool, failReload: bool) =
+        withSaveHistory [] (fun stored activate sender ->
+            task {
+                let mutable retired = false
+                let! actor = activate (fun () -> retired <- true)
+                let refusal = Microsoft.Azure.Cosmos.CosmosException("Write refused", status, 0, "test", 0.0)
+                let mutable attempts = 0
+
+                stored.BeforeCommit <-
+                    fun _ ->
+                        attempts <- attempts + 1
+                        if wrapped then raise (OrleansException("Storage failure", refusal))
+                        raise refusal
+
+                if failReload then
+                    stored.BeforeRead <- fun () -> raise (TimeoutException("Reload unavailable."))
+
+                let! result = actor.Handle (BranchCommand.EnableSave false) (EventMetadata.New "refused" "user:test")
+
+                match result with
+                | Error error ->
+                    Assert.That(error.CorrelationId, Is.EqualTo "refused")
+                    Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.FailedWhileApplyingEvent))
+                | Ok _ -> Assert.Fail("Cosmos refused the write.")
+
+                if failReload then Assert.That(retired, Is.True)
+                Assert.That(attempts, Is.EqualTo 1)
+                Assert.That(stored.Writes, Is.Zero)
+                Assert.That(sender.Accepted, Is.Empty)
+            })
+
     /// The original call confirms its append on reload. An ordinary duplicate still fails without another send.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.EnableSaveConfirmsLostReplyAndPublishesOnceBeforeRejectingDuplicate() =
+    [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnableSaveConfirmsLostReplyAndPublishesOnceBeforeRejectingDuplicate(cosmosTimeout: bool) =
         withSaveHistory [ saveV1 true ] (fun stored activate sender ->
             task {
                 let! first = activate ignore
                 let mutable reloads = 0
                 stored.BeforeRead <- fun () -> reloads <- reloads + 1
-                stored.AfterCommit <- fun _ -> raise (TimeoutException("Lost write reply."))
+
+                stored.AfterCommit <-
+                    fun _ ->
+                        if cosmosTimeout then
+                            let timeout = Microsoft.Azure.Cosmos.CosmosException("Lost reply", Net.HttpStatusCode.RequestTimeout, 0, "test", 0.0)
+                            raise (OrleansException("Storage failure", timeout))
+
+                        raise (TimeoutException("Lost write reply."))
 
                 /// Repeat the same setting request with its original correlation ID.
                 let change actor =
@@ -269,13 +319,21 @@ type BranchStorageTests() =
             })
 
     /// A lagging reload can show the requested setting from an earlier write without confirming this append.
-    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.EnableSaveDoesNotConfirmAnEarlierSettingAfterLostReply() =
+    [<TestCase(false); TestCase(true); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.EnableSaveDoesNotConfirmAnEarlierSettingAfterLostReply(unavailable: bool) =
         withSaveHistory [ saveV1 false ] (fun stored activate sender ->
             task {
                 let! actor = activate ignore
                 stored.StaleReads <- 1
-                stored.AfterCommit <- fun _ -> raise (TimeoutException("Lost write reply."))
+
+                stored.AfterCommit <-
+                    fun _ ->
+                        if unavailable then
+                            let failure = Microsoft.Azure.Cosmos.CosmosException("Unavailable", Net.HttpStatusCode.ServiceUnavailable, 0, "test", 0.0)
+                            raise (OrleansException("Storage failure", failure))
+
+                        raise (TimeoutException("Lost write reply."))
+
                 let! result = actor.Handle (BranchCommand.EnableSave false) (EventMetadata.New "missing" "user:test")
 
                 match result with
