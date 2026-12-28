@@ -7499,6 +7499,73 @@ type BranchDeleteReferenceCascadeTests() =
             Assert.That(document.Writes, Is.EqualTo(writes), "An Undeleted event for an erased Branch restores nothing.")
         }
 
+    /// A refused move leaves independent siblings free to move in either order. A forced delete must stop instead.
+    [<TestCase(true, false)>]
+    [<TestCase(false, false)>]
+    [<TestCase(true, true)>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.ChildRefusalKeepsParentLiveAndAllowsOnlySiblingMoves(refusalFirst: bool, force: bool) =
+        task {
+            let parent = featureBranchDocument ()
+            let siblingId = Guid.NewGuid()
+            let correlation = "refused-child"
+            let created = branchCreated childBranchId "child" featureBranchId
+
+            // Only this child has more than three events including the delete's CorrelationId.
+            let refusing =
+                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
+                    [
+                        created
+                        { Event = BranchEventType.EnabledCheckpoint true; Metadata = EventMetadata.New "checkpoint" GraceSystemUser }
+                        { Event = BranchEventType.EnabledTag true; Metadata = EventMetadata.New "tag" GraceSystemUser }
+                        { Event = BranchEventType.EnabledTag false; Metadata = EventMetadata.New correlation GraceSystemUser }
+                    ]
+
+            let sibling =
+                BranchDeleteCascadeStorage.storedDocument<BranchEvent>
+                    [
+                        branchCreated siblingId "sibling" featureBranchId
+                    ]
+
+            let children =
+                [
+                    childBranchId, refusing
+                    siblingId, sibling
+                ]
+
+            let ordered = if refusalFirst then children else List.rev children
+            let command = BranchCommand.DeleteLogical(force, "delete", true, Some mainBranchId)
+
+            let! result =
+                runSteps
+                    "1.00"
+                    ((featureBranchId, parent) :: ordered)
+                    []
+                    []
+                    [
+                        BranchDeleteCascadeStorage.Command(featureBranchId, command, correlation)
+                    ]
+
+            match result.Answers[0] with
+            | Error message -> Assert.That(message, Does.Contain(BranchError.getErrorMessage BranchError.DuplicateCorrelationId))
+            | Ok _ -> Assert.Fail("The parent delete succeeded despite the child's refusal.")
+
+            Assert.That(parent.Writes, Is.Zero)
+            Assert.That(refusing.Writes, Is.Zero)
+            Assert.That(result.Reminders, Is.Empty)
+
+            if force then
+                Assert.That(sibling.Writes, Is.Zero)
+            else
+                Assert.That(sibling.Writes, Is.EqualTo(1))
+
+                let moved =
+                    BranchDeleteCascadeStorage.storedEvents sibling
+                    |> List.last
+
+                Assert.That(moved.Event, Is.EqualTo(BranchEventType.ParentBranchUpdated mainBranchId))
+        }
+
     /// Reject the parent command before dispatching any child delete.
     [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
     member _.InvalidForceDeleteLeavesChildrenUntouched() =
