@@ -477,17 +477,28 @@ module LocalStateDbTests =
                 let root = createDirectoryVersion configuration id Constants.RootDirectoryPath "root" Array.empty [| file |] 1L DateTime.UtcNow
                 let saved = Grace.CLI.Services.confirmedLocalDirectoryVersion root.ToDirectoryVersion DateTime.UtcNow
                 let status = { createTestStatus id root.Sha256Hash 123L with Index = GraceIndex(); RootDirectoryBlake3Hash = root.Blake3Hash }
-                status.Index[id] <- saved
+                status.Index[ id ] <- saved
                 do! LocalStateDb.replaceStatusSnapshot path status
                 let! first = LocalStateDb.readStatusSnapshot path
-                Grace.CLI.Services.trySavedContentReference id first.Index[id].Files[0] |> should equal (Some FileContentReference.WholeFileContent)
+
+                Grace.CLI.Services.trySavedContentReference id first.Index[id].Files[0]
+                |> should equal (Some FileContentReference.WholeFileContent)
+
                 do! LocalStateDb.applyStatusIncremental path status [ saved ] Seq.empty
                 do! LocalStateDb.upsertObjectCache path [ saved ]
                 let! second = LocalStateDb.readStatusSnapshot path
                 use connection = openRawConnection path
                 use command = connection.CreateCommand()
                 command.CommandText <- "SELECT saved_content_reference FROM object_cache_directory_files WHERE relative_path = 'a';"
-                Assert.That(command.ExecuteScalar(), Is.EqualTo(second.Index[id].Files[0].SavedContentReference.Value))
+
+                Assert.That(
+                    command.ExecuteScalar(),
+                    Is.EqualTo(
+                        second.Index[id].Files[0]
+                            .SavedContentReference
+                            .Value
+                    )
+                )
             })
 
 
@@ -4670,8 +4681,22 @@ module LocalStateDbTests =
             task {
                 let path = configuration.GraceStatusFile
                 let id = Guid.NewGuid()
-                let file = createFileVersionWithHashes "kept.bin" (String.replicate 64 "a") (String.replicate 64 "b") true 37L (Instant.FromUnixTimeTicks(123L)) DateTime.UtcNow
-                let entries = [| Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash |]
+
+                let file =
+                    createFileVersionWithHashes
+                        "kept.bin"
+                        (String.replicate 64 "a")
+                        (String.replicate 64 "b")
+                        true
+                        37L
+                        (Instant.FromUnixTimeTicks(123L))
+                        DateTime.UtcNow
+
+                let entries =
+                    [|
+                        Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+                    |]
+
                 let sha = Grace.Shared.Services.computeSha256ForDirectoryEntries Constants.RootDirectoryPath entries
                 let blake = Grace.Shared.Services.computeBlake3ForDirectory Constants.RootDirectoryPath entries
                 let status, root = completionStatus configuration id sha blake 123L
@@ -4683,7 +4708,9 @@ module LocalStateDbTests =
                 /// Compare every stored field in the two populated tables before and after the upgrade.
                 let fileRows db =
                     readAllRows db
-                    |> Array.filter (fun row -> row.StartsWith("status_files: ") || row.StartsWith("object_cache_directory_files: "))
+                    |> Array.filter (fun row ->
+                        row.StartsWith("status_files: ")
+                        || row.StartsWith("object_cache_directory_files: "))
 
                 let original = fileRows path
                 original.Length |> should equal 2
@@ -4700,13 +4727,24 @@ module LocalStateDbTests =
 
                 let! previous = LocalStateDb.readStatusSnapshot legacy
                 fileRows legacy |> should equal original
-                LocalStateDb.validateCompleteStatusTree previous |> Result.isOk |> should equal true
-                previous.Index[id].Files[0].SavedContentReference |> Option.isNone |> should equal true
+
+                LocalStateDb.validateCompleteStatusTree previous
+                |> Result.isOk
+                |> should equal true
+
+                previous.Index[id].Files[0].SavedContentReference
+                |> Option.isNone
+                |> should equal true
 
                 use connection = openRawConnection legacy
 
-                for table in [ "status_files"; "object_cache_directory_files" ] do
-                    executeScalarInt connection $"SELECT COUNT(*) FROM {table} WHERE saved_content_reference IS NULL;" |> should equal 1
+                for table in
+                    [
+                        "status_files"
+                        "object_cache_directory_files"
+                    ] do
+                    executeScalarInt connection $"SELECT COUNT(*) FROM {table} WHERE saved_content_reference IS NULL;"
+                    |> should equal 1
 
                 let operations: Grace.CLI.Services.MissingDirectoryVersionRecoveryOperations =
                     {
@@ -4724,7 +4762,7 @@ module LocalStateDbTests =
                     reads.Add rootId
                     Task.FromResult(Ok [| root.ToDirectoryVersion |])
 
-                let changed = previous.Index[id].CopyForUpdate()
+                let changed = previous.Index[ id ].CopyForUpdate()
                 changed.DirectoryVersionId <- Guid.NewGuid()
                 let! result = Grace.CLI.Services.resolveSaveInputs operations previous readTree [ changed ] Array.empty
                 reads |> Seq.toList |> should equal [ id ]

@@ -1748,7 +1748,11 @@ module LocalStateDb =
 
                                                 if not recreate then
                                                     // Older databases have the same status rows without the optional reference.
-                                                    for table in [ "status_files"; "object_cache_directory_files" ] do
+                                                    for table in
+                                                        [
+                                                            "status_files"
+                                                            "object_cache_directory_files"
+                                                        ] do
                                                         if not (columnExists connection table "saved_content_reference") then
                                                             executeNonQuery connection "BEGIN IMMEDIATE;"
 
@@ -1757,7 +1761,8 @@ module LocalStateDb =
                                                                     executeNonQuery connection $"ALTER TABLE {table} ADD COLUMN saved_content_reference TEXT;"
 
                                                                 executeNonQuery connection "COMMIT;"
-                                                            with ex ->
+                                                            with
+                                                            | ex ->
                                                                 executeNonQuery connection "ROLLBACK;"
                                                                 raise ex
 
@@ -3147,7 +3152,12 @@ module LocalStateDb =
                         parameters.AddWithValue("$created_at", file.CreatedAt.ToUnixTimeTicks())
                         |> ignore
 
-                        parameters.AddWithValue("$reference", file.SavedContentReference |> Option.map box |> Option.defaultValue (box DBNull.Value))
+                        parameters.AddWithValue(
+                            "$reference",
+                            file.SavedContentReference
+                            |> Option.map box
+                            |> Option.defaultValue (box DBNull.Value)
+                        )
                         |> ignore
 
                         parameters.AddWithValue("$uploaded", (if file.UploadedToObjectStorage then 1 else 0))
@@ -3418,7 +3428,11 @@ module LocalStateDb =
                                     fileCommand.Parameters["$is_binary"].Value <- if file.IsBinary then 1 else 0
                                     fileCommand.Parameters["$size_bytes"].Value <- file.Size
                                     fileCommand.Parameters["$created_at"].Value <- file.CreatedAt.ToUnixTimeTicks()
-                                    fileCommand.Parameters["$reference"].Value <- file.SavedContentReference |> Option.map box |> Option.defaultValue (box DBNull.Value)
+
+                                    fileCommand.Parameters["$reference"].Value <- file.SavedContentReference
+                                                                                  |> Option.map box
+                                                                                  |> Option.defaultValue (box DBNull.Value)
+
                                     fileCommand.Parameters["$uploaded"].Value <- if file.UploadedToObjectStorage then 1 else 0
                                     fileCommand.Parameters["$last_write"].Value <- file.LastWriteTimeUtc.Ticks
                                     fileCommand.ExecuteNonQuery() |> ignore))
@@ -4447,7 +4461,11 @@ module LocalStateDb =
                                     fileUpsertCommand.Parameters["$is_binary"].Value <- if file.IsBinary then 1 else 0
                                     fileUpsertCommand.Parameters["$size_bytes"].Value <- file.Size
                                     fileUpsertCommand.Parameters["$created_at"].Value <- file.CreatedAt.ToUnixTimeTicks()
-                                    fileUpsertCommand.Parameters["$reference"].Value <- file.SavedContentReference |> Option.map box |> Option.defaultValue (box DBNull.Value)
+
+                                    fileUpsertCommand.Parameters["$reference"].Value <- file.SavedContentReference
+                                                                                        |> Option.map box
+                                                                                        |> Option.defaultValue (box DBNull.Value)
+
                                     fileUpsertCommand.Parameters["$uploaded"].Value <- if file.UploadedToObjectStorage then 1 else 0
                                     fileUpsertCommand.Parameters["$last_write"].Value <- file.LastWriteTimeUtc.Ticks
                                     fileUpsertCommand.ExecuteNonQuery() |> ignore)
@@ -4813,7 +4831,12 @@ module LocalStateDb =
                                     )
 
                                 use fileCommand = connection.CreateCommand()
-                                let referenceColumn = if columnExists connection "status_files" "saved_content_reference" then "saved_content_reference" else "NULL"
+
+                                let referenceColumn =
+                                    if columnExists connection "status_files" "saved_content_reference" then
+                                        "saved_content_reference"
+                                    else
+                                        "NULL"
 
                                 fileCommand.CommandText <-
                                     $"SELECT relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, {referenceColumn} FROM status_files;"

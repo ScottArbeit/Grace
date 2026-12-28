@@ -6000,6 +6000,7 @@ module Watch =
                 directoryVersion.Files
                 |> Seq.map (fun fileVersion ->
                     let fileLastWriteTimeUtc = remoteMaterializationFileWriteTimeUtc currentFiles lastWriteTimeUtc fileVersion
+
                     fileVersion.ToLocalFileVersion fileLastWriteTimeUtc
                     |> withConfirmedReference directoryVersion.DirectoryVersionId fileVersion)
                 |> Seq.toList

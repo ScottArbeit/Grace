@@ -4589,7 +4589,11 @@ module Branch =
                                 saveParameters.CorrelationId <- getCorrelationId parseResult
 
                                 let! savedDirectoryVersionsResult =
-                                    getSavedDirectoryVersionsForSave previousGraceStatus newDirectoryVersions uploadedFileVersions (getCorrelationId parseResult)
+                                    getSavedDirectoryVersionsForSave
+                                        previousGraceStatus
+                                        newDirectoryVersions
+                                        uploadedFileVersions
+                                        (getCorrelationId parseResult)
 
                                 let savedDirectoryVersions =
                                     match savedDirectoryVersionsResult with

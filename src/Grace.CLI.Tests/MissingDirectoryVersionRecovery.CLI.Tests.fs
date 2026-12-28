@@ -1882,9 +1882,12 @@ module MissingDirectoryVersionRecoveryTests =
     [<TestCase("mismatched", 1)>]
     let ``branch save preserves the exact unchanged manifest across local metadata states`` (state: string, reads: int) =
         let unchanged = file "a/large.bin" "manifest bytes"
+
         let extra =
             if state = "5000" then
-                [ for i in 1 .. 4995 -> file $"a/other-{i}.txt" $"other {i}" ]
+                [
+                    for i in 1..4995 -> file $"a/other-{i}.txt" $"other {i}"
+                ]
             else
                 []
 
@@ -1895,23 +1898,28 @@ module MissingDirectoryVersionRecoveryTests =
         let draft = FileManifest.Create("", RabinChunking.SuiteName, hash, size, [ block ])
         let manifest = { draft with ManifestAddress = ContentAddress.computeManifestAddressForManifest draft }
         let reference = FileContentReference.FileManifest manifest
-        fixture.Server.ManifestOnly[hash] <- manifest
+        fixture.Server.ManifestOnly[ hash ] <- manifest
         fixture.Server.Content.Remove hash |> ignore
         let child = fixture.Server.Store[fixture.ChildId]
         child.Files[1].ContentReference <- reference
 
         for saved in fixture.Server.Store.Values do
-            fixture.PreviousStatus.Index[saved.DirectoryVersionId] <- confirmedLocalDirectoryVersion saved DateTime.UtcNow
+            fixture.PreviousStatus.Index[ saved.DirectoryVersionId ] <- confirmedLocalDirectoryVersion saved DateTime.UtcNow
 
-        let files = fixture.PreviousStatus.Index[fixture.ChildId].Files
+        let files =
+            fixture.PreviousStatus.Index[fixture.ChildId]
+                .Files
 
         match state with
         | "5000" ->
             // The old content of the edited file will be replaced by this Save's upload.
             files[0] <- { files[0] with SavedContentReference = None }
         | "missing" ->
-            fixture.Server.Store.Remove fixture.GrandchildId |> ignore
-            fixture.Server.Content.Remove fixture.GrandchildFile.Version.Blake3Hash |> ignore
+            fixture.Server.Store.Remove fixture.GrandchildId
+            |> ignore
+
+            fixture.Server.Content.Remove fixture.GrandchildFile.Version.Blake3Hash
+            |> ignore
         | "stale" -> files[1] <- withConfirmedReference (Guid.NewGuid()) child.Files[1] files[1]
         | "invalid" ->
             let invalid = unchanged.Version.ToFileVersion
@@ -1932,7 +1940,10 @@ module MissingDirectoryVersionRecoveryTests =
             }
 
         let uploaded =
-            match (operations.UploadFileVersions fixture.ChangedFiles).GetAwaiter().GetResult() with
+            match (operations.UploadFileVersions fixture.ChangedFiles)
+                .GetAwaiter()
+                .GetResult()
+                with
             | Ok versions -> versions
             | Error error -> failwith error.Error
 
@@ -1947,19 +1958,34 @@ module MissingDirectoryVersionRecoveryTests =
                 .GetAwaiter()
                 .GetResult()
 
-        fixture.Server.SavedReads.Count |> should equal reads
-        outcome.Recovered |> should equal (state = "missing")
+        fixture.Server.SavedReads.Count
+        |> should equal reads
+
+        outcome.Recovered
+        |> should equal (state = "missing")
 
         if state = "missing" then
-            fixture.Server.Content.ContainsKey fixture.GrandchildFile.Version.Blake3Hash |> should equal true
+            fixture.Server.Content.ContainsKey fixture.GrandchildFile.Version.Blake3Hash
+            |> should equal true
         else
-            fixture.Server.UploadRequests.Count |> should equal 1
+            fixture.Server.UploadRequests.Count
+            |> should equal 1
 
         fixture.Server.DirectoryReads |> should be Empty
-        let sent = fixture.Server.SaveRequests[0] |> Seq.collect (fun directory -> directory.Files) |> Seq.find (fun f -> f.RelativePath = unchanged.Path)
+
+        let sent =
+            fixture.Server.SaveRequests[0]
+            |> Seq.collect (fun directory -> directory.Files)
+            |> Seq.find (fun f -> f.RelativePath = unchanged.Path)
+
         sent.ContentReference |> should equal reference
-        let updated = outcome.NewDirectoryVersions |> Seq.find (fun directory -> directory.RelativePath = "a")
-        trySavedContentReference updated.DirectoryVersionId updated.Files[1] |> should equal (Some reference)
+
+        let updated =
+            outcome.NewDirectoryVersions
+            |> Seq.find (fun directory -> directory.RelativePath = "a")
+
+        trySavedContentReference updated.DirectoryVersionId updated.Files[1]
+        |> should equal (Some reference)
 
 
     /// Finding 2 (round 4), capture path: a 200 previous-tree read that leaves out "a" is detected in memory, and the new

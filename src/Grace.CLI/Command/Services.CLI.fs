@@ -2546,7 +2546,11 @@ module Services =
     /// Check the stored representation without choosing one from the file's size or hashes.
     let internal trySavedContentReference id (file: LocalFileVersion) =
         match file.SavedContentReference with
-        | Some value when file.UploadedToObjectStorage && not (String.IsNullOrWhiteSpace file.Blake3Hash) && not (String.IsNullOrWhiteSpace file.Sha256Hash) ->
+        | Some value when
+            file.UploadedToObjectStorage
+            && not (String.IsNullOrWhiteSpace file.Blake3Hash)
+            && not (String.IsNullOrWhiteSpace file.Sha256Hash)
+            ->
             try
                 let json = value.Substring(64)
 
@@ -2554,7 +2558,10 @@ module Services =
                     None
                 else
                     let reference =
-                        if json = wholeFileJson then FileContentReference.WholeFileContent else deserialize<FileContentReference> json
+                        if json = wholeFileJson then
+                            FileContentReference.WholeFileContent
+                        else
+                            deserialize<FileContentReference> json
 
                     match reference.ReferenceType, reference.Manifest with
                     | FileContentReferenceType.WholeFileContent, None when reference = FileContentReference.WholeFileContent -> Some reference
@@ -2563,7 +2570,12 @@ module Services =
 
                         /// Check each range before advancing, including the last block.
                         let validBlock (block: ContentBlock) =
-                            let valid = block.Class = "ContentBlock" && block.Offset = offset && block.Size > 0L && block.Size <= manifest.Size - offset
+                            let valid =
+                                block.Class = "ContentBlock"
+                                && block.Offset = offset
+                                && block.Size > 0L
+                                && block.Size <= manifest.Size - offset
+
                             if valid then offset <- offset + block.Size
                             valid
 
@@ -2582,7 +2594,8 @@ module Services =
                         else
                             None
                     | _ -> None
-            with _ -> None
+            with
+            | _ -> None
         | _ -> None
 
     /// Keep the server's exact reference without changing the recorded write time.
@@ -2595,7 +2608,10 @@ module Services =
             { file with SavedContentReference = None }
         else
             let json =
-                if source.ContentReference = FileContentReference.WholeFileContent then wholeFileJson else serialize source.ContentReference
+                if source.ContentReference = FileContentReference.WholeFileContent then
+                    wholeFileJson
+                else
+                    serialize source.ContentReference
 
             { file with SavedContentReference = Some(bindContentReference id file json) }
 
@@ -2604,19 +2620,22 @@ module Services =
         let local = source.ToLocalDirectoryVersion lastWriteTimeUtc
 
         for i in 0 .. local.Files.Count - 1 do
-            local.Files[i] <- withConfirmedReference source.DirectoryVersionId source.Files[i] local.Files[i]
+            local.Files[ i ] <- withConfirmedReference source.DirectoryVersionId source.Files[i] local.Files[i]
 
         local
 
     /// Only a successful DirectoryVersion write confirms the representation of every unchanged sibling.
     let internal retainSavedReferences (locals: seq<LocalDirectoryVersion>) (saved: seq<DirectoryVersion>) =
-        let byId = saved |> Seq.map (fun directory -> directory.DirectoryVersionId, directory) |> dict
+        let byId =
+            saved
+            |> Seq.map (fun directory -> directory.DirectoryVersionId, directory)
+            |> dict
 
         for local in locals do
             match byId.TryGetValue local.DirectoryVersionId with
             | true, source when source.Files.Count = local.Files.Count ->
                 for i in 0 .. local.Files.Count - 1 do
-                    local.Files[i] <- withConfirmedReference local.DirectoryVersionId source.Files[i] local.Files[i]
+                    local.Files[ i ] <- withConfirmedReference local.DirectoryVersionId source.Files[i] local.Files[i]
             | _ -> ()
 
 
@@ -3420,7 +3439,8 @@ module Services =
         for directory in newDirectories do
             for file in directory.Files do
                 if not (uploadedIds.Contains((file.RelativePath, file.Sha256Hash, file.Blake3Hash))) then
-                    required.Add((file.RelativePath, file.Sha256Hash, file.Blake3Hash, file.Size)) |> ignore
+                    required.Add((file.RelativePath, file.Sha256Hash, file.Blake3Hash, file.Size))
+                    |> ignore
 
         let saved = List<DirectoryVersion>()
         let mutable complete = true
@@ -3442,7 +3462,10 @@ module Services =
 
                 saved.Add directory
 
-        if complete && required.Count = 0 && Result.isOk (LocalStateDb.validateCompleteStatusTree previous) then
+        if
+            complete && required.Count = 0
+            && Result.isOk (LocalStateDb.validateCompleteStatusTree previous)
+        then
             Some(saved.ToArray())
         else
             None
@@ -3552,7 +3575,10 @@ module Services =
             | None ->
                 let! read = readTree previous.RootDirectoryId
                 let! resolved = resolveSavedTreeFileVersions operations previous.RootDirectoryId read newDirectories uploaded
-                return resolved |> Result.map (fun (saved, files) -> saved, files, saved)
+
+                return
+                    resolved
+                    |> Result.map (fun (saved, files) -> saved, files, saved)
         }
 
     /// Classifies the DirectoryVersions under the reported missing ones and returns every missing id, reported or found.
@@ -3877,6 +3903,7 @@ module Services =
                 match! operations.SaveDirectoryVersions rebuilt.DirectoryVersionsToSave with
                 | Ok () ->
                     retainSavedReferences rebuilt.NewDirectoryVersions rebuilt.DirectoryVersionsToSave
+
                     return
                         Ok
                             {
@@ -3911,6 +3938,7 @@ module Services =
             match! operations.SaveDirectoryVersions directoryVersionsToSave with
             | Ok () ->
                 retainSavedReferences newDirectoryVersions directoryVersionsToSave
+
                 return
                     Ok
                         {
