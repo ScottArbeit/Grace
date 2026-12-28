@@ -1729,16 +1729,38 @@ module CurrentStateCaptureCliTests =
             | _ -> [ add ]
         let mutable built = false
         let build _ _ = built <- true
-        let prepare () = Grace.CLI.Command.Branch.prepareSwitchSave build status (List<FileSystemDifference>(changes))
-        if scenario = "collision" then
+        let command = System.CommandLine.Command("switch")
+        command.Options.Add(Common.Options.output)
+        let parsed = command.Parse([| "--output"; "Json" |])
+        let result =
             try
-                prepare ()
+                Grace.CLI.Command.Branch.prepareSwitchSave correlationId build status (List<FileSystemDifference>(changes))
             with :? InvalidOperationException as ex ->
-                Assert.That(ex.Message, Does.Contain("colliding"))
+                Assert.Fail($"Switch preflight threw instead of returning GraceError: {ex.Message}")
+                reraise ()
 
+        if scenario = "collision" then
             Assert.That(built, Is.False)
+            use output = new StringWriter()
+            let original = Console.Out
+
+            try
+                Console.SetOut(output)
+                match result with
+                | Ok _ -> Assert.Fail("Allowed a colliding switch Save.")
+                | Error error ->
+                    let exitCode = Grace.CLI.Command.Branch.reportSwitchError parsed error
+                    Assert.That(exitCode, Is.EqualTo(-1))
+            finally
+                Console.SetOut(original)
+
+            use document = System.Text.Json.JsonDocument.Parse(output.ToString())
+            let root = document.RootElement
+            Assert.That(root.GetProperty("CorrelationId").GetString(), Is.EqualTo(correlationId))
+            Assert.That(root.GetProperty("Error").GetString(), Does.Contain("colliding").And.Contain("foo.fs"))
+            Assert.That(output.ToString(), Does.Not.Contain("Stack trace"))
         else
-            prepare ()
+            Assert.That(Result.isOk result, Is.True)
             Assert.That(built, Is.True)
 
     /// All update-index output modes must validate the newly scanned status before replacing local state.
