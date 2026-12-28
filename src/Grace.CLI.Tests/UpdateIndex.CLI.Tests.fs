@@ -61,7 +61,7 @@ module UpdateIndexCliTests =
         let result = GraceStatus.Default
 
         for directory in directories do
-            result.Index[ directory.DirectoryVersionId ] <- directory
+            result.Index[directory.DirectoryVersionId] <- directory
 
         { result with
             RootDirectoryId = directories.Head.DirectoryVersionId
@@ -108,20 +108,13 @@ module UpdateIndexCliTests =
             (cachedFiles.Keys |> Seq.sort |> Seq.toList),
             (cacheIndex.Keys |> Seq.sort |> Seq.toList),
             (uploadedFiles.Keys |> Seq.sort |> Seq.toList),
-            (savedDirectoryVersions.Keys
-             |> Seq.sort
-             |> Seq.toList)
+            (savedDirectoryVersions.Keys |> Seq.sort |> Seq.toList)
 
         /// What `State` must be once everything has been cached and uploaded.
         member _.Complete =
             let files = [ "old.txt"; "src/new.txt" ]
 
-            let directories =
-                [
-                    root.DirectoryVersionId
-                    source.DirectoryVersionId
-                ]
-                |> List.sort
+            let directories = [ root.DirectoryVersionId; source.DirectoryVersionId ] |> List.sort
 
             root.DirectoryVersionId, files, directories, files, directories
 
@@ -129,7 +122,8 @@ module UpdateIndexCliTests =
         member this.Operations: Maintenance.UpdateIndexOperations =
             /// Answers a request, refuses it, or interrupts the run.
             let answer refusal value =
-                if not this.LocalStatusSaved then this.RequestedBeforeSave <- true
+                if not this.LocalStatusSaved then
+                    this.RequestedBeforeSave <- true
 
                 if this.Interrupt = refusal then
                     raise (InvalidOperationException $"interrupted {refusal}")
@@ -152,7 +146,10 @@ module UpdateIndexCliTests =
                         task {
                             for fileVersion in files do
                                 this.CacheChecks <- this.CacheChecks + 1
-                                if this.FailVerification then invalidOp "changed after scan"
+
+                                if this.FailVerification then
+                                    invalidOp "changed after scan"
+
                                 cachedFiles[string fileVersion.RelativePath] <- true
                                 onFileDone ()
                         }
@@ -169,12 +166,13 @@ module UpdateIndexCliTests =
                                 .Where(fun fileVersion -> not (uploadedFiles.ContainsKey(string fileVersion.RelativePath)))
                                 .Select(fun fileVersion ->
                                     ({
-                                         RelativePath = fileVersion.RelativePath
-                                         BlobUriWithSasToken = Uri("https://storage.invalid/")
-                                         Sha256Hash = fileVersion.Sha256Hash
-                                         Blake3Hash = fileVersion.Blake3Hash
-                                         ContentReference = fileVersion.ContentReference
-                                     }: Grace.Shared.Parameters.Storage.UploadMetadata))
+                                        RelativePath = fileVersion.RelativePath
+                                        BlobUriWithSasToken = Uri("https://storage.invalid/")
+                                        Sha256Hash = fileVersion.Sha256Hash
+                                        Blake3Hash = fileVersion.Blake3Hash
+                                        ContentReference = fileVersion.ContentReference
+                                    }
+                                    : Grace.Shared.Parameters.Storage.UploadMetadata))
                                 .ToList())
                 UploadFile =
                     fun fileVersion _ ->
@@ -210,10 +208,7 @@ module UpdateIndexCliTests =
             Console.SetOut(output)
             AnsiConsole.Console <- AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput(output)))
 
-            let exitCode =
-                (Maintenance.runUpdateIndex repository.Operations parseResult)
-                    .GetAwaiter()
-                    .GetResult()
+            let exitCode = (Maintenance.runUpdateIndex repository.Operations parseResult).GetAwaiter().GetResult()
 
             exitCode, output.ToString()
         finally
@@ -241,21 +236,11 @@ module UpdateIndexCliTests =
             use document = JsonDocument.Parse(output)
             let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-            Assert.That(
-                returnValue
-                    .GetProperty("DirectoryCount")
-                    .GetInt32(),
-                Is.EqualTo(2)
-            )
+            Assert.That(returnValue.GetProperty("DirectoryCount").GetInt32(), Is.EqualTo(2))
 
             Assert.That(returnValue.GetProperty("FileCount").GetInt32(), Is.EqualTo(2))
 
-            Assert.That(
-                returnValue
-                    .GetProperty("TotalFileSize")
-                    .GetInt64(),
-                Is.EqualTo(20L)
-            )
+            Assert.That(returnValue.GetProperty("TotalFileSize").GetInt64(), Is.EqualTo(20L))
         | "--select FileCount" -> Assert.That(output.Trim(), Is.EqualTo("2"))
         | "--output Minimal"
         | "--output Silent" -> Assert.That(output, Is.Empty)
@@ -317,20 +302,12 @@ module UpdateIndexCliTests =
         Assert.That(repository.RequestedBeforeSave, Is.False)
 
         let reported =
-            if outputOptions = "--output Json"
-               || outputOptions = "--select FileCount" then
+            if outputOptions = "--output Json" || outputOptions = "--select FileCount" then
                 use document = JsonDocument.Parse(output)
 
-                Assert.That(
-                    document.RootElement.TryGetProperty("ReturnValue")
-                    |> fst,
-                    Is.False
-                )
+                Assert.That(document.RootElement.TryGetProperty("ReturnValue") |> fst, Is.False)
 
-                document
-                    .RootElement
-                    .GetProperty("Error")
-                    .GetString()
+                document.RootElement.GetProperty("Error").GetString()
             else
                 output
 

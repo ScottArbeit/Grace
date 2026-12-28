@@ -72,13 +72,12 @@ module MaintenanceCliTests =
             if Directory.Exists(tempDir) then
                 try
                     Directory.Delete(tempDir, true)
-                with
-                | _ -> ()
+                with _ ->
+                    ()
 
     /// Parses json output for test assertions.
     let private parseJsonOutput (output: string) =
-        output.StartsWith("{", StringComparison.Ordinal)
-        |> should equal true
+        output.StartsWith("{", StringComparison.Ordinal) |> should equal true
 
         JsonDocument.Parse(output)
 
@@ -171,8 +170,7 @@ module MaintenanceCliTests =
 
         let ipcFileName = Services.IpcFileName()
 
-        Directory.CreateDirectory(Path.GetDirectoryName(ipcFileName))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(ipcFileName)) |> ignore
 
         File.WriteAllText(ipcFileName, Grace.Shared.Utilities.serialize status)
 
@@ -180,8 +178,7 @@ module MaintenanceCliTests =
     let private writeUnreadableWatchIpc () =
         let ipcFileName = Services.IpcFileName()
 
-        Directory.CreateDirectory(Path.GetDirectoryName(ipcFileName))
-        |> ignore
+        Directory.CreateDirectory(Path.GetDirectoryName(ipcFileName)) |> ignore
 
         File.WriteAllText(ipcFileName, "{")
 
@@ -189,20 +186,16 @@ module MaintenanceCliTests =
     let private assertCleanJsonStdout (standardOut: string) =
         standardOut |> should not' (contain "Elapsed:")
 
-        standardOut
-        |> should not' (contain "Reading Grace index file")
+        standardOut |> should not' (contain "Reading Grace index file")
 
-        standardOut
-        |> should not' (contain "Scanning working directory")
+        standardOut |> should not' (contain "Scanning working directory")
 
         standardOut
         |> should not' (contain "All values taken from the local Grace status file")
 
-        standardOut
-        |> should not' (contain "Number of differences")
+        standardOut |> should not' (contain "Number of differences")
 
-        standardOut
-        |> should not' (contain "Number of directories")
+        standardOut |> should not' (contain "Number of directories")
 
         parseJsonOutput standardOut
 
@@ -262,31 +255,18 @@ module MaintenanceCliTests =
         use document = parseJsonOutput standardOut
         let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-        returnValue
-            .GetProperty("RootBlake3Hash")
-            .GetString(),
-        returnValue
-            .GetProperty("RootSha256Hash")
-            .GetString()
+        returnValue.GetProperty("RootBlake3Hash").GetString(), returnValue.GetProperty("RootSha256Hash").GetString()
 
     /// Returns the single root hash line without ANSI styling, so assertions pin its exact text and hash length.
     let private rootHashLine (output: string) =
-        Text
-            .RegularExpressions
-            .Regex
-            .Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
-            .Split('\n')
+        Text.RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty).Split('\n')
         |> Array.map (fun line -> line.Trim())
         |> Array.filter (fun line -> line.Contains("Root BLAKE3 version hash:", StringComparison.Ordinal))
         |> Array.exactlyOne
 
     /// Returns the single root directory row of the list-contents directory listing without ANSI styling.
     let private rootDirectoryRow (output: string) =
-        Text
-            .RegularExpressions
-            .Regex
-            .Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
-            .Split('\n')
+        Text.RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty).Split('\n')
         |> Array.filter (fun line -> Text.RegularExpressions.Regex.IsMatch(line, @"\s/\.(\s|$)"))
         |> Array.exactlyOne
 
@@ -305,9 +285,7 @@ module MaintenanceCliTests =
             writeBracketedFile root
             createIndex ()
 
-            let output =
-                runHumanMaintenance [| "list-contents" |]
-                |> withoutWhitespace
+            let output = runHumanMaintenance [| "list-contents" |] |> withoutWhitespace
 
             Assert.That(output, Does.Contain("/app/[red]pages"))
             Assert.That(output, Does.Contain("|-[id].tsx")))
@@ -320,11 +298,7 @@ module MaintenanceCliTests =
             createIndex ()
             writeBracketedFile root
 
-            let output =
-                runHumanMaintenance [| "scan"
-                                       "--output"
-                                       mode |]
-                |> withoutWhitespace
+            let output = runHumanMaintenance [| "scan"; "--output"; mode |] |> withoutWhitespace
 
             Assert.That(output, Does.Contain("app/[red]pages/[id].tsx"))
             Assert.That(output, Does.Contain("RelativePath:app/[red]pages")))
@@ -335,9 +309,7 @@ module MaintenanceCliTests =
         withTempRepo (fun root ->
             File.WriteAllLines(Path.Combine(root, Constants.GraceIgnoreFileName), [| "app/[red]pages"; "[id].tsx" |])
 
-            let output =
-                runHumanMaintenance [| "check-ignore-entries" |]
-                |> withoutWhitespace
+            let output = runHumanMaintenance [| "check-ignore-entries" |] |> withoutWhitespace
 
             Assert.That(output, Does.Contain("Directoryignoreentries:*app/[red]pages"))
             Assert.That(output, Does.Contain("Fileignoreentries:[id].tsx")))
@@ -352,26 +324,18 @@ module MaintenanceCliTests =
             exitCode |> should equal 0
             standardError |> should equal String.Empty
 
-            standardOut
-            |> should not' (contain "Directory ignore entries:")
+            standardOut |> should not' (contain "Directory ignore entries:")
 
             use document = assertCleanJsonStdout standardOut
             let root = document.RootElement
 
-            root.GetProperty("ReturnValue").GetProperty(
-                "DirectoryEntries"
-            )
-                .ValueKind
+            root.GetProperty("ReturnValue").GetProperty("DirectoryEntries").ValueKind
             |> should equal JsonValueKind.Array
 
-            root.GetProperty("ReturnValue").GetProperty(
-                "FileEntries"
-            )
-                .ValueKind
+            root.GetProperty("ReturnValue").GetProperty("FileEntries").ValueKind
             |> should equal JsonValueKind.Array
 
-            root.GetProperty("Properties").ValueKind
-            |> should equal JsonValueKind.Array)
+            root.GetProperty("Properties").ValueKind |> should equal JsonValueKind.Array)
 
     /// Verifies that maintenance update index json exception emits one clean error envelope.
     [<Test>]
@@ -379,8 +343,7 @@ module MaintenanceCliTests =
         withTempRepo (fun root ->
             let localStateDbPath = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
 
-            Directory.CreateDirectory(localStateDbPath)
-            |> ignore
+            Directory.CreateDirectory(localStateDbPath) |> ignore
 
             /// Verifies that the CLI maintenance scenario exits with the expected process status.
             let exitCode, standardOut, standardError = runJsonMaintenance [| "update-index" |]
@@ -390,17 +353,13 @@ module MaintenanceCliTests =
 
             standardOut |> should not' (contain "Elapsed:")
 
-            standardOut
-            |> should not' (contain "Reading existing Grace index file")
+            standardOut |> should not' (contain "Reading existing Grace index file")
 
-            standardOut
-            |> should not' (contain "Computing new Grace index file")
+            standardOut |> should not' (contain "Computing new Grace index file")
 
-            standardOut
-            |> should not' (contain "Writing new Grace index file")
+            standardOut |> should not' (contain "Writing new Grace index file")
 
-            standardOut
-            |> should not' (contain "Number of directories scanned")
+            standardOut |> should not' (contain "Number of directories scanned")
 
             use document = assertCleanJsonStdout standardOut
             let rootElement = document.RootElement
@@ -411,8 +370,7 @@ module MaintenanceCliTests =
             /// Tracks return Value changes so this scenario can assert the resulting side effect explicitly.
             let mutable returnValue = Unchecked.defaultof<JsonElement>
 
-            rootElement.TryGetProperty("ReturnValue", &returnValue)
-            |> should equal false)
+            rootElement.TryGetProperty("ReturnValue", &returnValue) |> should equal false)
 
     /// Only fixed operation names may reach NUnit. Blob paths can include filenames and generated IDs.
     let private loopbackOperation (route: string) =
@@ -482,21 +440,21 @@ module MaintenanceCliTests =
 
                             let body =
                                 match refuse route with
-                                | Some (0, _) -> null
-                                | Some (status, error) ->
+                                | Some(0, _) -> null
+                                | Some(status, error) ->
                                     response.StatusCode <- status
                                     serialize (GraceError.Create error "loopback")
                                 | None when route.StartsWith("/blobs/", StringComparison.Ordinal) ->
                                     receivedBlobs[uri + route] <- content.ToArray()
                                     response.StatusCode <- 201
-                                    response.Headers[ "ETag" ] <- "\"loopback\""
-                                    response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
+                                    response.Headers["ETag"] <- "\"loopback\""
+                                    response.Headers["Last-Modified"] <- "Tue, 01 Jan 2030 00:00:00 GMT"
                                     String.Empty
                                 | None when route.EndsWith("/isEmpty", StringComparison.OrdinalIgnoreCase) ->
                                     serialize (GraceReturnValue.Create true "loopback")
                                 | None when route.EndsWith("/getUploadMetadataForFiles", StringComparison.OrdinalIgnoreCase) ->
                                     let request =
-                                        deserialize<Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters> (
+                                        deserialize<Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters>(
                                             Encoding.UTF8.GetString(content.ToArray())
                                         )
 
@@ -509,7 +467,8 @@ module MaintenanceCliTests =
                                                 Sha256Hash = file.Sha256Hash
                                                 Blake3Hash = file.Blake3Hash
                                                 ContentReference = file.ContentReference
-                                            }: Grace.Shared.Parameters.Storage.UploadMetadata)
+                                            }
+                                            : Grace.Shared.Parameters.Storage.UploadMetadata)
 
                                     serialize (GraceReturnValue.Create (List<Grace.Shared.Parameters.Storage.UploadMetadata>(uploads)) "loopback")
                                 | None when route.EndsWith("/libraries/catalog/get", StringComparison.OrdinalIgnoreCase) ->
@@ -581,27 +540,22 @@ module MaintenanceCliTests =
                                 response.ContentLength64 <- int64 bytes.Length
                                 do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
                                 trace "response written"
-                    with
-                    | :? OperationCanceledException when stop.IsCancellationRequested -> trace "listener wait cancelled"
+                    with :? OperationCanceledException when stop.IsCancellationRequested ->
+                        trace "listener wait cancelled"
                 }
 
             /// Runs one CLI command. A separate process gets its own console; the CLI's shared progress display keeps the first console it sees.
             let run (arguments: string list) =
                 let startInfo = ProcessStartInfo("dotnet", WorkingDirectory = root, RedirectStandardOutput = true, RedirectStandardError = true)
 
-                for argument in
-                    Path.Combine(AppContext.BaseDirectory, "grace.dll")
-                    :: arguments do
+                for argument in Path.Combine(AppContext.BaseDirectory, "grace.dll") :: arguments do
                     startInfo.ArgumentList.Add(argument)
 
                 // A made-up token keeps real credentials out of the test.
-                startInfo.Environment[
-                    Constants.EnvironmentVariables.GraceToken
-                ] <- Grace.Types.PersonalAccessToken.formatToken "loopback" (Guid.NewGuid()) (Array.zeroCreate 32)
+                startInfo.Environment[Constants.EnvironmentVariables.GraceToken] <-
+                    Grace.Types.PersonalAccessToken.formatToken "loopback" (Guid.NewGuid()) (Array.zeroCreate 32)
 
-                startInfo.Environment[
-                    Constants.EnvironmentVariables.GraceServerUri
-                ] <- uri
+                startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- uri
 
                 TestUserDirectory.addTo startInfo
 
@@ -639,8 +593,7 @@ module MaintenanceCliTests =
 
         try
             withLoopbackServer trace refuse (action trace)
-        with
-        | _ ->
+        with _ ->
             TestContext.Out.WriteLine(String.Join(Environment.NewLine, history.ToArray()))
             reraise ()
 
@@ -649,11 +602,7 @@ module MaintenanceCliTests =
         let mutable result = -1, String.Empty
 
         withLoopbackServer ignore refuse (fun _ run ->
-            let exitCode, output, error =
-                run [ "--output"
-                      outputMode
-                      "maintenance"
-                      "update-index" ]
+            let exitCode, output, error = run [ "--output"; outputMode; "maintenance"; "update-index" ]
 
             result <- exitCode, output + error)
 
@@ -663,36 +612,24 @@ module MaintenanceCliTests =
     [<TestCase("--output", "Json")>]
     [<TestCase("--select", "FileCount")>]
     let ``maintenance update-index includes cache copy errors in one JSON error`` (option: string) (value: string) =
-        withLoopbackServer
-            ignore
-            (fun _ -> None)
-            (fun _ run ->
-                Directory.CreateDirectory(Current().ObjectDirectory)
-                |> ignore
+        withLoopbackServer ignore (fun _ -> None) (fun _ run ->
+            Directory.CreateDirectory(Current().ObjectDirectory) |> ignore
 
-                let blocker = Path.Combine(Current().ObjectDirectory, "second.txt")
-                File.WriteAllText(blocker, "blocks the cache directory")
+            let blocker = Path.Combine(Current().ObjectDirectory, "second.txt")
+            File.WriteAllText(blocker, "blocks the cache directory")
 
-                let exitCode, output, error =
-                    run [ "maintenance"
-                          "update-index"
-                          option
-                          value ]
+            let exitCode, output, error = run [ "maintenance"; "update-index"; option; value ]
 
-                Assert.That(exitCode, Is.Not.Zero, output + error)
-                Assert.That(error, Is.Empty)
-                use document = assertCleanJsonStdout output
+            Assert.That(exitCode, Is.Not.Zero, output + error)
+            Assert.That(error, Is.Empty)
+            use document = assertCleanJsonStdout output
 
-                let message =
-                    document
-                        .RootElement
-                        .GetProperty("Error")
-                        .GetString()
+            let message = document.RootElement.GetProperty("Error").GetString()
 
-                Assert.That(message, Does.Contain("changed or could not be read after Grace scanned them: second.txt"))
-                Assert.That(message, Does.Contain("Error copying "))
-                Assert.That(message, Does.Contain("second.txt:"))
-                Assert.That(File.ReadAllText(blocker), Is.EqualTo("blocks the cache directory")))
+            Assert.That(message, Does.Contain("changed or could not be read after Grace scanned them: second.txt"))
+            Assert.That(message, Does.Contain("Error copying "))
+            Assert.That(message, Does.Contain("second.txt:"))
+            Assert.That(File.ReadAllText(blocker), Is.EqualTo("blocks the cache directory")))
 
     /// Any file that object storage refuses makes the command fail and report how many files failed.
     [<TestCase("Normal", "", 3)>]
@@ -750,12 +687,7 @@ module MaintenanceCliTests =
         use document = assertCleanJsonStdout output
         let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-        Assert.That(
-            returnValue
-                .GetProperty("DirectoryCount")
-                .GetInt32(),
-            Is.EqualTo(1)
-        )
+        Assert.That(returnValue.GetProperty("DirectoryCount").GetInt32(), Is.EqualTo(1))
 
         Assert.That(returnValue.GetProperty("FileCount").GetInt32(), Is.EqualTo(3))
 
@@ -780,39 +712,40 @@ module MaintenanceCliTests =
     [<TestCase("Json", "maintenance", "update-index")>]
     [<TestCase("Normal", "repository", "init")>]
     let ``a damaged file in the object cache is replaced before it is uploaded`` (outputMode: string) (group: string) (command: string) =
-        withLoopbackServer
-            ignore
-            (fun _ -> None)
-            (fun root run ->
-                let indexed, indexOutput, indexError = run [ "maintenance"; "update-index" ]
-                Assert.That(indexed, Is.Zero, indexOutput + indexError)
+        withLoopbackServer ignore (fun _ -> None) (fun root run ->
+            let indexed, indexOutput, indexError = run [ "maintenance"; "update-index" ]
+            Assert.That(indexed, Is.Zero, indexOutput + indexError)
 
-                let cachedFile =
-                    Directory.GetFiles(Path.Combine(Current().ObjectDirectory, "second.txt"))
-                    |> Array.exactlyOne
+            let cachedFile =
+                Directory.GetFiles(Path.Combine(Current().ObjectDirectory, "second.txt"))
+                |> Array.exactlyOne
 
-                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content")
-                File.WriteAllText(cachedFile, "damaged bytes!")
-                let blob = Current().ServerUri + "/blobs/second.txt"
-                receivedBlobs.TryRemove blob |> ignore
+            Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content")
+            File.WriteAllText(cachedFile, "damaged bytes!")
+            let blob = Current().ServerUri + "/blobs/second.txt"
+            receivedBlobs.TryRemove blob |> ignore
 
-                let exitCode, output, error =
-                    run [ "--output"
-                          outputMode
-                          group
-                          command
-                          if group = "repository" then
-                              "--directory"
-                              root ]
+            let exitCode, output, error =
+                run
+                    [
+                        "--output"
+                        outputMode
+                        group
+                        command
+                        if group = "repository" then
+                            "--directory"
+                            root
+                    ]
 
-                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content", output + error)
+            Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content", output + error)
 
-                use uploaded = new GZipStream(new MemoryStream(receivedBlobs[blob]), CompressionMode.Decompress)
-                use reader = new StreamReader(uploaded)
-                Assert.That(reader.ReadToEnd(), Is.EqualTo "second content", output + error)
+            use uploaded = new GZipStream(new MemoryStream(receivedBlobs[blob]), CompressionMode.Decompress)
+            use reader = new StreamReader(uploaded)
+            Assert.That(reader.ReadToEnd(), Is.EqualTo "second content", output + error)
 
-                // The stand-in server doesn't answer the requests that repository init makes after its uploads.
-                if group = "maintenance" then Assert.That(exitCode, Is.Zero, output + error))
+            // The stand-in server doesn't answer the requests that repository init makes after its uploads.
+            if group = "maintenance" then
+                Assert.That(exitCode, Is.Zero, output + error))
 
     /// Release the Windows reader only after it blocks replacement. A peer can finish the repair while Grace waits.
     [<TestCase("release")>]
@@ -826,15 +759,12 @@ module MaintenanceCliTests =
             let path = Path.Combine(root, "tracked.txt")
 
             let scanned =
-                (Grace.CLI.Services.createLocalFileVersion (FileInfo path))
-                    .GetAwaiter()
-                    .GetResult()
+                (Grace.CLI.Services.createLocalFileVersion (FileInfo path)).GetAwaiter().GetResult()
                 |> Option.get
 
             let cached = Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion
 
-            Directory.CreateDirectory(Path.GetDirectoryName cached)
-            |> ignore
+            Directory.CreateDirectory(Path.GetDirectoryName cached) |> ignore
 
             File.WriteAllText(cached, "damaged content")
             use reader = File.OpenRead cached
@@ -856,11 +786,10 @@ module MaintenanceCliTests =
 
             let result =
                 try
-                    (Grace.CLI.Services.copyToObjectDirectoryWithRetryDelay wait path)
-                        .GetAwaiter()
-                        .GetResult()
+                    (Grace.CLI.Services.copyToObjectDirectoryWithRetryDelay wait path).GetAwaiter().GetResult()
                 finally
-                    if not (isNull peer) then peer.Dispose()
+                    if not (isNull peer) then
+                        peer.Dispose()
 
             if scenario = "hold" then
                 Assert.That(waits.ToArray(), Is.EqualTo [| 50; 100; 200; 400 |])
@@ -882,18 +811,14 @@ module MaintenanceCliTests =
             File.WriteAllText(path, "scanned content")
 
             let scanned =
-                (Grace.CLI.Services.createLocalFileVersion (FileInfo path))
-                    .GetAwaiter()
-                    .GetResult()
+                (Grace.CLI.Services.createLocalFileVersion (FileInfo path)).GetAwaiter().GetResult()
                 |> Option.get
 
             File.WriteAllText(path, "edited content!")
 
             let error =
-                Assert.Throws<InvalidOperationException> (fun () ->
-                    (Grace.CLI.Services.ensureScannedFilesInObjectCache ignore [ scanned ])
-                        .GetAwaiter()
-                        .GetResult())
+                Assert.Throws<InvalidOperationException>(fun () ->
+                    (Grace.CLI.Services.ensureScannedFilesInObjectCache ignore [ scanned ]).GetAwaiter().GetResult())
 
             Assert.That(error.Message, Does.Contain "edited.txt")
             Assert.That(File.Exists(Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion), Is.False))
@@ -911,10 +836,7 @@ module MaintenanceCliTests =
         let refuse (route: string) =
             requests.Enqueue(route)
 
-            if
-                refuseUploads
-                && route.StartsWith("/blobs/", StringComparison.Ordinal)
-            then
+            if refuseUploads && route.StartsWith("/blobs/", StringComparison.Ordinal) then
                 Some(403, "refused")
             else
                 None
@@ -934,13 +856,7 @@ module MaintenanceCliTests =
                 else
                     null
 
-            let exitCode, output, error =
-                run [ "branch"
-                      "save"
-                      "--message"
-                      "quiet"
-                      "--output"
-                      outputMode ]
+            let exitCode, output, error = run [ "branch"; "save"; "--message"; "quiet"; "--output"; outputMode ]
 
             Assert.That(exitCode, Is.Not.Zero, output)
 
@@ -955,13 +871,7 @@ module MaintenanceCliTests =
                 // Parsing the whole of stdout fails if anything but the JSON document was printed.
                 use document = JsonDocument.Parse(output)
 
-                Assert.That(
-                    document
-                        .RootElement
-                        .GetProperty("Error")
-                        .GetString(),
-                    Does.Contain("second.txt")
-                )
+                Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain("second.txt"))
             else
                 Assert.That(output, Is.Empty)
 
@@ -990,19 +900,13 @@ module MaintenanceCliTests =
             let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
             Assert.That(indexed, Is.Zero, indexOutput)
 
-            let content = Array.zeroCreate<byte> (2 * 1024 * 1024)
+            let content = Array.zeroCreate<byte>(2 * 1024 * 1024)
             Random(1639).NextBytes(content)
             File.WriteAllBytes(Path.Combine(root, "second.txt"), content)
 
             trace "branch save"
 
-            let exitCode, output, error =
-                run [ "branch"
-                      "save"
-                      "--message"
-                      "dropped"
-                      "--output"
-                      outputMode ]
+            let exitCode, output, error = run [ "branch"; "save"; "--message"; "dropped"; "--output"; outputMode ]
 
             let sent (route: string) =
                 requests
@@ -1021,13 +925,7 @@ module MaintenanceCliTests =
                 use document = JsonDocument.Parse(output)
 
                 if not succeeds then
-                    Assert.That(
-                        document
-                            .RootElement
-                            .GetProperty("Error")
-                            .GetString(),
-                        Does.Contain(cause)
-                    )
+                    Assert.That(document.RootElement.GetProperty("Error").GetString(), Does.Contain(cause))
             | "Silent" -> Assert.That(output, Is.Empty)
             | _ -> Assert.That(output.ReplaceLineEndings(" "), Does.Contain(cause)))
 
@@ -1038,8 +936,7 @@ module MaintenanceCliTests =
             createIndex ()
             File.WriteAllText(Path.Combine(root, "changed.txt"), "changed content")
 
-            Directory.CreateDirectory(Path.Combine(root, "added"))
-            |> ignore
+            Directory.CreateDirectory(Path.Combine(root, "added")) |> ignore
 
             File.WriteAllText(Path.Combine(root, "added", "new.txt"), "new content")
 
@@ -1052,51 +949,28 @@ module MaintenanceCliTests =
             use document = assertCleanJsonStdout standardOut
             let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-            returnValue
-                .GetProperty(
-                    "DifferenceCount"
-                )
-                .ValueKind
+            returnValue.GetProperty("DifferenceCount").ValueKind
             |> should equal JsonValueKind.Number
 
             returnValue.GetProperty("Differences").ValueKind
             |> should equal JsonValueKind.Array
 
-            returnValue
-                .GetProperty(
-                    "NewDirectoryVersionCount"
-                )
-                .ValueKind
+            returnValue.GetProperty("NewDirectoryVersionCount").ValueKind
             |> should equal JsonValueKind.Number
 
-            returnValue
-                .GetProperty(
-                    "NewDirectoryVersions"
-                )
-                .ValueKind
+            returnValue.GetProperty("NewDirectoryVersions").ValueKind
             |> should equal JsonValueKind.Array
 
             let newDirectoryVersions = returnValue.GetProperty("NewDirectoryVersions")
 
-            newDirectoryVersions.GetArrayLength()
-            |> should greaterThan 0
+            newDirectoryVersions.GetArrayLength() |> should greaterThan 0
 
             let newDirectoryVersion = newDirectoryVersions[0]
 
-            newDirectoryVersion
-                .GetProperty(
-                    "Sha256Hash"
-                )
-                .GetString()
-                .Length
+            newDirectoryVersion.GetProperty("Sha256Hash").GetString().Length
             |> should equal 64
 
-            newDirectoryVersion
-                .GetProperty(
-                    "Blake3Hash"
-                )
-                .GetString()
-                .Length
+            newDirectoryVersion.GetProperty("Blake3Hash").GetString().Length
             |> should equal 64)
 
     /// Verifies that maintenance stats json emits stats envelope with clean stdout.
@@ -1114,38 +988,18 @@ module MaintenanceCliTests =
             use document = assertCleanJsonStdout standardOut
             let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-            returnValue
-                .GetProperty(
-                    "DirectoryCount"
-                )
-                .ValueKind
+            returnValue.GetProperty("DirectoryCount").ValueKind
             |> should equal JsonValueKind.Number
 
             returnValue.GetProperty("FileCount").ValueKind
             |> should equal JsonValueKind.Number
 
-            returnValue
-                .GetProperty(
-                    "RootSha256Hash"
-                )
-                .ValueKind
+            returnValue.GetProperty("RootSha256Hash").ValueKind
             |> should not' (equal JsonValueKind.Undefined)
 
-            returnValue
-                .GetProperty(
-                    "RootSha256Hash"
-                )
-                .GetString()
-                .Length
-            |> should equal 64
+            returnValue.GetProperty("RootSha256Hash").GetString().Length |> should equal 64
 
-            returnValue
-                .GetProperty(
-                    "RootBlake3Hash"
-                )
-                .GetString()
-                .Length
-            |> should equal 64)
+            returnValue.GetProperty("RootBlake3Hash").GetString().Length |> should equal 64)
 
     /// Verifies that maintenance stats json includes root hashes from status metadata when root row is absent.
     [<Test>]
@@ -1162,14 +1016,10 @@ module MaintenanceCliTests =
             use document = assertCleanJsonStdout standardOut
             let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-            returnValue
-                .GetProperty("RootSha256Hash")
-                .GetString()
+            returnValue.GetProperty("RootSha256Hash").GetString()
             |> should equal "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-            returnValue
-                .GetProperty("RootBlake3Hash")
-                .GetString()
+            returnValue.GetProperty("RootBlake3Hash").GetString()
             |> should equal "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
     /// Verifies that maintenance stats and list-contents human summaries show the BLAKE3 root hash by default.
@@ -1182,15 +1032,7 @@ module MaintenanceCliTests =
             rootBlake3Hash.Substring(0, 8)
             |> should not' (equal (rootSha256Hash.Substring(0, 8)))
 
-            for command in
-                [|
-                    [| "stats" |]
-                    [|
-                        "list-contents"
-                        "--list-directories"
-                        "false"
-                    |]
-                |] do
+            for command in [| [| "stats" |]; [| "list-contents"; "--list-directories"; "false" |] |] do
                 let standardOut = runHumanMaintenance command
 
                 rootHashLine standardOut
@@ -1198,17 +1040,14 @@ module MaintenanceCliTests =
 
                 standardOut |> should not' (contain "SHA-256")
 
-                standardOut
-                |> should not' (contain (rootSha256Hash.Substring(0, 8)))
+                standardOut |> should not' (contain (rootSha256Hash.Substring(0, 8)))
 
                 standardOut
                 |> should contain "All values taken from the local Grace status file."
 
-                standardOut
-                |> should contain "Number of directories: 1."
+                standardOut |> should contain "Number of directories: 1."
 
-                standardOut
-                |> should contain "Number of files: 1; total file size: 15.")
+                standardOut |> should contain "Number of files: 1; total file size: 15.")
 
     /// Verifies that maintenance root summaries show SHA-256 only with --show-sha256, and full values with --full-hashes.
     [<Test>]
@@ -1217,22 +1056,22 @@ module MaintenanceCliTests =
             createIndex ()
             let rootBlake3Hash, rootSha256Hash = readRootHashes ()
 
-            runHumanMaintenance [| "stats"
-                                   "--show-sha256" |]
+            runHumanMaintenance [| "stats"; "--show-sha256" |]
             |> rootHashLine
             |> should equal $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)} (SHA-256 {rootSha256Hash.Substring(0, 8)})"
 
-            runHumanMaintenance [| "list-contents"
-                                   "--list-directories"
-                                   "false"
-                                   "--show-sha256"
-                                   "--full-hashes" |]
+            runHumanMaintenance
+                [|
+                    "list-contents"
+                    "--list-directories"
+                    "false"
+                    "--show-sha256"
+                    "--full-hashes"
+                |]
             |> withoutWhitespace
             |> should contain $"RootBLAKE3versionhash:{rootBlake3Hash}(SHA-256{rootSha256Hash})"
 
-            let fullBlake3Only =
-                runHumanMaintenance [| "stats"
-                                       "--full-hashes" |]
+            let fullBlake3Only = runHumanMaintenance [| "stats"; "--full-hashes" |]
 
             fullBlake3Only
             |> withoutWhitespace
@@ -1250,14 +1089,10 @@ module MaintenanceCliTests =
             let _, listContentsJson, _ = runJsonMaintenance [| "list-contents" |]
             use document = parseJsonOutput listContentsJson
 
-            let directories =
-                document
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("Directories")
+            let directories = document.RootElement.GetProperty("ReturnValue").GetProperty("Directories")
 
-            let files = directories[ 0 ].GetProperty("Files")
-            let fileSha256Hash = files[ 0 ].GetProperty("Sha256Hash").GetString()
+            let files = directories[0].GetProperty("Files")
+            let fileSha256Hash = files[0].GetProperty("Sha256Hash").GetString()
 
             rootSha256Hash.Substring(0, 8)
             |> should not' (equal (fileSha256Hash.Substring(0, 8)))
@@ -1267,18 +1102,14 @@ module MaintenanceCliTests =
             rootHashLine defaultOutput
             |> should equal $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)}"
 
-            defaultOutput
-            |> should not' (contain (rootSha256Hash.Substring(0, 8)))
+            defaultOutput |> should not' (contain (rootSha256Hash.Substring(0, 8)))
 
             rootDirectoryRow defaultOutput
             |> should not' (contain (rootSha256Hash.Substring(0, 8)))
 
-            defaultOutput
-            |> should contain (fileSha256Hash.Substring(0, 8))
+            defaultOutput |> should contain (fileSha256Hash.Substring(0, 8))
 
-            let showSha256Output =
-                runHumanMaintenance [| "list-contents"
-                                       "--show-sha256" |]
+            let showSha256Output = runHumanMaintenance [| "list-contents"; "--show-sha256" |]
 
             rootHashLine showSha256Output
             |> should equal $"Root BLAKE3 version hash: {rootBlake3Hash.Substring(0, 8)} (SHA-256 {rootSha256Hash.Substring(0, 8)})"
@@ -1286,21 +1117,12 @@ module MaintenanceCliTests =
             rootDirectoryRow showSha256Output
             |> should contain (rootSha256Hash.Substring(0, 8))
 
-            showSha256Output
-            |> should contain (fileSha256Hash.Substring(0, 8)))
+            showSha256Output |> should contain (fileSha256Hash.Substring(0, 8)))
 
     /// Verifies that maintenance update-index accepts the shared hash display options for its root summary.
     [<Test>]
     let ``maintenance update-index accepts hash display options`` () =
-        let parseResult =
-            GraceCommand.fullRootCommand.Value.Parse(
-                [|
-                    "maintenance"
-                    "update-index"
-                    "--show-sha256"
-                    "--full-hashes"
-                |]
-            )
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "maintenance"; "update-index"; "--show-sha256"; "--full-hashes" |])
 
         parseResult.Errors.Count |> should equal 0
 
@@ -1316,9 +1138,7 @@ module MaintenanceCliTests =
 
             let standardOut = runHumanMaintenance [| "stats" |]
 
-            standardOut
-            |> rootHashLine
-            |> should equal "Root BLAKE3 version hash: bbbbbbbb"
+            standardOut |> rootHashLine |> should equal "Root BLAKE3 version hash: bbbbbbbb"
 
             standardOut |> should not' (contain "aaaaaaaa"))
 
@@ -1337,8 +1157,7 @@ module MaintenanceCliTests =
             standardOut |> should not' (contain "aaaaaaaa")
             standardOut |> should not' (contain "SHA-256")
 
-            runHumanMaintenance [| "stats"
-                                   "--show-sha256" |]
+            runHumanMaintenance [| "stats"; "--show-sha256" |]
             |> rootHashLine
             |> should equal "Root BLAKE3 version hash: unavailable (SHA-256 aaaaaaaa)")
 
@@ -1369,10 +1188,7 @@ module MaintenanceCliTests =
             use document = assertCleanJsonStdout standardOut
             let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-            returnValue.GetProperty("Summary").GetProperty(
-                "DirectoryCount"
-            )
-                .ValueKind
+            returnValue.GetProperty("Summary").GetProperty("DirectoryCount").ValueKind
             |> should equal JsonValueKind.Number
 
             returnValue.GetProperty("Directories").ValueKind
@@ -1380,29 +1196,22 @@ module MaintenanceCliTests =
 
             let directories = returnValue.GetProperty("Directories")
 
-            directories.GetArrayLength()
-            |> should greaterThan 0
+            directories.GetArrayLength() |> should greaterThan 0
 
             let directory = directories[0]
 
-            directory.GetProperty("Sha256Hash").GetString()
-                .Length
-            |> should equal 64
+            directory.GetProperty("Sha256Hash").GetString().Length |> should equal 64
 
-            directory.GetProperty("Blake3Hash").GetString()
-                .Length
-            |> should equal 64
+            directory.GetProperty("Blake3Hash").GetString().Length |> should equal 64
 
             let files = directory.GetProperty("Files")
             files.GetArrayLength() |> should greaterThan 0
 
             let file = files[0]
 
-            file.GetProperty("Sha256Hash").GetString().Length
-            |> should equal 64
+            file.GetProperty("Sha256Hash").GetString().Length |> should equal 64
 
-            file.GetProperty("Blake3Hash").GetString().Length
-            |> should equal 64)
+            file.GetProperty("Blake3Hash").GetString().Length |> should equal 64)
 
     /// Verifies that maintenance list contents json with directories disabled emits dual hash summary.
     [<Test>]
@@ -1411,10 +1220,7 @@ module MaintenanceCliTests =
             createIndex ()
 
             /// Verifies that the CLI maintenance scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runJsonMaintenance [| "list-contents"
-                                      "--list-directories"
-                                      "false" |]
+            let exitCode, standardOut, standardError = runJsonMaintenance [| "list-contents"; "--list-directories"; "false" |]
 
             exitCode |> should equal 0
             standardError |> should equal String.Empty
@@ -1423,18 +1229,11 @@ module MaintenanceCliTests =
             let returnValue = document.RootElement.GetProperty("ReturnValue")
             let summary = returnValue.GetProperty("Summary")
 
-            summary.GetProperty("RootSha256Hash").GetString()
-                .Length
-            |> should equal 64
+            summary.GetProperty("RootSha256Hash").GetString().Length |> should equal 64
 
-            summary.GetProperty("RootBlake3Hash").GetString()
-                .Length
-            |> should equal 64
+            summary.GetProperty("RootBlake3Hash").GetString().Length |> should equal 64
 
-            returnValue
-                .GetProperty("Directories")
-                .GetArrayLength()
-            |> should equal 0)
+            returnValue.GetProperty("Directories").GetArrayLength() |> should equal 0)
 
     /// Verifies that maintenance show journal emits filtered Watch journal rows in the JSON contract.
     [<Test>]
@@ -1450,12 +1249,7 @@ module MaintenanceCliTests =
             executeNonQuery setupConnection "UPDATE watch_journal SET relative_path = 'src/file-2.txt' WHERE sequence = 2;"
 
             /// Verifies that the CLI maintenance scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runJsonMaintenance [| "show-journal"
-                                      "--state"
-                                      "pending"
-                                      "--limit"
-                                      "1" |]
+            let exitCode, standardOut, standardError = runJsonMaintenance [| "show-journal"; "--state"; "pending"; "--limit"; "1" |]
 
             exitCode |> should equal 0
             standardError |> should equal String.Empty
@@ -1463,95 +1257,60 @@ module MaintenanceCliTests =
             use document = assertCleanJsonStdout standardOut
             let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-            returnValue
-                .GetProperty("AppliedThroughSequence")
-                .GetInt64()
-            |> should equal 2L
+            returnValue.GetProperty("AppliedThroughSequence").GetInt64() |> should equal 2L
 
-            returnValue
-                .GetProperty("AllocatedSequence")
-                .GetInt64()
-            |> should equal 4L
+            returnValue.GetProperty("AllocatedSequence").GetInt64() |> should equal 4L
 
-            returnValue.GetProperty("TotalRows").GetInt64()
-            |> should equal 4L
+            returnValue.GetProperty("TotalRows").GetInt64() |> should equal 4L
 
-            returnValue.GetProperty("StateFilter").GetString()
-            |> should equal "pending"
+            returnValue.GetProperty("StateFilter").GetString() |> should equal "pending"
 
-            returnValue.GetProperty("Limit").GetInt32()
-            |> should equal 1
+            returnValue.GetProperty("Limit").GetInt32() |> should equal 1
 
             let rows = returnValue.GetProperty("Rows")
             rows.GetArrayLength() |> should equal 1
 
             let row = rows[0]
 
-            row.GetProperty("Sequence").GetInt64()
-            |> should equal 4L
+            row.GetProperty("Sequence").GetInt64() |> should equal 4L
 
-            row.GetProperty("State").GetString()
-            |> should equal "pending"
+            row.GetProperty("State").GetString() |> should equal "pending"
 
-            row.GetProperty("DifferenceType").GetString()
-            |> should equal "Change"
+            row.GetProperty("DifferenceType").GetString() |> should equal "Change"
 
-            row.GetProperty("FileSystemEntryType").GetString()
-            |> should equal "File"
+            row.GetProperty("FileSystemEntryType").GetString() |> should equal "File"
 
-            row.GetProperty("RelativePath").GetString()
-            |> should equal "file-4.txt"
+            row.GetProperty("RelativePath").GetString() |> should equal "file-4.txt"
 
             /// Verifies that state filtering happens before limit selection.
-            let appliedExitCode, appliedStandardOut, appliedStandardError =
-                runJsonMaintenance [| "show-journal"
-                                      "--state"
-                                      "applied"
-                                      "--limit"
-                                      "1" |]
+            let appliedExitCode, appliedStandardOut, appliedStandardError = runJsonMaintenance [| "show-journal"; "--state"; "applied"; "--limit"; "1" |]
 
             appliedExitCode |> should equal 0
             appliedStandardError |> should equal String.Empty
 
             use appliedDocument = assertCleanJsonStdout appliedStandardOut
 
-            let appliedRow =
-                appliedDocument
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("Rows")[0]
+            let appliedRow = appliedDocument.RootElement.GetProperty("ReturnValue").GetProperty("Rows")[0]
 
-            appliedRow.GetProperty("Sequence").GetInt64()
-            |> should equal 2L
+            appliedRow.GetProperty("Sequence").GetInt64() |> should equal 2L
 
             /// Verifies that path filtering happens before limit selection.
-            let pathExitCode, pathStandardOut, pathStandardError =
-                runJsonMaintenance [| "show-journal"
-                                      "--path"
-                                      "src\\file-2"
-                                      "--limit"
-                                      "1" |]
+            let pathExitCode, pathStandardOut, pathStandardError = runJsonMaintenance [| "show-journal"; "--path"; "src\\file-2"; "--limit"; "1" |]
 
             pathExitCode |> should equal 0
             pathStandardError |> should equal String.Empty
 
             use pathDocument = assertCleanJsonStdout pathStandardOut
 
-            let pathRows =
-                pathDocument
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("Rows")
+            let pathRows = pathDocument.RootElement.GetProperty("ReturnValue").GetProperty("Rows")
 
             pathRows.GetArrayLength() |> should equal 1
 
             let pathRow = pathRows[0]
 
-            pathRow.GetProperty("Sequence").GetInt64()
-            |> should equal 2L
+            pathRow.GetProperty("Sequence").GetInt64() |> should equal 2L
 
-            pathRow.GetProperty("RelativePath").GetString()
-            |> should equal "src/file-2.txt")
+            pathRow.GetProperty("RelativePath").GetString() |> should equal "src/file-2.txt")
 
     /// Verifies that maintenance show journal exposes startup quarantine diagnostics in the JSON contract.
     [<Test>]
@@ -1567,35 +1326,23 @@ module MaintenanceCliTests =
             executeNonQuery setupConnection "UPDATE watch_journal SET quarantined_at_unix_ticks = 99, quarantine_reason = 'wrong branch' WHERE sequence = 1;"
 
             /// Verifies that the CLI maintenance scenario exits with the expected process status.
-            let exitCode, standardOut, standardError =
-                runJsonMaintenance [| "show-journal"
-                                      "--state"
-                                      "quarantined"
-                                      "--limit"
-                                      "10" |]
+            let exitCode, standardOut, standardError = runJsonMaintenance [| "show-journal"; "--state"; "quarantined"; "--limit"; "10" |]
 
             exitCode |> should equal 0
             standardError |> should equal String.Empty
 
             use document = assertCleanJsonStdout standardOut
 
-            let rows =
-                document
-                    .RootElement
-                    .GetProperty("ReturnValue")
-                    .GetProperty("Rows")
+            let rows = document.RootElement.GetProperty("ReturnValue").GetProperty("Rows")
 
             rows.GetArrayLength() |> should equal 1
             let row = rows[0]
 
-            row.GetProperty("Sequence").GetInt64()
-            |> should equal 1L
+            row.GetProperty("Sequence").GetInt64() |> should equal 1L
 
-            row.GetProperty("State").GetString()
-            |> should equal "quarantined"
+            row.GetProperty("State").GetString() |> should equal "quarantined"
 
-            row.GetProperty("QuarantineReason").GetString()
-            |> should equal "wrong branch")
+            row.GetProperty("QuarantineReason").GetString() |> should equal "wrong branch")
 
     /// Verifies that maintenance show journal reports unhealthy local state without repairing or rotating the DB.
     [<Test>]
@@ -1615,18 +1362,12 @@ module MaintenanceCliTests =
 
             use document = assertCleanJsonStdout standardOut
 
-            document
-                .RootElement
-                .GetProperty("Error")
-                .GetString()
+            document.RootElement.GetProperty("Error").GetString()
             |> should contain "healthy local state database"
 
-            snapshotFile localStateDbPath
-            |> should equal dbBefore
+            snapshotFile localStateDbPath |> should equal dbBefore
 
-            getCorruptBackups root
-            |> Array.length
-            |> should equal corruptBefore)
+            getCorruptBackups root |> Array.length |> should equal corruptBefore)
 
     /// Verifies that maintenance clear journal resets journal state without removing status data.
     [<Test>]
@@ -1646,23 +1387,17 @@ module MaintenanceCliTests =
             use document = assertCleanJsonStdout standardOut
             let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-            returnValue.GetProperty("RowsDeleted").GetInt64()
-            |> should equal 3L
+            returnValue.GetProperty("RowsDeleted").GetInt64() |> should equal 3L
 
-            returnValue
-                .GetProperty("AppliedThroughSequenceBefore")
-                .GetInt64()
+            returnValue.GetProperty("AppliedThroughSequenceBefore").GetInt64()
             |> should equal 2L
 
-            returnValue
-                .GetProperty("AppliedThroughSequenceAfter")
-                .GetInt64()
+            returnValue.GetProperty("AppliedThroughSequenceAfter").GetInt64()
             |> should equal 0L
 
             countRows root "watch_journal" |> should equal 0
 
-            countRows root "status_meta"
-            |> should equal statusRowsBefore)
+            countRows root "status_meta" |> should equal statusRowsBefore)
 
     /// Verifies that maintenance clear journal does not create a partial local-state database when nothing exists.
     [<Test>]
@@ -1670,8 +1405,7 @@ module MaintenanceCliTests =
         withTempRepo (fun root ->
             let localStateDbPath = Path.Combine(root, Constants.GraceConfigDirectory, Constants.GraceLocalStateDbFileName)
 
-            File.Exists(localStateDbPath)
-            |> should equal false
+            File.Exists(localStateDbPath) |> should equal false
 
             /// Verifies that the CLI maintenance scenario exits with the expected process status.
             let exitCode, standardOut, standardError = runJsonMaintenance [| "clear-journal" |]
@@ -1682,16 +1416,12 @@ module MaintenanceCliTests =
             use document = assertCleanJsonStdout standardOut
             let returnValue = document.RootElement.GetProperty("ReturnValue")
 
-            returnValue.GetProperty("RowsDeleted").GetInt64()
+            returnValue.GetProperty("RowsDeleted").GetInt64() |> should equal 0L
+
+            returnValue.GetProperty("AppliedThroughSequenceBefore").GetInt64()
             |> should equal 0L
 
-            returnValue
-                .GetProperty("AppliedThroughSequenceBefore")
-                .GetInt64()
-            |> should equal 0L
-
-            File.Exists(localStateDbPath)
-            |> should equal false)
+            File.Exists(localStateDbPath) |> should equal false)
 
     /// Verifies that maintenance clear journal refuses while a fresh Watch process owns IPC.
     [<Test>]
@@ -1710,17 +1440,15 @@ module MaintenanceCliTests =
 
                 use document = assertCleanJsonStdout standardOut
 
-                document
-                    .RootElement
-                    .GetProperty("Error")
-                    .GetString()
+                document.RootElement.GetProperty("Error").GetString()
                 |> should contain "Grace Watch is running"
 
                 countRows root "watch_journal" |> should equal 2
             finally
                 let ipcFileName = Services.IpcFileName()
 
-                if File.Exists(ipcFileName) then File.Delete(ipcFileName))
+                if File.Exists(ipcFileName) then
+                    File.Delete(ipcFileName))
 
     /// Verifies that maintenance clear journal treats unreadable Watch IPC as live to avoid racing a heartbeat write.
     [<Test>]
@@ -1739,14 +1467,12 @@ module MaintenanceCliTests =
 
                 use document = assertCleanJsonStdout standardOut
 
-                document
-                    .RootElement
-                    .GetProperty("Error")
-                    .GetString()
+                document.RootElement.GetProperty("Error").GetString()
                 |> should contain "could not be read"
 
                 countRows root "watch_journal" |> should equal 2
             finally
                 let ipcFileName = Services.IpcFileName()
 
-                if File.Exists(ipcFileName) then File.Delete(ipcFileName))
+                if File.Exists(ipcFileName) then
+                    File.Delete(ipcFileName))

@@ -142,8 +142,7 @@ module Maintenance =
             else
                 Some graceStatus.RootDirectorySha256Hash
 
-        rootHashFromIndex
-        |> Option.orElse rootHashFromStatusMeta
+        rootHashFromIndex |> Option.orElse rootHashFromStatusMeta
 
     /// Tries to map get root blake3 hash and returns a GraceError instead of throwing on unsupported input.
     let private tryGetRootBlake3Hash (graceStatus: GraceStatus) =
@@ -158,8 +157,7 @@ module Maintenance =
             else
                 Some graceStatus.RootDirectoryBlake3Hash
 
-        rootHashFromIndex
-        |> Option.orElse rootHashFromStatusMeta
+        rootHashFromIndex |> Option.orElse rootHashFromStatusMeta
 
     /// Writes the root version hash summary: BLAKE3 by default, SHA-256 only with --show-sha256.
     /// When the BLAKE3 root hash is missing, the line says so; SHA-256 never stands in for it.
@@ -183,12 +181,7 @@ module Maintenance =
     let private toStatsDto (graceStatus: GraceStatus) : LocalOutputDto.MaintenanceStatsDto =
         let directoryCount = graceStatus.Index.Count
 
-        let fileCount =
-            graceStatus
-                .Index
-                .Values
-                .Select(fun directoryVersion -> directoryVersion.Files.Count)
-                .Sum()
+        let fileCount = graceStatus.Index.Values.Select(fun directoryVersion -> directoryVersion.Files.Count).Sum()
 
         let totalFileSize = graceStatus.Index.Values.Sum(fun directoryVersion -> directoryVersion.Files.Sum(fun f -> int64 f.Size))
 
@@ -196,12 +189,8 @@ module Maintenance =
             DirectoryCount = directoryCount
             FileCount = fileCount
             TotalFileSize = totalFileSize
-            RootSha256Hash =
-                tryGetRootSha256Hash graceStatus
-                |> Option.map string
-            RootBlake3Hash =
-                tryGetRootBlake3Hash graceStatus
-                |> Option.map string
+            RootSha256Hash = tryGetRootSha256Hash graceStatus |> Option.map string
+            RootBlake3Hash = tryGetRootBlake3Hash graceStatus |> Option.map string
         }
 
     /// Converts command data into the required shape.
@@ -223,20 +212,22 @@ module Maintenance =
                                     Blake3Hash = string file.Blake3Hash
                                     Size = int64 file.Size
                                     LastWriteTimeUtc = file.LastWriteTimeUtc
-                                }: LocalOutputDto.MaintenanceListContentsFileDto)
+                                }
+                                : LocalOutputDto.MaintenanceListContentsFileDto)
                             |> Seq.toArray
                         else
                             Array.empty
 
                     ({
-                         LocalOutputDto.MaintenanceListContentsDirectoryDto.RelativePath = string directoryVersion.RelativePath
-                         DirectoryVersionId = directoryVersion.DirectoryVersionId
-                         Sha256Hash = string directoryVersion.Sha256Hash
-                         Blake3Hash = string directoryVersion.Blake3Hash
-                         Size = int64 directoryVersion.Size
-                         LastWriteTimeUtc = directoryVersion.LastWriteTimeUtc
-                         Files = files
-                     }: LocalOutputDto.MaintenanceListContentsDirectoryDto))
+                        LocalOutputDto.MaintenanceListContentsDirectoryDto.RelativePath = string directoryVersion.RelativePath
+                        DirectoryVersionId = directoryVersion.DirectoryVersionId
+                        Sha256Hash = string directoryVersion.Sha256Hash
+                        Blake3Hash = string directoryVersion.Blake3Hash
+                        Size = int64 directoryVersion.Size
+                        LastWriteTimeUtc = directoryVersion.LastWriteTimeUtc
+                        Files = files
+                    }
+                    : LocalOutputDto.MaintenanceListContentsDirectoryDto))
                 |> Seq.toArray
             else
                 Array.empty
@@ -251,21 +242,23 @@ module Maintenance =
                 differences
                 |> Seq.map (fun difference ->
                     ({
-                         LocalOutputDto.MaintenanceScanDifferenceDto.DifferenceType = getDiscriminatedUnionCaseName difference.DifferenceType
-                         FileSystemEntryType = getDiscriminatedUnionCaseName difference.FileSystemEntryType
-                         RelativePath = string difference.RelativePath
-                     }: LocalOutputDto.MaintenanceScanDifferenceDto))
+                        LocalOutputDto.MaintenanceScanDifferenceDto.DifferenceType = getDiscriminatedUnionCaseName difference.DifferenceType
+                        FileSystemEntryType = getDiscriminatedUnionCaseName difference.FileSystemEntryType
+                        RelativePath = string difference.RelativePath
+                    }
+                    : LocalOutputDto.MaintenanceScanDifferenceDto))
                 |> Seq.toArray
             NewDirectoryVersionCount = newDirectoryVersions.Count
             NewDirectoryVersions =
                 newDirectoryVersions
                 |> Seq.map (fun directoryVersion ->
                     ({
-                         LocalOutputDto.MaintenanceScanDirectoryVersionDto.DirectoryVersionId = directoryVersion.DirectoryVersionId
-                         RelativePath = string directoryVersion.RelativePath
-                         Sha256Hash = string directoryVersion.Sha256Hash
-                         Blake3Hash = string directoryVersion.Blake3Hash
-                     }: LocalOutputDto.MaintenanceScanDirectoryVersionDto))
+                        LocalOutputDto.MaintenanceScanDirectoryVersionDto.DirectoryVersionId = directoryVersion.DirectoryVersionId
+                        RelativePath = string directoryVersion.RelativePath
+                        Sha256Hash = string directoryVersion.Sha256Hash
+                        Blake3Hash = string directoryVersion.Blake3Hash
+                    }
+                    : LocalOutputDto.MaintenanceScanDirectoryVersionDto))
                 |> Seq.toArray
         }
 
@@ -314,8 +307,7 @@ module Maintenance =
     /// Emits a maintenance command failure through the selected output mode.
     let private renderMaintenanceError parseResult message =
         if parseResult |> json then
-            GraceError.Create message (getCorrelationId parseResult)
-            |> writeJsonErrorStdout
+            GraceError.Create message (getCorrelationId parseResult) |> writeJsonErrorStdout
         else
             logToAnsiConsole Colors.Error message
 
@@ -370,8 +362,7 @@ module Maintenance =
 
                             try
                                 do! ensureScannedFilesInObjectCache onFileDone files
-                            with
-                            | ex when not errors.IsEmpty ->
+                            with ex when not errors.IsEmpty ->
                                 let details = String.Join(Environment.NewLine, errors)
                                 raise (InvalidOperationException($"{ex.Message}{Environment.NewLine}{details}", ex))
                         }
@@ -414,9 +405,7 @@ module Maintenance =
                 if showOutput then
                     progress
                 else
-                    AnsiConsole
-                        .Create(AnsiConsoleSettings(Out = AnsiConsoleOutput(TextWriter.Null)))
-                        .Progress(AutoRefresh = false)
+                    AnsiConsole.Create(AnsiConsoleSettings(Out = AnsiConsoleOutput(TextWriter.Null))).Progress(AutoRefresh = false)
 
             let fileUploadErrors = ConcurrentQueue<GraceError>()
             let uploadUrlErrors = ConcurrentQueue<GraceError>()
@@ -466,8 +455,7 @@ module Maintenance =
                                 Constants.ParallelOptions,
                                 (fun (ldv: LocalDirectoryVersion) ->
                                     for fileVersion in ldv.Files do
-                                        fileVersions.TryAdd(fileVersion.RelativePath, fileVersion)
-                                        |> ignore)
+                                        fileVersions.TryAdd(fileVersion.RelativePath, fileVersion) |> ignore)
                             )
                             |> ignore
 
@@ -508,23 +496,16 @@ module Maintenance =
                                             ValueTask(
                                                 task {
                                                     match!
-                                                        operations.GetUploadMetadata
-                                                            (
-                                                                fileVersions
-                                                                |> Array.map (fun fileVersion -> fileVersion.ToFileVersion)
-                                                            )
-                                                        with
+                                                        operations.GetUploadMetadata(fileVersions |> Array.map (fun fileVersion -> fileVersion.ToFileVersion))
+                                                    with
                                                     | Ok graceReturnValue ->
                                                         let uploadMetadata = graceReturnValue.ReturnValue
                                                         // Increment the counter for the files that we don't have to upload.
-                                                        t5.Increment(
-                                                            incrementAmount
-                                                            * double (fileVersions.Length - uploadMetadata.Count)
-                                                        )
+                                                        t5.Increment(incrementAmount * double (fileVersions.Length - uploadMetadata.Count))
 
                                                         let filesIndexedByIdentity =
                                                             Dictionary<RelativePath * Sha256Hash * Blake3Hash, LocalFileVersion>(
-                                                                fileVersions.Select (fun fileVersion ->
+                                                                fileVersions.Select(fun fileVersion ->
                                                                     KeyValuePair(localFileVersionIdentity fileVersion, fileVersion))
                                                             )
 
@@ -537,8 +518,7 @@ module Maintenance =
                                                                     ValueTask(
                                                                         task {
                                                                             let fileVersion =
-                                                                                filesIndexedByIdentity[uploadMetadataIdentity upload]
-                                                                                    .ToFileVersion
+                                                                                filesIndexedByIdentity[uploadMetadataIdentity upload].ToFileVersion
 
                                                                             let! result = operations.UploadFile fileVersion upload.BlobUriWithSasToken
 
@@ -556,15 +536,12 @@ module Maintenance =
                                                         uploadUrlErrors.Enqueue(error)
 
                                                         // These files are never sent, because the server didn't provide their upload URLs.
-                                                        Interlocked.Add(skippedFiles, fileVersions.Length)
-                                                        |> ignore
+                                                        Interlocked.Add(skippedFiles, fileVersions.Length) |> ignore
                                                 }
                                             ))
                                     )
 
-                                if showVerbose
-                                   && fileUploadErrors.IsEmpty
-                                   && uploadUrlErrors.IsEmpty then
+                                if showVerbose && fileUploadErrors.IsEmpty && uploadUrlErrors.IsEmpty then
                                     logToAnsiConsole Colors.Verbose "All files uploaded successfully."
                             | AWSS3 -> ()
                             | GoogleCloudStorage -> ()
@@ -585,11 +562,7 @@ module Maintenance =
                             //   so we process the deepest paths first, and the new children exist before the parent is created.
                             //   Within each segment group, we'll parallelize the processing for performance.
                             let segmentGroups =
-                                graceStatus
-                                    .Index
-                                    .Values
-                                    .GroupBy(fun dv -> countSegments dv.RelativePath)
-                                    .OrderByDescending(fun group -> group.Key)
+                                graceStatus.Index.Values.GroupBy(fun dv -> countSegments dv.RelativePath).OrderByDescending(fun group -> group.Key)
 
                             for group in segmentGroups do
                                 let directoryVersionGroups = group.Chunk(chunkSize)
@@ -603,20 +576,14 @@ module Maintenance =
                                             ValueTask(
                                                 task {
                                                     match!
-                                                        operations.SaveDirectoryVersions
-                                                            (
-                                                                directoryVersionGroup
-                                                                    .Select(fun dv -> dv.ToDirectoryVersion)
-                                                                    .ToList()
-                                                            )
-                                                        with
+                                                        operations.SaveDirectoryVersions(
+                                                            directoryVersionGroup.Select(fun dv -> dv.ToDirectoryVersion).ToList()
+                                                        )
+                                                    with
                                                     | Ok result -> succeeded.Enqueue(result)
                                                     | Error error -> directoryVersionErrors.Enqueue(error)
 
-                                                    t6.Increment(
-                                                        incrementAmount
-                                                        * double directoryVersionGroup.Length
-                                                    )
+                                                    t6.Increment(incrementAmount * double directoryVersionGroup.Length)
                                                 }
                                             ))
                                     )
@@ -641,9 +608,7 @@ module Maintenance =
                     let message =
                         [
                             if failedFiles > 0 then
-                                let firstError =
-                                    Seq.append uploadUrlErrors fileUploadErrors
-                                    |> Seq.head
+                                let firstError = Seq.append uploadUrlErrors fileUploadErrors |> Seq.head
 
                                 $"Files that failed to upload: {failedFiles}. First error: {firstError.Error}"
 
@@ -693,11 +658,13 @@ module Maintenance =
     let private updateIndexHandler (parseResult: ParseResult) =
         task {
             try
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
+
                 let! graceIds = getDirectoryWriteIds parseResult
                 return! runUpdateIndex (updateIndexOperations parseResult graceIds) parseResult
-            with
-            | ex -> return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ExceptionResponse.Create ex}"
+            with ex ->
+                return renderMaintenanceError parseResult $"Exception in UpdateIndex: {ExceptionResponse.Create ex}"
         }
 
     /// Executes the update index command by binding ParseResult values to the SDK request and CLI output contract.
@@ -715,7 +682,8 @@ module Maintenance =
         /// Runs the asynchronous scan action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 if parseResult |> json then
                     let! previousGraceStatus = readGraceStatusFile ()
@@ -789,7 +757,8 @@ module Maintenance =
         /// Runs the asynchronous stats action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 let! graceStatus = readGraceStatusFile ()
                 let dto = toStatsDto graceStatus
@@ -814,7 +783,8 @@ module Maintenance =
         /// Runs the asynchronous list contents action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 let listDirectories = parseResult.GetValue(Options.listDirectories)
                 let listFiles = parseResult.GetValue(Options.listFiles)
@@ -837,9 +807,7 @@ module Maintenance =
                     writeRootHashSummary parseResult graceStatus
 
                     if listDirectories then
-                        let showSha256 =
-                            (HashOptions.bindVersionHashDisplayMode parseResult)
-                                .ShowSha256
+                        let showSha256 = (HashOptions.bindVersionHashDisplayMode parseResult).ShowSha256
 
                         if directoryCount = 0 then
                             AnsiConsole.MarkupLine($"[{Colors.Verbose}]No directory entries found in the local Grace status file.[/]")
@@ -865,16 +833,12 @@ module Maintenance =
                                     )
 
                                 let rightAlignedDirectoryVersionId =
-                                    (String.replicate
-                                        (longestRelativePath
-                                         - directoryVersion.RelativePath.Length)
-                                        " ")
+                                    (String.replicate (longestRelativePath - directoryVersion.RelativePath.Length) " ")
                                     + $"({directoryVersion.DirectoryVersionId})"
 
                                 // The root row's SHA-256 is the root version hash, so it follows the same --show-sha256 opt-in as the summary line.
                                 let directorySha256Display =
-                                    if directoryVersion.RelativePath = Constants.RootDirectoryPath
-                                       && not showSha256 then
+                                    if directoryVersion.RelativePath = Constants.RootDirectoryPath && not showSha256 then
                                         String.replicate 8 " "
                                     else
                                         getShortSha256Hash directoryVersion.Sha256Hash
@@ -902,7 +866,8 @@ module Maintenance =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     let stateFilter = parseResult.GetValue(Options.journalState)
                     let pathFilter = parseResult.GetValue(Options.journalPath)
@@ -935,8 +900,8 @@ module Maintenance =
                             | None -> ()
 
                         return 0
-                with
-                | ex -> return renderMaintenanceError parseResult $"Exception in ShowJournal: {ExceptionResponse.Create ex}"
+                with ex ->
+                    return renderMaintenanceError parseResult $"Exception in ShowJournal: {ExceptionResponse.Create ex}"
             }
 
     /// Gets the reason that the Watch journal can't be cleared now, or None when clearing may go ahead.
@@ -962,7 +927,8 @@ module Maintenance =
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
 
                     match! journalClearRefusal () with
                     | Some reason -> return renderMaintenanceError parseResult reason
@@ -981,8 +947,8 @@ module Maintenance =
                             )
 
                             return 0
-                with
-                | ex -> return renderMaintenanceError parseResult $"Exception in ClearJournal: {ExceptionResponse.Create ex}"
+                with ex ->
+                    return renderMaintenanceError parseResult $"Exception in ClearJournal: {ExceptionResponse.Create ex}"
             }
 
     /// Executes the check ignore entries command by binding ParseResult values to the SDK request and CLI output contract.
@@ -992,15 +958,15 @@ module Maintenance =
         /// Runs the asynchronous check ignore entries action when System.CommandLine dispatches the parsed command.
         override _.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
-                if parseResult |> verbose then printParseResult parseResult
+                if parseResult |> verbose then
+                    printParseResult parseResult
 
                 let dto =
                     ({
-                         LocalOutputDto.MaintenanceIgnoreEntriesDto.DirectoryEntries =
-                             Current().GraceDirectoryIgnoreEntries
-                             |> Seq.toArray
-                         FileEntries = Current().GraceFileIgnoreEntries |> Seq.toArray
-                     }: LocalOutputDto.MaintenanceIgnoreEntriesDto)
+                        LocalOutputDto.MaintenanceIgnoreEntriesDto.DirectoryEntries = Current().GraceDirectoryIgnoreEntries |> Seq.toArray
+                        FileEntries = Current().GraceFileIgnoreEntries |> Seq.toArray
+                    }
+                    : LocalOutputDto.MaintenanceIgnoreEntriesDto)
 
                 if parseResult |> json then
                     return renderLocalJson parseResult dto
