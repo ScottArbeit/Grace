@@ -22,7 +22,6 @@ open Microsoft.Extensions.Logging
 open NodaTime
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Threading.Tasks
 
 /// Contains Grace Server queue behavior and supporting helpers.
@@ -31,8 +30,6 @@ module Queue =
     type Validations<'T when 'T :> QueueParameters> = 'T -> ValueTask<Result<unit, QueueError>> array
 
     let log = ApplicationContext.loggerFactory.CreateLogger("Queue.Server")
-
-    let activitySource = new ActivitySource("Queue")
 
     /// Loads a PromotionSet only when the current caller may observe its private workflow state.
     let private tryGetObservablePromotionSet (context: HttpContext) repositoryId correlationId promotionSetId =
@@ -199,7 +196,6 @@ module Queue =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -297,7 +293,6 @@ module Queue =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommandWithParameters", ActivityKind.Server)
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
                 parameters.OwnerId <- graceIds.OwnerIdString
@@ -388,7 +383,6 @@ module Queue =
         (query: QueryResult<IPromotionQueueActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
