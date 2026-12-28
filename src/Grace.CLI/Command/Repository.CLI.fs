@@ -585,23 +585,8 @@ module Repository =
 
                                                     let incrementAmount = 100.0 / double fileVersions.Count
 
-                                                    // Loop through the files, and copy them to the object cache if they don't already exist.
-                                                    let plr =
-                                                        Parallel.ForEach(
-                                                            fileVersions,
-                                                            Constants.ParallelOptions,
-                                                            (fun kvp _ ->
-                                                                let fileVersion = kvp.Value
-                                                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                                                if not <| File.Exists(fullObjectPath) then
-                                                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                                                    |> ignore // If the directory already exists, this will do nothing.
-
-                                                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath)
-
-                                                                t3.Increment(incrementAmount))
-                                                        )
+                                                    // Check every file in the object cache, and copy in the ones that are missing or damaged.
+                                                    do! ensureScannedFilesInObjectCache (fun () -> t3.Increment(incrementAmount)) fileVersions.Values
 
                                                     t3.Value <- 100.0
 

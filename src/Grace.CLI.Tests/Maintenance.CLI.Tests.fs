@@ -813,6 +813,30 @@ module MaintenanceCliTests =
                 // The stand-in server doesn't answer the requests that repository init makes after its uploads.
                 if group = "maintenance" then Assert.That(exitCode, Is.Zero, output + error))
 
+    /// A file edited after the scan no longer has the bytes its recorded hash names. Caching it under that hash would upload the wrong content.
+    [<Test>]
+    let ``a file edited after the scan is named and never cached under its old hash`` () =
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "edited.txt")
+            File.WriteAllText(path, "scanned content")
+
+            let scanned =
+                (Grace.CLI.Services.createLocalFileVersion (FileInfo path))
+                    .GetAwaiter()
+                    .GetResult()
+                |> Option.get
+
+            File.WriteAllText(path, "edited content!")
+
+            let error =
+                Assert.Throws<InvalidOperationException> (fun () ->
+                    (Grace.CLI.Services.ensureScannedFilesInObjectCache ignore [ scanned ])
+                        .GetAwaiter()
+                        .GetResult())
+
+            Assert.That(error.Message, Does.Contain "edited.txt")
+            Assert.That(File.Exists(Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion), Is.False))
+
     /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
     /// one JSON document that names the problem, or nothing for Silent.
     [<TestCase("Json", true)>]

@@ -5190,9 +5190,10 @@ module Services =
     /// Generates a temporary file name within the ObjectDirectory, and returns the full file path.
     /// This file name will be used to copy modified files into before renaming them with their proper names and SHA256 values.
     let getTemporaryFilePath () =
-        let tempDirectory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "Grace", Current().BranchName))
+        // The rename is all-or-nothing only within one drive, and the system's temporary directory can be on another one.
+        let objectDirectory = Directory.CreateDirectory(Current().ObjectDirectory)
 
-        Path.GetFullPath(Path.Combine(tempDirectory.FullName, $"{Path.GetRandomFileName()}.gracetmp"))
+        Path.GetFullPath(Path.Combine(objectDirectory.FullName, $"{Path.GetRandomFileName()}.gracetmp"))
 
     /// Copies a file to the Object Directory, and returns a new FileVersion. The SHA-256 hash is computed and included in the object file name.
     let copyToObjectDirectory (filePath: FilePath) : Task<FileVersion option> =
@@ -5201,6 +5202,18 @@ module Services =
                 if File.Exists(filePath) then
                     // First, capture the file by copying it to a temp name
                     let tempFilePath = getTemporaryFilePath ()
+
+                    // A copy that was moved into place is already gone. One that can't be deleted is harmless, because its name is never used again.
+                    use _ =
+                        { new IDisposable with
+                            member _.Dispose() =
+                                try
+                                    File.Delete(tempFilePath)
+                                with
+                                | :? IOException
+                                | :? UnauthorizedAccessException -> ()
+                        }
+
                     //logToConsole $"filePath: {filePath}; tempFilePath: {tempFilePath}"
                     let mutable iteration = 0
 
@@ -5252,7 +5265,11 @@ module Services =
                         Directory.CreateDirectory(objectDirectoryPath)
                         |> ignore // No-op if the directory already exists
 
-                        File.Move(tempFilePath, objectFilePath)
+                        try
+                            File.Move(tempFilePath, objectFilePath)
+                        with
+                        // Another process, such as Watch, just cached the same content.
+                        | :? IOException when File.Exists(objectFilePath) -> ()
                         //logToConsole $"After moving temp file to object storage..."
                         let objectFilePathInfo = FileInfo(objectFilePath)
                         //logToConsole $"After creating FileInfo; Exists: {objectFilePathInfo.Exists}; FullName = {objectFilePathInfo.FullName}..."
@@ -5345,12 +5362,38 @@ module Services =
             return newFileVersions
         }
 
-    /// Makes one file's recorded bytes available in the local object cache for a DirectoryVersion rebuild. Uses the
-    /// cached object when present; otherwise copies the working-tree file in, and only accepts it when its SHA-256 and
-    /// BLAKE3 hashes match the recorded file, so a rebuild never changes file bytes or hashes.
+    /// Checks that the object cache holds a file with this version's size and hash. A file with the right name can still have the wrong bytes,
+    /// because an older client could be stopped partway through writing it.
+    let private objectCacheHasContent (fileVersion: LocalFileVersion) =
+        task {
+            try
+                let cachedFile = FileInfo(getLocalObjectCachePathForFileVersion fileVersion.ToFileVersion)
+
+                if not cachedFile.Exists
+                   || cachedFile.Length <> fileVersion.Size then
+                    return false
+                else
+                    use stream = cachedFile.Open(fileStreamOptionsRead)
+                    let! sha256Hash, blake3Hash = computeHashesForFile stream fileVersion.RelativePath
+
+                    return
+                        Sha256Hash $"{sha256Hash}" = fileVersion.Sha256Hash
+                        && (String.IsNullOrWhiteSpace fileVersion.Blake3Hash
+                            || Blake3Hash $"{blake3Hash}" = fileVersion.Blake3Hash)
+            with
+            // The caller then tries to copy the working file, which reports the path and the reason if this file still can't be opened.
+            | :? IOException
+            | :? UnauthorizedAccessException -> return false
+        }
+
+    /// Makes one file's recorded bytes available in the local object cache. Uses the cached file when its content matches.
+    /// Otherwise copies the working-tree file in, and only accepts it when its SHA-256 and BLAKE3 hashes match the recorded
+    /// file, so the cache never holds other bytes under the recorded name.
     let ensureLocalFileContentInObjectCache (fileVersion: LocalFileVersion) =
         task {
-            if File.Exists(getLocalObjectCachePathForFileVersion fileVersion.ToFileVersion) then
+            let! hasContent = objectCacheHasContent fileVersion
+
+            if hasContent then
                 return true
             else
                 let workingFilePath = Path.Combine(Current().RootDirectory, string fileVersion.RelativePath)
@@ -5364,6 +5407,31 @@ module Services =
                             copiedFileVersion.Sha256Hash = fileVersion.Sha256Hash
                             && copiedFileVersion.Blake3Hash = fileVersion.Blake3Hash
                     | None -> return false
+        }
+
+    /// Puts every scanned file in the object cache, and calls `onFileDone` after each one. Raises an error that names the files whose
+    /// recorded bytes it can't find, so the caller stops before it uploads anything. The usual cause is an edit made since the scan.
+    let ensureScannedFilesInObjectCache (onFileDone: unit -> unit) (fileVersions: seq<LocalFileVersion>) =
+        task {
+            let missingFiles = ConcurrentQueue<RelativePath>()
+
+            do!
+                Parallel.ForEachAsync(
+                    fileVersions,
+                    Constants.ParallelOptions,
+                    (fun fileVersion _ ->
+                        ValueTask(
+                            task {
+                                let! hasContent = ensureLocalFileContentInObjectCache fileVersion
+                                if not hasContent then missingFiles.Enqueue(fileVersion.RelativePath)
+                                onFileDone ()
+                            }
+                        ))
+                )
+
+            if not missingFiles.IsEmpty then
+                let paths = String.Join(", ", missingFiles |> Seq.sort)
+                invalidOp $"These files changed or could not be read after Grace scanned them: {paths}. Run the command again."
         }
 
     /// Copies new and updated files found in a list of FileSystemDifferences to the object directory.
