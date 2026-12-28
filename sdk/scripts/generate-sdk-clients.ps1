@@ -436,6 +436,27 @@ function Invoke-RustClientGeneration {
 
             $text = ([IO.File]::ReadAllText($file.FullName)) -replace "`r`n", "`n" -replace '(?m)[ \t]+$', ''
             $text = $text -creplace '\bcrate::', "crate::$($RustGeneratedModuleName)::"
+            if ($relative -ceq 'apis/mod.rs') {
+                # Generator 7.22.0 compares response media types case-sensitively. Fold only the type and subtype,
+                # keeping the original header for diagnostics and the response body untouched.
+                $original = @'
+        if content_type.starts_with("application") && content_type.contains("json") {
+            return Self::Json;
+        } else if content_type.starts_with("text/plain") {
+'@
+                $replacement = @'
+        let media_type = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if media_type == "application/json" || (media_type.starts_with("application/") && media_type.ends_with("+json")) {
+            return Self::Json;
+        } else if media_type == "text/plain" {
+'@
+                $original = $original.Replace("`r`n", "`n")
+                if ($text.IndexOf($original, [StringComparison]::Ordinal) -lt 0 -or
+                    $text.IndexOf($original, [StringComparison]::Ordinal) -ne $text.LastIndexOf($original, [StringComparison]::Ordinal)) {
+                    throw 'Expected exactly one Rust response media type classifier in apis/mod.rs.'
+                }
+                $text = $text.Replace($original, $replacement.Replace("`r`n", "`n"))
+            }
             $files[$relative] = $text.TrimEnd("`n") + "`n"
         }
     }
