@@ -1356,7 +1356,9 @@ module Branch =
                                 | _ -> return! persistBranchEventWithDurableRecovery state branchEvent
                             }
 
-                        let needsConfirmation writeError = branchEvent.Event.IsEnabledSave && not (writeWasRefused writeError)
+                        let needsConfirmation writeError =
+                            branchEvent.Event.IsEnabledSave
+                            && not (writeWasRefused writeError)
 
                         match outcome with
                         | Persisted -> ()
@@ -1371,8 +1373,10 @@ module Branch =
                             // Only this call's exact append can proceed to its first publication.
                             if not (needsConfirmation writeError) then raise writeError
 
-                            if state.State.Count <= appendIndex
-                               || not (BranchStorage.matchesPreparedEvent branchEvent state.State[appendIndex]) then
+                            if
+                                state.State.Count <= appendIndex
+                                || not (BranchStorage.matchesPreparedEvent branchEvent state.State[appendIndex])
+                            then
                                 saveOutcomeUnknown <- true
                                 raise writeError
                         | FailedUnrecoverable (writeError, reloadError) as outcome ->
