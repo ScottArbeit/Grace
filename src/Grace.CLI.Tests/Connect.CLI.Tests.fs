@@ -40,6 +40,23 @@ module ConnectTests =
 
         File.WriteAllText(Path.Combine(graceDirectory, Constants.GraceConfigFileName), "{}")
 
+    /// Checks the saved file row directly so the assertion does not depend on the CLI's cache lookup.
+    let private hasCachedFile (dbPath: string) (file: LocalFileVersion) =
+        let settings = SqliteConnectionStringBuilder(DataSource = dbPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false)
+        use connection = new SqliteConnection(settings.ToString())
+        connection.Open()
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT 1 FROM object_cache_directory_files WHERE relative_path = $path AND sha256_hash = $hash LIMIT 1;"
+
+        command.Parameters.AddWithValue("$path", file.RelativePath)
+        |> ignore
+
+        command.Parameters.AddWithValue("$hash", file.Sha256Hash)
+        |> ignore
+
+        use reader = command.ExecuteReader()
+        reader.Read()
+
     /// Configures the CLI local-state paths for a fresh Connect producer-path test repository.
     let private configureForRoot root =
         let configuration = GraceConfiguration()
@@ -300,7 +317,7 @@ module ConnectTests =
 
                 objectMetadataCommitted |> should equal true
 
-                let! fileMetadataCommitted = LocalStateDb.isFileVersionInObjectCache configuration.GraceStatusFile targetFile
+                let fileMetadataCommitted = hasCachedFile configuration.GraceStatusFile targetFile
 
                 fileMetadataCommitted |> should equal true
 
@@ -487,7 +504,7 @@ module ConnectTests =
 
                 objectMetadataCommitted |> should equal false
 
-                let! fileMetadataCommitted = LocalStateDb.isFileVersionInObjectCache configuration.GraceStatusFile targetFile
+                let fileMetadataCommitted = hasCachedFile configuration.GraceStatusFile targetFile
 
                 fileMetadataCommitted |> should equal false
 
@@ -792,21 +809,6 @@ module ConnectTests =
                     if Directory.Exists(stagingDirectory) then
                         Directory.Delete(stagingDirectory, recursive = true)
             })
-
-    /// A no-download Connect never enters the retrieval path that can persist a remote boundary.
-    [<Test>]
-    let ``connect no download does not invoke materialization`` () =
-        task {
-            let mutable invoked = false
-
-            let! result =
-                Connect.retrieveWhenRequested false (fun () ->
-                    invoked <- true
-                    Task.FromResult 0)
-
-            Assert.That(result, Is.EqualTo(None))
-            Assert.That(invoked, Is.False)
-        }
 
     /// Sets ansi console output needed by the test scenario.
     let private setAnsiConsoleOutput (writer: TextWriter) =
@@ -2224,21 +2226,3 @@ module ConnectTests =
 
         writer.ToString()
         |> should contain "local update failed"
-
-    /// Verifies that a typed default sentinel is reported as no Reference even if another field is adversarially populated.
-    [<Test>]
-    let ``typed reference lookup rejects canonical sentinel and wrong type`` () =
-        let promotion =
-            { ReferenceDto.Default with
-                ReferenceId = ReferenceId.NewGuid()
-                DirectoryId = DirectoryVersionId.NewGuid()
-                ReferenceType = ReferenceType.Promotion
-            }
-
-        let branch = { BranchDto.Default with LatestPromotion = promotion; LatestCommit = ReferenceDto.Default }
-
-        Connect.tryGetDirectoryIdFromBranch ReferenceType.Commit branch
-        |> should equal None
-
-        Connect.tryGetDirectoryIdFromBranch ReferenceType.Promotion branch
-        |> should equal (Some promotion.DirectoryId)

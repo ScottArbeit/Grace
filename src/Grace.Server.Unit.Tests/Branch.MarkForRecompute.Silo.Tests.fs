@@ -29,6 +29,7 @@ open System.Reflection
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Connections
 open Microsoft.AspNetCore.Http
 open System.Security.Claims
 open Grace.Shared.Parameters
@@ -98,6 +99,69 @@ type SiloGrainStorage() =
         | true, struct (_, json) -> Some(deserialize<'T> json)
         | _ -> Option.None
 
+    /// Pause after copying child IDs, while the coordinator still owns the Repository turn.
+    member val AfterChildQuery: Guid -> Task = (fun _ -> Task.CompletedTask) with get, set
+
+    interface Grace.Actors.BranchRelationships.IStore with
+        member this.Read(repository, id) =
+            let grain =
+                Grace
+                    .Actors
+                    .Context
+                    .orleansClient
+                    .GetGrain<IBranchActor>(id)
+                    .GetGrainId()
+
+            let key = struct (this.PartitionOf Grace.Actors.Constants.StateName.Branch grain, grain)
+
+            let version, events =
+                match documents.TryGetValue key with
+                | true, struct (version, json) -> version, deserialize<BranchEvent array> json
+                | _ -> null, Array.empty
+
+            let row = Grace.Actors.BranchRelationships.fold repository id version events
+
+            let fence original =
+                let next = string (Guid.NewGuid())
+                let replacement = struct (next, serialize events)
+
+                let changed =
+                    if isNull original then
+                        documents.TryAdd(key, replacement)
+                    else
+                        documents.TryUpdate(key, replacement, struct (original, serialize events))
+
+                if not changed then invalidOp "The Branch changed."
+                Task.FromResult next
+
+            Task.FromResult((row, events, fence))
+
+        member this.Children(repository, id) =
+            task {
+                let grain =
+                    Grace
+                        .Actors
+                        .Context
+                        .orleansClient
+                        .GetGrain<IBranchActor>(id)
+                        .GetGrainId()
+
+                let partition = this.PartitionOf Grace.Actors.Constants.StateName.Branch grain
+
+                let children =
+                    this.Documents
+                    |> List.choose (fun (scope, key, json) ->
+                        if partition <> scope || key.Type <> grain.Type then
+                            Option.None
+                        else
+                            let events = deserialize<BranchEvent array> json
+                            let row = Grace.Actors.BranchRelationships.fold repository (key.GetGuidKey()) null events
+                            if row.Parent = id && not row.Deleted then Some row.Id else Option.None)
+
+                do! this.AfterChildQuery id
+                return children
+            }
+
     interface IGrainStorage with
         member this.ReadStateAsync<'T>(stateName: string, grainId: GrainId, grainState: IGrainState<'T>) =
             this.BeforeRead grainId
@@ -145,6 +209,162 @@ type SiloGrainStorage() =
                 Task.CompletedTask
             with
             | ex -> Task.FromException ex
+
+/// Hold both loopback ports until the host is ready to bind them.
+module private SiloListeners =
+    /// A failed disposal rules out another attempt. Preserve the original exception and its stack.
+    let disposeFailedHost (host: IHost) (failure: exn) =
+        try
+            host.Dispose()
+        with
+        | disposal ->
+            TestContext.Error.WriteLine($"Disposing the silo host also failed: {disposal}")
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
+
+    /// Another listener can still claim a port between Stop and StartAsync. Rebuild once if that happens.
+    let rec private attempt canRetry (build: int -> int -> IHost * 'T) : Task<'T> =
+        task {
+            use silo = new TcpListener(IPAddress.Loopback, 0)
+            use gateway = new TcpListener(IPAddress.Loopback, 0)
+            silo.Start()
+            gateway.Start()
+            let host, state = build (silo.LocalEndpoint :?> IPEndPoint).Port (gateway.LocalEndpoint :?> IPEndPoint).Port
+
+            try
+                silo.Stop()
+                gateway.Stop()
+                do! host.StartAsync()
+                return state
+            with
+            | failure ->
+                disposeFailedHost host failure
+
+                if canRetry && failure :? AddressInUseException then
+                    TestContext.Error.WriteLine($"Orleans listener address in use. Retrying once with fresh ports. {failure.Message}")
+                    return! attempt false build
+                else
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
+                    return raise failure
+        }
+
+    /// Start the host and return the state belonging to the successful attempt.
+    let start build = attempt true build
+
+/// Exercise startup with loopback sockets and a stand-in host. No Orleans services are registered.
+type SiloListenerTests() =
+    /// A successful host keeps both sockets open until disposal.
+    let buildHost (start: unit -> unit) (dispose: unit -> unit) siloPort gatewayPort =
+        let silo = new TcpListener(IPAddress.Loopback, siloPort)
+        let gateway = new TcpListener(IPAddress.Loopback, gatewayPort)
+
+        let host =
+            { new IHost with
+                member _.Services = null
+
+                member _.StartAsync(_) =
+                    silo.Start()
+                    start ()
+                    gateway.Start()
+                    Task.CompletedTask
+
+                member _.StopAsync(_) = Task.CompletedTask
+
+                member _.Dispose() =
+                    silo.Dispose()
+                    gateway.Dispose()
+                    dispose ()
+            }
+
+        host, host
+
+    /// Neither port may be claimed while the builder prepares the host.
+    [<Test>]
+    member _.ReservesBothPortsUntilStartup() =
+        task {
+            let build (siloPort: int) (gatewayPort: int) =
+                Assert.That(siloPort, Is.Not.EqualTo(gatewayPort))
+
+                for port in [ siloPort; gatewayPort ] do
+                    use contender = new TcpListener(IPAddress.Loopback, port)
+
+                    Assert.Throws<SocketException>(fun () -> contender.Start())
+                    |> ignore
+
+                buildHost ignore ignore siloPort gatewayPort
+
+            use! host = SiloListeners.start build
+            return ()
+        }
+
+    /// Force an address conflict after one socket binds. Keep the first host running throughout.
+    [<Test>]
+    member _.RebuildsOnlyTheFailedHostOnce() =
+        task {
+            use! first = SiloListeners.start (buildHost ignore ignore)
+            let mutable attempts = 0
+            let mutable disposed = 0
+
+            let start () =
+                attempts <- attempts + 1
+
+                if attempts = 1 then raise (AddressInUseException("occupied"))
+
+                Assert.That(disposed, Is.EqualTo(1))
+
+            use! second = SiloListeners.start (buildHost start (fun () -> disposed <- disposed + 1))
+            Assert.That(attempts, Is.EqualTo(2))
+        }
+
+    /// If cleanup fails, keep the bind error and leave the replacement host unbuilt.
+    [<Test>]
+    member _.FailedDisposalStopsRetry() =
+        task {
+            let failure = AddressInUseException("occupied")
+            let mutable attempts = 0
+
+            let start () =
+                attempts <- attempts + 1
+                raise failure
+
+            let! actual =
+                Assert.CatchAsync(
+                    Func<Task> (fun () ->
+                        task {
+                            use! host = SiloListeners.start (buildHost start (fun () -> failwith "cleanup"))
+                            return ()
+                        }
+                        :> Task)
+                )
+
+            Assert.That(actual, Is.SameAs(failure))
+            Assert.That(attempts, Is.EqualTo(1))
+        }
+
+    /// A second conflict or any unrelated error must escape unchanged.
+    [<TestCase(true); TestCase(false)>]
+    member _.PropagatesStartupFailure(conflict: bool) =
+        task {
+            let mutable disposed = 0
+
+            let failure: exn =
+                if conflict then
+                    AddressInUseException("occupied")
+                else
+                    InvalidOperationException("startup")
+
+            let! actual =
+                Assert.CatchAsync(
+                    Func<Task> (fun () ->
+                        task {
+                            use! host = SiloListeners.start (buildHost (fun () -> raise failure) (fun () -> disposed <- disposed + 1))
+                            return ()
+                        }
+                        :> Task)
+                )
+
+            Assert.That(actual, Is.SameAs(failure))
+            Assert.That(disposed, Is.EqualTo(if conflict then 2 else 1))
+        }
 
 /// One or two Orleans silos in the test process host the real Branch and PromotionSet grains, so the Orleans runtime,
 /// not a simulation, decides which request may run while another is suspended. Its response timeout stands in for
@@ -229,28 +449,11 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
     /// The silo's grain factory.
     member _.GrainFactory = host.Services.GetRequiredService<IGrainFactory>()
 
-    /// Disposes a host that failed to start or stop, then rethrows that failure even when disposal fails too.
-    static member private DisposeAfterFailure(host: IHost, failure: exn) =
-        try
-            host.Dispose()
-        with
-        | disposal -> TestContext.Error.WriteLine($"Disposing the silo host also failed: {disposal}")
-
-        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
-
     /// Starts a localhost silo whose calls time out after `responseTimeout`. With `primary`, it joins that silo's cluster
     /// and shares its grain storage. Otherwise it is a cluster of its own, over `savedStorage` when given, as a restart is.
-    /// `configure` runs last, so it can replace a registration.
+    /// `configure` runs last on each attempt, so it can replace a registration.
     static member Start(responseTimeout: TimeSpan, ?primary: InProcessSilo, ?savedStorage: SiloGrainStorage, ?configure: ISiloBuilder -> unit) =
-        task {
-            let freePort () =
-                use slot = new TcpListener(IPAddress.Loopback, 0)
-                slot.Start()
-                (slot.LocalEndpoint :?> IPEndPoint).Port
-
-            let siloPort = freePort ()
-            let gatewayPort = freePort ()
-
+        let build siloPort gatewayPort =
             let clusterId, storage, primaryPort =
                 match primary with
                 | Some silo -> silo.ClusterId, silo.Storage, silo.Address.Endpoint.Port
@@ -275,6 +478,9 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
                     Grace.Shared.Constants.GraceActorStorage
                     (List.replicate (InProcessSilo.PermissionSaveTries - 1) TimeSpan.Zero)
                     (fun _ -> storage)
+
+                silo.Services.AddSingleton<Grace.Actors.BranchRelationships.IStore>(storage)
+                |> ignore
 
                 silo.Services.AddSingleton<Grace.Actors.IExactRelationshipStore>(
                     ActorTestHarness.dispatchProxy<Grace.Actors.IExactRelationshipStore> (fun methodInfo _ ->
@@ -306,14 +512,9 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
             |> ignore
 
             let host = builder.Build()
+            host, new InProcessSilo(host, storage, clusterId)
 
-            try
-                do! host.StartAsync()
-            with
-            | failure -> InProcessSilo.DisposeAfterFailure(host, failure)
-
-            return new InProcessSilo(host, storage, clusterId)
-        }
+        SiloListeners.start build
 
     interface IAsyncDisposable with
         member _.DisposeAsync() =
@@ -324,11 +525,17 @@ type InProcessSilo private (host: IHost, storage: SiloGrainStorage, clusterId: s
                 try
                     do! host.StopAsync()
                 with
-                | failure -> InProcessSilo.DisposeAfterFailure(host, failure)
+                | failure ->
+                    SiloListeners.disposeFailedHost host failure
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw failure
 
                 host.Dispose()
             }
             |> ValueTask
+
+/// Each modeled file contains its own path, so the four files have distinct, stable digests.
+module private PublicationFiles =
+    let digest (path: string) = Grace.Shared.ContentAddress.computeBlake3Hex (Text.Encoding.UTF8.GetBytes path)
 
 /// The state and test doubles one test runs against, with the real Branch and applied PromotionSet in the silo.
 type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: Instant, threeSteps: bool) =
@@ -409,7 +616,7 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     "b.txt"
                     "c.txt"
                 |][0..index] do
-                directory.Files.Add(FileVersion(RelativePath = path, Sha256Hash = $"sha-{path}", Blake3Hash = $"blake-{path}"))
+                directory.Files.Add(FileVersion(RelativePath = path, Sha256Hash = $"sha-{path}", Blake3Hash = PublicationFiles.digest path))
 
             { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = directory })
 
@@ -1124,8 +1331,14 @@ type Fixture private (ownerId: OwnerId, organizationId: OrganizationId, start: I
                     else
                         unbox<Guid> key
 
-                if grainInterface = typeof<IBranchActor>
-                   && key = branchId then
+                if grainInterface = typeof<Grace.Actors.BranchRelationships.ICoordinator>
+                   && key = repositoryId then
+                    box (siloFactory.GetGrain(grainInterface, key))
+                elif grainInterface = typeof<Grace.Actors.BranchRelationships.IStep>
+                     && key = branchId then
+                    box (siloFactory.GetGrain(grainInterface, key))
+                elif grainInterface = typeof<IBranchActor>
+                     && key = branchId then
                     box (siloFactory.GetGrain(grainInterface, key))
                 elif grainInterface = typeof<IPromotionSetActor>
                      && (key = appliedSetId || key = otherSetId) then
@@ -1514,7 +1727,7 @@ type BranchMarkForRecomputeSiloTests() =
                     actual,
                     Is.EqualTo(
                         paths
-                        |> Array.map (fun p -> p, $"sha-{p}", $"blake-{p}")
+                        |> Array.map (fun p -> p, $"sha-{p}", PublicationFiles.digest p)
                     ),
                     $"{label} exact files"
                 )
@@ -2011,7 +2224,7 @@ type BranchMarkForRecomputeSiloTests() =
                         files,
                         Is.EqualTo(
                             [| "a.txt"; "b.txt"; "keep.txt" |]
-                            |> Array.map (fun path -> path, "sha-" + path, "blake-" + path)
+                            |> Array.map (fun path -> path, "sha-" + path, PublicationFiles.digest path)
                         )
                     )
 
@@ -2028,7 +2241,15 @@ type BranchMarkForRecomputeSiloTests() =
 
                         Assert.That(count, Is.EqualTo(if direct && id = bob then 0 else 1))
 
-                    Assert.That(fixture.Locations[fixture.OtherGrainId], Is.Not.EqualTo(fixture.Locations[fixture.AppliedGrainId]))
+                    let applied = fixture.Locations[fixture.AppliedGrainId]
+                    let other = fixture.Locations[fixture.OtherGrainId]
+                    Assert.That(other, Is.Not.EqualTo(applied))
+
+                    let identity (silo: SiloAddress) =
+                        Assert.That(silo.Endpoint.Address.Equals(IPAddress.Loopback), Is.True)
+                        $"127.0.0.1:{silo.Endpoint.Port}@{silo.Generation}"
+
+                    TestContext.Out.WriteLine($"Grace placement {identity applied} {identity other}")
                     TestContext.Out.WriteLine($"direct={direct} bobWins={bobWins} final={final.LatestPromotion.ReferenceId} files={serialize files}")
                 }),
             twoSilos = true

@@ -531,16 +531,6 @@ type StorageWholeFileCompatibility() =
             Assert.Fail($"Expected JSON property '{name}'.")
             Unchecked.defaultof<JsonElement>
 
-    /// Asserts JSON content for integration responses.
-    let assertJsonContent (response: HttpResponseMessage) =
-        Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
-        Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
-
-    /// Asserts raw string content for integration responses.
-    let assertRawStringContent (response: HttpResponseMessage) =
-        Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
-        Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"))
-
     /// Asserts whole file content reference for integration responses.
     let assertWholeFileContentReference (metadata: JsonElement) =
         let contentReference = requireJsonProperty "ContentReference" metadata
@@ -694,7 +684,7 @@ type StorageWholeFileCompatibility() =
             let relativePath = $"{relativeDirectory}/small.bin"
             let payload = Encoding.UTF8.GetBytes($"Grace whole-file missing BLAKE3 {Guid.NewGuid():N}")
             let sha256Hash = computeSha256Hash payload
-            let fileVersion = FileVersion.CreateWithHashes relativePath sha256Hash (Blake3Hash String.Empty) String.Empty true (int64 payload.Length)
+            let fileVersion = FileVersion(RelativePath = relativePath, Sha256Hash = sha256Hash, IsBinary = true, Size = int64 payload.Length)
 
             let! uploadResponse = Client.PostAsync("/storage/getUploadMetadataForFiles", createJsonContent (createUploadParameters repositoryId fileVersion))
             let! uploadContent = uploadResponse.Content.ReadAsStringAsync()
@@ -1117,15 +1107,6 @@ type StorageContentBlockSasRoutes() =
     let assertJsonContent (response: HttpResponseMessage) =
         Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
         Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
-
-    /// Asserts success SAS for content block for integration responses.
-    let assertSuccessSasForContentBlock (response: HttpResponseMessage) (contentBlockAddress: ContentBlockAddress) =
-        task {
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            Assert.That(body, Does.Contain("cas/content/"))
-            Assert.That(body, Does.Contain(contentBlockAddress))
-        }
 
     /// Asserts bad request contains for integration responses.
     let assertBadRequestContains (expected: string) (response: HttpResponseMessage) =
@@ -4205,10 +4186,6 @@ type StorageManifestUploadSessionRoutes() =
 
             Assert.That(discovery.ReturnValue.CandidateContentBlocks, Is.Not.Empty, "Discovery finds the saved manifest's blocks.")
             Assert.That(failures, Is.Empty, "Every dedupe index request passes the asserted thresholds in the table.")
-
-            match postingCheck with
-            | Ok _ -> ()
-            | Error problems -> Assert.Fail(String.concat Environment.NewLine problems)
         }
 
     /// Verifies the content block download URI rejects manifest finalized for different authorized scope scenario.

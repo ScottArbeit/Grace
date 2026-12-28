@@ -514,7 +514,7 @@ module CommandOutputContract =
             "admin.reminder.reschedule", typeof<string>
             "admin.reminder.update-time", typeof<string>
             "agent.add-summary", cliLocalResultType "Grace.CLI.Command.AgentCommand+AddSummaryResult"
-            "agent.bootstrap", typeof<Grace.Types.Automation.AgentSessionOperationResult>
+            "agent.bootstrap", typeof<Grace.CLI.Command.AgentGuide.BootstrapResult>
             "agent.work.start", typeof<Grace.Types.Automation.AgentSessionOperationResult>
             "agent.work.status", typeof<Grace.Types.Automation.AgentSessionOperationResult>
             "agent.work.stop", typeof<Grace.Types.Automation.AgentSessionOperationResult>
@@ -666,6 +666,8 @@ module CommandOutputContract =
             "review.open", typeof<Grace.Types.Review.ReviewNotes option>
             "review.report.export", typeof<Grace.CLI.Common.LocalOutputDto.ReviewReportExportDto>
             "review.report.show", typeof<Grace.SDK.ReviewReportResult>
+            "validation-result.record", typeof<Grace.Types.Validation.ValidationResultDto>
+            "validation-set.create", typeof<Grace.CLI.Command.ValidationCommand.CreateValidationSetResult>
             "watch", cliLocalResultType "Grace.CLI.Command.Watch+WatchCheckStatusDto"
             "webhook.create", typeof<Grace.Types.Webhooks.WebhookRule>
             "webhook.delete", typeof<Grace.Types.Webhooks.WebhookRule>

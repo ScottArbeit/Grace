@@ -60,9 +60,6 @@ module Constants =
         let OwnerName = "OwnerNameActor"
 
         [<Literal>]
-        let NamedSection = "NamedSectionActor"
-
-        [<Literal>]
         let PersonalAccessToken = "PersonalAccessTokenActor"
 
         [<Literal>]
@@ -150,9 +147,6 @@ module Constants =
 
         [<Literal>]
         let FileAppearance = "FileApp"
-
-        [<Literal>]
-        let NamedSection = "NamedSection"
 
         [<Literal>]
         let Organization = "Organization"

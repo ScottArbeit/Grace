@@ -6,7 +6,6 @@ open Grace.CLI.Services
 open Grace.CLI.Text
 open Grace.Shared
 open Grace.Shared.Client.Configuration
-open Grace.Shared.Converters
 open Grace.Shared.Resources.Text
 open Grace.Shared.Resources.Utilities
 open Grace.Types.Common
@@ -501,6 +500,8 @@ module GraceCommand =
                         "candidate"
                         "queue"
                         "promotion-set"
+                        "validation-set"
+                        "validation-result"
                         "approval"
                         "webhook"
                         "agent"
@@ -917,6 +918,8 @@ module GraceCommand =
             [| "webhook" |], (fun () -> WebhookCommand.Build)
             [| "approval" |], (fun () -> ApprovalCommand.Build)
             [| "promotion-set"; "prset" |], (fun () -> PromotionSetCommand.Build)
+            [| "validation-set" |], (fun () -> ValidationCommand.BuildValidationSet)
+            [| "validation-result" |], (fun () -> ValidationCommand.BuildValidationResult)
             [| "agent" |], (fun () -> AgentCommand.Build)
             [| "admin" |], (fun () -> Admin.Build)
             [| "authorize"; "authz" |], (fun () -> Access.Build)
