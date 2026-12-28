@@ -1239,26 +1239,15 @@ module BranchServerTestHelpers =
             let fileVersion =
                 FileVersion.CreateWithHashes relativePath (sha256Hex contentBytes) (blake3Hex contentBytes) String.Empty false (int64 contentBytes.Length)
 
-            let tempRoot = Path.Combine(Path.GetTempPath(), "grace-annotate-tests", Guid.NewGuid().ToString("N"))
-            let filePath = Path.Combine(tempRoot, relativePath.Replace('/', Path.DirectorySeparatorChar))
+            do! uploadFileToObjectStorageAsync repositoryId contentBytes fileVersion
 
-            Directory.CreateDirectory(Path.GetDirectoryName(filePath))
-            |> ignore
+            let directoryVersion = createRootDirectoryVersion repositoryId fileVersion
 
-            do! File.WriteAllTextAsync(filePath, content)
+            do! saveDirectoryVersionAsync repositoryId directoryVersion
+            do! saveBranchReferenceAsync repositoryId branch directoryVersion
 
-            try
-                do! uploadFileToObjectStorageAsync repositoryId contentBytes fileVersion
-
-                let directoryVersion = createRootDirectoryVersion repositoryId fileVersion
-
-                do! saveDirectoryVersionAsync repositoryId directoryVersion
-                do! saveBranchReferenceAsync repositoryId branch directoryVersion
-
-                let! savedBranch = getBranchAsync repositoryId $"{branch.BranchId}"
-                return savedBranch, fileVersion, savedBranch.LatestSave.ReferenceId
-            finally
-                if Directory.Exists(tempRoot) then Directory.Delete(tempRoot, true)
+            let! savedBranch = getBranchAsync repositoryId $"{branch.BranchId}"
+            return savedBranch, fileVersion, savedBranch.LatestSave.ReferenceId
         }
 
     /// Builds a deterministic dot root with child directory versions for integration setup fixture for the server integration branch assertions.
@@ -1600,35 +1589,6 @@ module BranchServerTestHelpers =
 
     /// Creates a real PAT for hosted public CLI command tests that configure authentication from the process environment.
     let createPublicCliTokenAsync () = createPersonalAccessTokenAsync ()
-
-    /// Gets first annotatable file from the running test server.
-    let getFirstAnnotatableFileAsync (repositoryId: string) (branch: Branch.BranchDto) =
-        task {
-            let parameters = Parameters.Branch.ListContentsParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryId
-            parameters.BranchId <- $"{branch.BranchId}"
-            parameters.ReferenceId <- $"{branch.BasedOn.ReferenceId}"
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = Client.PostAsync("/branch/listContents", createJsonContent parameters)
-            do! assertOk response
-            let! returnValue = deserializeContent<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> response
-
-            let fileVersion =
-                returnValue.ReturnValue
-                |> Array.collect (fun directoryVersionDto ->
-                    directoryVersionDto.DirectoryVersion.Files
-                    |> Seq.toArray)
-                |> Array.tryFind (fun fileVersion -> not fileVersion.IsBinary && fileVersion.Size > 0L)
-
-            match fileVersion with
-            | Some fileVersion -> return fileVersion
-            | None ->
-                Assert.Fail($"Repository {repositoryId} branch {branch.BranchId} did not expose a non-empty text file for annotate tests.")
-                return Unchecked.defaultof<FileVersion>
-        }
 
     /// Builds annotate parameters for route calls.
     let annotateParameters (repositoryId: string) (branch: Branch.BranchDto) (fileVersion: FileVersion) =
@@ -5926,7 +5886,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let branchId = repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
-            let fileVersion = FileVersion.CreateWithHashes "annotate/bad-parameters.fs" String.Empty "blake3" String.Empty false 1L
+            let fileVersion = FileVersion.CreateWithHashes "annotate/bad-parameters.fs" String.Empty (String.replicate 64 "a") String.Empty false 1L
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId branch fileVersion
             parameters.MaxReferences <- MaximumMaxReferences + 1
 
@@ -5946,7 +5906,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let branchId = repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
-            let fileVersion = FileVersion.CreateWithHashes "annotate/null-path.fs" String.Empty "blake3" String.Empty false 1L
+            let fileVersion = FileVersion.CreateWithHashes "annotate/null-path.fs" String.Empty (String.replicate 64 "a") String.Empty false 1L
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId branch fileVersion
             parameters.Path <- null
 
@@ -5981,7 +5941,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let branchId = repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
-            let fileVersion = FileVersion.CreateWithHashes "annotate/null-reference-types.fs" String.Empty "blake3" String.Empty false 1L
+            let fileVersion = FileVersion.CreateWithHashes "annotate/null-reference-types.fs" String.Empty (String.replicate 64 "a") String.Empty false 1L
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId branch fileVersion
 
             let json =
@@ -6371,7 +6331,9 @@ type BranchServer() =
                 BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent $"{newParent.BranchId}" String.Empty reusedCorrelationId
 
             Assert.That(status, Is.Not.EqualTo(HttpStatusCode.OK), body)
-            Assert.That(body, Does.Contain($"{child.BranchId}"), "The failure names the child that did not move.")
+            let error = deserialize<GraceError> body
+            Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.DuplicateCorrelationId))
+            Assert.That(body, Does.Not.Contain($"{child.BranchId}"), "The failure must not disclose the child that did not move.")
 
             let! parentAfterFailure = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId
             Assert.That(parentAfterFailure.DeletedAt, Is.EqualTo(None), "The Branch stays live.")
@@ -6462,7 +6424,9 @@ type BranchServer() =
                 BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent $"{newParent.BranchId}" String.Empty reusedCorrelationId
 
             Assert.That(status, Is.Not.EqualTo(HttpStatusCode.OK), body)
-            Assert.That(body, Does.Contain($"{stuckChild.BranchId}"), "The failure names the child that did not move.")
+            let error = deserialize<GraceError> body
+            Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.DuplicateCorrelationId))
+            Assert.That(body, Does.Not.Contain($"{stuckChild.BranchId}"), "The failure must not disclose the child that did not move.")
             Assert.That(body, Does.Not.Contain($"{movedChild.BranchId}"), "The failure does not name the child that moved.")
 
             let! parentAfterFailure = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId

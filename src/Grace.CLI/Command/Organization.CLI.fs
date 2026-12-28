@@ -33,8 +33,8 @@ module Organization =
     let private updateConfigurationForCommand configuration =
         try
             updateConfiguration configuration
-        with
-        | ex -> raise (ConfigurationWriteFailure ex)
+        with ex ->
+            raise (ConfigurationWriteFailure ex)
 
     /// Executes the common parameters command by binding ParseResult values to the SDK request and CLI output contract.
     type CommonParameters() =
@@ -112,14 +112,6 @@ module Organization =
             new Option<String>(OptionName.NewName, Required = true, Description = "The new name of the organization.", Arity = ArgumentArity.ExactlyOne)
 
         let force = new Option<bool>(OptionName.Force, Required = false, Description = "Delete even if there is data under this organization. [default: false]")
-
-        let includeDeleted =
-            new Option<bool>(
-                OptionName.IncludeDeleted,
-                [| "-d" |],
-                Required = false,
-                Description = "Include deleted organizations in the result. [default: false]"
-            )
 
         let deleteReason =
             new Option<String>(
@@ -230,10 +222,7 @@ module Organization =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if
-                        parseResult |> verbose
-                        && not (parseResult |> json)
-                    then
+                    if parseResult |> verbose && not (parseResult |> json) then
                         printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -247,14 +236,10 @@ module Organization =
                                 OwnerName = graceIds.OwnerName,
                                 OrganizationId = graceIds.OrganizationIdString,
                                 OrganizationName = graceIds.OrganizationName,
-                                IncludeDeleted = parseResult.GetValue(Options.includeDeleted),
                                 CorrelationId = getCorrelationId parseResult
                             )
 
-                        if
-                            parseResult |> hasOutput
-                            && not (parseResult |> json)
-                        then
+                        if parseResult |> hasOutput && not (parseResult |> json) then
                             let! result =
                                 progress
                                     .Columns(progressColumns)
@@ -280,10 +265,7 @@ module Organization =
                             match result with
                             | Ok graceReturnValue ->
                                 // renderOutput writes the JSON document, and Silent writes nothing.
-                                if
-                                    not (parseResult |> json)
-                                    && not (parseResult |> silent)
-                                then
+                                if not (parseResult |> json) && not (parseResult |> silent) then
                                     let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
                                     AnsiConsole.Write(jsonText)
                                     AnsiConsole.WriteLine()
@@ -292,8 +274,7 @@ module Organization =
                             | Error graceError -> return Error graceError |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -309,7 +290,9 @@ module Organization =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -344,8 +327,7 @@ module Organization =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -360,7 +342,9 @@ module Organization =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -395,8 +379,7 @@ module Organization =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -412,7 +395,9 @@ module Organization =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -447,8 +432,7 @@ module Organization =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -464,7 +448,9 @@ module Organization =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -499,8 +485,7 @@ module Organization =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -516,7 +501,9 @@ module Organization =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -552,8 +539,7 @@ module Organization =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -574,7 +560,9 @@ module Organization =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> CommonValidations
 
@@ -608,8 +596,7 @@ module Organization =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -647,7 +634,6 @@ module Organization =
 
         let getCommand =
             new Command("get", Description = "Gets details for the organization.")
-            |> addOption Options.includeDeleted
             |> addCommonOptions
 
         getCommand.Action <- new Get()

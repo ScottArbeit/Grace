@@ -36,8 +36,8 @@ module Owner =
     let private updateConfigurationForCommand configuration =
         try
             updateConfiguration configuration
-        with
-        | ex -> raise (ConfigurationWriteFailure ex)
+        with ex ->
+            raise (ConfigurationWriteFailure ex)
 
     /// Defines the options parsed by the owner command handlers.
     module private Options =
@@ -83,9 +83,6 @@ module Owner =
 
         let force = new Option<bool>(OptionName.Force, Required = false, Description = "Delete even if there is data under this owner. [default: false]")
 
-        let includeDeleted =
-            new Option<bool>(OptionName.IncludeDeleted, [| "-d" |], Required = false, Description = "Include deleted owners in the result. [default: false]")
-
         let deleteReason =
             new Option<String>(OptionName.DeleteReason, Required = true, Description = "The reason for deleting the owner.", Arity = ArgumentArity.ExactlyOne)
 
@@ -97,9 +94,7 @@ module Owner =
                 Arity = ArgumentArity.ZeroOrOne
             )
 
-    let ownerCommonValidations =
-        CommonValidations
-        >=> ``Either OwnerId or OwnerName must be provided``
+    let ownerCommonValidations = CommonValidations >=> ``Either OwnerId or OwnerName must be provided``
 
     /// Builds the owner create request from the single identity resolved for verbose output and server submission.
     let internal buildCreateParameters (graceIds: GraceIds) =
@@ -194,10 +189,7 @@ module Owner =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if
-                        parseResult |> verbose
-                        && not (parseResult |> json)
-                    then
+                    if parseResult |> verbose && not (parseResult |> json) then
                         printParseResult parseResult
 
                     let graceIds = parseResult |> getNormalizedIdsAndNames
@@ -209,14 +201,10 @@ module Owner =
                             Parameters.Owner.GetOwnerParameters(
                                 OwnerId = graceIds.OwnerIdString,
                                 OwnerName = graceIds.OwnerName,
-                                IncludeDeleted = parseResult.GetValue(Options.includeDeleted),
                                 CorrelationId = getCorrelationId parseResult
                             )
 
-                        if
-                            parseResult |> hasOutput
-                            && not (parseResult |> json)
-                        then
+                        if parseResult |> hasOutput && not (parseResult |> json) then
                             let! result =
                                 progress
                                     .Columns(progressColumns)
@@ -242,10 +230,7 @@ module Owner =
                             match result with
                             | Ok graceReturnValue ->
                                 // renderOutput writes the JSON document, and Silent writes nothing.
-                                if
-                                    not (parseResult |> json)
-                                    && not (parseResult |> silent)
-                                then
+                                if not (parseResult |> json) && not (parseResult |> silent) then
                                     let jsonText = JsonText(serialize graceReturnValue.ReturnValue)
                                     AnsiConsole.Write(jsonText)
                                     AnsiConsole.WriteLine()
@@ -254,8 +239,7 @@ module Owner =
                             | Error graceError -> return Error graceError |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -271,7 +255,9 @@ module Owner =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> ownerCommonValidations
 
@@ -341,7 +327,9 @@ module Owner =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> ownerCommonValidations
 
@@ -374,8 +362,7 @@ module Owner =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -391,7 +378,9 @@ module Owner =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> ownerCommonValidations
 
@@ -424,8 +413,7 @@ module Owner =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -441,7 +429,9 @@ module Owner =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> ownerCommonValidations
 
@@ -474,8 +464,7 @@ module Owner =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -491,7 +480,9 @@ module Owner =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> ownerCommonValidations
 
@@ -525,8 +516,7 @@ module Owner =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -542,7 +532,9 @@ module Owner =
         override this.InvokeAsync(parseResult: ParseResult, cancellationToken: CancellationToken) : Tasks.Task<int> =
             task {
                 try
-                    if parseResult |> verbose then printParseResult parseResult
+                    if parseResult |> verbose then
+                        printParseResult parseResult
+
                     let graceIds = parseResult |> getNormalizedIdsAndNames
                     let validateIncomingParameters = parseResult |> ownerCommonValidations
 
@@ -574,8 +566,7 @@ module Owner =
                             return result |> renderOutput parseResult
                     | Error error -> return Error error |> renderOutput parseResult
 
-                with
-                | ex ->
+                with ex ->
                     return
                         renderOutput
                             parseResult
@@ -584,10 +575,7 @@ module Owner =
 
     let Build =
         /// Adds options or child commands to a command definition.
-        let addCommonOptions (command: Command) =
-            command
-            |> addOption Options.ownerName
-            |> addOption Options.ownerId
+        let addCommonOptions (command: Command) = command |> addOption Options.ownerName |> addOption Options.ownerId
 
         // Create main command and aliases, if any.`
         let ownerCommand = new Command("owner", Description = "Create, change, or delete owner-level information.")
@@ -604,7 +592,6 @@ module Owner =
 
         let getCommand =
             new Command("get", Description = "Gets details for the owner.")
-            |> addOption Options.includeDeleted
             |> addCommonOptions
 
         getCommand.Action <- new Get()

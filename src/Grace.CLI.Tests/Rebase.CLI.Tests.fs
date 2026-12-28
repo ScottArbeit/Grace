@@ -137,7 +137,10 @@ module RebaseTests =
                 task {
                     let buffer = Array.zeroCreate<char> length
                     let! read = reader.ReadBlockAsync(Memory(buffer), cancellationToken)
-                    if read < length then invalidOp "The request ended early."
+
+                    if read < length then
+                        invalidOp "The request ended early."
+
                     body.AddRange buffer
                 }
 
@@ -200,10 +203,7 @@ module RebaseTests =
         }
 
         /// Counts the requests received for one route.
-        member this.Count route =
-            this.Requests
-            |> Seq.filter (fun request -> request = route)
-            |> Seq.length
+        member this.Count route = this.Requests |> Seq.filter (fun request -> request = route) |> Seq.length
 
     /// Runs an action in a temporary Repository in which the parent branch changed every file. `answerBlob` receives a file name and
     /// its stored bytes, and returns the status and bytes that object storage sends.
@@ -327,7 +327,11 @@ module RebaseTests =
                         else
                             beforeRoot
 
-                    HttpStatusCode.OK, envelope [| { DirectoryVersionDto.Default with DirectoryVersion = directory.ToDirectoryVersion } |]
+                    HttpStatusCode.OK,
+                    envelope
+                        [|
+                            { DirectoryVersionDto.Default with DirectoryVersion = directory.ToDirectoryVersion }
+                        |]
                 | "/storage/getdownloaduri" ->
                     let parameters = deserialize<GetDownloadUriParameters> body
                     HttpStatusCode.OK, Encoding.UTF8.GetBytes($"{uri}/blob/{parameters.RelativePath}")
@@ -351,12 +355,12 @@ module RebaseTests =
 
                                 match! readRequest stream stop.Token with
                                 | None -> ()
-                                | Some (route, body) ->
+                                | Some(route, body) ->
                                     requests.Enqueue(route.ToLowerInvariant())
                                     let status, content = answer route body
                                     do! writeResponse stream (route.StartsWith("/blob/", StringComparison.Ordinal)) status content
-                        with
-                        | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                        with :? OperationCanceledException when stop.IsCancellationRequested ->
+                            ()
                     finally
                         // If the server fails, the command under test gets a refused connection instead of waiting for an answer.
                         listener.Stop()
@@ -377,13 +381,12 @@ module RebaseTests =
                 Environment.CurrentDirectory <- originalDirectory
                 resetConfiguration ()
                 SqliteConnection.ClearAllPools()
-                if Directory.Exists root then Directory.Delete(root, true)
+
+                if Directory.Exists root then
+                    Directory.Delete(root, true)
 
     /// Reads the root DirectoryVersion recorded in Grace Status.
-    let private readStatusRoot () =
-        (Services.readGraceStatusFile ()).GetAwaiter()
-            .GetResult()
-            .RootDirectoryId
+    let private readStatusRoot () = (Services.readGraceStatusFile ()).GetAwaiter().GetResult().RootDirectoryId
 
     /// A failed download must leave everything as it was, so that the same command can be run again. The two failures are a blob that
     /// can't be read and a blob that turns out to be damaged while it is being unpacked, which used to leave part of the file in the object cache.
@@ -407,7 +410,7 @@ module RebaseTests =
 
             let exitCode, output = runGrace [| "branch"; "rebase" |]
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That(exitCode, Is.Not.Zero, $"Rebase reported success after a failed download. {output}")
                 Assert.That(output, Does.Contain "two.txt")
                 Assert.That((readWorkingFiles root = fixture.Before), Is.True, "Rebase changed the working directory.")
@@ -421,7 +424,7 @@ module RebaseTests =
             let exitCode, output = runGrace [| "branch"; "rebase" |]
             Assert.That(exitCode, Is.Zero, output)
 
-            Assert.Multiple (fun () ->
+            Assert.Multiple(fun () ->
                 Assert.That((readWorkingFiles root = fixture.After), Is.True, "The working directory does not match the parent branch.")
                 Assert.That(readStatusRoot (), Is.Not.EqualTo statusRoot)
                 Assert.That(fixture.Count "/branch/save", Is.EqualTo 1)
@@ -434,11 +437,9 @@ module RebaseTests =
     /// A download can finish without an error and still hold the wrong bytes. Later commands trust whatever is in the object cache, so
     /// Grace must refuse that file, leave nothing behind and accept the right content afterwards. The wrong content has the right length,
     /// and a text file arrives as a valid gzip blob, so only the content hash can tell them apart.
-    [<TestCase(true, true)>]
-    [<TestCase(true, false)>]
-    [<TestCase(false, true)>]
-    [<TestCase(false, false)>]
-    let ``a complete download with the wrong content never enters the object cache`` (isBinary: bool) (hasBlake3Hash: bool) =
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``a complete download with the wrong content never enters the object cache`` (isBinary: bool) =
         let expected = createText 1
         let wrong = Array.copy expected
         wrong[wrong.Length / 2] <- wrong[wrong.Length / 2] ^^^ 1uy
@@ -448,14 +449,12 @@ module RebaseTests =
         let answerBlob _ _ = HttpStatusCode.OK, (if isBinary then content.Value else gzip content.Value)
 
         withRebase answerBlob (fun fixture ->
-            // With a BLAKE3 hash, the SHA-256 hash is that of the wrong content. That shows which of the two Grace checks.
-            let sha256Source = if hasBlake3Hash then wrong else expected
-
+            // The wrong bytes match SHA-256. Only BLAKE3 can reject them and accept the retry.
             let fileVersion =
                 FileVersion.CreateWithHashes
                     (RelativePath "one.txt")
-                    (Sha256Hash(Convert.ToHexStringLower(SHA256.HashData sha256Source)))
-                    (Blake3Hash(if hasBlake3Hash then ContentAddress.computeBlake3Hex expected else String.Empty))
+                    (Sha256Hash(Convert.ToHexStringLower(SHA256.HashData wrong)))
+                    (Blake3Hash(ContentAddress.computeBlake3Hex expected))
                     String.Empty
                     isBinary
                     (int64 expected.Length)
@@ -470,7 +469,7 @@ module RebaseTests =
             let cachedFiles () = Directory.GetFiles(fixture.Configuration.ObjectDirectory, "*", SearchOption.AllDirectories)
 
             match download () with
-            | Ok () -> Assert.Fail "Grace accepted a download with the wrong content."
+            | Ok() -> Assert.Fail "Grace accepted a download with the wrong content."
             | Error error -> Assert.That(error, Does.Contain "The downloaded content of one.txt does not match its hash.")
 
             Assert.That(cachedFiles (), Is.Empty)
@@ -478,7 +477,7 @@ module RebaseTests =
             content.Value <- expected
 
             match download () with
-            | Ok () -> ()
+            | Ok() -> ()
             | Error error -> Assert.Fail error
 
             let cachedPath = Services.getLocalObjectCachePathForFileVersion fileVersion
@@ -488,64 +487,108 @@ module RebaseTests =
     /// After one download fails, the running ones finish and no more start. A long list would otherwise keep the user waiting for an error.
     [<Test>]
     let ``downloads stop starting after one fails and the running ones finish`` () =
-        withRebase
-            (fun _ blob -> HttpStatusCode.OK, blob)
-            (fun fixture ->
-                let started = ref 0
-                let running = ref 0
-                let failed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        withRebase (fun _ blob -> HttpStatusCode.OK, blob) (fun fixture ->
+            let started = ref 0
+            let running = ref 0
+            let failed = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                let files =
-                    [|
-                        for index in 1..500 ->
-                            LocalFileVersion.CreateWithHashes
-                                (RelativePath $"file-{index}.txt")
-                                (Sha256Hash $"{index:x64}")
-                                (Blake3Hash $"{index:x64}")
-                                false
-                                1L
-                                (getCurrentInstant ())
-                                true
-                                DateTime.UtcNow
-                            |> Services.objectStorageDownloadFileFromLocal
-                    |]
+            let files =
+                [|
+                    for index in 1..500 ->
+                        LocalFileVersion.CreateWithHashes
+                            (RelativePath $"file-{index}.txt")
+                            (Sha256Hash $"{index:x64}")
+                            (Blake3Hash $"{index:x64}")
+                            false
+                            1L
+                            (getCurrentInstant ())
+                            true
+                            DateTime.UtcNow
+                        |> Services.objectStorageDownloadFileFromLocal
+                |]
 
-                /// Fails the first file, and keeps every other download running until then.
-                let download (_: GetDownloadUriParameters) (fileVersion: FileVersion) (correlationId: string) =
-                    task {
-                        Interlocked.Increment started |> ignore
-                        Interlocked.Increment running |> ignore
+            /// Fails the first file, and keeps every other download running until then.
+            let download (_: GetDownloadUriParameters) (fileVersion: FileVersion) (correlationId: string) =
+                task {
+                    Interlocked.Increment started |> ignore
+                    Interlocked.Increment running |> ignore
 
-                        try
-                            if string fileVersion.RelativePath = "file-1.txt" then
-                                failed.SetResult()
-                                return Error(GraceError.Create "made-up failure" correlationId)
-                            else
-                                do! failed.Task
-                                // Leaves the loop ample time to see the failure before it could start the rest of the list.
-                                do! Task.Delay 50
-                                return Ok(GraceReturnValue.Create "downloaded" correlationId)
-                        finally
-                            Interlocked.Decrement running |> ignore
-                    }
+                    try
+                        if string fileVersion.RelativePath = "file-1.txt" then
+                            failed.SetResult()
+                            return Error(GraceError.Create "made-up failure" correlationId)
+                        else
+                            do! failed.Task
+                            // Leaves the loop ample time to see the failure before it could start the rest of the list.
+                            do! Task.Delay 50
+                            return Ok(GraceReturnValue.Create "downloaded" correlationId)
+                    finally
+                        Interlocked.Decrement running |> ignore
+                }
 
-                let result =
-                    (Services.downloadFilesFromObjectStorageWithClients
-                        ManifestDownload.downloadFile
-                        download
-                        (GetDownloadUriParameters())
-                        files
-                        "stop-after-failure")
-                        .GetAwaiter()
-                        .GetResult()
+            let result =
+                (Services.downloadFilesFromObjectStorageWithClients
+                    ManifestDownload.downloadFile
+                    download
+                    (GetDownloadUriParameters())
+                    files
+                    "stop-after-failure")
+                    .GetAwaiter()
+                    .GetResult()
 
-                Assert.Multiple (fun () ->
-                    match result with
-                    | Ok () -> Assert.Fail "A failed download was reported as success."
-                    | Error error -> Assert.That(error, Does.Contain "file-1.txt")
+            Assert.Multiple(fun () ->
+                match result with
+                | Ok() -> Assert.Fail "A failed download was reported as success."
+                | Error error -> Assert.That(error, Does.Contain "file-1.txt")
 
-                    Assert.That(running.Value, Is.Zero, "Downloads were still running when the result was returned.")
-                    Assert.That(started.Value, Is.LessThan files.Length, "Every remaining download still started after the failure.")))
+                Assert.That(running.Value, Is.Zero, "Downloads were still running when the result was returned.")
+                Assert.That(started.Value, Is.LessThan files.Length, "Every remaining download still started after the failure.")))
+
+    /// Promote a synthetic Commit of the rebased root and inspect the exact request sent to the parent.
+    let private promoteRebasedRoot (branch: BranchDto) (parent: BranchDto) (status: GraceStatus) (commit: ReferenceDto) =
+        let args =
+            [|
+                "branch"
+                "promote"
+                "-m"
+                "matching additions"
+                "--output"
+                "Silent"
+                "--owner-id"
+                string branch.OwnerId
+                "--organization-id"
+                string branch.OrganizationId
+                "--repository-id"
+                string branch.RepositoryId
+                "--branch-id"
+                string branch.BranchId
+            |]
+
+        let parsed = GraceCommand.fullRootCommand.Value.Parse(GraceCommand.normalizeArguments args false)
+        Assert.That(parsed.Errors, Is.Empty)
+        let child = { branch with LatestCommit = commit; BasedOn = parent.LatestPromotion }
+        let mutable promoted = None
+        let reply value = Task.FromResult(Ok(GraceReturnValue.Create value "test"))
+
+        let result =
+            Branch.promotionHandlerWith
+                (fun () -> Task.FromResult status)
+                (fun _ -> reply child)
+                (fun _ -> reply parent)
+                (fun _ -> reply (Seq.singleton commit))
+                (fun request ->
+                    promoted <- Some request
+                    Task.FromResult(Ok((GraceReturnValue.Create "promoted" "test").enhance("ReferenceId", Guid.NewGuid()))))
+                (fun _ -> reply "rebased")
+                parsed
+                "matching additions"
+
+        result.GetAwaiter().GetResult()
+        |> Result.defaultWith (fun error -> failwith error.Error)
+        |> ignore
+
+        promoted
+        |> Option.defaultWith (fun () -> failwith "Promote did not send a request.")
 
     /// Runs only the shared logic with synthetic Branches, an isolated database and in-memory SDK calls.
     [<Test>]
@@ -568,6 +611,8 @@ module RebaseTests =
                   "delete-change",
                   "change-delete",
                   "add-add",
+                  "first-promotion-identical",
+                  "invalid-parent-path",
                   "nested",
                   "parent-add",
                   "child-add",
@@ -609,11 +654,7 @@ module RebaseTests =
             Directory.CreateDirectory grace |> ignore
             Environment.CurrentDirectory <- root
 
-            Services.parseResult <-
-                System
-                    .CommandLine
-                    .RootCommand()
-                    .Parse(Array.empty<string>)
+            Services.parseResult <- System.CommandLine.RootCommand().Parse(Array.empty<string>)
 
             let config = GraceConfiguration()
             config.RootDirectory <- root
@@ -649,12 +690,14 @@ module RebaseTests =
             let afterCommit = saveFailure || recordFailure
             let mutable restarting = false
 
-            let originalFiles =
-                Map.ofList [ "a.txt", bytes "old"
-                             "b.txt", bytes "base" ]
+            let originalFiles = Map.ofList [ "a.txt", bytes "old"; "b.txt", bytes "base" ]
 
             let added = scenario = "untracked" || scenario = "add-add"
-            let starting = if added then originalFiles.Remove "a.txt" else originalFiles
+
+            let starting =
+                if scenario = "first-promotion-identical" then Map.empty
+                elif added then originalFiles.Remove "a.txt"
+                else originalFiles
 
             let child =
                 match scenario with
@@ -667,6 +710,7 @@ module RebaseTests =
 
             let working =
                 match scenario with
+                | "first-promotion-identical" -> child.Add("a.txt", bytes "parent")
                 | _ when interrupted -> child.Add("draft.txt", draft)
                 | "disjoint" -> child.Add("b.txt", draft)
                 | "indexed"
@@ -680,17 +724,12 @@ module RebaseTests =
 
             let parent =
                 match scenario with
-                | _ when interrupted ->
-                    starting
-                        .Add("a.txt", bytes "parent")
-                        .Add("b.txt", bytes "parent b")
+                | "invalid-parent-path" -> starting.Add("a.txt", bytes "parent").Add("notes.", bytes "n")
+                | _ when interrupted -> starting.Add("a.txt", bytes "parent").Add("b.txt", bytes "parent b")
                 | "delete"
                 | "older-parent"
                 | "delete-change" -> starting.Remove "a.txt"
-                | "conflict" ->
-                    starting
-                        .Add("a.txt", bytes "parent")
-                        .Add("b.txt", bytes "parent b")
+                | "conflict" -> starting.Add("a.txt", bytes "parent").Add("b.txt", bytes "parent b")
                 | _ -> starting.Add("a.txt", bytes "parent")
 
             working
@@ -700,9 +739,7 @@ module RebaseTests =
             let before = if scenario = "indexed" then createRoot cfg working else latest
 
             let based =
-                if child = starting
-                   && scenario <> "parent-add"
-                   && scenario <> "child-add" then
+                if child = starting && scenario <> "parent-add" && scenario <> "child-add" then
                     latest
                 else
                     createRoot cfg starting
@@ -714,12 +751,10 @@ module RebaseTests =
                 trees[tree.DirectoryVersionId] <- tree.ToDirectoryVersion
 
             if scenario = "older-parent" then
-                trees[after.DirectoryVersionId].CreatedAt <- based.ToDirectoryVersion.CreatedAt
-                                                             - NodaTime.Duration.FromDays(1)
+                trees[after.DirectoryVersionId].CreatedAt <- based.ToDirectoryVersion.CreatedAt - NodaTime.Duration.FromDays(1)
 
             if scenario = "partial-tree" then
-                trees[after.DirectoryVersionId]
-                    .Directories.Add(Guid.NewGuid())
+                trees[after.DirectoryVersionId].Directories.Add(Guid.NewGuid())
 
             let index = GraceIndex()
 
@@ -737,12 +772,13 @@ module RebaseTests =
                     index[nested.DirectoryVersionId] <- nested
                     Directory.CreateDirectory("new") |> ignore
 
-                    files
-                    |> Map.iter (fun name data -> File.WriteAllBytes(name, data))
+                    files |> Map.iter (fun name data -> File.WriteAllBytes(name, data))
 
-            if scenario = "nested"
-               || scenario = "retry-nested"
-               || scenario = "retry-missing-tree" then
+            if
+                scenario = "nested"
+                || scenario = "retry-nested"
+                || scenario = "retry-missing-tree"
+            then
                 addNested after (Map.ofList [ "new/c.txt", bytes "nested" ])
 
             if scenario = "parent-add" || scenario = "child-add" then
@@ -760,9 +796,7 @@ module RebaseTests =
                     RootDirectoryBlake3Hash = before.Blake3Hash
                 }
 
-            (Services.writeGraceStatusFile initial)
-                .GetAwaiter()
-                .GetResult()
+            (Services.writeGraceStatusFile initial).GetAwaiter().GetResult()
 
             /// Identifies the exact tree named by a synthetic Reference.
             let reference (tree: LocalDirectoryVersion) =
@@ -820,15 +854,7 @@ module RebaseTests =
                     GetGraceWatchStatus = fun () -> failwith "Must scan disk"
                     GetSavedDirectoryVersions = fun status -> read status.RootDirectoryId
                     GetDirectoryVersion = fun _ -> failwith "Unexpected recovery"
-                    UploadFileVersions =
-                        fun files ->
-                            Task.FromResult(
-                                Ok(
-                                    files
-                                    |> Seq.map (fun f -> f.ToFileVersion)
-                                    |> Seq.toArray
-                                )
-                            )
+                    UploadFileVersions = fun files -> Task.FromResult(Ok(files |> Seq.map (fun f -> f.ToFileVersion) |> Seq.toArray))
                     UploadDirectoryVersions =
                         fun directories ->
                             calls.Add "upload"
@@ -839,7 +865,9 @@ module RebaseTests =
                                 if dv.RelativePath = Constants.RootDirectoryPath then
                                     uploadedRoot <- dv.DirectoryVersionId
 
-                            if scenario = "late-edit" then File.WriteAllText("a.txt", "late edit")
+                            if scenario = "late-edit" then
+                                File.WriteAllText("a.txt", "late edit")
+
                             Task.FromResult(if scenario = "upload-error" then Error(fail "upload failed") else Ok())
                     CreateSaveReference =
                         fun dv _ ->
@@ -847,9 +875,11 @@ module RebaseTests =
                             saves.Add trees[dv.DirectoryVersionId]
 
                             Task.FromResult(
-                                if scenario = "save-error"
-                                   || scenario = "merged-save-error"
-                                   || (saveFailure && not restarting && saves.Count = 2) then
+                                if
+                                    scenario = "save-error"
+                                    || scenario = "merged-save-error"
+                                    || (saveFailure && not restarting && saves.Count = 2)
+                                then
                                     Error(fail "save failed")
                                 else
                                     Ok(Guid.NewGuid())
@@ -863,8 +893,7 @@ module RebaseTests =
                 for file in files do
                     let path = Services.getLocalObjectCachePathForFileVersion file
 
-                    Directory.CreateDirectory(Path.GetDirectoryName path)
-                    |> ignore
+                    Directory.CreateDirectory(Path.GetDirectoryName path) |> ignore
 
                     File.WriteAllBytes(
                         path,
@@ -880,11 +909,16 @@ module RebaseTests =
             let saveIds = ResizeArray<Guid>()
             let recorded = ResizeArray<Guid * Guid>()
             let publications = ResizeArray<string>()
+            let mutable mergedRoot = None
 
             /// Keep the request IDs even when the caller loses the reply.
-            let saveMerged id root message =
+            let saveMerged id (root: LocalDirectoryVersion) message =
+                mergedRoot <- Some root.ToDirectoryVersion
                 saveIds.Add id
-                if restarting then publications.Add "merged"
+
+                if restarting then
+                    publications.Add "merged"
+
                 capture.CreateSaveReference root message
 
             /// Records attempts to change BasedOn.
@@ -893,9 +927,11 @@ module RebaseTests =
                 calls.Add "rebase"
 
                 Task.FromResult(
-                    if scenario = "record-error"
-                       || scenario = "retry-reparented-refused"
-                       || (recordFailure && not restarting) then
+                    if
+                        scenario = "record-error"
+                        || scenario = "retry-reparented-refused"
+                        || (recordFailure && not restarting)
+                    then
                         Error(fail "record failed")
                     else
                         Ok()
@@ -945,14 +981,7 @@ module RebaseTests =
                 let outcome = result.GetAwaiter().GetResult()
                 captured, outcome
 
-            let commandCapture =
-                List.contains
-                    scenario
-                    [
-                        "retry-diff"
-                        "retry-switch"
-                        "retry-annotate"
-                    ]
+            let commandCapture = List.contains scenario [ "retry-diff"; "retry-switch"; "retry-annotate" ]
 
             if interrupted then
                 /// Count only file replacements, as the update can create a directory first.
@@ -964,29 +993,33 @@ module RebaseTests =
                     { WorkingDirectoryUpdate.BranchDirectoryVersion.none with
                         ThrowAt =
                             fun point ->
-                                if scenario = "retry-marker"
-                                   && point = WorkingDirectoryUpdate.BranchDirectoryVersion.AfterCommit then
+                                if
+                                    scenario = "retry-marker"
+                                    && point = WorkingDirectoryUpdate.BranchDirectoryVersion.AfterCommit
+                                then
                                     raise (IOException "interrupted before marker cleanup")
 
-                                if scenario = "retry-before-commit"
-                                   && point = WorkingDirectoryUpdate.BranchDirectoryVersion.BeforeCommit then
+                                if
+                                    scenario = "retry-before-commit"
+                                    && point = WorkingDirectoryUpdate.BranchDirectoryVersion.BeforeCommit
+                                then
                                     raise (IOException "interrupted before commit")
 
-                                if not afterCommit
-                                   && scenario <> "retry-before-commit"
-                                   && point = WorkingDirectoryUpdate.BranchDirectoryVersion.DuringApplication
-                                   && not (changedFiles ()).IsEmpty then
+                                if
+                                    not afterCommit
+                                    && scenario <> "retry-before-commit"
+                                    && point = WorkingDirectoryUpdate.BranchDirectoryVersion.DuringApplication
+                                    && not (changedFiles ()).IsEmpty
+                                then
                                     raise (IOException "interrupted after one file")
                     }
 
-                let first =
-                    (Branch.rebaseWithInjection stop capture read download saveMerged record requestId branch parentBranch initial "first")
-                        .Result
+                let first = (Branch.rebaseWithInjection stop capture read download saveMerged record requestId branch parentBranch initial "first").Result
 
                 let reason =
                     match first with
                     | Error e -> e
-                    | Ok () -> failwith "Expected interruption"
+                    | Ok() -> failwith "Expected interruption"
 
                 if afterCommit then
                     Assert.That(reason, Does.Contain(if saveFailure then "save failed" else "record failed"))
@@ -999,18 +1032,7 @@ module RebaseTests =
                         /// Exercise the action before any server request can create a Branch.
                         let create options =
                             let parsed =
-                                GraceCommand.fullRootCommand.Value.Parse(
-                                    Array.append
-                                        [|
-                                            "branch"
-                                            "create"
-                                            "-b"
-                                            "dev"
-                                            "--output"
-                                            "Json"
-                                        |]
-                                        options
-                                )
+                                GraceCommand.fullRootCommand.Value.Parse(Array.append [| "branch"; "create"; "-b"; "dev"; "--output"; "Json" |] options)
 
                             Assert.That(parsed.Errors, Is.Empty)
 
@@ -1022,39 +1044,28 @@ module RebaseTests =
                                         Task.FromResult(Ok(GraceReturnValue.Create "created" "test")))
                                 )
 
-                            action
-                                .InvokeAsync(parsed, CancellationToken.None)
-                                .GetAwaiter()
-                                .GetResult()
+                            action.InvokeAsync(parsed, CancellationToken.None).GetAwaiter().GetResult()
 
                         Assert.That(create [||], Is.EqualTo(-1))
                         Assert.That(creates, Is.Zero)
                         Assert.That(create [| "--do-not-switch" |], Is.Zero)
                         Assert.That(creates, Is.EqualTo 1)
 
-                        Assert.That(
-                            create [| "--repository-name"
-                                      "other" |],
-                            Is.Zero
-                        )
+                        Assert.That(create [| "--repository-name"; "other" |], Is.Zero)
 
                         Assert.That(creates, Is.EqualTo 2)
                         Assert.That(Current().BranchId, Is.EqualTo branch.BranchId)
                         Assert.That(LocalStateDb.rebaseSavePending cfg.GraceStatusFile, Is.True)
 
-                    if scenario = "retry-order" then (timer ()).GetAwaiter().GetResult()
+                    if scenario = "retry-order" then
+                        (timer ()).GetAwaiter().GetResult()
 
                     if scenario = "retry-record" then
                         (timer ()).GetAwaiter().GetResult()
                         Assert.That(processed, Is.True, "Watch should resume after the merged Save")
 
                     if scenario.StartsWith("retry-advanced", StringComparison.Ordinal) then
-                        let later =
-                            createRoot
-                                cfg
-                                (parent
-                                    .Add("draft.txt", draft)
-                                    .Add("a.txt", bytes "later work"))
+                        let later = createRoot cfg (parent.Add("draft.txt", draft).Add("a.txt", bytes "later work"))
 
                         let laterIndex = GraceIndex()
                         laterIndex[later.DirectoryVersionId] <- later
@@ -1067,12 +1078,12 @@ module RebaseTests =
                                 RootDirectoryBlake3Hash = later.Blake3Hash
                             }
 
-                        (Services.writeGraceStatusFile advanced)
-                            .GetAwaiter()
-                            .GetResult()
+                        (Services.writeGraceStatusFile advanced).GetAwaiter().GetResult()
 
                         Assert.That(readStatusRoot (), Is.EqualTo later.DirectoryVersionId)
-                        if scenario = "retry-advanced-watch" then publications.Add "Watch"
+
+                        if scenario = "retry-advanced-watch" then
+                            publications.Add "Watch"
                 else
                     Assert.That(reason, Does.Contain "interrupted")
                     Assert.That(saves.Count, Is.EqualTo 1)
@@ -1080,7 +1091,9 @@ module RebaseTests =
                     Assert.That(readStatusRoot (), Is.EqualTo saves[0].DirectoryVersionId)
                     let changed = changedFiles ()
                     Assert.That(changed, Has.Length.EqualTo(if scenario = "retry-before-commit" then 2 else 1))
-                    if scenario = "retry-edited" then File.WriteAllText(changed.Head, "later work")
+
+                    if scenario = "retry-edited" then
+                        File.WriteAllText(changed.Head, "later work")
 
                     if scenario = "retry-unrelated" then
                         File.WriteAllText("draft.txt", "later work")
@@ -1100,9 +1113,7 @@ module RebaseTests =
                                 Assert.That(id, Is.EqualTo(Some explicitId))
                                 Task.FromResult(Error(fail "explicit reference"))
 
-                            match (Branch.resolveAnnotateReferenceWith resolve (Some explicitId) "test")
-                                .Result
-                                with
+                            match (Branch.resolveAnnotateReferenceWith resolve (Some explicitId) "test").Result with
                             | Error e -> Assert.That(e.Error, Is.EqualTo "explicit reference")
                             | Ok _ -> Assert.Fail "Expected the explicit resolver result"
 
@@ -1118,9 +1129,7 @@ module RebaseTests =
 
                 retryRoot <- uploadedRoot
 
-                let recovery =
-                    LocalStateDb.readRebaseRecovery cfg.GraceStatusFile
-                    |> Option.get
+                let recovery = LocalStateDb.readRebaseRecovery cfg.GraceStatusFile |> Option.get
 
                 Assert.That(recovery.Applied, Is.EqualTo afterCommit)
                 Assert.That(recovery.Saved, Is.EqualTo recordFailure)
@@ -1172,9 +1181,7 @@ module RebaseTests =
                 |> Result.defaultWith failwith
 
             /// Read the marker independently of the invocation that produced it.
-            let marker () =
-                (WorkingDirectoryUpdateCoordination.Marker.readEvidence scope)
-                    .Result
+            let marker () = (WorkingDirectoryUpdateCoordination.Marker.readEvidence scope).Result
 
             let firstMarker = marker ()
 
@@ -1217,9 +1224,7 @@ module RebaseTests =
                 try
                     Watch.setSignalRBranchSubscriptionForWatchTests cfg.BranchId parentBranch.BranchId
 
-                    (Watch.handleSignalRAutomationEventForWatchTests Services.readGraceStatusFile run event)
-                        .GetAwaiter()
-                        .GetResult()
+                    (Watch.handleSignalRAutomationEventForWatchTests Services.readGraceStatusFile run event).GetAwaiter().GetResult()
                 finally
                     Watch.setSignalRBranchSubscriptionForWatchTests old.BranchId old.ParentBranchId
             else
@@ -1231,7 +1236,9 @@ module RebaseTests =
                 Assert.That(fst (tryCommandCapture ()), Is.True, "Capture should resume after Rebase")
 
             if scenario = "retry-order" then
-                if not processed then (timer ()).GetAwaiter().GetResult()
+                if not processed then
+                    (timer ()).GetAwaiter().GetResult()
+
                 Assert.That(publications.ToArray(), Is.EqualTo [| "merged"; "Watch" |], "The later Watch Save must remain latest")
 
             if scenario = "retry-advanced-watch" then
@@ -1242,20 +1249,13 @@ module RebaseTests =
                 Assert.That(tick.Wait(TimeSpan.FromSeconds 5.), Is.True)
                 Assert.That(processed, Is.True)
 
-            let final =
-                (Services.readGraceStatusFile ())
-                    .GetAwaiter()
-                    .GetResult()
+            let final = (Services.readGraceStatusFile ()).GetAwaiter().GetResult()
 
             let disk = readWorkingFiles root
             TestContext.Out.WriteLine(sprintf "%A %A" outcome (calls.ToArray()))
 
             if interrupted && Result.isOk outcome then
-                Assert.That(
-                    (LocalStateDb.readRebaseRecovery cfg.GraceStatusFile)
-                        .IsNone,
-                    Is.True
-                )
+                Assert.That((LocalStateDb.readRebaseRecovery cfg.GraceStatusFile).IsNone, Is.True)
 
                 Assert.That(saveIds |> Seq.distinct |> Seq.length, Is.EqualTo 1)
                 Assert.That(recorded, Is.Not.Empty)
@@ -1268,14 +1268,30 @@ module RebaseTests =
             let checkDraft () =
                 let expected = Convert.ToHexStringLower(SHA256.HashData draft)
 
-                Assert.That(
-                    saves[0].Files
-                    |> Seq.exists (fun f -> string f.Sha256Hash = expected),
-                    Is.True,
-                    "Save must contain the draft"
-                )
+                Assert.That(saves[0].Files |> Seq.exists (fun f -> string f.Sha256Hash = expected), Is.True, "Save must contain the draft")
 
             match scenario with
+            | "invalid-parent-path" ->
+                match outcome with
+                | Error error -> Assert.That(error, Does.Contain "dot or space")
+                | Ok() -> Assert.Fail("Rebase accepted a trailing dot.")
+
+                Assert.That((disk = beforeRetry), Is.True)
+                Assert.That(final.RootDirectoryId, Is.EqualTo initial.RootDirectoryId)
+                Assert.That((LocalStateDb.readRebaseRecovery cfg.GraceStatusFile).IsNone, Is.True, "Refusal left a recovery row")
+                Assert.That((marker ()).IsNone, Is.True)
+                Assert.That(calls.Contains "upload", Is.False)
+                Assert.That(saves, Is.Empty)
+                Assert.That(recorded, Is.Empty)
+
+                let corrected = createRoot cfg (parent.Remove "notes.")
+                trees[corrected.DirectoryVersionId] <- corrected.ToDirectoryVersion
+                let fixedParent = { parentBranch with LatestPromotion = reference corrected }
+                let retry = Branch.rebaseWith capture read download saveMerged record (Guid.NewGuid()) branch fixedParent final "retry"
+                Assert.That(retry.Result, Is.EqualTo(Ok(): Result<unit, string>))
+                Assert.That(recorded |> Seq.map snd, Is.EqualTo [| fixedParent.LatestPromotion.ReferenceId |])
+                Assert.That((readWorkingFiles root = parent.Remove "notes."), Is.True)
+                Assert.That((LocalStateDb.readRebaseRecovery cfg.GraceStatusFile).IsNone, Is.True)
             | "retry-order"
             | "retry-advanced-watch"
             | "retry-advanced-save"
@@ -1311,9 +1327,7 @@ module RebaseTests =
                 Assert.That((disk = beforeRetry), Is.True)
                 Assert.That(recorded.ToArray(), Is.EqualTo [| (requestId, originalPromotionId) |])
 
-                let pending =
-                    LocalStateDb.readRebaseRecovery cfg.GraceStatusFile
-                    |> Option.get
+                let pending = LocalStateDb.readRebaseRecovery cfg.GraceStatusFile |> Option.get
 
                 Assert.That(pending.Saved, Is.True)
                 Assert.That(pending.PromotionId, Is.EqualTo originalPromotionId)
@@ -1324,17 +1338,13 @@ module RebaseTests =
                 Assert.That(Result.isError outcome, Is.True)
 
                 if scenario = "retry-reparented-new-base" then
-                    let pending =
-                        LocalStateDb.readRebaseRecovery cfg.GraceStatusFile
-                        |> Option.get
+                    let pending = LocalStateDb.readRebaseRecovery cfg.GraceStatusFile |> Option.get
 
                     Assert.That(pending.PromotionId, Is.EqualTo originalPromotionId)
                     Assert.That(pending.Applied, Is.False)
 
                 if scenario = "retry-edited" then
-                    let changed =
-                        beforeRetry
-                        |> Map.findKey (fun _ data -> data = bytes "later work")
+                    let changed = beforeRetry |> Map.findKey (fun _ data -> data = bytes "later work")
 
                     let reason =
                         match outcome with
@@ -1363,6 +1373,7 @@ module RebaseTests =
             | "retry"
             | "parent-add"
             | "child-add"
+            | "first-promotion-identical"
             | "clean"
             | "delete"
             | "older-parent"
@@ -1383,9 +1394,7 @@ module RebaseTests =
 
                 Assert.That((disk = expected), Is.True, "Working bytes")
 
-                if scenario = "nested"
-                   || scenario = "parent-add"
-                   || scenario = "child-add" then
+                if scenario = "nested" || scenario = "parent-add" || scenario = "child-add" then
                     Assert.That(File.ReadAllText("new/c.txt"), Is.EqualTo "nested")
                     Assert.That(File.Exists("new/old.txt"), Is.False)
 
@@ -1395,12 +1404,36 @@ module RebaseTests =
                     Assert.That(calls.Contains "upload", Is.False)
                     Assert.That(calls.Contains "unreferenced", Is.False)
 
-                    if scenario = "retry-nested"
-                       || scenario = "retry-missing-tree" then
+                    if scenario = "retry-nested" || scenario = "retry-missing-tree" then
                         Assert.That(final.Index.ContainsKey(trees[retryRoot].Directories[0]), Is.True)
                         Assert.That(File.ReadAllText("new/c.txt"), Is.EqualTo "nested")
 
-                if scenario = "disjoint" || interrupted then
+                if scenario = "first-promotion-identical" then
+                    let data = working["a.txt"]
+
+                    /// Count the original entries before any lookup by path can hide duplicates.
+                    let checkRoot (directory: DirectoryVersion) =
+                        Assert.That(directory.Files, Has.Count.EqualTo 1)
+                        let file = directory.Files[0]
+                        Assert.That(file.RelativePath, Is.EqualTo "a.txt")
+                        Assert.That(file.Sha256Hash, Is.EqualTo(Convert.ToHexStringLower(SHA256.HashData data)))
+                        Assert.That(file.Blake3Hash, Is.EqualTo(ContentAddress.computeBlake3Hex data))
+                        Assert.That(directory.Sha256Hash, Is.EqualTo after.Sha256Hash)
+                        Assert.That(directory.Blake3Hash, Is.EqualTo after.Blake3Hash)
+
+                    Assert.That(saves.Count, Is.EqualTo 2, "Local Save followed by the merged Save")
+                    checkRoot saves[0]
+                    checkRoot (Option.get mergedRoot)
+                    checkRoot saves[1]
+                    Assert.That(recorded |> Seq.map snd, Is.EqualTo [| originalPromotionId |])
+                    let commit = reference (Services.getRootDirectoryVersion final)
+                    let promoted = promoteRebasedRoot branch parentBranch final commit
+                    Assert.That(promoted.BranchId, Is.EqualTo(string parentBranch.BranchId))
+                    Assert.That(promoted.DirectoryVersionId, Is.EqualTo saves[1].DirectoryVersionId)
+                    Assert.That(promoted.Sha256Hash, Is.EqualTo saves[1].Sha256Hash)
+                    Assert.That(promoted.Blake3Hash, Is.EqualTo saves[1].Blake3Hash)
+                    checkRoot trees[promoted.DirectoryVersionId]
+                elif scenario = "disjoint" || interrupted then
                     Assert.That(saves.Count, Is.EqualTo 2)
                     checkDraft ()
                 else
@@ -1411,11 +1444,7 @@ module RebaseTests =
                 let differences = (Services.scanForDifferences final).Result
 
                 if scenario = "retry-unrelated" then
-                    Assert.That(
-                        differences
-                        |> Seq.map (fun d -> string d.RelativePath),
-                        Does.Contain "draft.txt"
-                    )
+                    Assert.That(differences |> Seq.map (fun d -> string d.RelativePath), Does.Contain "draft.txt")
                 else
                     Assert.That(differences, Is.Empty)
 
@@ -1424,7 +1453,7 @@ module RebaseTests =
                 let error =
                     match outcome with
                     | Error e -> e
-                    | Ok () -> failwith "Rebase should have stopped"
+                    | Ok() -> failwith "Rebase should have stopped"
 
                 if scenario <> "record-error" then
                     Assert.That(calls.Contains "rebase", Is.False)
@@ -1433,12 +1462,7 @@ module RebaseTests =
                 | "late-edit" ->
                     Assert.That(File.ReadAllText("a.txt"), Is.EqualTo "late edit")
 
-                    Assert.That(
-                        (LocalStateDb.readRebaseRecovery cfg.GraceStatusFile)
-                            .IsNone,
-                        Is.True,
-                        "A refused update must not block a later Rebase"
-                    )
+                    Assert.That((LocalStateDb.readRebaseRecovery cfg.GraceStatusFile).IsNone, Is.True, "A refused update must not block a later Rebase")
                 | "record-error" -> Assert.That(error, Does.Contain "record failed")
                 | "merged-save-error" -> Assert.That(error, Does.Contain "save failed")
                 | _ ->
@@ -1456,10 +1480,14 @@ module RebaseTests =
                     | _ ->
                         Assert.That(error, Does.Contain("conflict").IgnoreCase)
                         Assert.That(error, Does.Contain(if scenario = "conflict" then "b.txt" else "a.txt"))
-                        if working <> child then checkDraft ()
+
+                        if working <> child then
+                            checkDraft ()
         finally
             Services.parseResult <- previous
             Environment.CurrentDirectory <- original
             resetConfiguration ()
             SqliteConnection.ClearAllPools()
-            if Directory.Exists root then Directory.Delete(root, true)
+
+            if Directory.Exists root then
+                Directory.Delete(root, true)

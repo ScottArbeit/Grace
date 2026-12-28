@@ -17,6 +17,7 @@
         <Compile Include="Constants.Actor.fs" />
         <Compile Include="RetireOnFailedSave.Actor.fs" />
         <Compile Include="Types.Actor.fs" />
+        <Compile Include="BranchStorage.Actor.fs" />
         <Compile Include="..\Grace.Shared\LibraryIdentity.Shared.fs" Link="LibraryIdentity.Shared.fs" />
         <Compile Include="LibraryDecision.Actor.fs" />
         <Compile Include="LibraryTransfer.Actor.fs" />
@@ -36,17 +37,16 @@
         <Compile Include="GlobalLock.Actor.fs" />
         <Compile Include="AccessControl.Actor.fs" />
         <Compile Include="Reminder.Actor.fs" />
-        <Compile Include="User.Actor.fs" />
         <Compile Include="Owner.Actor.fs" />
         <Compile Include="OwnerName.Actor.fs" />
         <Compile Include="Organization.Actor.fs" />
         <Compile Include="OrganizationName.Actor.fs" />
-        <Compile Include="NamedSection.Actor.fs" />
         <Compile Include="ManifestContributionAccounting.Actor.fs" />
         <Compile Include="DedupeIndex.Actor.fs" />
         <Compile Include="NormalFileMaterialization.Actor.fs" />
         <Compile Include="DirectoryVersion.Actor.fs" />
         <Compile Include="Reference.Actor.fs" />
+        <Compile Include="BranchRelationships.Actor.fs" />
         <Compile Include="Branch.Actor.fs" />
         <Compile Include="BranchName.Actor.fs" />
         
@@ -75,10 +75,6 @@
         <Compile Include="FileAppearance.Actor.fs" />
         <Compile Include="DirectoryAppearance.Actor.fs" />
         <Compile Include="CodeGenAttribute.Actor.fs" />
-    </ItemGroup>
-
-    <ItemGroup>
-        <None Include="Repository.Actor.fs %28ApplyEvent Method%29" />
     </ItemGroup>
 
     <ItemGroup>

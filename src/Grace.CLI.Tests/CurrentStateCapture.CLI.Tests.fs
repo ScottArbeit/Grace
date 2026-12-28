@@ -1713,6 +1713,135 @@ module CurrentStateCaptureCliTests =
             createdSave |> should equal true
         | Error error -> Assert.Fail($"Expected implicit Save success, got: {error.Error}")
 
+    /// A switch may prepare a rename in either order, but may not start building a colliding tree.
+    [<TestCase("collision")>]
+    [<TestCase("addFirst")>]
+    [<TestCase("deleteFirst")>]
+    let SwitchSaveSiblings (scenario: string) =
+        let status = graceStatus rootDirectoryId rootSha
+
+        status
+            .Index[ rootDirectoryId ]
+            .Files.Add(fileVersion "Foo.fs" "old")
+
+        let add = FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File "foo.fs"
+        let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "Foo.fs"
+
+        let changes =
+            match scenario with
+            | "addFirst" -> [ add; remove ]
+            | "deleteFirst" -> [ remove; add ]
+            | _ -> [ add ]
+
+        let mutable built = false
+        let build _ _ = built <- true
+        let command = System.CommandLine.Command("switch")
+        command.Options.Add(Common.Options.output)
+        let parsed = command.Parse([| "--output"; "Json" |])
+
+        let result =
+            try
+                Grace.CLI.Command.Branch.prepareSwitchSave correlationId build status (List<FileSystemDifference>(changes))
+            with
+            | :? InvalidOperationException as ex ->
+                Assert.Fail($"Switch preflight threw instead of returning GraceError: {ex.Message}")
+                reraise ()
+
+        if scenario = "collision" then
+            Assert.That(built, Is.False)
+            use output = new StringWriter()
+            let original = Console.Out
+
+            try
+                Console.SetOut(output)
+
+                match result with
+                | Ok _ -> Assert.Fail("Allowed a colliding switch Save.")
+                | Error error ->
+                    let exitCode = Grace.CLI.Command.Branch.reportSwitchError parsed error
+                    Assert.That(exitCode, Is.EqualTo(-1))
+            finally
+                Console.SetOut(original)
+
+            use document = System.Text.Json.JsonDocument.Parse(output.ToString())
+            let root = document.RootElement
+            Assert.That(root.GetProperty("CorrelationId").GetString(), Is.EqualTo(correlationId))
+            Assert.That(root.GetProperty("Error").GetString(), Does.Contain("colliding").And.Contain("foo.fs"))
+            Assert.That(output.ToString(), Does.Not.Contain("Stack trace"))
+        else
+            Assert.That(Result.isOk result, Is.True)
+            Assert.That(built, Is.True)
+
+    /// All update-index output modes must validate the newly scanned status before replacing local state.
+    [<TestCase("foo.fs", false)>]
+    [<TestCase("Other.fs", true)>]
+    let UpdateIndexSiblings (second: string, allowed: bool) =
+        let status = graceStatus rootDirectoryId rootSha
+        let files = status.Index[rootDirectoryId].Files
+        files.Add(fileVersion "Foo.fs" "first")
+        files.Add(fileVersion second "second")
+        let mutable written = false
+        let write () = Grace.CLI.Command.Maintenance.writeUpdatedIndexStatus (fun _ -> written <- true) status
+
+        try
+            write ()
+        with
+        | :? InvalidOperationException as ex when not allowed -> Assert.That(ex.Message, Does.Contain("colliding"))
+
+        Assert.That(written, Is.EqualTo(allowed))
+
+    /// Exercise the last point before cache writes, including a repair and both rename orders.
+    [<TestCase("collision", false)>]
+    [<TestCase("directory", false)>]
+    [<TestCase("repair", true)>]
+    [<TestCase("addFirst", true)>]
+    [<TestCase("deleteFirst", true)>]
+    let SiblingPreflight (scenario: string, allowed: bool) =
+        let status = graceStatus rootDirectoryId rootSha
+        let files = status.Index[rootDirectoryId].Files
+        files.Add(fileVersion "Foo.fs" "existing")
+        if scenario = "repair" then files.Add(fileVersion "foo.fs" "other")
+
+        let kind =
+            if scenario = "directory" then
+                FileSystemEntryType.Directory
+            else
+                FileSystemEntryType.File
+
+        let add = FileSystemDifference.Create DifferenceType.Add kind "foo.fs"
+        let remove = FileSystemDifference.Create DifferenceType.Delete FileSystemEntryType.File "Foo.fs"
+
+        let changes =
+            match scenario with
+            | "repair" -> [ remove ]
+            | "addFirst" -> [ add; remove ]
+            | "deleteFirst" -> [ remove; add ]
+            | _ -> [ add ]
+
+        let mutable cached = false
+
+        let operations =
+            { defaultOperations (branch true ReferenceDto.Default) with
+                ReadGraceStatus = fun () -> Task.FromResult(status)
+                ScanForDifferences = fun _ -> Task.FromResult(List<FileSystemDifference>(changes))
+                CopyUpdatedFilesToObjectCache =
+                    fun _ ->
+                        cached <- true
+                        Task.FromResult(Seq.empty<LocalFileVersion>)
+                UploadFileVersions = fun _ -> Task.FromResult(Error(GraceError.Create "Reached upload" correlationId))
+            }
+
+        let result =
+            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
+                .Result
+
+        Assert.That(cached, Is.EqualTo(allowed), "Unexpected cache write decision")
+
+        match result with
+        | Error error when allowed -> Assert.That(error.Error, Is.EqualTo("Reached upload"))
+        | Error error -> Assert.That(error.Error, Does.Contain("colliding"))
+        | Ok _ -> Assert.Fail("Unexpected Save.")
+
     /// Verifies that local changes auto create save with annotate message.
     [<Test>]
     let ``local changes auto-create save with annotate message`` () =
@@ -1786,6 +1915,95 @@ module CurrentStateCaptureCliTests =
             uploadedDirectories |> should equal true
             appliedStatus |> should equal true
         | Error error -> Assert.Fail($"Expected auto-save success, got: {error.Error}")
+
+    /// Annotate's implicit Save must preserve the times of both uploaded files and unchanged siblings for the next scan.
+    [<Test>]
+    let ``scan after annotate skips unchanged files and finds edits to either size or write time`` () =
+        withTempRepo (fun root configuration ->
+            let sibling = Path.Combine(root, "sibling.txt")
+            let added = Path.Combine(root, "added.txt")
+            let firstWrite = DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+            File.WriteAllText(sibling, "first")
+            File.SetLastWriteTimeUtc(sibling, firstWrite)
+
+            let previousStatus =
+                (createNewGraceStatusFile GraceStatus.Default parseResult)
+                    .GetAwaiter()
+                    .GetResult()
+
+            let savedRoot =
+                (getRootDirectoryVersion previousStatus)
+                    .ToDirectoryVersion
+
+            File.WriteAllText(added, "second")
+            File.SetLastWriteTimeUtc(added, firstWrite.AddMinutes(1.0))
+            let siblingTime = File.GetLastWriteTimeUtc sibling
+            let addedTime = File.GetLastWriteTimeUtc added
+            let mutable appliedStatus = GraceStatus.Default
+            let mutable appliedRoot = LocalDirectoryVersion.Default
+
+            let operations =
+                { defaultOperations (branch true ReferenceDto.Default) with
+                    ReadGraceStatus = fun () -> Task.FromResult(previousStatus)
+                    ScanForDifferences = scanForDifferences
+                    BuildUpdatedGraceStatus = getNewGraceStatusAndDirectoryVersions
+                    UploadFileVersions =
+                        fun files ->
+                            Task.FromResult(
+                                Ok(
+                                    files
+                                    |> Seq.map (fun file -> file.ToFileVersion)
+                                    |> Seq.toArray
+                                )
+                            )
+                    GetSavedDirectoryVersions = fun _ -> Task.FromResult(Ok [| savedRoot |])
+                    ApplyGraceStatusIncremental =
+                        fun status versions _ ->
+                            appliedStatus <- status
+                            appliedRoot <- Seq.exactlyOne versions
+                            Task.FromResult(())
+                }
+
+            match (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
+                .GetAwaiter()
+                .GetResult()
+                with
+            | Error error -> Assert.Fail(error.Error)
+            | Ok captured -> Assert.That(captured.Source, Is.EqualTo(CreatedSave))
+
+            for directory in
+                [
+                    appliedRoot
+                    getRootDirectoryVersion appliedStatus
+                ] do
+                let times =
+                    directory.Files
+                    |> Seq.map (fun file -> file.RelativePath, file.LastWriteTimeUtc)
+                    |> dict
+
+                Assert.That(times[RelativePath "added.txt"], Is.EqualTo(addedTime))
+                Assert.That(times[RelativePath "sibling.txt"], Is.EqualTo(siblingTime))
+
+            let whileLocked =
+                use _added = new FileStream(added, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                use _sibling = new FileStream(sibling, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+                scanReadOnly configuration appliedStatus
+
+            Assert.That(whileLocked, Is.Empty)
+            File.WriteAllText(added, "edited")
+            File.SetLastWriteTimeUtc(added, addedTime.AddMinutes(1.0))
+            File.WriteAllText(sibling, "longer")
+            File.SetLastWriteTimeUtc(sibling, siblingTime)
+
+            Assert.That(
+                scanReadOnly configuration appliedStatus,
+                Is.EquivalentTo(
+                    [|
+                        DifferenceType.Change, RelativePath "added.txt"
+                        DifferenceType.Change, RelativePath "sibling.txt"
+                    |]
+                )
+            ))
 
     /// Verifies that delete only file changes create save after directory upload and then apply local status.
     [<Test>]
@@ -1913,7 +2131,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 changedPath
                 (Sha256Hash "changed-file-sha")
-                (Blake3Hash "changed-file-blake3")
+                (Blake3Hash(String.replicate 64 "a"))
                 true
                 42L
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -1924,7 +2142,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 unchangedPath
                 (Sha256Hash "unchanged-file-sha")
-                (Blake3Hash "unchanged-file-blake3")
+                (Blake3Hash(String.replicate 64 "b"))
                 true
                 43L
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -1969,7 +2187,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 changedPath
                 (Sha256Hash "changed-file-sha")
-                (Blake3Hash "changed-file-blake3")
+                (Blake3Hash(String.replicate 64 "a"))
                 false
                 12L
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2121,12 +2339,11 @@ module CurrentStateCaptureCliTests =
             |> should equal FileContentReferenceType.FileManifest
         | Error error -> Assert.Fail($"Expected auto-save success, got: {error.Error}")
 
-    /// Verifies that local changes preserve trusted manifest reference when unchanged sibling blake3 is unknown.
+    /// An unchanged file without BLAKE3 cannot borrow a saved manifest using only its path and SHA-256.
     [<Test>]
-    let ``local changes preserve trusted manifest reference when unchanged sibling BLAKE3 is unknown`` () =
+    let ``local changes refuse an unchanged sibling without BLAKE3 before saving`` () =
         let updatedRootId = Guid.NewGuid()
         let updatedRootSha = Sha256Hash "updated-root-sha"
-        let createdSaveId = Guid.NewGuid()
         let changedPath = RelativePath "src/changed.txt"
         let unchangedPath = RelativePath "src/unknown-blake3-large.bin"
         let changedPayload = Encoding.UTF8.GetBytes("changed whole-file payload")
@@ -2143,17 +2360,6 @@ module CurrentStateCaptureCliTests =
                 true
                 DateTime.UtcNow
 
-        let unchangedLocalFile =
-            LocalFileVersion.CreateWithHashes
-                unchangedPath
-                (sha256Hash unchangedPayload)
-                (Blake3Hash String.Empty)
-                true
-                (int64 unchangedPayload.Length)
-                (Grace.Shared.Utilities.getCurrentInstant ())
-                true
-                DateTime.UtcNow
-
         let trustedUnchangedFile =
             LocalFileVersion.CreateWithHashes
                 unchangedPath
@@ -2166,6 +2372,7 @@ module CurrentStateCaptureCliTests =
                 DateTime.UtcNow
 
         let uploadedChangedFile = changedFile.ToFileVersion
+        let unchangedLocalFile = { trustedUnchangedFile with Blake3Hash = String.Empty }
         let savedManifestFile = trustedUnchangedFile.ToFileVersion
         savedManifestFile.ContentReference <- manifestReferenceFor unchangedPayload
 
@@ -2182,8 +2389,6 @@ module CurrentStateCaptureCliTests =
                 (List<FileVersion>([| savedManifestFile |]))
                 trustedUnchangedFile.Size
 
-        /// Tracks saved Directory Files changes so this scenario can assert the resulting side effect explicitly.
-        let mutable savedDirectoryFiles = List<FileVersion>()
 
         let differences =
             List<FileSystemDifference>(
@@ -2214,32 +2419,18 @@ module CurrentStateCaptureCliTests =
                 BuildUpdatedGraceStatus = fun _ _ -> Task.FromResult(updatedStatus, List<LocalDirectoryVersion>([| updatedRoot |]))
                 UploadFileVersions = fun _ -> Task.FromResult(Ok [| uploadedChangedFile |])
                 GetSavedDirectoryVersions = fun _ -> Task.FromResult(Ok [| savedRoot |])
-                UploadDirectoryVersions =
-                    fun directoryVersions ->
-                        savedDirectoryFiles <- directoryVersions[0].Files
-                        Task.FromResult(Ok())
-                CreateSaveReference = fun _ _ -> Task.FromResult(Ok(createdSaveId))
+                UploadDirectoryVersions = fun _ -> failwith "Uploaded a DirectoryVersion with an invalid file."
+                CreateSaveReference = fun _ _ -> failwith "Created a Save with an invalid file."
             }
 
-        let result =
-            (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
-                .Result
+        let error =
+            Assert.Throws<ArgumentException> (fun () ->
+                (resolveCliCurrentStateTargetReference operations None branchAnnotateImplicitSaveMessage correlationId)
+                    .GetAwaiter()
+                    .GetResult()
+                |> ignore)
 
-        match result with
-        | Ok captured ->
-            captured.TargetReferenceId
-            |> should equal createdSaveId
-
-            let unchangedSavedFile =
-                savedDirectoryFiles
-                |> Seq.find (fun fileVersion -> fileVersion.RelativePath = unchangedPath)
-
-            unchangedSavedFile.Blake3Hash
-            |> should equal trustedUnchangedFile.Blake3Hash
-
-            unchangedSavedFile.ContentReference.ReferenceType
-            |> should equal FileContentReferenceType.FileManifest
-        | Error error -> Assert.Fail($"Expected unknown local BLAKE3 manifest preservation success, got: {error.Error}")
+        Assert.That(error.ParamName, Is.EqualTo "blake3Hash")
 
     /// Verifies that local changes do not preserve trusted manifest reference when populated blake3 conflicts.
     [<Test>]
@@ -2267,7 +2458,7 @@ module CurrentStateCaptureCliTests =
             LocalFileVersion.CreateWithHashes
                 unchangedPath
                 (sha256Hash unchangedPayload)
-                (Blake3Hash "conflicting-local-blake3")
+                (Blake3Hash(String.replicate 64 "c"))
                 true
                 (int64 unchangedPayload.Length)
                 (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2579,7 +2770,7 @@ module CurrentStateCaptureCliTests =
                 LocalFileVersion.CreateWithHashes
                     relativePath
                     (sha256Hash payload)
-                    (Blake3Hash "stale-or-wrong-blake3")
+                    (Blake3Hash(String.replicate 64 "d"))
                     false
                     fileInfo.Length
                     (Grace.Shared.Utilities.getCurrentInstant ())
@@ -2635,8 +2826,8 @@ module CurrentStateCaptureCliTests =
         withTempRepo (fun root configuration ->
             let relativePath = RelativePath "collision.txt"
             let sharedSha256Hash = Sha256Hash "same-sha256"
-            let previousBlake3Hash = Blake3Hash "previous-blake3"
-            let updatedBlake3Hash = Blake3Hash "updated-blake3"
+            let previousBlake3Hash = Blake3Hash(String.replicate 64 "e")
+            let updatedBlake3Hash = Blake3Hash(String.replicate 64 "f")
             let previousBytes = Encoding.UTF8.GetBytes("old-bytes")
             let updatedBytes = Encoding.UTF8.GetBytes("new-bytes")
             let workingFilePath = Path.Combine(root, string relativePath)
@@ -2737,17 +2928,18 @@ module CurrentStateCaptureCliTests =
 
             let fileInfo = FileInfo(filePath)
 
-            let priorFile =
+            let recordedFile =
                 LocalFileVersion.CreateWithHashes
                     relativePath
                     (sha256Hash payload)
-                    (Blake3Hash String.Empty)
+                    (ContentAddress.computeBlake3Hex payload)
                     false
                     fileInfo.Length
                     (Grace.Shared.Utilities.getCurrentInstant ())
                     true
                     (fileInfo.LastWriteTimeUtc.AddSeconds(-10.0))
 
+            let priorFile = { recordedFile with Blake3Hash = String.Empty }
             let previousRoot = rootDirectoryVersion rootDirectoryId rootSha
 
             previousRoot.Files <- List<LocalFileVersion>([| priorFile |])

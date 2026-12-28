@@ -616,15 +616,6 @@ type NotificationServerTests() =
 
         Assert.That(Subscriber.referenceDtoAllowsPublicProjection referenceDto, Is.False)
 
-    /// Verifies that derived quick-scan fanout observes the current reference projection decision.
-    [<Test>]
-    member _.DerivedReferenceProjectionSuppressesCurrentHiddenReference() =
-        Assert.That(Subscriber.shouldRecordDerivedReferenceProjection (Some false), Is.False)
-
-    /// Verifies that derived quick-scan fanout is suppressed when the current reference cannot be established.
-    [<Test>]
-    member _.DerivedReferenceProjectionSuppressesUnestablishedReference() = Assert.That(Subscriber.shouldRecordDerivedReferenceProjection None, Is.False)
-
     /// Verifies that private reference creation metadata stays suppressed even after the current reference is public.
     [<Test>]
     member _.PrivateReferenceCreatedProjectionStaysSuppressedAfterReveal() =
@@ -633,7 +624,6 @@ type NotificationServerTests() =
             |> markPrivateContributorOwned
 
         Assert.That(Subscriber.shouldNotifyReferenceCreatedProjection eventMetadata (Some true), Is.False)
-        Assert.That(Subscriber.shouldRecordDerivedReferenceCreatedProjection eventMetadata (Some true), Is.False)
 
     /// Verifies that public reference creation still publishes when the current reference is public.
     [<Test>]
@@ -641,7 +631,6 @@ type NotificationServerTests() =
         let eventMetadata = metadata "corr-public-created" (Guid.NewGuid())
 
         Assert.That(Subscriber.shouldNotifyReferenceCreatedProjection eventMetadata (Some true), Is.True)
-        Assert.That(Subscriber.shouldRecordDerivedReferenceCreatedProjection eventMetadata (Some true), Is.True)
 
     /// Verifies that PromotionSet created events carry their own source id for projection rechecks.
     [<Test>]

@@ -297,7 +297,7 @@ module ActorTestHarness =
             .GetField("<Runtime>k__BackingField", instanceMembers)
             .SetValue(grain, runtime)
 
-    /// The Cosmos SDK serializer Grace's grain storage uses, configured with Grace's production JSON options.
+    /// Default serializer for tests of the shared domain encoding.
     let cosmosSerializer =
         Microsoft
             .Azure
@@ -314,7 +314,7 @@ module ActorTestHarness =
             .MakeGenericType(stateType)
 
     /// Writes `state` as Cosmos grain storage stores it: inside a `GrainStateEntity<'T>`, through the Cosmos serializer.
-    let toCosmosGrainDocument<'T> (state: 'T) =
+    let toCosmosGrainDocumentWith<'T> (serializer: Microsoft.Azure.Cosmos.CosmosSerializer) (state: 'T) =
         let entityType = grainStateEntityType typeof<'T>
         let entity = Activator.CreateInstance entityType
 
@@ -338,7 +338,7 @@ module ActorTestHarness =
             typeof<Microsoft.Azure.Cosmos.CosmosSerializer>
                 .GetMethod("ToStream")
                 .MakeGenericMethod(entityType)
-                .Invoke(cosmosSerializer, [| entity |])
+                .Invoke(serializer, [| entity |])
             :?> Stream
 
         use reader = new StreamReader(stream)
@@ -346,7 +346,7 @@ module ActorTestHarness =
 
     /// Reads one stored grain document as Cosmos grain storage loads it, and returns its state. A rejected document
     /// raises the serializer's own exception.
-    let fromCosmosGrainDocument<'T> (document: string) : 'T =
+    let fromCosmosGrainDocumentWith<'T> (serializer: Microsoft.Azure.Cosmos.CosmosSerializer) (document: string) : 'T =
         let entityType = grainStateEntityType typeof<'T>
         use stream = new MemoryStream(Encoding.UTF8.GetBytes document)
 
@@ -355,11 +355,17 @@ module ActorTestHarness =
                 typeof<Microsoft.Azure.Cosmos.CosmosSerializer>
                     .GetMethod("FromStream")
                     .MakeGenericMethod(entityType)
-                    .Invoke(cosmosSerializer, [| box stream |])
+                    .Invoke(serializer, [| box stream |])
             with
             | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
 
         entityType.GetProperty("State").GetValue(entity) :?> 'T
+
+    /// Write a document with the shared serializer.
+    let toCosmosGrainDocument<'T> (state: 'T) = toCosmosGrainDocumentWith cosmosSerializer state
+
+    /// Read a document with the shared serializer.
+    let fromCosmosGrainDocument<'T> document = fromCosmosGrainDocumentWith<'T> cosmosSerializer document
 
     /// A stored counter document, kept as the Cosmos grain document JSON an activation would read.
     let counterDocument () =
@@ -425,6 +431,18 @@ module ActorTestHarness =
             match methodInfo.Name, methodInfo.GetGenericArguments() with
             | "GetGrain", [| grainInterface |] -> resolve grainInterface arguments[0]
             | name, _ -> failwith $"Unexpected grain factory call {name}.")
+
+    /// Record a name grain's string key only when the actor actually clears its mapping.
+    let clearingNameGrain<'T> (key: obj) (clearMethod: string) (recordClear: string -> unit) =
+        let nameKey = unbox<string> key
+
+        dispatchProxy<'T> (fun methodInfo _ ->
+            if methodInfo.Name <> clearMethod then
+                failwith $"Unexpected {typeof<'T>.Name} call {methodInfo.Name}."
+
+            recordClear nameKey
+            box Task.CompletedTask)
+        |> box
 
     /// Starts one activation of the real counter grain over a stored document.
     let activateCounter
@@ -2716,6 +2734,219 @@ type RepositoryContentCounterActorTests() =
             Assert.That(unobserved.Value, Is.Zero, "No advisory write faulted unobserved.")
         }
 
+/// Restricts child reporting to declared NUnit cases, known outcomes and observed loopback addresses.
+module private GrainReport =
+    open System.Xml.Linq
+
+    /// Use NUnit's own formatting for quoted arguments, booleans and named cases.
+    let declaredCases (testMethod: MethodInfo) =
+        let cases =
+            testMethod.GetCustomAttributes<TestCaseAttribute>()
+            |> Seq.toArray
+
+        if cases.Length = 0 then
+            [| testMethod.Name |]
+        else
+            let method = NUnit.Framework.Internal.MethodWrapper(testMethod.DeclaringType, testMethod)
+
+            cases
+            |> Array.map (fun attr ->
+                let test =
+                    (attr :> NUnit.Framework.Interfaces.ITestBuilder)
+                        .BuildFrom(method, null)
+                    |> Seq.exactlyOne
+
+                test.Name)
+
+    /// Accept one complete observation from this result's stdout. Never reproduce surrounding text.
+    let private placement (stdout: string) =
+        let address = @"127\.0\.0\.1:([1-9][0-9]{0,4})@([1-9][0-9]{0,9})"
+        let pattern = $"(?m)^Grace placement {address} {address}\r?$"
+        let observations = Text.RegularExpressions.Regex.Matches(stdout, pattern)
+        Assert.That(observations.Count, Is.EqualTo(1), "Expected one loopback placement observation.")
+        let groups = observations[0].Groups
+
+        /// Reconstruct the address from validated numeric fields.
+        let identity index =
+            // The port and Orleans generation must fit in their respective ranges.
+            let number (i: int) =
+                match Int32.TryParse(groups[i].Value) with
+                | true, n -> n
+                | _ -> failwith "Invalid silo identity."
+
+            let port = number index
+            let generation = number (index + 1)
+            Assert.That(port, Is.LessThanOrEqualTo(65535))
+            $"127.0.0.1:{port}@{generation}"
+
+        let applied = identity 1
+        let other = identity 3
+        Assert.That(applied, Is.Not.EqualTo(other))
+        $" applied={applied} other={other}"
+
+    /// Emit safe rows before checking the process exit and aggregate counts.
+    let check (names: string array) (exitCode: int) emit (document: XDocument) =
+        let root = document.Root
+        let tag name = root.Name.Namespace + name
+        let attribute name (element: XElement) = element.Attribute(XName.Get name).Value
+        let remaining = ResizeArray<string>(names)
+        let mutable passed = 0
+
+        for result in
+            root
+                .Element(tag "Results")
+                .Elements(tag "UnitTestResult") do
+            let name = attribute "testName" result
+            Assert.That(remaining.Remove(name), Is.True, "Unexpected or repeated grain case.")
+            let outcome = attribute "outcome" result
+
+            let details =
+                match outcome with
+                | "Passed" ->
+                    passed <- passed + 1
+
+                    if name.StartsWith("ConcurrentPublication(", StringComparison.Ordinal) then
+                        let stdout =
+                            result.Elements(tag "Output")
+                            |> Seq.collect (fun output -> output.Elements(tag "StdOut"))
+
+                        placement (
+                            stdout
+                            |> Seq.map (fun text -> text.Value)
+                            |> String.concat "\n"
+                        )
+                    else
+                        ""
+                | "Failed"
+                | "NotExecuted"
+                | "Inconclusive"
+                | "Error"
+                | "Timeout"
+                | "Aborted" -> ""
+                | _ ->
+                    Assert.Fail("Unknown grain test outcome.")
+                    ""
+
+            emit $"{outcome} {name}{details}"
+
+        Assert.That(exitCode, Is.Zero, "The grain test process failed.")
+
+        let counters =
+            root
+                .Element(tag "ResultSummary")
+                .Element(tag "Counters")
+
+        let counter name =
+            match Int32.TryParse(attribute name counters) with
+            | true, n -> n
+            | _ -> failwith "Invalid grain test count."
+
+        let expected = names.Length
+        Assert.That(expected, Is.GreaterThan(0))
+        Assert.That(counter "total", Is.EqualTo(expected), "Every grain test case must be found.")
+        Assert.That(counter "passed", Is.EqualTo(expected), "Every grain test case must run and pass.")
+        Assert.That(counter "failed", Is.Zero)
+        Assert.That(remaining.Count, Is.Zero, "Missing grain test results.")
+        Assert.That(passed, Is.EqualTo(expected), "Every reported grain case must pass.")
+
+    /// Default console verbosity hides passing NUnit output. Also publish the safe rows in the CI step summary.
+    let report names (exitCode: int) (path: string) =
+        let lines = ResizeArray<string>()
+
+        try
+            let document =
+                try
+                    XDocument.Load(path)
+                with
+                | _ ->
+                    Assert.That(exitCode, Is.Zero, "The grain test process failed without a readable TRX.")
+                    failwith "Could not read the grain test results."
+
+            check names exitCode lines.Add document
+        finally
+            let report = String.concat "\n" lines
+            TestContext.Out.WriteLine(report)
+            let summary = Environment.GetEnvironmentVariable "GITHUB_STEP_SUMMARY"
+
+            if not (String.IsNullOrWhiteSpace summary) then
+                try
+                    File.AppendAllText(summary, $"\n### Grain test results\n\n<pre>{Net.WebUtility.HtmlEncode(report)}</pre>\n\n")
+                with
+                | _ -> TestContext.Error.WriteLine("Could not append the grain results to the step summary.")
+
+/// Exercises only the parent report, without starting the child or any silos.
+type GrainReportTests() =
+    let names =
+        [|
+            "ConcurrentPublication(False,True)"
+            "PublicationRetry(\"lost\")"
+            "ConfirmationAcrossDeadline(\"hold\")"
+        |]
+
+    let sample =
+        """<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+          <Results>
+            <UnitTestResult testName="PublicationRetry(&quot;lost&quot;)" outcome="Passed" />
+            <UnitTestResult testName="ConcurrentPublication(False,True)" outcome="Passed">
+              <Output><StdOut>Authorization: private
+Grace placement 127.0.0.1:1234@56 127.0.0.1:5678@90
+private</StdOut><StdErr>private</StdErr></Output>
+            </UnitTestResult>
+            <UnitTestResult testName="ConfirmationAcrossDeadline(&quot;hold&quot;)" outcome="Passed" />
+          </Results>
+          <ResultSummary><Counters total="3" passed="3" failed="0"/></ResultSummary>
+        </TestRun>"""
+
+    /// Only the case with the placement observation gets the two addresses.
+    [<Test>]
+    member _.ReportsDeclaredCasesAndTheirOwnPlacement() =
+        let lines = ResizeArray<string>()
+        GrainReport.check names 0 lines.Add (Xml.Linq.XDocument.Parse sample)
+
+        Assert.That(
+            lines.ToArray(),
+            Is.EqualTo(
+                [|
+                    "Passed PublicationRetry(\"lost\")"
+                    "Passed ConcurrentPublication(False,True) applied=127.0.0.1:1234@56 other=127.0.0.1:5678@90"
+                    "Passed ConfirmationAcrossDeadline(\"hold\")"
+                |]
+                :> obj
+            )
+        )
+
+    /// A failed child still reports safe outcomes. A successful exit cannot hide inconsistent results.
+    [<Test>]
+    member _.RejectsInvalidResults() =
+        let reject code (xml: string) =
+            let lines = ResizeArray<string>()
+
+            Assert.Throws<AssertionException>(fun () -> GrainReport.check names code lines.Add (Xml.Linq.XDocument.Parse xml))
+            |> ignore
+
+            Assert.That(String.concat "\n" lines, Does.Not.Contain("private"))
+            lines
+
+        reject 1 sample |> ignore
+        let failed = reject 0 (sample.Replace("Passed", "Failed"))
+        Assert.That(failed, Does.Contain("Failed PublicationRetry(\"lost\")"))
+
+        for original, replacement in
+            [
+                "total=\"3\"", "total=\"2\""
+                "passed=\"3\"", "passed=\"2\""
+                "failed=\"0\"", "failed=\"1\""
+                "PublicationRetry", "private"
+                "Grace placement", "private"
+                "5678@90", "65536@90"
+                "Passed", "private"
+                "127.0.0.1:5678@90", "127.0.0.1:1234@56"
+                "127.0.0.1:5678@90", "192.0.2.1:5678@90"
+                "5678@90", "5678@90 private"
+            ] do
+            reject 0 (sample.Replace(original, replacement))
+            |> ignore
+
 /// Runs the tests that drive real Grace grains in a child test process. `Grace.Actors.Context` and
 /// `Grace.Shared.AzureEnvironment` fix their settings for the life of a process, so those tests get a process of their
 /// own whose environment is set only on its start info: this process's environment is never changed, no other fixture
@@ -2723,19 +2954,15 @@ type RepositoryContentCounterActorTests() =
 [<Parallelizable(ParallelScope.Self)>]
 type InProcessGrainProcessTests() =
 
-    /// How many grain test cases the assembly declares, counted from their attributes.
+    /// Collect the declared cases, retaining one entry per TestCase attribute.
     let expectedGrainTests () =
         typeof<InProcessGrainProcessTests>.Assembly.GetTypes ()
         |> Seq.collect (fun fixture -> fixture.GetMethods(BindingFlags.Instance ||| BindingFlags.Public))
         |> Seq.filter (fun testMethod ->
             testMethod.GetCustomAttributes<CategoryAttribute>()
             |> Seq.exists (fun category -> category.Name = ActorTestHarness.InProcessGrains))
-        |> Seq.sumBy (fun testMethod ->
-            match testMethod.GetCustomAttributes<TestCaseAttribute>()
-                  |> Seq.length
-                with
-            | 0 -> 1
-            | cases -> cases)
+        |> Seq.collect GrainReport.declaredCases
+        |> Seq.toArray
 
     /// Every grain test passes in its own process.
     [<Test>]
@@ -2795,8 +3022,8 @@ type InProcessGrainProcessTests() =
 
                 use child = new Diagnostics.Process(StartInfo = startInfo)
                 child.Start() |> ignore
-                let output = child.StandardOutput.ReadToEndAsync()
-                let errors = child.StandardError.ReadToEndAsync()
+                let output = child.StandardOutput.BaseStream.CopyToAsync(Stream.Null)
+                let errors = child.StandardError.BaseStream.CopyToAsync(Stream.Null)
                 use timeout = new CancellationTokenSource(TimeSpan.FromMinutes 10.0)
 
                 try
@@ -2806,28 +3033,9 @@ type InProcessGrainProcessTests() =
                     child.Kill(true)
                     Assert.Fail("The grain test process did not finish within ten minutes.")
 
-                let! output = output
-                let! errors = errors
-                TestContext.Out.WriteLine(output)
-
-                if not (String.IsNullOrWhiteSpace errors) then TestContext.Out.WriteLine(errors)
-
-                Assert.That(child.ExitCode, Is.Zero, "The grain test process failed; its output is above.")
-
-                let counters =
-                    Xml
-                        .Linq
-                        .XDocument
-                        .Load(Path.Combine(resultsDirectory, "grains.trx"))
-                        .Descendants()
-                    |> Seq.find (fun element -> element.Name.LocalName = "Counters")
-
-                let counter (name: string) = int (counters.Attribute(Xml.Linq.XName.Get name).Value)
-                let expected = expectedGrainTests ()
-                Assert.That(expected, Is.GreaterThan(0))
-                Assert.That(counter "total", Is.EqualTo(expected), "Every grain test case must be found.")
-                Assert.That(counter "passed", Is.EqualTo(expected), "Every grain test case must run and pass.")
-                Assert.That(counter "failed", Is.Zero)
+                do! output
+                do! errors
+                GrainReport.report (expectedGrainTests ()) child.ExitCode (Path.Combine(resultsDirectory, "grains.trx"))
             finally
                 try
                     Directory.Delete(resultsDirectory, true)

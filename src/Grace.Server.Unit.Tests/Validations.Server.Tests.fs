@@ -1112,7 +1112,7 @@ type DiffOwnershipTests() =
     let correlationId = "diff-ownership"
 
     /// Run the actor without Blob storage or reminder delivery.
-    let run cached foreignId incompleteId (expectedWrites: int) verify =
+    let runWithRoots configureRoot cached foreignId incompleteId (expectedWrites: int) verify =
         let document = StoredGrainDocument<Grace.Types.Diff.DiffDto>(box, unbox, (fun () -> Grace.Types.Diff.DiffDto.Default))
 
         document.Document <-
@@ -1132,7 +1132,13 @@ type DiffOwnershipTests() =
             ActorTestHarness.grainFactory (fun grainInterface key ->
                 if grainInterface = typeof<Grace.Actors.Interfaces.IRepositoryActor> then
                     ActorTestHarness.dispatchProxy<Grace.Actors.Interfaces.IRepositoryActor> (fun _ _ ->
-                        box (Task.FromResult { Grace.Types.Repository.RepositoryDto.Default with RepositoryId = repositoryId }))
+                        let repository =
+                            { Grace.Types.Repository.RepositoryDto.Default with
+                                RepositoryId = repositoryId
+                                ObjectStorageProvider = ObjectStorageProvider.Unknown
+                            }
+
+                        box (Task.FromResult repository))
                     |> box
                 elif grainInterface = typeof<Grace.Actors.Interfaces.IDirectoryVersionActor> then
                     let id = unbox<Guid> key
@@ -1141,6 +1147,7 @@ type DiffOwnershipTests() =
                     root.RepositoryId <- if id = foreignId then other else repositoryId
                     root.RelativePath <- RelativePath "/"
                     if id = incompleteId then root.Directories.Add(Guid.NewGuid())
+                    configureRoot root
                     let dto = { Grace.Types.DirectoryVersion.DirectoryVersionDto.Default with DirectoryVersion = root }
 
                     let target =
@@ -1164,6 +1171,39 @@ type DiffOwnershipTests() =
                 Assert.That(attempts, Is.EqualTo(expectedWrites))
             }
             :> Task)
+
+    /// Use empty roots for ownership, completeness and persistence checks.
+    let run cached foreignId incompleteId expectedWrites verify = runWithRoots ignore cached foreignId incompleteId expectedWrites verify
+
+    /// The unknown provider cannot supply a read URI for a changed text file. No storage request leaves the process.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FirstFileReadFailureReportsBothDirectoryVersionIds() =
+        /// Give each root a different version of the same text file.
+        let addFile (root: DirectoryVersion) =
+            root.RelativePath <- Grace.Shared.Constants.RootDirectoryPath
+            let hash = String((if root.DirectoryVersionId = first then 'a' else 'b'), 64)
+            root.Files.Add(FileVersion.CreateWithHashes "changed.txt" hash hash String.Empty false 1L)
+
+        runWithRoots addFile None Guid.Empty Guid.Empty 0 (fun actor ->
+            task {
+                let id1, id2 = min first second, max first second
+                use activity = (new Diagnostics.Activity("Diff.Compute")).Start()
+                use output = new StringWriter()
+                let previous = Console.Out
+
+                try
+                    Console.SetOut(output)
+                    let! result = actor.Compute repositoryId correlationId
+                    Assert.That(result |> Option.exists Result.isError, Is.True)
+                finally
+                    Console.SetOut(previous)
+
+                use scope = Assert.EnterMultipleScope()
+                Assert.That(activity.Status, Is.EqualTo(Diagnostics.ActivityStatusCode.Error))
+                Assert.That(output.ToString(), Does.Contain($"directoryVersionId1: {id1}; directoryVersionId2: {id2}"))
+                Assert.That(activity.GetTagItem("directoryVersionId1"), Is.EqualTo(string id1))
+                Assert.That(activity.GetTagItem("directoryVersionId2"), Is.EqualTo(string id2))
+            })
 
     /// Either foreign root must stop the comparison before persistence.
     [<TestCase(true); TestCase(false); Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]

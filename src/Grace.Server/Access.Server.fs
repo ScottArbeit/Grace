@@ -55,15 +55,6 @@ module Access =
             }
         | PermissionUnavailable (operation, resource, ex) -> AuthorizationMiddleware.permissionUnavailable context operation resource ex earlyReturn context
 
-    /// Computes scope kind data used by Grace Server.
-    let private scopeKind (scope: Scope) =
-        match scope with
-        | Scope.System -> "system"
-        | Scope.Owner _ -> "owner"
-        | Scope.Organization _ -> "organization"
-        | Scope.Repository _ -> "repository"
-        | Scope.Branch _ -> "branch"
-
     /// Computes resource for scope data used by Grace Server.
     let private resourceForScope (scope: Scope) =
         match scope with
