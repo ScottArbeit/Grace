@@ -4663,6 +4663,74 @@ module LocalStateDbTests =
                     $"{table}: {row}"
         |]
 
+    /// An upgrade keeps both file rows and leaves the representation unknown until Save reads the previous tree.
+    [<Test>]
+    let ``adding saved content references preserves existing status and cache rows and falls back on Save`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let id = Guid.NewGuid()
+                let file = createFileVersionWithHashes "kept.bin" (String.replicate 64 "a") (String.replicate 64 "b") true 37L (Instant.FromUnixTimeTicks(123L)) DateTime.UtcNow
+                let entries = [| Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash |]
+                let sha = Grace.Shared.Services.computeSha256ForDirectoryEntries Constants.RootDirectoryPath entries
+                let blake = Grace.Shared.Services.computeBlake3ForDirectory Constants.RootDirectoryPath entries
+                let status, root = completionStatus configuration id sha blake 123L
+                root.Files.Add file
+                root.Size <- file.Size
+                do! LocalStateDb.replaceStatusSnapshot path status
+                do! LocalStateDb.upsertObjectCache path [ root ]
+
+                /// Compare every stored field in the two populated tables before and after the upgrade.
+                let fileRows db =
+                    readAllRows db
+                    |> Array.filter (fun row -> row.StartsWith("status_files: ") || row.StartsWith("object_cache_directory_files: "))
+
+                let original = fileRows path
+                original.Length |> should equal 2
+
+                // A fresh path makes the first read run initialization against the previous schema.
+                let legacy = Path.ChangeExtension(path, "legacy.db")
+
+                do
+                    use source = openRawConnection path
+                    use destination = openRawConnection legacy
+                    source.BackupDatabase(destination)
+                    executeNonQuery destination "ALTER TABLE status_files DROP COLUMN saved_content_reference;"
+                    executeNonQuery destination "ALTER TABLE object_cache_directory_files DROP COLUMN saved_content_reference;"
+
+                let! previous = LocalStateDb.readStatusSnapshot legacy
+                fileRows legacy |> should equal original
+                LocalStateDb.validateCompleteStatusTree previous |> Result.isOk |> should equal true
+                previous.Index[id].Files[0].SavedContentReference |> Option.isNone |> should equal true
+
+                use connection = openRawConnection legacy
+
+                for table in [ "status_files"; "object_cache_directory_files" ] do
+                    executeScalarInt connection $"SELECT COUNT(*) FROM {table} WHERE saved_content_reference IS NULL;" |> should equal 1
+
+                let operations: Grace.CLI.Services.MissingDirectoryVersionRecoveryOperations =
+                    {
+                        SaveDirectoryVersions = fun _ -> failwith "Unexpected Save during lookup"
+                        EnsureLocalFileContent = fun _ -> failwith "Unexpected local file read"
+                        UploadFileVersions = fun _ -> failwith "Unexpected upload"
+                        NewDirectoryVersionId = fun () -> failwith "Unexpected rebuild"
+                        GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read"
+                    }
+
+                let reads = List<DirectoryVersionId>()
+
+                /// Supply the complete previous tree to the production Save resolver.
+                let readTree rootId =
+                    reads.Add rootId
+                    Task.FromResult(Ok [| root.ToDirectoryVersion |])
+
+                let changed = previous.Index[id].CopyForUpdate()
+                changed.DirectoryVersionId <- Guid.NewGuid()
+                let! result = Grace.CLI.Services.resolveSaveInputs operations previous readTree [ changed ] Array.empty
+                reads |> Seq.toList |> should equal [ id ]
+                result |> Result.isOk |> should equal true
+            })
+
     /// Verifies that a write reports SQLite's own error, and changes nothing, when SQLite has already cancelled the transaction.
     [<TestCase("replace status", "AFTER INSERT ON meta WHEN NEW.key = 'LocalStatusRevision'")>]
     [<TestCase("update status", "AFTER INSERT ON meta WHEN NEW.key = 'LocalStatusRevision'")>]
