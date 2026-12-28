@@ -1363,6 +1363,76 @@ module MissingDirectoryVersionRecoveryTests =
             finally
                 Grace.CLI.Command.Watch.resetLocalCurrentBranchReferenceEchoLedgerForWatchTests ())
 
+    /// Checks every file through the Save's Reference, including files omitted from the message.
+    [<Test>]
+    let ``a watch save keeps all 200 new files when their long paths do not fit in the message`` () =
+        let files =
+            [
+                for index in 1..200 -> file $"{index:D3}-{String('x', 92)}.txt" $"contents of file {index}"
+            ]
+
+        let server = FakeServer()
+        let previous = directory (Guid.NewGuid()) "." [] []
+        let root = directory (Guid.NewGuid()) "." [] files
+        server.Store[ previous.DirectoryVersionId ] <- withRealHashes [ previous ] |> List.exactlyOne
+        withRealHashes [ root ] |> ignore
+
+        let localBytes = Dictionary<RelativePath, byte array>()
+        let differences = List<FileSystemDifference>()
+
+        for added in files do
+            localBytes[added.Path] <- added.Bytes
+            differences.Add(FileSystemDifference.Create DifferenceType.Add FileSystemEntryType.File added.Path)
+
+        let bulk =
+            { fixture () with
+                Server = server
+                LocalBytes = localBytes
+                PreviousStatus = statusOf previous [ previous ]
+                UpdatedStatus = statusOf root [ root ]
+                NewDirectoryVersions = List<LocalDirectoryVersion>([ root ])
+                Differences = differences
+                ChangedFiles = files |> List.map (fun added -> added.Version)
+                PreviousRootId = previous.DirectoryVersionId
+                NewRootId = root.DirectoryVersionId
+            }
+
+        let saved = watchBackgroundSave bulk (fun () -> true)
+        saved.Result.IsSome |> should equal true
+        let referencedRoot = server.ReferenceRequests |> Seq.exactlyOne
+        let reached, missing = server.Traverse referencedRoot
+        missing |> should be Empty
+
+        let stored =
+            (atPath reached ".").Files
+            |> Seq.sortBy (fun entry -> string entry.RelativePath)
+            |> Seq.toList
+
+        stored.Length |> should equal 200
+
+        for expected, actual in List.zip files stored do
+            actual.RelativePath |> should equal expected.Path
+
+            server.Content[actual.Blake3Hash]
+            |> should equal expected.Bytes
+
+        let message = saved.SaveMessages |> Seq.exactlyOne
+
+        message.Length
+        |> should be (lessThanOrEqualTo 4096)
+
+        let lines = message.Split(Environment.NewLine)
+        let listed = lines.Length - 1
+        listed |> should be (greaterThan 0)
+        listed |> should be (lessThan files.Length)
+
+        for index in 0 .. listed - 1 do
+            lines[index]
+            |> should equal $"Add {files[index].Path}"
+
+        lines[listed]
+        |> should equal $"and {files.Length - listed} more files"
+
     /// Runs one Watch save that changes `c/sibling.txt` and deletes `deletedPaths`, and returns the Save message.
     let private watchSaveMessage (deletedPaths: string seq) =
         let fixture, _ = siblingChangeFixture ()
