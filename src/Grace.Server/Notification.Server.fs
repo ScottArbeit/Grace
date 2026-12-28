@@ -2645,7 +2645,6 @@ module Notification =
         /// Represents grace event subscription service used by Grace Server APIs and background services.
         type GraceEventSubscriptionService(loggerFactory: ILoggerFactory) =
             let subscriptionLog = loggerFactory.CreateLogger("Notification.Server.Subscription")
-            let credential = lazy (DefaultAzureCredential())
             let mutable client: ServiceBusClient option = None
             let mutable processor: ServiceBusProcessor option = None
 
