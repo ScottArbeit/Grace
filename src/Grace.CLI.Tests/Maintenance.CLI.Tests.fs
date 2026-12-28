@@ -16,6 +16,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
+open System.IO.Compression
 open System.Net
 open System.Net.Sockets
 open System.Text
@@ -490,6 +491,9 @@ module MaintenanceCliTests =
         | path when path.StartsWith("/blobs/", StringComparison.Ordinal) -> "blob"
         | _ -> "other"
 
+    /// The last body each loopback server received for each blob, by the blob's full address. Every server has its own port.
+    let private receivedBlobs = ConcurrentDictionary<string, byte array>()
+
     /// Gives `action` a repository with three files, and a function that runs the real CLI there against a loopback stand-in for
     /// Grace Server and its object storage and returns the exit code, stdout, and stderr.
     /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
@@ -543,10 +547,13 @@ module MaintenanceCliTests =
                                     response.StatusCode <- status
                                     serialize (GraceError.Create error "loopback")
                                 | None when route.StartsWith("/blobs/", StringComparison.Ordinal) ->
+                                    receivedBlobs[uri + route] <- content.ToArray()
                                     response.StatusCode <- 201
                                     response.Headers[ "ETag" ] <- "\"loopback\""
                                     response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
                                     String.Empty
+                                | None when route.EndsWith("/isEmpty", StringComparison.OrdinalIgnoreCase) ->
+                                    serialize (GraceReturnValue.Create true "loopback")
                                 | None when route.EndsWith("/getUploadMetadataForFiles", StringComparison.OrdinalIgnoreCase) ->
                                     let request =
                                         deserialize<Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters> (
@@ -765,6 +772,130 @@ module MaintenanceCliTests =
 
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Not.Contain("failed to upload"))
+
+    /// A cached file can have the right name and the wrong bytes. The next run must replace it, because uploads read their bytes from the
+    /// object cache and object storage keeps the first upload of each name. The damage keeps the file's size, so only its hash shows it.
+    [<TestCase("Normal", "maintenance", "update-index")>]
+    [<TestCase("Silent", "maintenance", "update-index")>]
+    [<TestCase("Normal", "repository", "init")>]
+    let ``a damaged file in the object cache is replaced before it is uploaded`` (outputMode: string) (group: string) (command: string) =
+        withLoopbackServer
+            ignore
+            (fun _ -> None)
+            (fun root run ->
+                let indexed, indexOutput, indexError = run [ "maintenance"; "update-index" ]
+                Assert.That(indexed, Is.Zero, indexOutput + indexError)
+
+                let cachedFile =
+                    Directory.GetFiles(Path.Combine(Current().ObjectDirectory, "second.txt"))
+                    |> Array.exactlyOne
+
+                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content")
+                File.WriteAllText(cachedFile, "damaged bytes!")
+                let blob = Current().ServerUri + "/blobs/second.txt"
+                receivedBlobs.TryRemove blob |> ignore
+
+                let exitCode, output, error =
+                    run [ "--output"
+                          outputMode
+                          group
+                          command
+                          if group = "repository" then
+                              "--directory"
+                              root ]
+
+                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content", output + error)
+
+                use uploaded = new GZipStream(new MemoryStream(receivedBlobs[blob]), CompressionMode.Decompress)
+                use reader = new StreamReader(uploaded)
+                Assert.That(reader.ReadToEnd(), Is.EqualTo "second content", output + error)
+
+                // The stand-in server doesn't answer the requests that repository init makes after its uploads.
+                if group = "maintenance" then Assert.That(exitCode, Is.Zero, output + error))
+
+    /// Release the Windows reader only after it blocks replacement. A peer can finish the repair while Grace waits.
+    [<TestCase("release")>]
+    [<TestCase("peer")>]
+    [<TestCase("hold")>]
+    let ``cache repair rechecks the file after a reader blocks replacement`` (scenario: string) =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows denies replacement while the reader is open.")
+
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "tracked.txt")
+
+            let scanned =
+                (Grace.CLI.Services.createLocalFileVersion (FileInfo path))
+                    .GetAwaiter()
+                    .GetResult()
+                |> Option.get
+
+            let cached = Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion
+
+            Directory.CreateDirectory(Path.GetDirectoryName cached)
+            |> ignore
+
+            File.WriteAllText(cached, "damaged content")
+            use reader = File.OpenRead cached
+            let waits = ResizeArray<int>()
+            let mutable peer: FileStream = null
+
+            /// Keep the peer's repaired file open so a blind second replacement would fail.
+            let wait delayMs =
+                waits.Add(delayMs)
+
+                if waits.Count = 1 && scenario <> "hold" then
+                    reader.Dispose()
+
+                    if scenario = "peer" then
+                        File.Copy(path, cached, true)
+                        peer <- File.OpenRead cached
+
+                Task.CompletedTask
+
+            let result =
+                try
+                    (Grace.CLI.Services.copyToObjectDirectoryWithRetryDelay wait path)
+                        .GetAwaiter()
+                        .GetResult()
+                finally
+                    if not (isNull peer) then peer.Dispose()
+
+            if scenario = "hold" then
+                Assert.That(waits.ToArray(), Is.EqualTo [| 50; 100; 200; 400 |])
+                Assert.That(result.IsNone, Is.True)
+                Assert.That(File.ReadAllText cached, Is.EqualTo "damaged content")
+            else
+                Assert.That(waits.ToArray(), Is.EqualTo [| 50 |])
+                Assert.That(result.Value.Sha256Hash, Is.EqualTo scanned.Sha256Hash)
+                Assert.That(result.Value.Blake3Hash, Is.EqualTo scanned.Blake3Hash)
+                Assert.That(File.ReadAllText cached, Is.EqualTo "tracked content")
+
+            Assert.That(Directory.GetFiles(Current().ObjectDirectory, "*.gracetmp"), Is.Empty))
+
+    /// A file edited after the scan no longer has the bytes its recorded hash names. Caching it under that hash would upload the wrong content.
+    [<Test>]
+    let ``a file edited after the scan is named and never cached under its old hash`` () =
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "edited.txt")
+            File.WriteAllText(path, "scanned content")
+
+            let scanned =
+                (Grace.CLI.Services.createLocalFileVersion (FileInfo path))
+                    .GetAwaiter()
+                    .GetResult()
+                |> Option.get
+
+            File.WriteAllText(path, "edited content!")
+
+            let error =
+                Assert.Throws<InvalidOperationException> (fun () ->
+                    (Grace.CLI.Services.ensureScannedFilesInObjectCache ignore [ scanned ])
+                        .GetAwaiter()
+                        .GetResult())
+
+            Assert.That(error.Message, Does.Contain "edited.txt")
+            Assert.That(File.Exists(Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion), Is.False))
 
     /// The selected count must stand alone on stdout and match the index that update-index saved.
     [<Test>]

@@ -284,9 +284,6 @@ module Watch =
     /// Clears process-local self-reference evidence between focused Watch test lifetimes.
     let internal resetLocalCurrentBranchReferenceEchoLedgerForWatchTests () = localCurrentBranchReferenceEchoLedger.Clear()
 
-    /// Reports retained production-ledger entries for false-positive-resistant coordinator tests.
-    let internal localCurrentBranchReferenceEchoLedgerCountForWatchTests () = localCurrentBranchReferenceEchoLedger.Count
-
     /// Provides the fallback path comparison until the repository volume can be probed.
     let private defaultWatchPathComparison () =
         if OperatingSystem.IsWindows() then
@@ -807,9 +804,6 @@ module Watch =
     let private localStatusRevisionGate = new SemaphoreSlim(1, 1)
     let private watchStatusPublishLock = obj ()
     let mutable private lastPublishedHasPendingWatchWork: bool option = None
-
-    /// Coordinates file deleted behavior for this CLI command path.
-    let fileDeleted filePath = logToConsole $"In Delete: filePath: {filePath}"
 
     /// Evaluates is not directory against parsed options and command state.
     let isNotDirectory path = not <| Directory.Exists(path)
@@ -2694,16 +2688,6 @@ module Watch =
             true
         | _ -> false
 
-    /// Coordinates remove status update trigger behavior for this CLI command path.
-    let private removeStatusUpdateTrigger fullPath =
-        match repositoryRelativePath fullPath with
-        | Some relativePath ->
-            let mutable generation = 0L
-
-            statusUpdateTriggers.TryRemove(relativePath, &generation)
-            |> ignore
-        | _ -> ()
-
     /// Compares pending file work scopes, using stored repository and branch names only when their accepted identifiers were absent.
     let private pendingFileWorkMatchesScope (acceptedPendingFile: PendingFileWorkSnapshot) (candidatePendingFile: PendingFileWorkSnapshot) =
         let repositoryMatches =
@@ -3852,10 +3836,6 @@ module Watch =
     let private applyGraceStatusIncrementalAndRecordRevision graceStatus directoryVersions differences =
         runWatchOwnedLocalStatusWrite (fun () ->
             Grace.CLI.LocalStateDb.applyStatusIncrementalWithRevision (Current().GraceStatusFile) graceStatus directoryVersions differences)
-
-    /// Replaces a Watch-owned status snapshot and remembers its committed local-status revision.
-    let private writeGraceStatusFileAndRecordRevision graceStatus =
-        runWatchOwnedLocalStatusWrite (fun () -> Grace.CLI.LocalStateDb.replaceStatusSnapshotWithRevision (Current().GraceStatusFile) graceStatus)
 
     /// Exposes deterministic local-status revision processing without starting the foreground timer.
     let internal processLocalStatusRevisionCheckForWatchTests readRevision revisionAdvanced revisionUntrusted =
@@ -6014,7 +5994,9 @@ module Watch =
                 directoryVersion.Files
                 |> Seq.map (fun fileVersion ->
                     let fileLastWriteTimeUtc = remoteMaterializationFileWriteTimeUtc currentFiles lastWriteTimeUtc fileVersion
-                    fileVersion.ToLocalFileVersion fileLastWriteTimeUtc)
+
+                    fileVersion.ToLocalFileVersion fileLastWriteTimeUtc
+                    |> withConfirmedReference directoryVersion.DirectoryVersionId fileVersion)
                 |> Seq.toList
                 |> List<LocalFileVersion>
 

@@ -81,6 +81,8 @@ module Repository =
         | DescriptionSet of description: string
         | ConflictResolutionPolicySet of conflictResolutionPolicy: ConflictResolutionPolicy
         | LogicalDeleted of force: bool * DeleteReason: DeleteReason
+        /// Permanent deletion started, which can't be undone. The event's Timestamp is when customer usage ended.
+        | PhysicalDeletionStarted
         | PhysicalDeleted
         | Undeleted
 
@@ -200,6 +202,7 @@ module Repository =
                 | ConflictResolutionPolicySet policy -> { currentRepositoryDto with ConflictResolutionPolicy = policy }
                 | LogicalDeleted (_, deleteReason) ->
                     { currentRepositoryDto with DeletedAt = Some repositoryEvent.Metadata.Timestamp; DeleteReason = deleteReason }
+                | PhysicalDeletionStarted -> currentRepositoryDto
                 | PhysicalDeleted -> currentRepositoryDto // Do nothing because it's about to be deleted anyway.
                 | Undeleted -> { currentRepositoryDto with DeletedAt = None; DeleteReason = String.Empty }
                 | AllowsLargeFilesSet allowsLargeFiles -> { currentRepositoryDto with AllowsLargeFiles = allowsLargeFiles }

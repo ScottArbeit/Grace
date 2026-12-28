@@ -24,10 +24,8 @@ open Microsoft.AspNetCore.Mvc
 open Microsoft.Extensions.Logging
 open NodaTime
 open NodaTime.Text
-open OpenTelemetry.Trace
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Threading.Tasks
@@ -40,8 +38,6 @@ module Reminder =
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> ReminderParameters> = 'T -> ValueTask<Result<unit, ReminderError>> array
 
-    let activitySource = new ActivitySource("Reminder")
-
     let log = ApplicationContext.loggerFactory.CreateLogger("Reminder.Server")
 
     /// Coordinates process query processing for Grace Server.
@@ -52,7 +48,6 @@ module Reminder =
         (query: HttpContext -> 'T -> Task<'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -114,7 +109,6 @@ module Reminder =
         (command: HttpContext -> 'T -> Task<Result<string, string>>)
         =
         task {
-            use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -180,6 +174,18 @@ module Reminder =
                 return! context |> result500ServerError graceError
         }
 
+    /// Reads an optional due filter. An empty filter is no filter, and one that isn't a time is an error naming it.
+    let private parseDueFilter filterName (value: string) =
+        if String.IsNullOrEmpty(value) then
+            Ok None
+        else
+            let parseResult = InstantPattern.ExtendedIso.Parse(value)
+
+            if parseResult.Success then
+                Ok(Some parseResult.Value)
+            else
+                Error(InvalidReminderDueFilter(filterName, value))
+
     /// Lists reminders for a repository with optional filters.
     let List: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
@@ -189,7 +195,15 @@ module Reminder =
 
                 try
                     /// Implements validations for the server request pipeline.
-                    let validations (parameters: ListRemindersParameters) = [||]
+                    let validations (parameters: ListRemindersParameters) =
+                        [|
+                            parseDueFilter (nameof parameters.DueAfter) parameters.DueAfter
+                            |> Result.map ignore
+                            |> returnValueTask
+                            parseDueFilter (nameof parameters.DueBefore) parameters.DueBefore
+                            |> Result.map ignore
+                            |> returnValueTask
+                        |]
 
                     /// Implements query for the server request pipeline.
                     let query (context: HttpContext) (parameters: ListRemindersParameters) =
@@ -210,21 +224,14 @@ module Reminder =
                                 else
                                     Some parameters.ActorName
 
+                            // The validations already refused a due filter that isn't a time.
                             let dueAfter =
-                                if String.IsNullOrEmpty(parameters.DueAfter) then
-                                    None
-                                else
-                                    let parseResult = InstantPattern.ExtendedIso.Parse(parameters.DueAfter)
-
-                                    if parseResult.Success then Some parseResult.Value else None
+                                parseDueFilter (nameof parameters.DueAfter) parameters.DueAfter
+                                |> Result.defaultValue None
 
                             let dueBefore =
-                                if String.IsNullOrEmpty(parameters.DueBefore) then
-                                    None
-                                else
-                                    let parseResult = InstantPattern.ExtendedIso.Parse(parameters.DueBefore)
-
-                                    if parseResult.Success then Some parseResult.Value else None
+                                parseDueFilter (nameof parameters.DueBefore) parameters.DueBefore
+                                |> Result.defaultValue None
 
                             return! getReminders graceIds parameters.MaxCount reminderTypeFilter actorNameFilter dueAfter dueBefore correlationId
                         }
