@@ -1260,6 +1260,40 @@ type BranchActorReferenceRetryTests() =
         Assert.That(createCommandMatchesCreationEvent created conflictingOwnership, Is.False)
         Assert.That(createCommandMatchesCreationEvent created conflictingCreator, Is.False)
 
+    /// Hidden and deleted duplicates cannot hide an older visible Tag. Exact time ties can cross pages.
+    [<Test>]
+    member _.NamedTagSelectsNewestVisibleExactMatch() =
+        let tag = { referenceAt "11111111-7300-4000-8000-505050505050" ReferenceType.Tag 1L with ReferenceText = "Release" }
+        let winner = { tag with ReferenceId = Guid.Parse("22222222-7300-4000-8000-505050505050"); ReferenceText = "reLEASE" }
+        let hidden = { tag with ReferenceId = Guid.NewGuid(); CreatedAt = later }
+        let deleted = { hidden with ReferenceId = Guid.NewGuid(); DeletedAt = Some later }
+        let other = { hidden with ReferenceId = Guid.NewGuid(); ReferenceText = "Release-candidate" }
+        let older = { tag with ReferenceId = Guid.NewGuid(); CreatedAt = earlier }
+
+        let lookup name =
+            let pages =
+                Queue<ReferenceDto array>(
+                    [
+                        [| other; deleted; hidden |]
+                        [| tag |]
+                        [| winner; older |]
+                    ]
+                )
+
+            let source: Grace.Actors.Services.ReferencePageSource =
+                { HasMoreResults = (fun () -> pages.Count > 0); ReadNextAsync = (fun () -> Task.FromResult(pages.Dequeue())) }
+
+            let visible (reference: ReferenceDto) = Task.FromResult(reference.ReferenceId <> hidden.ReferenceId)
+
+            (Grace.Actors.Services.findNewestNamedTagAsync name visible source)
+                .GetAwaiter()
+                .GetResult()
+
+        Assert.That(lookup "Release", Is.EqualTo(Some winner))
+        Assert.That(lookup "rEleASe", Is.EqualTo(Some winner))
+        Assert.That(lookup "Rele", Is.EqualTo(None))
+        Assert.That(lookup "lease", Is.EqualTo(None))
+
     /// Verifies the newest projectable Promotion or Rebase transition exclusively chooses public BasedOn.
     [<Test>]
     member _.NewestBaseChangingTransitionWins() =
