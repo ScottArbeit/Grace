@@ -1190,13 +1190,14 @@ module CommandOutputContractRegistryTests =
             |> should equal true
         | None -> Assert.Fail("maintenance.show-journal should have a registry entry.")
 
-    /// Verifies that all registry schema and example documents serialize as json.
+    /// Checks the wording and JSON identity of every registered schema and example document.
     [<Test>]
     let ``all registry schema and example documents serialize as json`` () =
         for entry in CommandOutputContract.entries do
             for kind in [ Schema; Examples ] do
                 let document = CommandOutputContract.introspectionDocument kind entry
                 let json = Grace.Shared.Utilities.serialize document
+                GeneratedOutputAssertions.assertWording $"{entry.Identity.CommandId} --{kind.ToString().ToLowerInvariant()}" json
                 use parsed = JsonDocument.Parse(json)
 
                 parsed.RootElement.ValueKind
