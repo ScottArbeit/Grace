@@ -385,7 +385,7 @@ module WebhookRule =
         }
 
     /// Distinguish a malformed ID from a missing rule without filtering deleted rules before authorization.
-    let resolveRuleMutation<'T when 'T :> WebhookRuleParameters> (context: HttpContext) =
+    let resolveStoredRuleForMutation<'T when 'T :> WebhookRuleParameters> (context: HttpContext) =
         task {
             let! parameters = ruleParameters<'T> context
 

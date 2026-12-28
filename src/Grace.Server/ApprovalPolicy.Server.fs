@@ -522,7 +522,7 @@ module ApprovalPolicy =
         }
 
     /// Resolve the stored scope even for deleted policies. Only a well-formed missing ID has no scope.
-    let resolvePolicyMutation<'T when 'T :> ApprovalPolicyParameters> (context: HttpContext) =
+    let resolveStoredPolicyForMutation<'T when 'T :> ApprovalPolicyParameters> (context: HttpContext) =
         task {
             let! policyId = policyIdFromContext<'T> context
 
