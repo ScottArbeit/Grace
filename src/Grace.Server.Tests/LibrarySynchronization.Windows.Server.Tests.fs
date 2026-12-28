@@ -148,8 +148,7 @@ module LibrarySynchronizationWindowsServerTests =
                     requestedCursor <- request.AfterCursor
                     requestedCursors.Enqueue request.AfterCursor
 
-                    if singleChangePages then
-                        request.PageSize <- 1
+                    if singleChangePages then request.PageSize <- 1
 
                     let replacement =
                         lock manifestCallbackLock (fun () ->
