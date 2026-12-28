@@ -46,8 +46,6 @@ module WorkItem =
 
     let log = ApplicationContext.loggerFactory.CreateLogger("WorkItem.Server")
 
-    let activitySource = new ActivitySource("WorkItem")
-
     /// Loads a PromotionSet only when the current caller may observe its private workflow state.
     let private tryGetObservablePromotionSet (context: HttpContext) repositoryId correlationId promotionSetId =
         task {
@@ -207,7 +205,6 @@ module WorkItem =
             let parameterDictionary = Dictionary<string, obj>()
 
             try
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -321,78 +318,7 @@ module WorkItem =
                     |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
         }
 
-    /// Coordinates process query processing for Grace Server.
-    let processQuery<'T, 'U when 'T :> WorkItemParameters>
-        (context: HttpContext)
-        (parameters: 'T)
-        (validations: Validations<'T>)
-        (query: QueryResult<IWorkItemActor, 'U>)
-        =
-        task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
-            let graceIds = getGraceIds context
-            let correlationId = getCorrelationId context
-            let parameterDictionary = getParametersAsDictionary parameters
-
-            try
-                let validationResults = validations parameters
-                let! validationsPassed = validationResults |> allPass
-
-                if validationsPassed then
-                    match! resolveWorkItemId graceIds.RepositoryId parameters.WorkItemId correlationId with
-                    | Error graceError ->
-                        graceError
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
-                        |> ignore
-
-                        return! context |> result400BadRequest graceError
-                    | Ok workItemId ->
-                        let actorProxy = WorkItem.CreateActorProxy workItemId graceIds.RepositoryId correlationId
-                        let! queryResult = query context 0 actorProxy
-
-                        let graceReturnValue =
-                            (GraceReturnValue.Create queryResult correlationId)
-                                .enhance(parameterDictionary)
-                                .enhance(nameof OwnerId, graceIds.OwnerId)
-                                .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                                .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance(nameof WorkItemId, workItemId)
-                                .enhance ("Path", context.Request.Path.Value)
-
-                        return! context |> result200Ok graceReturnValue
-                else
-                    let! error = validationResults |> getFirstError
-                    let errorMessage = WorkItemError.getErrorMessage error
-
-                    let graceError =
-                        (GraceError.Create errorMessage correlationId)
-                            .enhance(parameterDictionary)
-                            .enhance(nameof OwnerId, graceIds.OwnerId)
-                            .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                            .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
-
-                    return! context |> result400BadRequest graceError
-            with
-            | ex ->
-                let graceError =
-                    (GraceError.CreateWithException ex String.Empty correlationId)
-                        .enhance(parameterDictionary)
-                        .enhance(nameof OwnerId, graceIds.OwnerId)
-                        .enhance(nameof OrganizationId, graceIds.OrganizationId)
-                        .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
-
-                return!
-                    context
-                    |> Grace.Server.Security.AuthorizationMiddleware.serverErrorOrUnavailableVisibilityCheck ex graceError
-        }
-
-    /// Converts non-empty update parameters into the ordered work-item actor commands for a PATCH request.
+    /// Converts non-empty update parameters into the ordered field commands that UpdateFields saves together.
     let internal buildUpdateCommands (parameters: UpdateWorkItemParameters) =
         [
             if not <| String.IsNullOrEmpty(parameters.Title) then
@@ -1014,7 +940,6 @@ module WorkItem =
     let AddSummary: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("AddSummary", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
@@ -1187,7 +1112,6 @@ module WorkItem =
     let Create: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("Create", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<CreateWorkItemParameters>
@@ -1926,7 +1850,6 @@ module WorkItem =
     let GetLinks: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("GetLinks", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<GetWorkItemLinksParameters>
@@ -1993,7 +1916,6 @@ module WorkItem =
     let ListAttachments: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("ListAttachments", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
@@ -2079,7 +2001,6 @@ module WorkItem =
     let ShowAttachment: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("ShowAttachment", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
                 let! parameters = context |> parse<ShowWorkItemAttachmentParameters>
@@ -2174,7 +2095,6 @@ module WorkItem =
     let DownloadAttachment: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("DownloadAttachment", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
@@ -2349,20 +2269,9 @@ module WorkItem =
 
                             return! context |> result400BadRequest graceError
                         else
-                            let commandsArray = commands |> List.toArray
-                            let mutable result: GraceResult<string> option = None
-                            let mutable i = 0
-
-                            while i < commandsArray.Length do
-                                match result with
-                                | Some (Error _) -> i <- commandsArray.Length
-                                | _ ->
-                                    let! handleResult = actorProxy.Handle commandsArray[i] metadata
-                                    result <- Some handleResult
-                                    i <- i + 1
-
-                            match result with
-                            | Some (Ok graceReturnValue) ->
+                            // One actor command saves every field in one write, so the update is all or nothing.
+                            match! actorProxy.Handle (WorkItemCommand.UpdateFields commands) metadata with
+                            | Ok graceReturnValue ->
                                 graceReturnValue
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -2374,7 +2283,7 @@ module WorkItem =
                                 |> ignore
 
                                 return! context |> result200Ok graceReturnValue
-                            | Some (Error graceError) ->
+                            | Error graceError ->
                                 graceError
                                     .enhance(parameterDictionary)
                                     .enhance(nameof OwnerId, graceIds.OwnerId)
@@ -2386,10 +2295,6 @@ module WorkItem =
                                 |> ignore
 
                                 return! context |> result400BadRequest graceError
-                            | None ->
-                                return!
-                                    context
-                                    |> result400BadRequest (GraceError.Create "No updates were applied." correlationId)
                 else
                     let! error = validationResults |> getFirstError
                     let errorMessage = WorkItemError.getErrorMessage error
@@ -2655,6 +2560,8 @@ module WorkItem =
                                             context
                                             |> result200Ok (GraceReturnValue.Create response correlationId)
                                     | _ ->
+                                        do! logRequestFailure context "/work/attachments/delete" "Attachment deletion state was not persisted"
+
                                         return!
                                             context
                                             |> result500ServerError (GraceError.Create "Attachment deletion state was not persisted." correlationId)
@@ -2756,17 +2663,12 @@ module WorkItem =
     let RemoveArtifactTypeLinks: HttpHandler =
         fun (_next: HttpFunc) (context: HttpContext) ->
             task {
-                use activity = activitySource.StartActivity("RemoveArtifactTypeLinks", ActivityKind.Server)
                 let graceIds = getGraceIds context
                 let correlationId = getCorrelationId context
 
                 let! parameters =
                     context
                     |> parse<RemoveArtifactTypeLinksParameters>
-
-                parameters.OwnerId <- graceIds.OwnerIdString
-                parameters.OrganizationId <- graceIds.OrganizationIdString
-                parameters.RepositoryId <- graceIds.RepositoryIdString
 
                 let validationResults = validateRemoveArtifactTypeLinksParameters parameters
                 let! validationsPassed = validationResults |> allPass

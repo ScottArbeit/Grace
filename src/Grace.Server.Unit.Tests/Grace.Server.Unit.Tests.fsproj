@@ -126,15 +126,18 @@
     <Compile Include="WebhookDispatch.Server.Tests.fs" />
     <Compile Include="Queue.Server.Tests.fs" />
     <Compile Include="OrleansFilters.Server.Tests.fs" />
+    <Compile Include="Branch.Relationship.Tests.fs" />
     <Compile Include="Branch.Server.Tests.fs" />
     <Compile Include="Reference.ExpiryInterruption.Tests.fs" />
     <Compile Include="Branch.RevealHistory.Actor.Tests.fs" />
+    <Compile Include="Branch.Storage.Tests.fs" />
     <Compile Include="PromotionQueue.RepeatedEnqueue.Tests.fs" />
     <Compile Include="DirectoryVersion.Notification.Actor.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
     <Compile Include="Branch.PromotionMode.Routes.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
+    <Compile Include="Branch.Relationship.Silo.Tests.fs" />
     <Compile Include="DirectoryVersion.IncompleteTree.Tests.fs" />
     <Compile Include="PromotionSet.ColdRepository.Silo.Tests.fs" />
     <Compile Include="PromotionSet.RecomputeTrees.Tests.fs" />
@@ -150,8 +153,10 @@
     <Compile Include="Artifact.DeletionRetry.Silo.Tests.fs" />
     <Compile Include="ArtifactSizeDiagnosis.Silo.Tests.fs" />
     <Compile Include="WorkItem.Comments.Silo.Tests.fs" />
+    <Compile Include="WorkItem.Update.Silo.Tests.fs" />
     <Compile Include="WorkItem.RepositoryKey.Silo.Tests.fs" />
     <Compile Include="PersonalAccessToken.LastUsed.Silo.Tests.fs" />
+    <Compile Include="ManifestContributionWorkflow.Silo.Tests.fs" />
     <Compile Include="RetireOnFailedSave.Silo.Tests.fs" />
     <Compile Include="ApprovalRequest.Actor.Tests.fs" />
     <Compile Include="WebhookRules.Actor.Tests.fs" />
@@ -165,8 +170,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Ben.Demystifier" Version="0.4.1" />
-    <PackageReference Include="FSharp.Control.TaskSeq" Version="1.1.1" />
     <PackageReference Include="FsCheck" Version="3.6.0" />
     <PackageReference Include="FsCheck.NUnit" Version="3.6.0" />
     <PackageReference Include="FsUnit" Version="8.0.0" />

@@ -419,23 +419,26 @@ module HelpDoesNotReadConfigTests =
             elif File.Exists(path) then
                 File.Delete(path)
 
-    /// Captures stdout and stderr produced by the action.
+    /// Captures plain stdout and stderr even when GitHub Actions enables ANSI colors.
     let private captureStdoutAndStderr (action: unit -> unit) =
         use standardOutWriter = new StringWriter()
         use standardErrorWriter = new StringWriter()
         let originalOut = Console.Out
         let originalError = Console.Error
+        let originalConsole = AnsiConsole.Console
 
         try
             Console.SetOut(standardOutWriter)
             Console.SetError(standardErrorWriter)
-            setAnsiConsoleOutput standardOutWriter
+            let settings = AnsiConsoleSettings(Ansi = AnsiSupport.No, Out = AnsiConsoleOutput(standardOutWriter))
+            settings.Enrichment <- ProfileEnrichment(UseDefaultEnrichers = false)
+            AnsiConsole.Console <- AnsiConsole.Create(settings)
             action ()
             standardOutWriter.ToString(), standardErrorWriter.ToString()
         finally
             Console.SetOut(originalOut)
             Console.SetError(originalError)
-            setAnsiConsoleOutput originalOut
+            AnsiConsole.Console <- originalConsole
 
     /// Captures output produced by the action.
     let private captureOutput (action: unit -> unit) =
@@ -1664,6 +1667,59 @@ module HelpDoesNotReadConfigTests =
             rootElement.GetProperty("Error").GetString()
             |> should contain "Bogus")
 
+    /// File names and URLs must remain copyable in the message and in Verbose details.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    [<TestCase("Verbose")>]
+    let ``renderOutput preserves percent escapes and literal brackets in ordinary errors`` (mode: string) =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; mode |])
+        let message = "Cannot read [red]my%20file[/] at https://example.test/a%2Fb"
+        let error = GraceError.Create message "corr-file"
+
+        error.enhance ("Path", "docs/[id]/part%231")
+        |> ignore
+
+        let output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 160
+
+                Common.renderOutput parseResult (Error error)
+                |> should equal -1)
+
+        use lines = new StringReader(Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty))
+        lines.ReadLine() |> should equal message
+
+        if mode = "Verbose" then
+            let details = lines.ReadToEnd()
+            details |> should contain message
+            details |> should contain "docs/[id]/part%231"
+
+    /// The SDK supplies either a serialized ExceptionResponse or its formatted text. Verbose also prints the original input.
+    [<TestCase("Normal", true)>]
+    [<TestCase("Minimal", false)>]
+    [<TestCase("Verbose", true)>]
+    [<TestCase("Verbose", false)>]
+    let ``renderOutput preserves literal percent escapes in exception messages and stack traces`` (mode: string, serialized: bool) =
+        let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; mode |])
+        let message = "Message: Cannot read [id]/my%20file\n\nStack trace:\n   at Sample.Read() in my%20file:line 7\n"
+        let response: ExceptionResponse = { ``exception`` = message; innerException = "Missing part%2F2" }
+        let formatted = $"Exception: {message}\n\nInner exception: {response.innerException}\n"
+        let input = if serialized then serialize response else formatted
+        let error = GraceError.Create input "corr-stack"
+
+        let output =
+            captureOutput (fun () ->
+                AnsiConsole.Profile.Width <- 160
+
+                Common.renderOutput parseResult (Error error)
+                |> should equal -1)
+
+        let text = Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+        let expected = if mode = "Verbose" then $"{formatted}\n\n{input}" else formatted
+
+        text.ReplaceLineEndings("\n").TrimEnd()
+        |> should equal (expected.ReplaceLineEndings("\n").TrimEnd())
+
     /// Verifies that render output json success writes one stdout document and no stderr.
     [<Test>]
     let ``renderOutput json success writes one stdout document and no stderr`` () =
@@ -2588,7 +2644,7 @@ module HelpDoesNotReadConfigTests =
     [<Test>]
     let ``renderOutput json error writes GraceError envelope with shared field names`` () =
         let parseResult = GraceCommand.fullRootCommand.Value.Parse([| "--output"; "Json" |])
-        let error = GraceError.Create "central writer error" "corr-json-error"
+        let error = GraceError.Create "Cannot read [id]/my%20file" "corr-json-error"
 
         /// Builds standard out test data used to exercise CLI program behavior.
         let standardOut, standardError =
@@ -2602,7 +2658,7 @@ module HelpDoesNotReadConfigTests =
         let rootElement = document.RootElement
 
         rootElement.GetProperty("Error").GetString()
-        |> should equal "central writer error"
+        |> should equal "Cannot read [id]/my%20file"
 
         rootElement
             .GetProperty("CorrelationId")
@@ -3397,6 +3453,156 @@ module HelpDoesNotReadConfigTests =
             explicitOutput
             |> should contain $"--correlation-id: {explicitCorrelationId}")
 
+    /// Checks the entire output so an extra diagnostic before the error also fails the test.
+    let private assertCreateRefusal format message (action: unit -> int) =
+        let stdout, stderr = captureStdoutAndStderr (fun () -> action () |> should equal -1)
+        stderr |> should equal String.Empty
+
+        match format with
+        | "Json" ->
+            use document = parseJsonOutput stdout
+            let error = document.RootElement
+
+            error.GetProperty("Error").GetString()
+            |> should equal message
+
+            error.GetProperty("CorrelationId").GetString()
+            |> should equal "server-correlation"
+
+            let properties = error.GetProperty("Properties")
+
+            properties
+                .GetProperty("ServerProperty")
+                .GetString()
+            |> should equal "server value"
+
+            properties.GetProperty("StatusCode").GetString()
+            |> should equal "BadRequest"
+        | _ -> stdout.Trim() |> should equal message
+
+    /// Runs the Repository action and SDK with an in-memory POST, including the diagnostic printed on success.
+    [<TestCase("Normal", false)>]
+    [<TestCase("Json", false)>]
+    [<TestCase("Normal", true)>]
+    let ``repository create prints its diagnostic only on success`` (format: string, succeeds: bool) =
+        let repositoryId = "33333333-3333-3333-3333-333333333333"
+
+        let parseResult =
+            GraceCommand.fullRootCommand.Value.Parse(
+                [|
+                    "repository"
+                    "create"
+                    "--owner-id"
+                    "11111111-1111-1111-1111-111111111111"
+                    "--organization-id"
+                    "22222222-2222-2222-2222-222222222222"
+                    "--repository-id"
+                    repositoryId
+                    "--repository-name"
+                    "sample-repo"
+                    "--do-not-switch"
+                    "--output"
+                    format
+                |]
+            )
+
+        parseResult.Errors.Count |> should equal 0
+        let message = "The repository name is already in use."
+
+        let status, body =
+            if succeeds then
+                HttpStatusCode.OK, serialize (GraceReturnValue.Create "ok" "server-correlation")
+            else
+                let error =
+                    (GraceError.Create message "server-correlation")
+                        .enhance ("ServerProperty", "server value")
+
+                HttpStatusCode.BadRequest, serialize error
+
+        use response = new HttpResponseMessage(status, Content = new StringContent(body))
+        let mutable calls = 0
+
+        /// Returns the SDK result without sending a request.
+        let post (_, route) =
+            calls <- calls + 1
+            Grace.SDK.Common.readPostResponse<string> "client-correlation" route NodaTime.Duration.Zero response
+
+        let command = Grace.CLI.Command.Repository.Create(fun parameters -> Grace.SDK.Repository.CreateWith(parameters, post))
+
+        /// Invokes only the create action with explicit IDs and no configuration update.
+        let invoke () =
+            command
+                .InvokeAsync(parseResult, CancellationToken.None)
+                .GetAwaiter()
+                .GetResult()
+
+        if succeeds then
+            let stdout = captureOutput (fun () -> invoke () |> should equal 0)
+
+            stdout
+            |> should contain $"Creating repository: RepositoryId: {repositoryId}; RepositoryName: sample-repo."
+        else
+            assertCreateRefusal format message invoke
+
+        calls |> should equal 1
+
+    /// Reads a synthetic refusal without invoking authentication.
+    let private readTokenError response =
+        Grace.SDK.PersonalAccessToken.readPostError<string> "client-correlation" "authenticate/token/create" NodaTime.Duration.Zero response
+
+    /// Passes a refused token creation from the SDK to the CLI renderer.
+    [<TestCase("Normal")>]
+    [<TestCase("Json")>]
+    let ``token create reports a refusal once in the requested format`` (format: string) =
+        task {
+            let parseResult =
+                GraceCommand.fullRootCommand.Value.Parse(
+                    [|
+                        "authenticate"
+                        "token"
+                        "create"
+                        "--name"
+                        "already-used"
+                        "--output"
+                        format
+                    |]
+                )
+
+            parseResult.Errors.Count |> should equal 0
+            let message = "Token name already exists."
+
+            let error =
+                (GraceError.Create message "server-correlation")
+                    .enhance ("ServerProperty", "server value")
+
+            use response = new HttpResponseMessage(HttpStatusCode.BadRequest, Content = new StringContent(serialize error))
+
+            let! result = readTokenError response
+            assertCreateRefusal format message (fun () -> Common.renderOutput parseResult result)
+        }
+
+    /// A token endpoint can return plain text on a 400. A 404 must still hide even a structured response body.
+    [<Test>]
+    let ``token errors keep plain text for 400 and hide the body for 404`` () =
+        task {
+            use badRequest = new HttpResponseMessage(HttpStatusCode.BadRequest, Content = new StringContent("Invalid request."))
+            let body = serialize (GraceError.Create "Unexpected body" "server-correlation")
+            use notFound = new HttpResponseMessage(HttpStatusCode.NotFound, Content = new StringContent(body))
+
+            match! readTokenError badRequest with
+            | Error error -> error.Error |> should equal "Invalid request."
+            | Ok _ -> Assert.Fail("Expected a refused request.")
+
+            match! readTokenError notFound with
+            | Error error ->
+                error.Error
+                |> should equal "Server endpoint authenticate/token/create not found."
+
+                error.CorrelationId
+                |> should equal "client-correlation"
+            | Ok _ -> Assert.Fail("Expected a missing endpoint.")
+        }
+
     /// Verifies that verbose create output describes deferred hierarchy identities instead of the empty parser sentinel.
     [<Test>]
     let ``verbose repository create describes implicit hierarchy identities symbolically`` () =
@@ -3967,3 +4173,151 @@ module ClientIdentityTests =
             | other -> Assert.Fail($"Expected CLI client identity, got {other}.")
         finally
             Grace.SDK.ClientIdentity.clear ()
+
+namespace Grace.CLI.Tests
+
+open FsUnit
+open Grace.Shared
+open Grace.Shared.Client.Configuration
+open Grace.Types.Common
+open NUnit.Framework
+open System
+
+/// Checks the local switch after repository create using only in-memory values.
+module RepositoryCreateConfigurationTests =
+    let private ownerId = Guid.NewGuid()
+    let private organizationId = Guid.NewGuid()
+    let private repositoryId = Guid.NewGuid()
+    let private branchId = Guid.NewGuid()
+
+    /// Includes names that the server ignores when resolving a parent by ID.
+    let private request () =
+        Parameters.Repository.CreateRepositoryParameters(
+            OwnerId = string ownerId,
+            OwnerName = "OwnerB",
+            OrganizationId = string organizationId,
+            OrganizationName = "OrganizationB",
+            RepositoryId = string repositoryId,
+            RepositoryName = "RepoB"
+        )
+
+    /// Supplies the properties returned when the Repository and its initial Branch were created.
+    let private response () =
+        (GraceReturnValue.Create "ok" "test")
+            .enhance(nameof OwnerId, ownerId)
+            .enhance(nameof OrganizationId, organizationId)
+            .enhance(nameof RepositoryId, repositoryId)
+            .enhance(nameof RepositoryName, "RepoB")
+            .enhance(nameof BranchId, branchId)
+            .enhance (nameof BranchName, "main")
+
+    /// Starts in a different Organization under another Owner.
+    let private current () =
+        GraceConfiguration(OwnerId = Guid.NewGuid(), OwnerName = "OwnerA", OrganizationId = Guid.NewGuid(), OrganizationName = "OrganizationA")
+
+    /// Captures the single configuration passed to the writer.
+    let private switch configuration parameters =
+        let saved = ResizeArray<GraceConfiguration>()
+
+        Grace.CLI.Command.Repository.saveCreatedRepository false (fun () -> configuration) saved.Add parameters (response ())
+        |> should equal (Ok(): Result<unit, string>)
+
+        saved.Count |> should equal 1
+        saved[0]
+
+    /// A switch by ID drops both stale names and unchecked request names.
+    [<Test>]
+    let ``repository create saves both changed parents with the Repository and Branch`` () =
+        let saved = switch (current ()) (request ())
+        saved.OwnerId |> should equal ownerId
+        saved.OwnerName |> should equal String.Empty
+
+        saved.OrganizationId
+        |> should equal organizationId
+
+        saved.OrganizationName
+        |> should equal String.Empty
+
+        saved.RepositoryId |> should equal repositoryId
+        saved.RepositoryName |> should equal "RepoB"
+        saved.BranchId |> should equal branchId
+        saved.BranchName |> should equal "main"
+        saved.DefaultBranchName |> should equal "main"
+
+        saved.ObjectStorageProvider
+        |> should equal ObjectStorageProvider.AzureBlobStorage
+
+    /// Creating in another Organization can leave the Owner unchanged.
+    [<Test>]
+    let ``repository create keeps the configured Owner name when only the Organization changes`` () =
+        let configuration = current ()
+        configuration.OwnerId <- ownerId
+        let saved = switch configuration (request ())
+        saved.OwnerName |> should equal "OwnerA"
+
+        saved.OrganizationId
+        |> should equal organizationId
+
+        saved.OrganizationName
+        |> should equal String.Empty
+
+    /// Names supplied alongside unchanged IDs must not replace the configured names.
+    [<Test>]
+    let ``repository create keeps both configured names when neither parent changes`` () =
+        let configuration = current ()
+        configuration.OwnerId <- ownerId
+        configuration.OrganizationId <- organizationId
+        let saved = switch configuration (request ())
+        saved.OwnerId |> should equal ownerId
+        saved.OwnerName |> should equal "OwnerA"
+
+        saved.OrganizationId
+        |> should equal organizationId
+
+        saved.OrganizationName
+        |> should equal "OrganizationA"
+
+        saved.RepositoryId |> should equal repositoryId
+        saved.BranchId |> should equal branchId
+
+    /// Name-only requests identify the parents by the supplied names.
+    [<Test>]
+    let ``repository create saves names used to resolve changed parents`` () =
+        let parameters = request ()
+        parameters.OwnerId <- String.Empty
+        parameters.OrganizationId <- String.Empty
+        let saved = switch (current ()) parameters
+        saved.OwnerName |> should equal "OwnerB"
+
+        saved.OrganizationName
+        |> should equal "OrganizationB"
+
+    /// Refuse an incomplete or inconsistent response before touching the shared configuration.
+    [<TestCase("OwnerId", "invalid")>]
+    [<TestCase("OrganizationId", "00000000-0000-0000-0000-000000000000")>]
+    [<TestCase("RepositoryId", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("BranchId", "")>]
+    [<TestCase("OwnerId", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("OrganizationId", "11111111-1111-1111-1111-111111111111")>]
+    [<TestCase("OrganizationId", null)>]
+    [<TestCase("BranchName", null)>]
+    [<TestCase("RepositoryName", "")>]
+    let ``repository create rejects unusable identities before switching`` (key: string) (value: string) =
+        let returned = response ()
+
+        if isNull value then
+            returned.Properties.Remove(key) |> ignore
+        else
+            returned.Properties[ key ] <- value
+
+        match Grace.CLI.Command.Repository.saveCreatedRepository false (fun () -> failwith "read") (fun _ -> failwith "write") (request ()) returned with
+        | Error message -> message |> should haveSubstring key
+        | Ok () -> Assert.Fail("Expected the switch to fail.")
+
+    /// The caller can opt out even if the response has no configuration properties.
+    [<Test>]
+    let ``repository create do-not-switch skips the configuration update`` () =
+        let returned = GraceReturnValue.Create "ok" "test"
+
+        Grace.CLI.Command.Repository.saveCreatedRepository true (fun () -> failwith "read") (fun _ -> failwith "write") (request ()) returned
+        |> should equal (Ok(): Result<unit, string>)

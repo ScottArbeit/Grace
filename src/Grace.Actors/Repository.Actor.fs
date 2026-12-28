@@ -10,7 +10,6 @@ open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Services
 open Grace.Actors.Types
 open Grace.Shared
-open Grace.Shared.Combinators
 open Grace.Shared.Constants
 open Grace.Shared.Resources.Text
 open Grace.Shared.Resources.Utilities
@@ -544,10 +543,6 @@ module Repository =
         member private this.HasLiveBranch(correlationId: CorrelationId) =
             repositoryHasLiveBranch repositoryDto.OwnerId repositoryDto.OrganizationId repositoryDto.RepositoryId correlationId
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Repository actor state.
-            member this.GetRepositoryId correlationId = repositoryDto.RepositoryId |> returnTask
-
         interface IGraceReminderWithGuidKey with
             /// Schedules a Grace reminder.
             member this.ScheduleReminderAsync reminderType delay state correlationId =
@@ -813,11 +808,6 @@ module Repository =
                     repositoryDto |> returnTask
                 else
                     RepositoryDto.Default |> returnTask
-
-            /// Returns object storage provider data from the Repository actor state or related storage.
-            member this.GetObjectStorageProvider correlationId =
-                this.correlationId <- correlationId
-                repositoryDto.ObjectStorageProvider |> returnTask
 
             /// Reports whether this Repository actor has persisted state.
             member this.Exists correlationId =

@@ -22,6 +22,13 @@ Redis database disables access-key authentication and grants that identity the s
 which intentionally permits all Redis commands and keys for this Product V1 slice. Private networking and environment-specific
 reliability decisions remain separate work.
 
+## Restore the production Cosmos database
+
+`main.production.bicep` enables point-in-time restore for the last seven days. The lab keeps its existing policy.
+Azure includes backups at no extra charge in this tier. [Microsoft's pricing example](https://learn.microsoft.com/en-us/azure/cosmos-db/continuous-backup-restore-introduction)
+uses USD 0.15 per GB restored. Reapply role assignments and network settings on the restored account before
+connecting Grace. A Cosmos restore cannot recover deleted blobs, so check that the files it references still exist.
+
 ## Deployment hold for existing storage accounts
 
 **Before any deployment to an existing account, export its current lifecycle policy.** Keep the export with the deployment
@@ -46,6 +53,24 @@ at one.
 The first deployment is intentionally explicit because the immutable image must exist before the Container App can run.
 Create the identity and registry, build the image in ACR, and then deploy the complete profile. These commands create
 billable Azure resources; review the subscription, resource group, names, cost, and cleanup plan before running them.
+
+Both profiles create the five Library containers in the Grace database. The production deployment prompts for
+`libraryTokenSecret`. Supply a base64 encoding of at least 32 random bytes at the secure prompt. Keep it in your
+secret store and reuse it on every deployment so existing Library cursors remain valid. Keep the value out of
+command arguments and deployment outputs. The Container App setting `grace__libraries__token_secret` references
+the `library-token-secret` secret.
+
+Run the deployment from an Azure network as the configured Microsoft Entra SQL administrator with the
+PowerShell `SqlServer` module available. The setup connection uses `Active Directory Default`. Verify that
+the credential it selects belongs to the administrator named by `developerPrincipalId` and `developerPrincipalName`.
+Selecting an Azure subscription alone does not establish that identity. The production firewall lets any Azure network reach SQL sign-in.
+SQL accepts only Entra identities. The lab still allows the specified client IP.
+
+The SQL step after the template deployment creates the `ops` schema and storage history table if missing.
+It converts the managed identity's client ID to the binary SID for the `GraceServer` database user. Grace Server
+uses that same client ID to sign in. Azure role assignments still use the principal ID. Setup stops if an existing
+user has a different SID. It grants only `SELECT` and `INSERT` on `ops.RepositoryStorageChange`. If setup fails, correct the failure
+and rerun the step before accepting traffic. The storage meter retries pending changes when SQL becomes available.
 
 PowerShell:
 
@@ -95,9 +120,11 @@ $digest = az acr repository show `
     --output tsv
 $image = "$registryName.azurecr.io/grace-server@$digest"
 
-az deployment group create `
+$deployment = az deployment group create `
     --resource-group $resourceGroupName `
     --name grace-production `
+    --query properties.outputs `
+    --output json `
     --template-file ./infra/main.production.bicep `
     --parameters `
         environmentName=$environmentName `
@@ -112,12 +139,16 @@ az deployment group create `
         oidcAudience=$oidcAudience `
         oidcCliClientId=$oidcCliClientId `
         bootstrapSystemAdminUsers=$bootstrapSystemAdminUsers
+if ($LASTEXITCODE -ne 0) { throw 'Production deployment failed.' }
 
-$fqdn = az deployment group show `
-    --resource-group $resourceGroupName `
-    --name grace-production `
-    --query properties.outputs.graceServerFqdn.value `
-    --output tsv
+$outputs = $deployment | ConvertFrom-Json
+$clientId = [guid]::Parse($outputs.graceServerIdentityClientId.value)
+$sid = [Convert]::ToHexString($clientId.ToByteArray())
+Invoke-Sqlcmd -ConnectionString $outputs.sqlConnectionString.value `
+    -InputFile ./infra/Initialize-Operations.sql `
+    -Variable "ClientSid=0x$sid" -AbortOnError -ErrorAction Stop
+
+$fqdn = $outputs.graceServerFqdn.value
 
 Invoke-WebRequest -Uri "https://$fqdn/healthz"
 ```

@@ -62,27 +62,6 @@ module Config =
 
         parseResult |> ``Directory must be a valid path``
 
-    /// Renders line results only when the selected output mode includes human-readable console text.
-    let private renderLine (diffLine: DiffPiece) =
-        if not <| diffLine.Position.HasValue then
-            $"        {diffLine.Text.EscapeMarkup()}"
-        else
-            $"{diffLine.Position, 6:D}: {diffLine.Text.EscapeMarkup()}"
-
-    /// Reads markup from ParseResult, local configuration, or Grace ids.
-    let private getMarkup (diffLine: DiffPiece) =
-        if diffLine.Type = ChangeType.Deleted then
-            Markup($"[{Colors.Deleted}]-{renderLine diffLine}[/]")
-        elif diffLine.Type = ChangeType.Inserted then
-            Markup($"[{Colors.Added}]+{renderLine diffLine}[/]")
-        elif diffLine.Type = ChangeType.Modified then
-            Markup($"[{Colors.Changed}]~{renderLine diffLine}[/]")
-        elif diffLine.Type = ChangeType.Imaginary then
-            Markup($"[{Colors.Deemphasized}] {renderLine diffLine}[/]")
-        elif diffLine.Type = ChangeType.Unchanged then
-            Markup($"[{Colors.Important}] {renderLine diffLine}[/]")
-        else
-            Markup($"[{Colors.Important}] {diffLine.Text}[/]")
 
     /// Explains why `grace config write` must not write the configuration file at this path, or returns None when it may.
     /// A filtered working directory is read-only, including its subdirectories, with or without `--overwrite`.

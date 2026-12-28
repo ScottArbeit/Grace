@@ -53,10 +53,6 @@ module Storage =
         inherit StorageParameters()
         member val BranchId = String.Empty with get, set
 
-    /// Parameters used by the /diff/populate endpoint.
-    type DeleteAllParameters() =
-        inherit StorageParameters()
-
     /// Parameters used by the /diff/get endpoint.
     type GetUploadUriParameters() =
         inherit UploadParameters()

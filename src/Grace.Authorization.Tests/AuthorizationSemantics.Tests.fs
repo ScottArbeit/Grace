@@ -7,7 +7,6 @@ open Grace.Types.Authorization
 open Grace.Types.Common
 open NUnit.Framework
 open System
-open System.Reflection
 open Microsoft.FSharp.Reflection
 
 /// Contains tests covering authorization semantics behavior.

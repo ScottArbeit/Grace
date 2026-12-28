@@ -288,9 +288,6 @@ module private WebhookDispatchTestHelpers =
     /// A source recheck that finds every delivery's source established and visible, for tests of ordinary delivery.
     let sourceVisible: DeliverySourceRecheck = fun _ _ -> Task.FromResult true
 
-    /// A source recheck that finds every delivery's source hidden, deleted or unestablished.
-    let sourceHidden: DeliverySourceRecheck = fun _ _ -> Task.FromResult false
-
     /// Builds dispatch test data for the server unit webhook Dispatch scenarios in this file.
     let dispatch transport graceEvent =
         WebhookDispatch.dispatchCommittedEventAsyncWithCurrentVisibility

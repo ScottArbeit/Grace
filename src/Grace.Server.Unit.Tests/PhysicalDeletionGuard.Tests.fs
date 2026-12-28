@@ -286,7 +286,7 @@ type PhysicalDeletionTestReminders() =
     /// What the Reminder actors hold, by reminder ID.
     member val Stored = Dictionary<Guid, ReminderDto>()
 
-/// Stands in for one Reminder grain: Create overwrites its record, and GetOrAdd keeps the first one.
+/// Stands in for one Reminder grain. Create overwrites its stored record.
 type PhysicalDeletionTestReminderProxy() =
     inherit DispatchProxy()
 
@@ -308,11 +308,6 @@ type PhysicalDeletionTestReminderProxy() =
         | "Create" ->
             this.Reminders.Stored[ this.ReminderId ] <- arguments[0] :?> ReminderDto
             box Task.CompletedTask
-        | "GetOrAdd" ->
-            if not (this.Reminders.Stored.ContainsKey this.ReminderId) then
-                this.Reminders.Stored[ this.ReminderId ] <- arguments[0] :?> ReminderDto
-
-            box (Task.FromResult this.Reminders.Stored[this.ReminderId])
         | name -> failwith $"The test reminder doesn't implement {name}."
 
 /// A RepositoryName grain a test stands in for: the actor's contract, plus the grain context Orleans reads its ID from.
@@ -1283,8 +1278,12 @@ module PhysicalDeletionActorChild =
             memoryCache.CreateBranchNameEntry(other, renamed, sibling)
             do! (proxy other renamed).SetBranchId sibling "other"
 
+            // Exercise the name release and clear inside the versioned Branch turn.
+            RequestContext.Set(nameof RepositoryId, repo)
+            let worker = box branch :?> Grace.Actors.BranchRelationships.IStep
+
             if scenario.StartsWith("command", StringComparison.Ordinal) then
-                let! result = (box branch :?> IBranchActor).Handle Branch.BranchCommand.DeletePhysical (metadata "erase")
+                let! result, _ = worker.Apply(repo, null, Branch.BranchCommand.DeletePhysical, metadata "erase", None)
 
                 match result with
                 | Error _ when state.LoseClearReply -> ()
@@ -1308,9 +1307,7 @@ module PhysicalDeletionActorChild =
                     }
 
                 try
-                    let! result =
-                        (box branch :?> IGraceReminderWithGuidKey)
-                            .ReceiveReminderAsync notice
+                    let! result, _ = worker.ClearDeleted(repo, null, notice)
 
                     match result with
                     | Error error -> failwith error.Error
