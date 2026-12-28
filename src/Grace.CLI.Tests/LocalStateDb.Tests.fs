@@ -3817,9 +3817,10 @@ module LocalStateDbTests =
                 assertSwitchSnapshot dbPath expectedPath
             })
 
-    /// Counts actual SQLite changes outside the one DirectoryVersion whose files acquire a different parent ID.
-    [<Test>]
-    let ``Branch switch with one changed file leaves unrelated rows untouched among 10000 files`` () =
+    /// Counts writes for the 99 retained DirectoryVersions and their 9,900 files separately from the changed subtree.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``Branch switch with one changed file among 10000 counts writes for retained paths`` (refreshTimes: bool) =
         withTempDir (fun root configuration ->
             task {
                 let dbPath = configuration.GraceStatusFile
@@ -3838,19 +3839,49 @@ module LocalStateDbTests =
 
                     createDirectoryVersion configuration (Guid.NewGuid()) path (if changed then "changed" else "old") [||] files 100L time
 
-                let children = Array.init 100 (fun i -> makeChild i false)
+                // Switch projects the same server versions again. Verification restores file write times only.
+                let sources = Array.init 100 (fun i -> (makeChild i false).ToDirectoryVersion)
+                let verifiedTimes = Dictionary<RelativePath, DateTime>()
+
+                /// Fix both local timestamps so the result is independent of clock resolution.
+                let project timestamp createdAt (source: DirectoryVersion) =
+                    let local = Grace.CLI.Services.confirmedLocalDirectoryVersion source timestamp
+                    local.CreatedAt <- createdAt
+
+                    for file in local.Files do
+                        verifiedTimes[file.RelativePath] <- time
+
+                    local
+
+                let children = sources |> Array.map (project time created)
                 let before = switchStatus configuration "a" 1L children
-                let after = switchStatus configuration "c" 2L (Array.updateAt 0 (makeChild 0 true) children)
+                Grace.CLI.Services.recordVerifiedWriteTimes verifiedTimes before
+
+                let nextTime = time.AddSeconds(1.0)
+                let nextCreated = created + Duration.FromSeconds(1L)
+                let edited = (makeChild 0 true).ToDirectoryVersion
+
+                let selected =
+                    sources
+                    |> Array.mapi (fun i source ->
+                        if i = 0 then project nextTime nextCreated edited
+                        elif refreshTimes then project nextTime nextCreated source
+                        else project time created source)
+
+                let after = switchStatus configuration "c" 2L selected
+                verifiedTimes[edited.Files[0].RelativePath] <- nextTime
+                Grace.CLI.Services.recordVerifiedWriteTimes verifiedTimes after
                 do! writeFullSnapshot dbPath before
                 do! writeFullSnapshot expectedPath before
                 do! writeFullSnapshot expectedPath after
 
                 use observer = openRawConnection dbPath
-                executeNonQuery observer "CREATE TABLE unexpected_writes (source TEXT, path TEXT);"
+                executeNonQuery observer "CREATE TABLE retained_writes (source TEXT, action TEXT, path TEXT);"
 
                 for table, filter in
                     [
                         "status_directories", "NOT IN ('.', 'group-0')"
+                        "object_cache_directories", "NOT IN ('.', 'group-0')"
                         "status_files", "NOT GLOB 'group-0/*'"
                         "object_cache_directory_files", "NOT GLOB 'group-0/*'"
                     ] do
@@ -3862,7 +3893,7 @@ module LocalStateDbTests =
                         ] do
                         executeNonQuery
                             observer
-                            $"CREATE TRIGGER count_{table}_{action} AFTER {action} ON {table} WHEN {row}.relative_path {filter} BEGIN INSERT INTO unexpected_writes VALUES ('{table}', {row}.relative_path); END;"
+                            $"CREATE TRIGGER count_{table}_{action} AFTER {action} ON {table} WHEN {row}.relative_path {filter} BEGIN INSERT INTO retained_writes VALUES ('{table}', '{action}', {row}.relative_path); END;"
 
                 let target =
                     WorkingDirectoryUpdate.Target.create
@@ -3883,11 +3914,18 @@ module LocalStateDbTests =
                 let details = LocalStateDb.WorkingDirectoryUpdateCompletionDetails.BranchDirectoryVersionFinalization configuration.BranchId
                 let! revision = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath after after.Index.Values details target operation
 
-                executeScalarInt observer "SELECT COUNT(*) FROM unexpected_writes WHERE source = 'status_files';"
+                // Status compares all columns. The cache currently upserts every DirectoryVersion unconditionally.
+                let statusUpdates = if refreshTimes then 99 else 0
+
+                for table, expected in [ "status_directories", statusUpdates; "object_cache_directories", 99 ] do
+                    executeScalarInt observer $"SELECT COUNT(DISTINCT path) FROM retained_writes WHERE source = '{table}' AND action = 'UPDATE';"
+                    |> should equal expected
+
+                executeScalarInt observer "SELECT COUNT(*) FROM retained_writes WHERE source IN ('status_files', 'object_cache_directory_files');"
                 |> should equal 0
 
-                executeScalarInt observer "SELECT COUNT(*) FROM unexpected_writes;"
-                |> should equal 0
+                executeScalarInt observer "SELECT COUNT(*) FROM retained_writes;"
+                |> should equal (statusUpdates + 99)
 
                 observer.Close()
                 assertSwitchSnapshot dbPath expectedPath
