@@ -22,12 +22,6 @@ module Organization =
     type CreateOrganizationParameters() =
         inherit OrganizationParameters()
 
-    /// Parameters for the /organization/get endpoint.
-    type GetOrganization() =
-        inherit OrganizationParameters()
-        /// If true, deleted Organizations will be included in the response.
-        member val public IncludeDeleted: bool = false with get, set
-
     /// Parameters for the /organization/setName endpoint.
     type SetOrganizationNameParameters() =
         inherit OrganizationParameters()
@@ -67,6 +61,7 @@ module Organization =
     /// Parameters for the /organization/get endpoint.
     type GetOrganizationParameters() =
         inherit OrganizationParameters()
+        /// If true, deleted Organizations will be included in the response.
         member val public IncludeDeleted = false with get, set
 
     /// Parameters for the /organization/listRepositories endpoint.

@@ -555,11 +555,6 @@ module ManifestContributionAccounting =
         RepositoryContentCounterOperationId
             $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:add"
 
-    /// Builds the deterministic ContentBlock fan-out operation for one exact DirectoryVersion-manifest relationship.
-    let internal directoryVersionManifestWorkflowOperationId (relationship: DirectoryVersionManifestRelationship) =
-        ManifestContributionWorkflowOperationId
-            $"directory-version:{relationship.DirectoryVersionId:N}:{relationship.StoragePoolId}:{relationship.ManifestAddress}:fanout"
-
     /// Applies the durable repository counter and zero-to-one ContentBlock retention transition.
     let private applyManifestContribution (relationship: DirectoryVersionManifestRelationship) (manifest: FileManifest) (metadata: EventMetadata) =
         task {

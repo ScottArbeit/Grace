@@ -1820,7 +1820,7 @@ paths:
       tags:
         - Branches
       summary: List branch tags.
-      description: Gets the tag references for the specified branch.
+      description: Lists Tags on the Branch. With TagName, matches the entire name ignoring case and returns the newest visible, nondeleted match with its stored spelling or an empty array.
       operationId: ListBranchTags
       requestBody:
         required: true
@@ -4597,6 +4597,8 @@ components:
       allOf:
         - $ref: '#/components/schemas/CommonParameters'
         - type: object
+          required:
+            - RepositoryId
           properties:
             OwnerId:
               type: string
@@ -8707,6 +8709,9 @@ components:
               format: int32
               minimum: 1
               example: 50
+            TagName:
+              type: string
+              description: Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.
     ReferenceListReturnValue:
       description: Grace response envelope whose ReturnValue contains references.
       type: object

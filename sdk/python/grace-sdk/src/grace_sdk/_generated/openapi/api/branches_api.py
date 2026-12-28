@@ -7261,7 +7261,7 @@ class BranchesApi:
     ) -> ReferenceListReturnValue:
         """List branch tags.
 
-        Gets the tag references for the specified branch.
+        Lists Tags on the Branch. With TagName, matches the entire name ignoring case and returns the newest visible, nondeleted match with its stored spelling or an empty array.
 
         :param get_references_parameters: (required)
         :type get_references_parameters: GetReferencesParameters
@@ -7332,7 +7332,7 @@ class BranchesApi:
     ) -> ApiResponse[ReferenceListReturnValue]:
         """List branch tags.
 
-        Gets the tag references for the specified branch.
+        Lists Tags on the Branch. With TagName, matches the entire name ignoring case and returns the newest visible, nondeleted match with its stored spelling or an empty array.
 
         :param get_references_parameters: (required)
         :type get_references_parameters: GetReferencesParameters
@@ -7403,7 +7403,7 @@ class BranchesApi:
     ) -> RESTResponseType:
         """List branch tags.
 
-        Gets the tag references for the specified branch.
+        Lists Tags on the Branch. With TagName, matches the entire name ignoring case and returns the newest visible, nondeleted match with its stored spelling or an empty array.
 
         :param get_references_parameters: (required)
         :type get_references_parameters: GetReferencesParameters

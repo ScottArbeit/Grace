@@ -24,9 +24,6 @@ open System.Threading.Tasks
 /// payload bytes, and returns FileVersion.ContentReference = FileManifest. Ineligible files still use the whole-file
 /// compatibility path.
 module ManifestUpload =
-    [<Literal>]
-    let OptInEnvironmentVariable = "GRACE_MANIFEST_UPLOADS"
-
     /// How many ContentBlocks of one file are registered or sent at the same time. The upload session handles one command at
     /// a time, so more would mostly wait there, and on a slow link each block's share of the bandwidth would shrink.
     [<Literal>]
@@ -71,9 +68,6 @@ module ManifestUpload =
             ConfirmBlockUploaded: ConfirmContentBlockUploadParameters -> Task<GraceResult<UploadSessionDecision>>
             FinalizeManifest: FinalizeManifestUploadParameters -> Task<GraceResult<UploadSessionDecision>>
         }
-
-    /// Indicates that manifest-backed uploads are enabled for SDK callers.
-    let isOptedIn () = true
 
     /// Copies repository identity and correlation fields from an upload request into storage parameters.
     let private setStorageParameters (request: ManifestUploadRequest) (parameters: StorageParameters) =

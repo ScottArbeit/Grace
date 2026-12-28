@@ -353,6 +353,53 @@ module LazyCommandTreeTests =
 
         failures |> should be Empty
 
+/// Checks which commands accept a request to include deleted items without invoking any command.
+[<Parallelizable(ParallelScope.All)>]
+module IncludeDeletedParsingTests =
+    open System.CommandLine
+
+    /// An ordinary get accepts the same arguments until the caller adds the obsolete option.
+    [<TestCase("owner", "--include-deleted")>]
+    [<TestCase("owner", "-d")>]
+    [<TestCase("organization", "--include-deleted")>]
+    [<TestCase("organization", "-d")>]
+    [<TestCase("branch", "--include-deleted")>]
+    [<TestCase("branch", "-d")>]
+    let ``get rejects the deleted item filter`` command option =
+        let root = GraceCommand.buildRootCommand (Some command)
+        let ordinary = root.Parse([| command; "get" |])
+        Assert.That(ordinary.Errors, Is.Empty)
+        Assert.That(ordinary.CommandResult.Command.Name, Is.EqualTo("get"))
+
+        let filtered = root.Parse([| command; "get"; option |])
+        Assert.That(filtered.UnmatchedTokens, Does.Contain(option))
+        Assert.That(filtered.Errors, Is.Not.Empty)
+
+    /// Requesting events on a Branch is independent of filtering deleted items.
+    [<TestCase("--show-events")>]
+    [<TestCase("-e")>]
+    let ``branch get accepts a request for events`` option =
+        let root = GraceCommand.buildRootCommand (Some "branch")
+        let parsed = root.Parse([| "branch"; "get"; option |])
+        Assert.That(parsed.Errors, Is.Empty)
+        Assert.That(parsed.GetValue<bool>("--show-events"), Is.True)
+
+    /// Lists exclude deleted items by default and still accept their existing ways to include them.
+    [<TestCase("repository get-branches", "--include-deleted")>]
+    [<TestCase("repository get-branches", "-d")>]
+    [<TestCase("approval policy list", "--include-deleted")>]
+    [<TestCase("webhook list", "--include-deleted")>]
+    let ``lists include deleted items only on request`` (command: string) option =
+        let args = command.Split(' ')
+        let root = GraceCommand.buildRootCommand (Some args[0])
+        let ordinary = root.Parse(args)
+        Assert.That(ordinary.Errors, Is.Empty)
+        Assert.That(ordinary.GetValue<bool>("--include-deleted"), Is.False)
+
+        let filtered = root.Parse(Array.append args [| option |])
+        Assert.That(filtered.Errors, Is.Empty)
+        Assert.That(filtered.GetValue<bool>("--include-deleted"), Is.True)
+
 /// Covers reflection-free output format names and parsing used on every CLI invocation.
 [<Parallelizable(ParallelScope.All)>]
 module OutputFormatTests =
@@ -907,3 +954,88 @@ module JsonOutputRequestTests =
     let ``other argument shapes`` (args: string array) (expected: bool) =
         ArgumentText.requestsJson args
         |> should equal expected
+
+/// Covers the Branch and Repository commands that change one boolean setting. These tests only parse, so no handler runs.
+[<Parallelizable(ParallelScope.All)>]
+module BooleanSettingParsingTests =
+    open System
+    open System.CommandLine
+    open System.CommandLine.Invocation
+
+    let private branchSettings =
+        [
+            "enable-assign"
+            "enable-promotion"
+            "enable-commit"
+            "enable-checkpoints"
+            "enable-save"
+            "enable-tag"
+            "enable-external"
+            "enable-auto-rebase"
+        ]
+        |> List.map (fun command -> "branch", command, "--enabled")
+
+    let private repositorySettings =
+        [
+            "repository", "set-anonymous-access", "--anonymous-access"
+            "repository", "set-allows-large-files", "--allows-large-files"
+            "repository", "set-record-saves", "--record-saves"
+        ]
+
+    /// Shares the same commands and option names with the introspection tests.
+    let internal settings = branchSettings @ repositorySettings
+
+    /// Parses one setting command with the supplied option tokens.
+    let private parse (group, command, _) optionTokens = GraceCommand.fullRootCommand.Value.Parse(Array.append [| group; command |] optionTokens)
+
+    /// Reads the parse error messages, so a failed assertion names them.
+    let private errorMessages (parseResult: ParseResult) =
+        parseResult.Errors
+        |> Seq.map (fun error -> error.Message)
+        |> Seq.toList
+
+    /// Verifies that leaving out the value is a parse error that names the option. The parser then selects its own error
+    /// action, so the command's handler never sends a request.
+    [<Test>]
+    let ``setting commands without a value name the missing option`` () =
+        for (_, command, optionName) as setting in settings do
+            let parseResult = parse setting [||]
+
+            Assert.That(parseResult.Errors, Has.Count.EqualTo(1), command)
+            Assert.That(parseResult.Errors[0].Message, Does.Contain(optionName), command)
+            Assert.That(parseResult.Action, Is.InstanceOf<ParseErrorAction>(), command)
+
+    /// Verifies that both explicit values still reach the command unchanged.
+    [<TestCase("true", true)>]
+    [<TestCase("false", false)>]
+    let ``setting commands keep an explicit value`` (value: string, expected: bool) =
+        for (_, command, optionName) as setting in settings do
+            for tokens in
+                [
+                    [| optionName; value |]
+                    [| $"{optionName}={value}" |]
+                ] do
+                let parseResult = parse setting tokens
+
+                Assert.That(errorMessages parseResult, Is.Empty, command)
+                Assert.That(parseResult.GetValue<Nullable<bool>>(optionName), Is.EqualTo(expected), command)
+                Assert.That(parseResult.Action, Is.SameAs(parseResult.CommandResult.Command.Action), command)
+
+    /// Verifies that a bare `--enabled` still means true on the Branch commands.
+    [<Test>]
+    let ``bare enabled flag turns the Branch feature on`` () =
+        for (_, command, optionName) as setting in branchSettings do
+            let parseResult = parse setting [| optionName |]
+
+            Assert.That(errorMessages parseResult, Is.Empty, command)
+            Assert.That(parseResult.GetValue<Nullable<bool>>(optionName), Is.EqualTo(true), command)
+
+    /// Verifies that the Repository commands still reject their option when it has no value.
+    [<Test>]
+    let ``bare Repository setting option stays an error`` () =
+        for (_, command, optionName) as setting in repositorySettings do
+            let parseResult = parse setting [| optionName |]
+
+            Assert.That(parseResult.Errors, Has.Count.EqualTo(1), command)
+            Assert.That(parseResult.Errors[0].Message, Does.Contain(optionName), command)
+            Assert.That(parseResult.Action, Is.InstanceOf<ParseErrorAction>(), command)

@@ -94,11 +94,6 @@ module LibrarySizeDiagnosisHttpTests =
                 Is.EqualTo 0L
             )
 
-            TestContext.Error.WriteLine(
-                "LIBRARY_SIZE_DIAGNOSTIC_HOSTED_ZERO_JSON_BASE64:"
-                + Convert.ToBase64String(Encoding.UTF8.GetBytes emptyBody)
-            )
-
             let zeroOutput = Path.Combine(TestContext.CurrentContext.WorkDirectory, "library-size-diagnostic-hosted-zero-response.json")
             File.WriteAllText(zeroOutput, emptyBody)
             TestContext.AddTestAttachment(zeroOutput, "Exact hosted zero Library declaration envelope for Windows operator replay.")
@@ -223,11 +218,6 @@ module LibrarySizeDiagnosisHttpTests =
             Assert.That(result.DeclaredLogicalBytes, Is.EqualTo(int64 (payloadA.Length + payloadB.Length)))
             Assert.That(result.DistinctManifestCount, Is.EqualTo 2L)
             Assert.That(result.CommittedCursor, Is.EqualTo 205L)
-
-            TestContext.Error.WriteLine(
-                "LIBRARY_SIZE_DIAGNOSTIC_HOSTED_POSITIVE_JSON_BASE64:"
-                + Convert.ToBase64String(Encoding.UTF8.GetBytes body)
-            )
 
             let positiveOutput = Path.Combine(TestContext.CurrentContext.WorkDirectory, "library-size-diagnostic-hosted-response.json")
             File.WriteAllText(positiveOutput, body)

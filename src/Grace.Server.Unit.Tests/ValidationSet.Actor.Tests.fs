@@ -73,7 +73,7 @@ type ValidationSetCommandOutcome =
         Writes: int
     }
 
-/// Sends commands to the real ValidationSet actor (#1697), inside a child process of this test assembly (see
+/// Sends commands to the real ValidationSet actor inside a child process of this test assembly (see
 /// Program.fs). Building the actor loads Grace.Actors' process-wide context, which reads Grace.Shared's Azure settings
 /// once per process, so it must not run in the process that runs the other tests.
 module ValidationSetActorChild =
@@ -93,6 +93,14 @@ module ValidationSetActorChild =
     /// Create, then Update and DeleteLogical on an activation that loaded the created ValidationSet from storage.
     [<Literal>]
     let CreateUpdateDelete = "create-update-delete"
+
+    /// The route read the ValidationSet before another request deleted it.
+    [<Literal>]
+    let StaleUpdate = "stale-update"
+
+    /// The route read the already deleted ValidationSet on a new activation.
+    [<Literal>]
+    let UpdateDeleted = "update-deleted"
 
     let validationSetId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000001697")
     let createdBranchId = Guid.Parse("6a0b1c2d-0000-4000-8000-000000002697")
@@ -182,6 +190,27 @@ module ValidationSetActorChild =
             return [| created; updated; deleted |]
         }
 
+    /// Sends the route's full copy back after DeleteLogical, then reloads the saved events.
+    let private updateAfterDeleteAsync scenario =
+        task {
+            let state = ValidationSetTestState([])
+            let! actor = activateAsync state
+            let! created = sendAsync state actor "create" (ValidationSetCommand.Create(validationSet createdBranchId))
+            let! beforeDelete = actor.Get "read"
+            let! deleted = sendAsync state actor "delete" (ValidationSetCommand.DeleteLogical(false, "retired"))
+
+            let! writer = if scenario = StaleUpdate then Task.FromResult actor else activateAsync state
+
+            let! current = writer.Get "read-deleted"
+            let snapshot = if scenario = StaleUpdate then beforeDelete.Value else current.Value
+            let update = ValidationSetCommand.Update { snapshot with TargetBranchId = updatedBranchId }
+            let! refused = sendAsync state writer "update" update
+            let! reloaded = activateAsync (ValidationSetTestState(state.StoredEvents))
+            let! saved = reloaded.Get "reload"
+            Assert.That(saved, Is.EqualTo current, "The persisted deletion must survive replay.")
+            return [| created; deleted; refused |]
+        }
+
     /// Runs one scenario and prints its outcomes as one base64 JSON line. Returns the process exit code.
     let run (scenario: string) =
         try
@@ -199,6 +228,11 @@ module ValidationSetActorChild =
                         .GetAwaiter()
                         .GetResult()
                 | CreateUpdateDelete -> createUpdateDeleteAsync().GetAwaiter().GetResult()
+                | StaleUpdate
+                | UpdateDeleted ->
+                    (updateAfterDeleteAsync scenario)
+                        .GetAwaiter()
+                        .GetResult()
                 | other -> failwith $"Unknown scenario {other}."
 
             Console.WriteLine(
@@ -212,7 +246,7 @@ module ValidationSetActorChild =
             Console.WriteLine($"ERROR {ex}")
             2
 
-/// Covers which commands the real ValidationSet actor accepts before and after Create (#1697). Each case runs in its
+/// Covers which commands the real ValidationSet actor accepts before Create and after Create or DeleteLogical. Each case runs in its
 /// own child process with explicit local settings (ValidationSetActorChild).
 [<NonParallelizable>]
 type ValidationSetActorTests() =
@@ -321,3 +355,16 @@ type ValidationSetActorTests() =
         let deleted = { updated with AnswerCorrelationId = "delete"; IsDeleted = true; HeldEvents = 3; StoredEvents = 3; Writes = 2 }
 
         Assert.That(outcomes, Is.EqualTo<ValidationSetCommandOutcome array> [| created; updated; deleted |])
+
+    /// An Update cannot undo or edit a logical deletion, even when the caller read the old DTO.
+    [<TestCase(ValidationSetActorChild.StaleUpdate)>]
+    [<TestCase(ValidationSetActorChild.UpdateDeleted)>]
+    member _.``a deleted ValidationSet refuses Update and saves nothing``(scenario: string) =
+        let outcomes = runChild scenario
+        let deleted = outcomes[1]
+        Assert.That(outcomes[0].Answer, Is.EqualTo "Ok")
+        Assert.That(deleted.Answer, Is.EqualTo "Ok")
+        Assert.That(deleted.IsDeleted, Is.True)
+        Assert.That(deleted.TargetBranchId, Is.EqualTo ValidationSetActorChild.createdBranchId)
+        let refused = { deleted with Answer = "The ValidationSet was deleted."; AnswerCorrelationId = "update" }
+        Assert.That(outcomes[2], Is.EqualTo refused)
