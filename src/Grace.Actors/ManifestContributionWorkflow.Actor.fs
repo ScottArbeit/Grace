@@ -168,19 +168,6 @@ module ManifestContributionWorkflow =
         events
         |> List.fold (fun current event -> ManifestContributionWorkflowDto.UpdateDto event current) workflow
 
-    /// Coordinates pending ranges logic for the ManifestContributionWorkflow actor.
-    let pendingRanges (workflow: ManifestContributionWorkflowDto) =
-        workflow.Ranges
-        |> Array.filter (fun range ->
-            workflow.CompletedRanges
-            |> Array.exists (fun completed -> completed.Range = range)
-            |> not)
-
-    /// Checks whether blocks unsafe deletion is true for the ManifestContributionWorkflow actor state.
-    let blocksUnsafeDeletion (workflow: ManifestContributionWorkflowDto) range =
-        workflow.LifecycleState = ManifestContributionWorkflowLifecycleState.InProgress
-        && pendingRanges workflow |> Array.exists ((=) range)
-
     /// Checks whether the contribution range belongs to the active workflow.
     let private isKnownRange (workflow: ManifestContributionWorkflowDto) range = workflow.Ranges |> Array.exists ((=) range)
 
@@ -580,23 +567,6 @@ module ManifestContributionWorkflow =
             member this.Get correlationId =
                 this.correlationId <- correlationId
                 workflow |> returnTask
-
-            /// Returns pending ranges data from the ManifestContributionWorkflow actor state or related storage.
-            member this.GetPendingRanges correlationId =
-                this.correlationId <- correlationId
-                pendingRanges workflow |> returnTask
-
-            /// Checks whether blocks unsafe deletion is true for the ManifestContributionWorkflow actor state.
-            member this.BlocksUnsafeDeletion range correlationId =
-                this.correlationId <- correlationId
-                blocksUnsafeDeletion workflow range |> returnTask
-
-            /// Returns the persisted ManifestContributionWorkflow event stream for replay or audit.
-            member this.GetEvents correlationId =
-                this.correlationId <- correlationId
-
-                (Array.empty<ManifestContributionWorkflowEvent> :> IReadOnlyList<ManifestContributionWorkflowEvent>)
-                |> returnTask
 
             /// Coordinates start logic for the ManifestContributionWorkflow actor.
             member this.Start operationId repositoryId storagePoolId manifestAddress direction ranges counterRevision metadata =

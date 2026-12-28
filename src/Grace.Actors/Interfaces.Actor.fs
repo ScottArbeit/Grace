@@ -1006,15 +1006,6 @@ module Interfaces =
         /// Returns the current workflow state.
         abstract member Get: correlationId: CorrelationId -> Task<ManifestContributionWorkflowDto>
 
-        /// Returns the ranges that still need active-count fan-out.
-        abstract member GetPendingRanges: correlationId: CorrelationId -> Task<ManifestContributionWorkflowRange array>
-
-        /// Returns true when this workflow still owns pending work for the range.
-        abstract member BlocksUnsafeDeletion: range: ManifestContributionWorkflowRange -> correlationId: CorrelationId -> Task<bool>
-
-        /// Returns the events handled by this manifest contribution workflow.
-        abstract member GetEvents: correlationId: CorrelationId -> Task<IReadOnlyList<ManifestContributionWorkflowEvent>>
-
         /// Starts a manifest contribution workflow from actor-to-actor save-boundary orchestration.
         abstract member Start:
             operationId: ManifestContributionWorkflowOperationId ->
