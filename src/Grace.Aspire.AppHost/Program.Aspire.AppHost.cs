@@ -412,8 +412,8 @@ public partial class Program
             var runSuffix = isTestRun
                 ? (Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) ?? Guid.NewGuid().ToString("N"))
                 : null;
-            // Only the hosted test harness supplies GRACE_TEST_RUN_ID, and only its runs get disposable per-run folders.
-            // DebugLocal also sets GRACE_TESTING, and it must keep reusing the same Azurite data and log folder.
+            // Hosted tests and isolated DebugLocal stacks supply GRACE_TEST_RUN_ID for disposable per-run state.
+            // Default DebugLocal also sets GRACE_TESTING but reuses its Azurite data and logs.
             var testRunId = isTestRun && Environment.GetEnvironmentVariable(EnvironmentVariables.GraceTestRunId) is { Length: > 0 } suppliedRunId
                 ? suppliedRunId
                 : null;
@@ -665,7 +665,7 @@ public partial class Program
                     var azuriteQueueEndpoint = azurite.GetEndpoint("queue");
                     var azuriteTableEndpoint = azurite.GetEndpoint("table");
                     // On dynamic ports the Blob SDK needs an IP address to keep the Azurite account and container in the path.
-                    var azuriteBlobHostAndPort = hosted && !useFixedTestPorts
+                    var azuriteBlobHostAndPort = testRunId is not null && !useFixedTestPorts
                         ? ReferenceExpression.Create($"127.0.0.1:{azuriteBlobEndpoint.Property(EndpointProperty.Port)}")
                         : ReferenceExpression.Create($"{azuriteBlobEndpoint.Property(EndpointProperty.HostAndPort)}");
                     var azuriteQueueHostAndPort = azuriteQueueEndpoint.Property(EndpointProperty.HostAndPort);
