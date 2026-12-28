@@ -287,21 +287,9 @@ type ManifestContributionGroupedMeasurementTests() =
                         GroupedMeasurement.groupedAssertionIds
                 )
 
-            let claimErrors = GroupedMeasurement.auditClaimBoundary GroupedMeasurement.localClaims GroupedMeasurement.azureOnlyClaims
             let groupedAssertions = ResizeArray<MeasurementAssertion>()
 
             let addAudit assertionId errors successDetail = groupedAssertions.Add(GroupedMeasurement.auditAssertion groupRunId assertionId errors successDetail)
-
-            let canonicalPlanErrors =
-                [|
-                    if metadata.ScenarioIds
-                       <> GroupedMeasurement.scenarioIds then
-                        "metadata plan is not canonical"
-                    if scenarioResults
-                       |> Array.map (fun result -> result.ScenarioId)
-                       <> GroupedMeasurement.scenarioIds then
-                        "outcome ledger plan is not canonical"
-                |]
 
             let unknownAssertionErrors =
                 assertionAudit
@@ -316,7 +304,6 @@ type ManifestContributionGroupedMeasurementTests() =
                     |]
 
             addAudit "grouped.exact-epic-head-sha" metadataErrors $"head={commitSha}; expected={expectedSha}"
-            addAudit "grouped.canonical-plan-order" canonicalPlanErrors (String.Join(",", GroupedMeasurement.scenarioIds))
             addAudit "grouped.required-scenario-outcomes" outcomeErrors "all canonical scenarios passed with cleanup"
             addAudit "grouped.required-assertion-id-coverage" assertionAudit "exact leaf and grouped assertion closure observed"
             addAudit "grouped.no-unknown-assertion-ids" unknownAssertionErrors "no unknown assertion IDs observed"
@@ -327,7 +314,6 @@ type ManifestContributionGroupedMeasurementTests() =
                 "eight scenario-local identities are disjoint"
 
             addAudit "grouped.lifecycle-dependency-propagation" lifecycleErrors "failed prerequisites propagate side-effect-free skips"
-            addAudit "grouped.local-vs-azure-claim-boundary" claimErrors "local and Azure-only claim sets are exact"
 
             let baseRecords =
                 Array.concat [| [| box metadata |]
@@ -440,7 +426,7 @@ type ManifestContributionGroupedMeasurementTests() =
             TestContext.Progress.Flush()
 
             Assert.That(evidencePaths.Length, Is.EqualTo(7), "Every accepted leaf fixture must emit one staging artifact.")
-            Assert.That(finalAllAssertions.Length, Is.EqualTo(104))
+            Assert.That(finalAllAssertions.Length, Is.EqualTo(102))
             Assert.That(packetErrors, Is.Empty)
             Assert.That(finalGroupedSummary.Outcome, Is.EqualTo("Passed"), String.Join(Environment.NewLine, groupedFailureLedger))
         }

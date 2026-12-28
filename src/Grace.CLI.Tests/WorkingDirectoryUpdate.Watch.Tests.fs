@@ -182,6 +182,148 @@ module WorkingDirectoryUpdateWatchTests =
 
             if Directory.Exists(root) then Directory.Delete(root, true)
 
+    /// A skipped refresh can leave both the status file and its parent directory absent.
+    let private cleanWatchStatus (ipc: string) =
+        if File.Exists(ipc) then File.Delete(ipc)
+        let directory = Path.GetDirectoryName(ipc)
+        if Directory.Exists(directory) then Directory.Delete(directory)
+
+    /// Rebase must leave Watch status absent when no Watch owns the working directory, even if Watch just stopped.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``Rebase refresh leaves no status without a running Watch`` (stopDuringRefresh: bool) =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let merged, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("promoted"))
+            let mutable stopped = false
+
+            // The synthetic lock reports Held while the status file exists and Free after it is removed.
+            let stopWatch () =
+                if File.Exists(ipc) then
+                    File.Delete(ipc)
+                    stopped <- true
+
+            Assert.That(File.Exists(ipc), Is.False)
+
+            try
+                if stopDuringRefresh then
+                    let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
+
+                    (Services.updateGraceWatchInterprocessFile prior None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    Assert.That(
+                        Services
+                            .inspectGraceWatchStatus()
+                            .Result
+                            .WatchIsRunning,
+                        Is.True
+                    )
+
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkStateAfterInspectionForWatchTests stopWatch merged None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    Assert.That(stopped, Is.True)
+                else
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                Assert.That(File.Exists(ipc), Is.False, "Rebase published a Watch status without a running Watch.")
+            finally
+                cleanWatchStatus ipc)
+
+    /// Watch can remove its file after Rebase has observed the lock and read the last status.
+    [<Test>]
+    let ``Rebase does not recreate status deleted after the final inspection`` () =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
+            let merged, mergedRoot = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("promoted"))
+            let mutable deleted = false
+
+            // Snapshot creation looks up the merged root after the final inspection and before opening the file.
+            // Inserting the first key into an empty index needs no equality comparison.
+            let comparer =
+                { new IEqualityComparer<DirectoryVersionId> with
+                    member _.GetHashCode(id) = id.GetHashCode()
+
+                    member _.Equals(left, right) =
+                        if not deleted && File.Exists(ipc) then
+                            File.Delete(ipc)
+                            deleted <- true
+
+                        left = right
+                }
+
+            Assert.That(File.Exists(ipc), Is.False)
+            let index = GraceIndex(comparer)
+            index[merged.RootDirectoryId] <- mergedRoot
+
+            try
+                (Services.updateGraceWatchInterprocessFile prior None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                Assert.That(
+                    Services
+                        .inspectGraceWatchStatus()
+                        .Result
+                        .WatchIsRunning,
+                    Is.True
+                )
+
+                (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState { merged with Index = index } None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                Assert.That(deleted, Is.True, "The refresh never reached the merged root lookup.")
+                Assert.That(File.Exists(ipc), Is.False, "Rebase recreated the status after Watch deleted it.")
+            finally
+                cleanWatchStatus ipc)
+
+    /// A fresh status left by a killed Watch is not evidence that Watch still owns the working directory.
+    [<Test>]
+    let ``Rebase leaves an existing status untouched when the Watch lock is free or unknown`` () =
+        withRepo (fun root configuration ->
+            let ipc = Services.IpcFileNameForRootDirectory root
+            let prior, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("prior"))
+            let merged, _ = status configuration (DirectoryVersionId.NewGuid()) "parent.txt" (Encoding.UTF8.GetBytes("promoted"))
+            Assert.That(File.Exists(ipc), Is.False)
+
+            try
+                (Services.updateGraceWatchInterprocessFile prior None)
+                    .GetAwaiter()
+                    .GetResult()
+
+                let original = File.ReadAllBytes(ipc)
+
+                Assert.That(
+                    Services
+                        .inspectGraceWatchStatus()
+                        .Result
+                        .IsLiveProcess,
+                    Is.True
+                )
+
+                for observation in
+                    [
+                        WatchSession.Free
+                        WatchSession.Unknown
+                    ] do
+                    Services.setWatchLockOperationsForTests { Observe = (fun _ -> observation); TryTake = fun _ -> None }
+
+                    (Services.updateGraceWatchInterprocessFilePreservingLiveWorkState merged None)
+                        .GetAwaiter()
+                        .GetResult()
+
+                    Assert.That(File.ReadAllBytes(ipc), Is.EqualTo(original), string observation)
+            finally
+                SyntheticWatchLock.install ()
+                cleanWatchStatus ipc)
+
     /// Proves restart consumes only pending Watch completion facts and cannot rewrite already-verified working bytes.
     [<Test>]
     let ``Watch restart terminalizes pending local completion without rewriting working files`` () =

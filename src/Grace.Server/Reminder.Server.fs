@@ -24,10 +24,8 @@ open Microsoft.AspNetCore.Mvc
 open Microsoft.Extensions.Logging
 open NodaTime
 open NodaTime.Text
-open OpenTelemetry.Trace
 open System
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Threading.Tasks
@@ -40,8 +38,6 @@ module Reminder =
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> ReminderParameters> = 'T -> ValueTask<Result<unit, ReminderError>> array
 
-    let activitySource = new ActivitySource("Reminder")
-
     let log = ApplicationContext.loggerFactory.CreateLogger("Reminder.Server")
 
     /// Coordinates process query processing for Grace Server.
@@ -52,7 +48,6 @@ module Reminder =
         (query: HttpContext -> 'T -> Task<'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -114,7 +109,6 @@ module Reminder =
         (command: HttpContext -> 'T -> Task<Result<string, string>>)
         =
         task {
-            use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters

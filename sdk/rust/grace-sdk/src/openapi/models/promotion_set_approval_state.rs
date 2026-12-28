@@ -14,17 +14,17 @@ use serde::{Deserialize, Serialize};
 ///
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum PromotionSetApprovalState {
-    #[serde(rename = "NotRequired")]
+    #[serde(rename = "notRequired")]
     NotRequired,
-    #[serde(rename = "Pending")]
+    #[serde(rename = "pending")]
     Pending,
-    #[serde(rename = "Approved")]
+    #[serde(rename = "approved")]
     Approved,
-    #[serde(rename = "Rejected")]
+    #[serde(rename = "rejected")]
     Rejected,
-    #[serde(rename = "Expired")]
+    #[serde(rename = "expired")]
     Expired,
-    #[serde(rename = "Stale")]
+    #[serde(rename = "stale")]
     Stale,
 
 }
@@ -32,12 +32,12 @@ pub enum PromotionSetApprovalState {
 impl std::fmt::Display for PromotionSetApprovalState {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::NotRequired => write!(f, "NotRequired"),
-            Self::Pending => write!(f, "Pending"),
-            Self::Approved => write!(f, "Approved"),
-            Self::Rejected => write!(f, "Rejected"),
-            Self::Expired => write!(f, "Expired"),
-            Self::Stale => write!(f, "Stale"),
+            Self::NotRequired => write!(f, "notRequired"),
+            Self::Pending => write!(f, "pending"),
+            Self::Approved => write!(f, "approved"),
+            Self::Rejected => write!(f, "rejected"),
+            Self::Expired => write!(f, "expired"),
+            Self::Stale => write!(f, "stale"),
         }
     }
 }

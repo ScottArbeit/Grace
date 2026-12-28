@@ -5,7 +5,6 @@ open Azure.Messaging.ServiceBus
 open Grace.Actors.Constants
 open Grace.Actors.Context
 open Grace.Actors.Extensions.ActorProxy
-open Grace.Actors.Extensions.MemoryCache
 open Grace.Actors.Interfaces
 open Grace.Actors.Services
 open Grace.Actors.Timing
@@ -147,10 +146,6 @@ module Reference =
             WorkflowRanges: ManifestContributionWorkflowRange array
         }
 
-    /// Coordinates manifest contribution operation id logic for the Reference actor.
-    let private manifestContributionOperationId (referenceId: ReferenceId) (storagePoolId: StoragePoolId) (manifestAddress: ManifestAddress) =
-        RepositoryContentCounterOperationId $"reference:{referenceId:N}:{storagePoolId}:{manifestAddress}"
-
     /// Coordinates counter command direction logic for the Reference actor.
     let private counterCommandDirection command =
         match command with
@@ -165,23 +160,6 @@ module Reference =
         | ManifestContributionDirection.Decrement ->
             ManifestContributionWorkflowOperationId $"reference-expiry:{referenceId:N}:{storagePoolId}:{manifestAddress}:fanout"
 
-    /// Coordinates workflow ranges for manifest logic for the Reference actor.
-    let private workflowRangesForManifest (manifest: FileManifest) =
-        let storagePoolId = manifest.StoragePoolId
-        let seenContentBlocks = HashSet<ContentBlockAddress>()
-        let ranges = ResizeArray<ManifestContributionWorkflowRange>()
-        let mutable index = 0
-
-        while index < manifest.Blocks.Count do
-            let block = manifest.Blocks[index]
-
-            if seenContentBlocks.Add block.Address then
-                ranges.Add({ StoragePoolId = storagePoolId; ContentBlockAddress = block.Address })
-
-            index <- index + 1
-
-        ranges.ToArray()
-
     /// Coordinates workflow start command for plan logic for the Reference actor.
     let private workflowStartCommandForPlan plan counterRevision =
         let direction = counterCommandDirection plan.CounterCommand
@@ -195,47 +173,6 @@ module Reference =
             plan.WorkflowRanges,
             counterRevision
         )
-
-    let private planManifestReferences
-        repositoryId
-        referenceId
-        (manifestReferences: DirectoryVersion.ManifestReferenceForSaveBoundary seq)
-        : ManifestSaveContributionPlan list
-        =
-        manifestReferences
-        |> Seq.distinctBy (fun manifestReference -> manifestReference.Manifest.StoragePoolId, manifestReference.Manifest.ManifestAddress)
-        |> Seq.map (fun manifestReference -> manifestReference.Manifest)
-        |> Seq.toList
-        |> List.map (fun manifest ->
-            let operationId = manifestContributionOperationId referenceId manifest.StoragePoolId manifest.ManifestAddress
-
-            {
-                RepositoryId = repositoryId
-                ReferenceId = referenceId
-                Manifest = manifest
-                CounterCommand =
-                    RepositoryContentCounterCommand.AddReference(operationId, repositoryId, manifest.StoragePoolId, manifest.ManifestAddress, manifest.Size)
-                WorkflowRanges = workflowRangesForManifest manifest
-            })
-
-    /// Plans plan manifest save boundary for directory versions work for the Reference actor workflow.
-    let planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId (directoryVersions: DirectoryVersion seq) correlationId =
-        let directoryVersionArray = directoryVersions |> Seq.toArray
-        let manifestReferences = ResizeArray<DirectoryVersion.ManifestReferenceForSaveBoundary>()
-        let mutable index = 0
-        let mutable error: GraceError option = None
-
-        while index < directoryVersionArray.Length
-              && error.IsNone do
-            match DirectoryVersion.getManifestReferencesForSaveBoundary directoryVersionArray[index] correlationId with
-            | Error graceError -> error <- Some graceError
-            | Ok directoryManifestReferences -> manifestReferences.AddRange directoryManifestReferences
-
-            index <- index + 1
-
-        match error with
-        | Some graceError -> Error graceError
-        | None -> Ok(planManifestReferences repositoryId referenceId manifestReferences)
 
     /// Validates recursive directory versions complete before the operation continues.
     let validateRecursiveDirectoryVersionsComplete rootDirectoryVersionId (directoryVersions: DirectoryVersion seq) correlationId =
@@ -269,16 +206,6 @@ module Reference =
                         .enhance ("ChildDirectoryVersionId", childDirectoryVersionId)
                 )
             | None -> Ok directoryVersionArray
-
-    /// Plans plan manifest save boundary for recursive directory versions work for the Reference actor workflow.
-    let planManifestSaveBoundaryForRecursiveDirectoryVersions repositoryId referenceId rootDirectoryVersionId directoryVersions correlationId =
-        match validateRecursiveDirectoryVersionsComplete rootDirectoryVersionId directoryVersions correlationId with
-        | Error graceError -> Error graceError
-        | Ok completeDirectoryVersions -> planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId completeDirectoryVersions correlationId
-
-    /// Plans plan manifest save boundary work for the Reference actor workflow.
-    let planManifestSaveBoundary repositoryId referenceId (directoryVersion: DirectoryVersion) correlationId =
-        planManifestSaveBoundaryForDirectoryVersions repositoryId referenceId [ directoryVersion ] correlationId
 
     /// Completes Reference physical deletion in order: remove its `ReferenceRoot` edge, run `afterRootRemoval` (which
     /// hands a logically deleted Reference's root, or an expired Save's or Checkpoint's, to reclaim), then clear its
@@ -501,8 +428,6 @@ module Reference =
         static let actorName = ActorName.Reference
 
         let log = loggerFactory.CreateLogger("Reference.Actor")
-
-        let mutable currentCommand = String.Empty
 
         let mutable referenceDto = ReferenceDto.Default
 
@@ -869,10 +794,6 @@ module Reference =
                         | _ -> Error graceError
             }
 
-        interface IHasRepositoryId with
-            /// Returns the repository id recorded in this Reference actor state.
-            member this.GetRepositoryId correlationId = referenceDto.RepositoryId |> returnTask
-
         interface IReferenceActor with
             /// Reports whether this Reference actor has persisted state.
             member this.Exists correlationId =
@@ -894,11 +815,6 @@ module Reference =
                     do! this.EnsureStateResolvedAsync()
                     return referenceDto
                 }
-
-            /// Returns reference type data from the Reference actor state or related storage.
-            member this.GetReferenceType correlationId =
-                this.correlationId <- correlationId
-                referenceDto.ReferenceType |> returnTask
 
             /// Converges the existing Save or Checkpoint automatic-expiry reminder through its stable Reminder actor.
             member this.EnsureAutomaticPhysicalDeletionReminderAsync correlationId =
@@ -1247,7 +1163,6 @@ module Reference =
 
                 task {
                     do! this.EnsureStateResolvedAsync()
-                    currentCommand <- $"{getDiscriminatedUnionCaseName command} {getDiscriminatedUnionCaseName referenceDto.ReferenceType}"
                     this.correlationId <- metadata.CorrelationId
 
                     match! isValid command metadata with

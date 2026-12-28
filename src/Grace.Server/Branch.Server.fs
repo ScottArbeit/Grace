@@ -33,7 +33,6 @@ open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Text.Json
@@ -242,8 +241,6 @@ module Branch =
 
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> BranchParameters> = 'T -> ValueTask<Result<unit, BranchError>> array
-
-    let activitySource = new ActivitySource("Branch")
 
     /// Implements branch logger for the server request pipeline.
     let private branchLogger () = ApplicationContext.loggerFactory.CreateLogger("Branch.Server")
@@ -703,6 +700,14 @@ module Branch =
                         .ToArray()
         }
 
+    /// Checks whether a Reveal may keep its BasedOn link. A Public base qualifies. So does a RepositoryOwned base on the same
+    /// Branch, because everyone who can read the Branch already sees it. Private contributor work and a private base on
+    /// another Branch don't.
+    let private canRevealBasedOn (referenceDto: Reference.ReferenceDto) (basedOnReference: Reference.ReferenceDto) =
+        basedOnReference.Visibility = ResourceVisibility.Public
+        || (basedOnReference.Ownership = ResourceOwnership.RepositoryOwned
+            && basedOnReference.BranchId = referenceDto.BranchId)
+
     /// Validates that a reveal will not disclose hidden reference or non-terminal promotion-review links.
     let private validateRevealLinks context branchDto repositoryId selectedReferenceId (referenceDto: Reference.ReferenceDto) correlationId =
         task {
@@ -723,8 +728,7 @@ module Branch =
                                     .enhance(nameof ReferenceId, selectedReferenceId)
                                     .enhance ("BasedOnReferenceId", basedOnReferenceId)
                             )
-                    elif basedOnReference.Visibility
-                         <> ResourceVisibility.Public then
+                    elif not (canRevealBasedOn referenceDto basedOnReference) then
                         error <-
                             Some(
                                 (GraceError.Create "Reference reveal cannot disclose a private BasedOn reference." correlationId)
@@ -1087,11 +1091,6 @@ module Branch =
 
             { References = window; SyntheticBasedOnByReferenceId = syntheticBasedOnByReferenceId }
 
-    /// Implements ordered history window for the server request pipeline.
-    let internal orderedHistoryWindow targetReferenceId maxReferences (references: Reference.ReferenceDto array) =
-        (orderedHistoryWindowWithSyntheticBoundaries targetReferenceId maxReferences references)
-            .References
-
     /// Implements include stored based on references for the server request pipeline.
     let private includeStoredBasedOnReferences
         (context: HttpContext)
@@ -1288,7 +1287,6 @@ module Branch =
 
             try
                 let commandName = context.Items["Command"] :?> string
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -1531,14 +1529,6 @@ module Branch =
                 return Services.NoMatches
         }
 
-    /// Resolves try resolve root directory version for hash query data from request or repository state.
-    let private tryResolveRootDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
-        task { return! getRootDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
-
-    /// Resolves try resolve directory version for hash query data from request or repository state.
-    let private tryResolveDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
-        task { return! Services.getDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
-
     /// Checks every path under one resolved root against the Library catalog in a single read. A path the catalog owns
     /// is recorded as this request's rejection, so the Branch command is never sent. Otherwise the command carries the
     /// Library anchor from that same read. A failed read throws, and the request fails before anything is sent.
@@ -1645,6 +1635,9 @@ module Branch =
     /// Validates the caller-supplied stable identity required by every Reference producer.
     let validateReferenceId referenceId = Guid.isNotEmpty referenceId BranchError.InvalidReferenceId
 
+    /// Assign permits an empty message and has no length limit. Use the optional Reference message null check.
+    let internal validateAssignMessage (parameters: AssignParameters) = String.maxLength parameters.Message Int32.MaxValue BranchError.StringIsTooLong
+
     /// Preserves the focused Commit validation seam while using the Reference-wide identity rule.
     let validateCommitReferenceId (parameters: CommitReferenceParameters) = validateReferenceId parameters.ReferenceId
 
@@ -1657,7 +1650,6 @@ module Branch =
         (query: QueryResult<IBranchActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -2249,6 +2241,7 @@ module Branch =
                 let validations (parameters: AssignParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
+                        validateAssignMessage parameters
                         String.isEmptyOrValidSha256HashPrefix parameters.Sha256Hash BranchError.InvalidSha256Hash
                         String.isEmptyOrValidBlake3HashPrefix parameters.Blake3Hash BranchError.InvalidBlake3Hash
                         Input.oneOfTheseValuesMustBeProvided
@@ -2298,7 +2291,6 @@ module Branch =
 
                 let! parameters = context |> parse<AssignParameters>
                 context.Items.Add("Command", nameof Assign)
-                context.Items[ "AssignParameters" ] <- parameters
 
                 context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
                 |> ignore
@@ -4566,16 +4558,25 @@ module Branch =
                             Number.isPositiveOrZero parameters.MaxCount BranchError.ValueMustBePositive
                         |]
 
-                    /// Implements query for the server request pipeline.
+                    let! parameters = context |> parse<GetReferencesParameters>
+
+                    /// Keep ordinary listing bounded. A named lookup must continue past hidden duplicates.
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getVisibleReferencesByType context branchDto ReferenceType.Tag maxCount
-                            return results
+
+                            if isNull parameters.TagName then
+                                return! getVisibleReferencesByType context branchDto ReferenceType.Tag maxCount
+                            elif maxCount = 0 then
+                                return Array.empty
+                            else
+                                let canObserve = BranchAudience.canObserveReferenceInBranch context branchDto
+                                let! latest = getLatestNamedTag branchDto.RepositoryId branchDto.BranchId parameters.TagName canObserve
+
+                                return latest |> Option.toArray
                         }
 
-                    let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations parameters.MaxCount query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 

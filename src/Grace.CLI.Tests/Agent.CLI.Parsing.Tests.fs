@@ -40,6 +40,31 @@ module AgentCommandParsingTests =
 
         parseResult.Errors.Count |> should equal 0
 
+    /// Verifies that agent add summary refuses both spellings of the removed prompt origin option, and parses without it.
+    [<TestCase("--prompt-origin")>]
+    [<TestCase("--promptOrigin")>]
+    let ``agent add-summary refuses prompt origin as an unknown option`` (optionName: string) =
+        let args =
+            withIds [| "agent"
+                       "add-summary"
+                       "--work-item-id"
+                       "42"
+                       "--summary-file"
+                       "C:\\temp\\missing-summary.md"
+                       "--prompt-file"
+                       "C:\\temp\\missing-prompt.md" |]
+
+        let withoutOption = GraceCommand.fullRootCommand.Value.Parse(args)
+
+        let withOption = GraceCommand.fullRootCommand.Value.Parse(Array.append args [| optionName; "agent://codex" |])
+
+        withoutOption.Errors.Count |> should equal 0
+
+        withOption.UnmatchedTokens
+        |> should contain optionName
+
+        withOption.Errors |> should not' (be Empty)
+
     /// Verifies that agent add summary accepts prompt and promotion set options with numeric identifier.
     [<Test>]
     let ``agent add-summary accepts prompt and promotion-set options with numeric identifier`` () =
@@ -55,8 +80,6 @@ module AgentCommandParsingTests =
                            "C:\\temp\\missing-summary.md"
                            "--prompt-file"
                            "C:\\temp\\missing-prompt.md"
-                           "--prompt-origin"
-                           "agent://codex"
                            "--promotion-set-id"
                            promotionSetId |]
             )

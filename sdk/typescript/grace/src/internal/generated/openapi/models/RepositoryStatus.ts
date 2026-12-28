@@ -18,10 +18,10 @@
  * @export
  */
 export const RepositoryStatus = {
-    Active: 'Active',
-    Suspended: 'Suspended',
-    Closed: 'Closed',
-    Deleted: 'Deleted'
+    Active: 'active',
+    Suspended: 'suspended',
+    Closed: 'closed',
+    Deleted: 'deleted'
 } as const;
 export type RepositoryStatus = typeof RepositoryStatus[keyof typeof RepositoryStatus];
 

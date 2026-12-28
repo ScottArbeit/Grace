@@ -1653,9 +1653,6 @@ module UploadSession =
         new([<PersistentState(StateName.UploadSession, Constants.GraceActorStorage)>] state: IPersistentState<List<UploadSessionEvent>>) =
             UploadSessionActor(state, SystemClock.Instance)
 
-        /// Stores the correlation id used by this actor while reporting timings and errors.
-        member val private correlationId: CorrelationId = String.Empty with get, set
-
         /// Requests deactivation without exposing the inherited protected call to a task state machine.
         member private this.DeactivateActorOnIdle() = this.DeactivateOnIdle()
 
@@ -2365,12 +2362,9 @@ module UploadSession =
             member this.ReceiveReminderAsync(reminder: ReminderDto) : Task<Result<unit, GraceError>> =
                 task {
                     do! ensureLoaded ()
-                    this.correlationId <- reminder.CorrelationId
 
                     match reminder.ReminderType, reminder.State with
                     | ReminderTypes.PhysicalDeletion, ReminderState.UploadSessionPhysicalDeletion reminderState ->
-                        this.correlationId <- reminderState.CorrelationId
-
                         let now = clock.GetCurrentInstant()
                         let! replaced = this.CheckExpiry(now, reminderState.CorrelationId)
 
@@ -2413,7 +2407,7 @@ module UploadSession =
                             Error(
                                 GraceError.Create
                                     $"{actorName} does not process reminder type {getDiscriminatedUnionCaseName reminderType} with state {getDiscriminatedUnionCaseName reminderState}."
-                                    this.correlationId
+                                    reminder.CorrelationId
                             )
                 }
 
@@ -2421,7 +2415,6 @@ module UploadSession =
             /// Reports whether this UploadSession actor has persisted state.
             member this.Exists correlationId =
                 task {
-                    this.correlationId <- correlationId
                     do! ensureLoaded ()
 
                     return
@@ -2432,7 +2425,6 @@ module UploadSession =
             /// Resolve overdue or interrupted expiry before callers use this snapshot to authorize an upload.
             member this.Get correlationId =
                 task {
-                    this.correlationId <- correlationId
                     do! ensureLoaded ()
                     let! _ = this.CheckExpiry(clock.GetCurrentInstant(), correlationId)
                     return uploadSessionDto
@@ -2441,7 +2433,6 @@ module UploadSession =
             /// Returns the persisted UploadSession event stream for replay or audit.
             member this.GetEvents correlationId =
                 task {
-                    this.correlationId <- correlationId
                     do! ensureLoaded ()
                     return state.State :> IReadOnlyList<UploadSessionEvent>
                 }
@@ -2450,7 +2441,6 @@ module UploadSession =
             member this.Handle command metadata =
                 task {
                     do! ensureLoaded ()
-                    this.correlationId <- metadata.CorrelationId
                     RequestContext.Set(Constants.CurrentCommandProperty, commandName command)
 
                     let now = clock.GetCurrentInstant()
