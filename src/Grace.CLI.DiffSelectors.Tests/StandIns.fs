@@ -27,7 +27,7 @@ module Synthetic =
 
     let v1 = tag "v1" 1L
     let v2 = tag "v2" 2L
-    let previousV1 = tag "v1" 0L
+    let previousV1 = tag "V1" 0L
     let mutable jsonOutput = false
     let mutable watchRunning = true
     let recordedRootId = Guid.NewGuid()
@@ -94,7 +94,9 @@ module Branch =
 
         let tags =
             [| v2; v1; previousV1 |]
-            |> Array.filter (fun tag -> isNull p.TagName || tag.ReferenceText = p.TagName)
+            |> Array.filter (fun tag ->
+                isNull p.TagName
+                || String.Equals(tag.ReferenceText, p.TagName, StringComparison.OrdinalIgnoreCase))
             |> Array.truncate p.MaxCount
             |> Array.rev
 

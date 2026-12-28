@@ -3787,7 +3787,7 @@ module Services =
 
                     let nameFilter =
                         if tagName.IsSome then
-                            "AND c.State[0].Event.created.ReferenceText = @tagName"
+                            "AND STRINGEQUALS(c.State[0].Event.created.ReferenceText, @tagName, true)"
                         else
                             String.Empty
 
@@ -3840,8 +3840,10 @@ module Services =
     let internal findNewestNamedTagAsync name canObserve source =
         findNewestQualifyingReferenceWithAsync
             (fun reference ->
-                if isNotDeletedReference reference
-                   && reference.ReferenceText = name then
+                if
+                    isNotDeletedReference reference
+                    && String.Equals(reference.ReferenceText, name, StringComparison.OrdinalIgnoreCase)
+                then
                     canObserve reference
                 else
                     Task.FromResult(false))

@@ -145,7 +145,7 @@ module Branch =
         member val public FullSha = false with get, set
         member val public MaxCount = 50 with get, set
 
-        /// GetTags returns only the newest visible exact match when a name is supplied.
+        /// GetTags matches the whole name ignoring case and returns the newest visible Tag with its stored spelling.
         [<JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)>]
         member val public TagName: string = null with get, set
 

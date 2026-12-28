@@ -92,7 +92,7 @@ export interface GetReferencesParameters {
      */
     MaxCount?: number;
     /**
-     * Only /branch/getTags uses this exact, case-sensitive name. Omit it to list Tags.
+     * Only /branch/getTags uses this name. It matches the entire Tag name ignoring case. Omit it to list Tags.
      * @type {string}
      * @memberof GetReferencesParameters
      */

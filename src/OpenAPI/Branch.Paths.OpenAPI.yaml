@@ -935,7 +935,7 @@
       tags:
         - Branches
       summary: List branch tags.
-      description: Lists Tags on the Branch. With TagName, returns the newest visible, nondeleted exact match or an empty array.
+      description: Lists Tags on the Branch. With TagName, matches the entire name ignoring case and returns the newest visible, nondeleted match with its stored spelling or an empty array.
       operationId: ListBranchTags
       requestBody:
         required: true

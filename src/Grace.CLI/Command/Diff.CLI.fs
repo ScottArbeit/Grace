@@ -604,7 +604,11 @@ module Diff =
                                                 |> Array.tryHead
                                                 |> Option.filter (fun reference ->
                                                     referenceType <> Tag
-                                                    || reference.ReferenceText = getReferencesParameters.TagName)
+                                                    || String.Equals(
+                                                        reference.ReferenceText,
+                                                        getReferencesParameters.TagName,
+                                                        StringComparison.OrdinalIgnoreCase
+                                                    ))
 
                                             if selected.IsNone && firstError.Value.IsNone then
                                                 let message =

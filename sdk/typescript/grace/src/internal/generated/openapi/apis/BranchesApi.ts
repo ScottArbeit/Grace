@@ -1760,7 +1760,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Lists Tags on the Branch. With TagName, returns the newest visible, nondeleted exact match or an empty array.
+     * Lists Tags on the Branch. With TagName, matches the entire name ignoring case and returns the newest visible, nondeleted match with its stored spelling or an empty array.
      * List branch tags.
      */
     async listBranchTagsRaw(requestParameters: ListBranchTagsRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<ReferenceListReturnValue>> {
@@ -1771,7 +1771,7 @@ export class BranchesApi extends runtime.BaseAPI {
     }
 
     /**
-     * Lists Tags on the Branch. With TagName, returns the newest visible, nondeleted exact match or an empty array.
+     * Lists Tags on the Branch. With TagName, matches the entire name ignoring case and returns the newest visible, nondeleted match with its stored spelling or an empty array.
      * List branch tags.
      */
     async listBranchTags(requestParameters: ListBranchTagsRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<ReferenceListReturnValue> {

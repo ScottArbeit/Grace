@@ -840,7 +840,7 @@ module BranchReferenceListHandlerChild =
                         [ answered ]
                 | "/branch/getTags" when selector <> String.Empty ->
                     // The newest duplicate is private. The visible match is on the continuation page.
-                    let tag = storedRowWith ReferenceType.Tag selector
+                    let tag = storedRowWith ReferenceType.Tag "Release-Blue"
 
                     fun _ ->
                         [
@@ -1224,7 +1224,7 @@ type BranchReferenceListHandlerTests() =
     /// The handler binds the exact name on both reads and skips another contributor's newer private Tag.
     [<Test>]
     member _.GetTagsBindsTheExactNameAndContinuesPastAHiddenDuplicate() =
-        let name = "Release-Blue"
+        let name = "rELEASE-bLUE"
         use outcome = runWithSelector "/branch/getTags" 1 BranchReferenceListHandlerChild.DecidedChecks name
         let root = outcome.RootElement
         let response = root.GetProperty("Body").GetString()
@@ -1239,7 +1239,7 @@ type BranchReferenceListHandlerTests() =
         for query in queries do
             let sql = query.GetProperty("Text").GetString()
             let parameters = parametersOf query
-            Assert.That(sql, Does.Contain("AND c.State[0].Event.created.ReferenceText = @tagName"))
+            Assert.That(sql, Does.Contain("AND STRINGEQUALS(c.State[0].Event.created.ReferenceText, @tagName, true)"))
             Assert.That(sql, Does.Not.Contain(name))
             Assert.That(parameters["@tagName"], Is.EqualTo name)
             Assert.That(parameters["@referenceType"], Is.EqualTo "Tag")
@@ -1255,7 +1255,7 @@ type BranchReferenceListHandlerTests() =
             returned[0]
                 .GetProperty("ReferenceText")
                 .GetString(),
-            Is.EqualTo name
+            Is.EqualTo "Release-Blue"
         )
 
     /// At MaxCount 1 with the cutoff inside the newest second, the real getReferences handler still reads that whole second

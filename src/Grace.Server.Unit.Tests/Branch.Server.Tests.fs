@@ -1264,10 +1264,10 @@ type BranchActorReferenceRetryTests() =
     [<Test>]
     member _.NamedTagSelectsNewestVisibleExactMatch() =
         let tag = { referenceAt "11111111-7300-4000-8000-505050505050" ReferenceType.Tag 1L with ReferenceText = "Release" }
-        let winner = { tag with ReferenceId = Guid.Parse("22222222-7300-4000-8000-505050505050") }
+        let winner = { tag with ReferenceId = Guid.Parse("22222222-7300-4000-8000-505050505050"); ReferenceText = "reLEASE" }
         let hidden = { tag with ReferenceId = Guid.NewGuid(); CreatedAt = later }
         let deleted = { hidden with ReferenceId = Guid.NewGuid(); DeletedAt = Some later }
-        let other = { hidden with ReferenceId = Guid.NewGuid(); ReferenceText = "release" }
+        let other = { hidden with ReferenceId = Guid.NewGuid(); ReferenceText = "Release-candidate" }
         let older = { tag with ReferenceId = Guid.NewGuid(); CreatedAt = earlier }
 
         let lookup name =
@@ -1290,8 +1290,9 @@ type BranchActorReferenceRetryTests() =
                 .GetResult()
 
         Assert.That(lookup "Release", Is.EqualTo(Some winner))
-        Assert.That(lookup "release", Is.EqualTo(Some other))
-        Assert.That(lookup "RELEASE", Is.EqualTo(None))
+        Assert.That(lookup "rEleASe", Is.EqualTo(Some winner))
+        Assert.That(lookup "Rele", Is.EqualTo(None))
+        Assert.That(lookup "lease", Is.EqualTo(None))
 
     /// Verifies the newest projectable Promotion or Rebase transition exclusively chooses public BasedOn.
     [<Test>]
