@@ -35,7 +35,6 @@ open Grace.Types.Visibility
 open Grace.Types.Usage
 open Grace.Shared.Utilities
 open Microsoft.Azure.Cosmos
-open Microsoft.Azure.Cosmos.Linq
 open Microsoft.Extensions.Caching.Memory
 open Microsoft.Extensions.Logging
 open NodaTime
@@ -47,19 +46,10 @@ open System.Diagnostics
 open System.IO
 open System.Linq
 open System.Net
-open System.Net.Http
-open System.Net.Http.Json
-open System.Net.Security
 open System.Text
 open System.Text.Json
 open System.Threading.Tasks
 open System.Threading
-open System
-open Microsoft.Extensions.DependencyInjection
-open System.Runtime.Serialization
-open System.Reflection
-open Microsoft.Azure.Amqp
-open Azure.Core.Amqp
 
 /// Checks a save or Reference create runs on the DirectoryVersions it read, on the server. A DirectoryVersion is missing
 /// when its actor holds no state, or condemned when DeletedAt is set; either way a new save must not reference it.
