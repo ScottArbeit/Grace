@@ -2215,11 +2215,10 @@ module LocalStateDbTests =
 
                 directoryExists |> should equal true
 
-                let! fileExists = LocalStateDb.isFileVersionInObjectCache configuration.GraceStatusFile fileVersion
-
-                fileExists |> should equal true
-
                 use connection = openRawConnection configuration.GraceStatusFile
+
+                executeScalarString connection "SELECT sha256_hash FROM object_cache_directory_files WHERE relative_path = 'src/cache.txt';"
+                |> should equal "cache-hash"
 
                 executeScalarString connection "SELECT blake3_hash FROM object_cache_directory_files WHERE relative_path = 'src/cache.txt';"
                 |> should equal "cache-blake3"
