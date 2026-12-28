@@ -106,7 +106,7 @@ module Admin =
                     Description = "Filter by reminder type (Maintenance, PhysicalDeletion, DeleteCachedState, DeleteZipFile).",
                     Arity = ArgumentArity.ZeroOrOne
                 ))
-                    .AcceptOnlyFromAmong(ReminderTypes.Names)
+                |> Selector.option ReminderTypes.Names
 
             let actorName =
                 new Option<String>(
@@ -175,7 +175,7 @@ module Admin =
                     Description = "The type of reminder (Maintenance, PhysicalDeletion, DeleteCachedState, DeleteZipFile).",
                     Arity = ArgumentArity.ExactlyOne
                 ))
-                    .AcceptOnlyFromAmong(ReminderTypes.Names)
+                |> Selector.option ReminderTypes.Names
 
         /// Lists reminders with progress data through the CLI service call and output pipeline.
         let private listRemindersWithProgress (parameters: ListRemindersParameters) =

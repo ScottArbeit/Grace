@@ -176,7 +176,8 @@ module Branch =
                     "Visibility defaults to Private unless you create a RepositoryOwned Branch in a Public Repository. In that case, visibility defaults to Public and Grace rejects --visibility Private.",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong("Private", "Public")
+            |> Selector.option [| "Private"
+                                  "Public" |]
 
         let ownership =
             (new Option<String>(
@@ -185,7 +186,8 @@ module Branch =
                 Description = "Ownership defaults to RepositoryOwned. To use ContributorOwned, the server must have contributor-owned work enabled.",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong("RepositoryOwned", "ContributorOwned")
+            |> Selector.option [| "RepositoryOwned"
+                                  "ContributorOwned" |]
 
         let parentBranchId =
             new Option<Guid>(
@@ -228,7 +230,7 @@ module Branch =
 
         let referenceType =
             (new Option<String>(OptionName.ReferenceType, Required = false, Description = "The type of reference.", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong(ReferenceType.Names)
+            |> Selector.option ReferenceType.Names
 
         let doNotSwitch =
             new Option<bool>(
@@ -302,13 +304,9 @@ module Branch =
                 Arity = ArgumentArity.ExactlyOne,
                 DefaultValueFactory = (fun _ -> "last-changed")
             ))
-                .AcceptOnlyFromAmong(
-                    [|
-                        "last-changed"
-                        "introduced"
-                        "both"
-                    |]
-                )
+            |> Selector.option [| "last-changed"
+                                  "introduced"
+                                  "both" |]
 
         let annotateMaxReferences =
             new Option<int>(
@@ -409,7 +407,7 @@ module Branch =
                 Description = "The promotion mode for the branch: IndividualOnly, GroupOnly, or Hybrid.",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(BranchPromotionMode.Names)
+            |> Selector.option BranchPromotionMode.Names
 
         let toBranchId =
             new Option<BranchId>(

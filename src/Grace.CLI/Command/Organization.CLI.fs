@@ -94,7 +94,7 @@ module Organization =
                 Description = "The type of the organization. [default: Public]",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(OrganizationType.Names)
+            |> Selector.option OrganizationType.Names
 
         let searchVisibility =
             (new Option<String>(
@@ -103,7 +103,7 @@ module Organization =
                 Description = "Enables or disables the organization appearing in searches. [default: Visible]",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(SearchVisibility.Names)
+            |> Selector.option SearchVisibility.Names
 
         let description =
             new Option<String>(OptionName.Description, Required = true, Description = "Description of the organization.", Arity = ArgumentArity.ExactlyOne)

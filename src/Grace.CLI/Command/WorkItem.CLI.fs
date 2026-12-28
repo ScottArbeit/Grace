@@ -77,7 +77,7 @@ module WorkItemCommand =
                 Description = "Status to assign to the work item.",
                 Arity = ArgumentArity.ExactlyOne
             ))
-                .AcceptOnlyFromAmong(WorkItemStatus.Names)
+            |> Selector.option WorkItemStatus.Names
 
         let file =
             new Option<string>(

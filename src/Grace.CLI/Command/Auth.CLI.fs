@@ -1179,7 +1179,7 @@ module Auth =
     module private LoginOptions =
         let auth =
             (new Option<string>("--auth", Required = false, Description = "Authentication flow: pkce (browser) or device.", Arity = ArgumentArity.ExactlyOne))
-                .AcceptOnlyFromAmong([| "pkce"; "device" |])
+            |> Selector.option [| "pkce"; "device" |]
 
     /// Groups the auth command parser, handlers, and output helpers.
     module private TokenOptions =
