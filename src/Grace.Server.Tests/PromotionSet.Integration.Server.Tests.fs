@@ -990,6 +990,140 @@ type PromotionSetRouteIntegrationTests() =
                 do! checkTree $"step {index + 1}" step.AppliedDirectoryVersionId (index + 2)
         }
 
+    /// A PromotionSet builds on whatever Promotion its receiving Branch has, including the Private, RepositoryOwned ones
+    /// that Assign and Promote create on a Private Branch. When one lands after a set is computed, Apply recomputes on
+    /// it, so the direct work and the set's work both survive.
+    [<Test>]
+    member _.ApplyBuildsOnPrivateRepositoryOwnedPromotions() =
+        task {
+            // Other tests make the shared repositories Public. This one needs its Branches to stay Private.
+            let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "RepositoryOwnedBase"
+            let upload name = BranchServerTestHelpers.uploadTextFileAsync repositoryId name $"{name} {Guid.NewGuid():N}"
+
+            /// Fails unless the Reference has the label that PromotionSets used to skip.
+            let assertPrivateRepositoryOwned (reference: Reference.ReferenceDto) =
+                Assert.That(reference.Visibility, Is.EqualTo(Grace.Types.Visibility.ResourceVisibility.Private))
+                Assert.That(reference.Ownership, Is.EqualTo(Grace.Types.Visibility.ResourceOwnership.RepositoryOwned))
+
+            let! target = PromotionBaseHelpers.createBranchAsync repositoryId "RepositoryOwnedBase"
+            let targetId = $"{target.BranchId}"
+
+            /// Submits a set that adds `file` and checks the Promotion it was computed on.
+            let submitAsync label file expectedBase =
+                task {
+                    let! seed = upload $"seed-{label}.txt"
+                    let! promotion = BranchServerTestHelpers.createBasedPromotionAsync repositoryId label [ seed ] [ file ]
+
+                    let! setId, status, body =
+                        PromotionBaseHelpers.submitInputsAsync
+                            repositoryId
+                            target
+                            [
+                                {
+                                    BranchId = promotion.Receiving.BranchId
+                                    ReferenceId = promotion.PromotionReferenceId
+                                    DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
+                                }
+                            ]
+
+                    Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body)
+                    let! computed = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId targetId
+                    Assert.That(computed.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some expectedBase), label)
+                    return setId, computed
+                }
+
+            // The Branch's only Promotion is an Assign.
+            let! existing = upload "existing.txt"
+            let! existingRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ existing ]
+            let! assignedId = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/assign" target existingRoot
+            let! assigned = BranchServerTestHelpers.getReferenceAsync repositoryId target.BranchId assignedId
+            assertPrivateRepositoryOwned assigned
+
+            let! first = upload "first.txt"
+            let! firstSetId, _ = submitAsync "FirstSet" first assignedId
+            do! PromotionBaseHelpers.applyOkAsync repositoryId firstSetId
+            let! afterFirst = BranchServerTestHelpers.getBranchAsync repositoryId targetId
+            let firstTerminal = afterFirst.LatestPromotion
+
+            // Alice's set is computed on the first set's terminal, then Bob promotes newer.txt directly.
+            let! incoming = upload "incoming.txt"
+            let! aliceSetId, beforeBob = submitAsync "AliceSet" incoming firstTerminal.ReferenceId
+            let! bobSource = BranchServerTestHelpers.createBranchAsync repositoryId afterFirst $"BobSource{Guid.NewGuid():N}"
+            let! newer = upload "newer.txt"
+            let! bobRoot = BranchServerTestHelpers.saveRootWithFilesAsync repositoryId [ existing; first; newer ]
+            let! _ = BranchServerTestHelpers.createRootReferenceAsync repositoryId "/branch/commit" bobSource bobRoot
+            let bobId = Guid.NewGuid()
+
+            let! promoteStatus, promoteBody =
+                BranchServerTestHelpers.promoteAsync (
+                    BranchServerTestHelpers.promoteParameters repositoryId afterFirst bobSource firstTerminal.ReferenceId bobId bobRoot
+                )
+
+            Assert.That(promoteStatus, Is.EqualTo(HttpStatusCode.OK), promoteBody)
+            let! bobPromotion = BranchServerTestHelpers.getReferenceAsync repositoryId target.BranchId bobId
+            assertPrivateRepositoryOwned bobPromotion
+
+            // Nobody asks for a recompute. Apply notices the Branch moved.
+            do! PromotionBaseHelpers.applyOkAsync repositoryId aliceSetId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId aliceSetId targetId
+            let! final = BranchServerTestHelpers.getBranchAsync repositoryId targetId
+            let! finalRoot = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId final.LatestPromotion.DirectoryId
+
+            /// Compares paths and content independently of enumeration order.
+            let identity (file: FileVersion) = $"{file.RelativePath} {file.Sha256Hash}"
+
+            TestContext.Out.WriteLine(
+                JsonSerializer.Serialize(
+                    {|
+                        Assigned = assignedId
+                        FirstTerminal = firstTerminal.ReferenceId
+                        BobPromotion = bobId
+                        SetComputedOn = beforeBob.ComputedAgainstParentTerminalPromotionReferenceId
+                        SetAppliedOn = applied.ComputedAgainstParentTerminalPromotionReferenceId
+                        AttemptBefore = beforeBob.StepsComputationAttempt
+                        AttemptAfter = applied.StepsComputationAttempt
+                        FinalTerminal = final.LatestPromotion.ReferenceId
+                        FinalFiles =
+                            finalRoot.DirectoryVersion.Files
+                            |> Seq.map (fun file -> string file.RelativePath)
+                            |> Seq.sort
+                            |> Seq.toArray
+                    |}
+                )
+            )
+
+            Assert.Multiple(
+                Action (fun () ->
+                    Assert.That(
+                        finalRoot.DirectoryVersion.Files
+                        |> Seq.map identity
+                        |> Seq.toList,
+                        Is.EquivalentTo(
+                            [ existing; first; newer; incoming ]
+                            |> List.map identity
+                        )
+                    )
+
+                    Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))
+                    Assert.That(applied.ComputedAgainstParentTerminalPromotionReferenceId, Is.EqualTo(Some bobId))
+                    // The attempt scopes validations and approvals, so results for the old tree can't approve the new one.
+                    Assert.That(applied.StepsComputationAttempt, Is.EqualTo(beforeBob.StepsComputationAttempt + 1))
+
+                    Assert.That(
+                        final.LatestPromotion.Links
+                        |> Seq.contains (ReferenceLinkType.PromotionSetTerminal applied.PromotionSetId),
+                        Is.True
+                    )
+
+                    Assert.That(
+                        final.LatestPromotion.Links
+                        |> Seq.contains (ReferenceLinkType.BasedOn bobId),
+                        Is.True,
+                        $"{final.LatestPromotion.Links}"
+                    ))
+            )
+        }
+
     /// Promote records the base the source's work started from, and a PromotionSet applies exactly that work. The new
     /// file's bytes land on the target next to the target's own content, after the receiving Branch and the target
     /// have both moved on. The run-owned Branches and synthetic files are cleaned up with the fixture's Repository.

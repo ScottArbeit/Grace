@@ -290,7 +290,8 @@ module RestartDurabilityHelpers =
 
             let! uploadUriResponse = Client.PostAsync("/storage/getContentBlockUploadUri", createJsonContent uploadUriParameters)
             let! uploadUriBody = requireOkAsync uploadUriResponse
-            Assert.That(uploadUriResponse.Content.Headers.ContentType, Is.Null)
+            Assert.That(uploadUriResponse.Content.Headers.ContentType, Is.Not.Null)
+            Assert.That(uploadUriResponse.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"))
 
             let uploadUri = Uri uploadUriBody
             let! uploadETag = uploadContentBlockWithSasAsync block.Payload uploadUri
@@ -839,7 +840,7 @@ module HostedGrainProbes =
 
                             match released with
                             | Ok () -> releaseFailure.Value <- None
-                            // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:57-69). That's harmless
+                            // An Error means this holder doesn't hold the lock (GlobalLock.Actor.fs:47-58). That's harmless
                             // unless this holder's acquire confirmed and no earlier attempt may have released it.
                             | Error _ when acquired.Value && not faulted.Value -> releaseFailure.Value <- Some "Error"
                             | Error _ -> releaseFailure.Value <- None
@@ -3300,10 +3301,9 @@ type SharedGraceServerRestartScenarios() =
     member _.ApprovalPolicyStoreIsProcessLocalWhileGeneratedRequestsRemainActorBackedAcrossRestart() =
         ApprovalRestartScenario.verifyAfterRestartAsync (requireContext "Approval" approvalContext)
 
-    /// Verifies Webhook rules and HTTP-observable deliveries remain process-local across the shared restart.
+    /// Verifies Webhook rules survive the shared restart and deliveries remain process-local.
     [<Test>]
-    member _.WebhookRuleAndHttpObservableDeliveriesAreProcessLocalAcrossRestart() =
-        WebhookRestartScenario.verifyAfterRestartAsync (requireContext "Webhook" webhookContext)
+    member _.WebhookRuleSurvivesRestartAndDeliveriesAreProcessLocal() = WebhookRestartScenario.verifyAfterRestartAsync (requireContext "Webhook" webhookContext)
 
     /// Verifies durable actor state rehydrates and continues across the shared restart.
     [<Test>]

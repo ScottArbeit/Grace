@@ -11,6 +11,82 @@ namespace Grace.Cache.Tests;
 [TestFixture]
 public sealed class CacheFillCoordinatorTests
 {
+    /// <summary>An in-flight GET keeps its old bytes while a new GET opens the verified replacement.</summary>
+    [Test]
+    public async Task RepairPreservesBytesForAnOpenGet()
+    {
+        using var fixture = FillCoordinatorFixture.Create(1);
+        var (path, original, damaged) = await DamageStoredZip(fixture);
+        using var reader = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+
+        var repaired = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "repair");
+
+        Assert.That(repaired.IsOk, Is.True, () => repaired.ErrorValue.ToString());
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(original));
+        var previous = new byte[damaged.Length];
+        reader.ReadExactly(previous);
+        Assert.That(previous, Is.EqualTo(damaged));
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
+    }
+
+    /// <summary>A Windows sharing violation during inspection must stop the fill before any source request.</summary>
+    [Platform("Win")]
+    [Test]
+    public async Task ExclusiveLockPreventsFillInspectionUntilReleased()
+    {
+        using var fixture = FillCoordinatorFixture.Create(1);
+        var (path, original, damaged) = await DamageStoredZip(fixture);
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var blocked = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "locked");
+            Assert.That(blocked.IsError && blocked.ErrorValue.IsRecoveryRequired, Is.True);
+            Assert.That(fixture.Handler.SourceCount, Is.EqualTo(1));
+            Assert.That(fixture.StagingEntries, Is.Empty);
+        }
+
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(damaged));
+        var retry = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "released");
+        Assert.That(retry.IsOk, Is.True, () => retry.ErrorValue.ToString());
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(original));
+    }
+
+    /// <summary>Windows can refuse replacement when another reader denies delete sharing. Leave the file intact for a later retry.</summary>
+    [Platform("Win")]
+    [Test]
+    public async Task RefusedRepairReturnsRecoveryRequiredAndAllowsRetry()
+    {
+        using var fixture = FillCoordinatorFixture.Create(1);
+        var (path, original, damaged) = await DamageStoredZip(fixture);
+        using (var blocker = File.OpenRead(path))
+        {
+            var result = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "blocked");
+            Assert.That(result.IsError && result.ErrorValue.IsRecoveryRequired, Is.True);
+            var stillBlocked = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "still-blocked");
+            Assert.That(stillBlocked.IsError && stillBlocked.ErrorValue.IsRecoveryRequired, Is.True);
+            Assert.That(File.ReadAllBytes(path), Is.EqualTo(damaged));
+            Assert.That(fixture.StagingEntries, Is.Empty);
+        }
+
+        var retry = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "retry");
+        Assert.That(retry.IsOk, Is.True, () => retry.ErrorValue.ToString());
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(original));
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(3));
+    }
+
+    /// <summary>Fill the Cache through the synthetic source, then change one byte before the next GET.</summary>
+    private static async Task<(string Path, byte[] Original, byte[] Damaged)> DamageStoredZip(FillCoordinatorFixture fixture)
+    {
+        fixture.Handler.ReleaseSource.TrySetResult();
+        Assert.That((await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "cold")).IsOk, Is.True);
+        var path = fixture.FinalPath;
+        var original = File.ReadAllBytes(path);
+        var damaged = original.ToArray();
+        damaged[0] ^= 1;
+        File.WriteAllBytes(path, damaged);
+        return (path, original, damaged);
+    }
+
     /// <summary>Repairs same-length damage and leaves a verified file in place for an open reader.</summary>
     [Test]
     public async Task RefillRepairsCorruptCompleteBytesAndPreservesHits()
@@ -37,6 +113,34 @@ public sealed class CacheFillCoordinatorTests
         Assert.That((await coordinator.Fill(repository, version, "late")).IsOk, Is.True);
         Assert.That(File.GetLastWriteTimeUtc(path), Is.EqualTo(timestamp));
         Assert.That(File.ReadAllBytes(path), Is.EqualTo(original));
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
+    }
+
+    /// <summary>Each report needs its own redemption. Only one caller downloads the replacement.</summary>
+    [Test]
+    public async Task ConcurrentReportsShareRepairAndRejectAnUnrelatedPermit()
+    {
+        using var fixture = FillCoordinatorFixture.Create(1);
+        var handler = fixture.Handler;
+        handler.ReleaseSource.TrySetResult();
+        var cache = fixture.Coordinator;
+        Assert.That((await cache.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "cold")).IsOk, Is.True);
+        var path = fixture.FinalPath;
+        var expected = File.ReadAllBytes(path);
+        File.WriteAllBytes(path, new byte[expected.Length]);
+        handler.SourceStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        handler.ReleaseSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reports = Enumerable.Range(0, 16)
+            .Select(i => cache.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, $"report-{i}")).ToArray();
+        await handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var denied = await cache.Fill(fixture.RepositoryId, Guid.NewGuid().ToString(), "wrong");
+        handler.ReleaseSource.TrySetResult();
+        var results = await Task.WhenAll(reports);
+        Assert.That(denied.IsError && denied.ErrorValue.IsRedemptionFailed, Is.True);
+        Assert.That(results.All(result => result.IsOk), Is.True);
+        Assert.That(handler.RedemptionCount, Is.EqualTo(18));
+        Assert.That(handler.SourceCount, Is.EqualTo(2));
+        Assert.That(File.ReadAllBytes(path), Is.EqualTo(expected));
     }
 
     /// <summary>Confirms many exact callers share one redemption and one source download.</summary>
@@ -81,13 +185,49 @@ public sealed class CacheFillCoordinatorTests
         });
     }
 
-    /// <summary>A canceled caller leaves the shared failed download running and a later attempt can retry.</summary>
+    /// <summary>A source that sends no headers must fail before either caller's independent fill deadline.</summary>
     [Test]
-    public async Task FailedDownloadCanRetryAfterCallerDetaches()
+    public async Task MissingHeadersReachInitiatorAndJoinerBeforeTheirFillDeadlines()
     {
-        using var fixture = FillCoordinatorFixture.Create(3);
+        using var fixture = FillCoordinatorFixture.Create(1);
+        var coordinator = fixture.Coordinator;
+        var repository = fixture.RepositoryId;
+        var version = fixture.DirectoryVersionId;
+        using var initiator = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var first = coordinator.Fill(repository, version, "one");
+        await fixture.Handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var joiner = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var second = coordinator.Fill(repository, version, "two");
+
+        // Leave the handler blocked. Only the source request's own cancellation can release it.
+        try
+        {
+            var results = await Task.WhenAll(first.WaitAsync(initiator.Token), second.WaitAsync(joiner.Token));
+            Assert.That(results.All(result => result.IsError && result.ErrorValue.IsSourceUnavailable), Is.True);
+            Assert.That(fixture.Handler.SourceCount, Is.EqualTo(1));
+        }
+        finally
+        {
+            fixture.Handler.ReleaseSource.TrySetResult();
+            await Task.WhenAll(first, second);
+        }
+
+        Assert.That((await coordinator.Fill(repository, version, "three")).IsOk, Is.True);
+        Assert.That((await coordinator.Fill(repository, version, "four")).IsOk, Is.True);
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
+        Assert.That(fixture.Handler.RedemptionCount, Is.EqualTo(4));
+    }
+
+    /// <summary>Detaching a waiter preserves the source result for its peers and releases the slot for a fresh permit.</summary>
+    [TestCase("headers", "SourceUnavailable")]
+    [TestCase("gateway", "SourceUnavailable")]
+    [TestCase("missing", "SourceFailed")]
+    [TestCase("io", "SourceFailed")]
+    public async Task FailedDownloadCanRetryAfterCallerDetaches(string failure, string expected)
+    {
+        using var fixture = FillCoordinatorFixture.Create(1);
         using var cancellation = new CancellationTokenSource();
-        fixture.Handler.FailSource = true;
+        fixture.Handler.SourceFailure = failure;
         var first = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "one", cancellation.Token);
         await fixture.Handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var second = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "two");
@@ -95,9 +235,10 @@ public sealed class CacheFillCoordinatorTests
         await Assert.ThrowsAsync<TaskCanceledException>(async () => await first);
         fixture.Handler.ReleaseSource.TrySetResult();
         var failed = await second;
-        Assert.That(failed.IsError && failed.ErrorValue.IsSourceFailed, Is.True);
-        fixture.Handler.FailSource = false;
-        var retry = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "two");
+        Assert.That(failed.IsError, Is.True);
+        Assert.That(failed.ErrorValue.ToString(), Is.EqualTo(expected));
+        fixture.Handler.SourceFailure = null;
+        var retry = await fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "three");
         Assert.That(retry.IsOk, Is.True);
         Assert.That(fixture.Handler.RedemptionCount, Is.EqualTo(3));
         Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
@@ -119,7 +260,7 @@ public sealed class CacheFillCoordinatorTests
         Assert.That(fixture.Handler.SourceCount, Is.EqualTo(2));
     }
 
-    /// <summary>Confirms a second distinct fill receives typed backpressure rather than entering a queue.</summary>
+    /// <summary>Confirms a second distinct download receives typed backpressure rather than entering a queue.</summary>
     [Test]
     public async Task DistinctFillBeyondCapacityReturnsTypedBackpressure()
     {
@@ -127,12 +268,15 @@ public sealed class CacheFillCoordinatorTests
         var leader = fixture.Coordinator.Fill(fixture.RepositoryId, fixture.DirectoryVersionId, "opaque-permit");
         await fixture.Handler.SourceStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
+        fixture.Handler.RepositoryId = "5019a12e-8ff2-4f2b-a14a-0400ba875f19";
+        fixture.Handler.DirectoryVersionId = "f184f58f-f30e-4d42-886f-95383b63f952";
         var rejected = await fixture.Coordinator.Fill(
-            "5019a12e-8ff2-4f2b-a14a-0400ba875f19",
-            "f184f58f-f30e-4d42-886f-95383b63f952",
+            fixture.Handler.RepositoryId,
+            fixture.Handler.DirectoryVersionId,
             "other-permit");
 
         Assert.That(rejected.IsError && rejected.ErrorValue.IsCapacityExceeded, Is.True);
+        Assert.That(fixture.Handler.SourceCount, Is.EqualTo(1));
         fixture.Handler.ReleaseSource.TrySetResult();
         Assert.That((await leader).IsOk, Is.True);
     }
@@ -187,11 +331,12 @@ internal sealed class FillCoordinatorFixture : IDisposable
         Coordinator = coordinator;
     }
 
-    internal string RepositoryId { get; } = "4cb5fa2c-a145-4c6b-98d7-ee2274230f3e";
-    internal string DirectoryVersionId { get; } = "70c90fec-e491-456a-a8e5-971db046ec17";
+    internal string RepositoryId => Handler.RepositoryId;
+    internal string DirectoryVersionId => Handler.DirectoryVersionId;
     internal FillHttpHandler Handler { get; }
     internal CacheFillCoordinator Coordinator { get; }
     internal string FinalPath => Directory.GetFiles(Path.Combine(root, "managed", "artifacts")).Single();
+    internal string[] StagingEntries => Directory.GetFileSystemEntries(Path.Combine(root, "managed", "staging"));
 
     internal static FillCoordinatorFixture Create(int maxConcurrentFills)
     {
@@ -228,12 +373,16 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
     private int redemptionCount;
     private int sourceCount;
     internal bool WrongHash { get; set; }
-    internal bool FailSource { get; set; }
+    internal string? SourceFailure { get; set; }
+
+    // The artifact that the next redeemed permit authorizes.
+    internal string RepositoryId { get; set; } = "4cb5fa2c-a145-4c6b-98d7-ee2274230f3e";
+    internal string DirectoryVersionId { get; set; } = "70c90fec-e491-456a-a8e5-971db046ec17";
 
     internal int RedemptionCount => redemptionCount;
     internal int SourceCount => sourceCount;
-    internal TaskCompletionSource SourceStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal TaskCompletionSource ReleaseSource { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal TaskCompletionSource SourceStarted { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal TaskCompletionSource ReleaseSource { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -245,8 +394,8 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
                 {
                   "returnValue": {
                     "artifact": {
-                      "repositoryId": "4cb5fa2c-a145-4c6b-98d7-ee2274230f3e",
-                      "directoryVersionId": "70c90fec-e491-456a-a8e5-971db046ec17",
+                      "repositoryId": "{{RepositoryId}}",
+                      "directoryVersionId": "{{DirectoryVersionId}}",
                       "blake3Hash": "{{blake3}}"
                     },
                     "sourceUri": "http://source/artifact.zip",
@@ -265,8 +414,15 @@ internal sealed class FillHttpHandler(byte[] payload) : HttpMessageHandler
             Interlocked.Increment(ref sourceCount);
             SourceStarted.TrySetResult();
             await ReleaseSource.Task.WaitAsync(cancellationToken);
-            if (FailSource) return new HttpResponseMessage(HttpStatusCode.BadGateway);
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) };
+            return SourceFailure switch
+            {
+                "headers" => throw new TaskCanceledException("Source headers timed out.", new TimeoutException()),
+                "gateway" => new HttpResponseMessage(HttpStatusCode.BadGateway),
+                "missing" => new HttpResponseMessage(HttpStatusCode.NotFound),
+                "io" => throw new IOException("Local I/O failure."),
+                null => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(payload) },
+                _ => throw new InvalidOperationException("Unknown source failure.")
+            };
         }
 
         return new HttpResponseMessage(HttpStatusCode.NotFound);

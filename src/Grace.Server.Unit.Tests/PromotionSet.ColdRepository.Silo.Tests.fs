@@ -74,7 +74,7 @@ type RepositoryHistory =
 /// new activation on the other silo while the same Recompute turn is still running.
 ///
 /// The PromotionSet and Repository grains are real and run in two Orleans silos over loopback, sharing JSON grain storage.
-/// Branch, Reference, DirectoryVersion and Artifact are test doubles.
+/// RepositoryName, Branch, Reference, DirectoryVersion and Artifact are test doubles.
 [<NonParallelizable>]
 type PromotionSetColdRepositoryTests() =
 
@@ -103,6 +103,7 @@ type PromotionSetColdRepositoryTests() =
             let promotionSetId, targetBranchId = Guid.NewGuid(), Guid.NewGuid()
             let storage = home.Storage
             let creationCommands = ConcurrentQueue<string>()
+            let clearedNames = ConcurrentQueue<string>()
 
             /// Accept a command that Repository creation sends to a test double.
             let accept command (metadata: EventMetadata) (properties: (string * obj) list) =
@@ -152,8 +153,8 @@ type PromotionSetColdRepositoryTests() =
 
             // The PromotionSet's silo sends its Repository calls, as Grace.Server's own client does.
             let factory =
-                ActorTestHarness.grainFactory (fun kind key ->
-                    let key = unbox<Guid> key
+                /// Only the grains below use GUID keys. RepositoryName uses a scoped string key.
+                let resolveById (kind: Type) (key: Guid) =
                     let grainId = GrainId.Create(kind.Name, string key)
                     let turns = SimulatedGrainTurns(string grainId, TimeSpan.FromSeconds 5.0)
 
@@ -170,6 +171,8 @@ type PromotionSetColdRepositoryTests() =
                                 | BranchCommand.Promote (referenceId, directoryVersionId, _, _, _, _, _) ->
                                     accept $"Promote {directoryVersionId} on Branch {key}" metadata [ nameof ReferenceId, box referenceId ]
                                 | command -> failwith $"Unexpected Branch command {command}."
+                            elif methodInfo.Name = "GetLatestPromotion" then
+                                box (Task.FromResult ReferenceDto.Default)
                             else
                                 box (Task.FromResult { BranchDto.Default with BranchId = targetBranchId; RepositoryId = repositoryId; BasedOn = receiving }))
                         |> ActorTestHarness.turnGated<IFirstBlockedBranchActor> turns grainId
@@ -202,7 +205,13 @@ type PromotionSetColdRepositoryTests() =
                         |> ActorTestHarness.turnGated<IFirstBlockedArtifactActor> turns grainId
                         |> box
                     else
-                        failwith $"Unexpected grain {kind.Name}.")
+                        failwith $"Unexpected grain {kind.Name}."
+
+                ActorTestHarness.grainFactory (fun kind key ->
+                    if kind = typeof<IRepositoryNameActor> then
+                        ActorTestHarness.clearingNameGrain<IRepositoryNameActor> key "ClearRepositoryId" clearedNames.Enqueue
+                    else
+                        resolveById kind (unbox<Guid> key))
 
             do!
                 ActorTestHarness.withActorContext factory (fun () ->
@@ -350,6 +359,7 @@ type PromotionSetColdRepositoryTests() =
                                     // That activation saved nothing and called no other Grace grain.
                                     Assert.That(saves, Is.Empty)
                                     Assert.That(sent, Is.Empty)
+                                    Assert.That(clearedNames, Is.Empty)
                                     Assert.That(creationCommands, Is.Empty)
                                     Assert.That(storage.Stored<List<RepositoryEvent>> repositoryGrain, Is.EqualTo Option.None)
 
@@ -384,6 +394,8 @@ type PromotionSetColdRepositoryTests() =
                                         Is.EqualTo [ repositoryCreated ]
                                     )
 
+                                    // The name clear goes through the test client, while the catalog call goes through the silo.
+                                    Assert.That(clearedNames, Is.EqualTo [ $"{ownerId}|{organizationId}|cold-repository" ])
                                     Assert.That(sent, Is.EqualTo [ "InitializeCatalog" ])
 
                                     let branchId = Grace.Actors.Repository.buildInitialWorkflowId "branch" repositoryId

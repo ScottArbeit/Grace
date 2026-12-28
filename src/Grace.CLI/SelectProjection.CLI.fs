@@ -92,6 +92,13 @@ module SelectProjection =
                             error correlationId $"--select cannot project '{segment}'. Selectors are relative to ReturnValue and cannot read envelope metadata."
                         | None -> Ok { Segments = segments }
 
+    /// Gets the property names of a parsed selector, outermost first.
+    let segments (selector: SelectorPath) = selector.Segments
+
+    /// Builds the error for a selector whose property is not in ReturnValue.
+    let notFound correlationId (selector: SelectorPath) =
+        GraceError.Create $"--select path '{formatPath selector.Segments}' was not found in ReturnValue." correlationId
+
     /// Projects selected fields from command responses for table, text, or JSON output.
     let project correlationId (selector: SelectorPath) (returnValue: obj) =
         let json = serialize returnValue
@@ -112,7 +119,7 @@ module SelectProjection =
                     if current.TryGetProperty(segment, &value) then
                         loop value rest
                     else
-                        error correlationId $"--select path '{formatPath selector.Segments}' was not found in ReturnValue."
+                        Error(notFound correlationId selector)
 
         loop document.RootElement selector.Segments
 

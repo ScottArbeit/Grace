@@ -62,36 +62,6 @@ type ManifestContributionGroupedMeasurementTests() =
         summaries
         |> Array.iter (fun summary -> Assert.That(summary.Outcome, Is.EqualTo("Skipped"), summary.ScenarioId))
 
-    /// Verifies a failed lifecycle scenario skips every later mutation without invoking its executor.
-    [<Test>]
-    member _.``failed prerequisite propagates skips without later side effects``() =
-        let invoked = ResizeArray<string>()
-
-        let results =
-            GroupedMeasurement.compose (fun scenario ->
-                invoked.Add scenario.ScenarioId
-
-                {
-                    ScenarioId = scenario.ScenarioId
-                    Outcome = if scenario.ScenarioId = "redis-restart" then "Failed" else "Passed"
-                    AssertionIds = Array.empty
-                    RepositoryId = $"repository-{scenario.ScenarioId}"
-                    IdentityIds = [| $"identity-{scenario.ScenarioId}" |]
-                    CleanupSucceeded = scenario.ScenarioId <> "redis-restart"
-                    SideEffectsStarted = true
-                    FailureReason = String.Empty
-                })
-
-        Assert.That(invoked.ToArray() = GroupedMeasurement.scenarioIds[0..4], Is.True)
-
-        Assert.That(
-            results[5..]
-            |> Array.forall (fun result ->
-                result.Outcome = "Skipped"
-                && not result.SideEffectsStarted),
-            Is.True
-        )
-
     /// Verifies a missing failed leaf becomes a truthful failure and every dependent result remains materialized.
     [<Test>]
     member _.``failure aggregation preserves original failure and complete skipped ledger``() =
@@ -101,7 +71,6 @@ type ManifestContributionGroupedMeasurementTests() =
                 {
                     ScenarioId = scenarioId
                     Outcome = "Passed"
-                    AssertionIds = Array.empty
                     RepositoryId = $"repository-{scenarioId}"
                     IdentityIds = [| $"identity-{scenarioId}" |]
                     CleanupSucceeded = true
@@ -113,7 +82,6 @@ type ManifestContributionGroupedMeasurementTests() =
             {
                 ScenarioId = "duplicate-backlog"
                 Outcome = "Failed"
-                AssertionIds = Array.empty
                 RepositoryId = "repository-duplicate-backlog"
                 IdentityIds = [| "identity-duplicate-backlog" |]
                 CleanupSucceeded = true
@@ -232,11 +200,11 @@ type ManifestContributionGroupedMeasurementTests() =
     /// Verifies grouped assertion truth is derived from concrete audit errors instead of caller-supplied success.
     [<Test>]
     member _.``grouped audit assertions derive pass and failure from recorded errors``() =
-        let passed = GroupedMeasurement.auditAssertion "run" "grouped.canonical-plan-order" Array.empty "canonical"
-        let failed = GroupedMeasurement.auditAssertion "run" "grouped.canonical-plan-order" [| "reordered" |] "canonical"
+        let passed = GroupedMeasurement.auditAssertion "run" "grouped.artifact-hashes" Array.empty "hashes match"
+        let failed = GroupedMeasurement.auditAssertion "run" "grouped.artifact-hashes" [| "hash mismatch" |] "hashes match"
         Assert.That(passed.Passed, Is.True)
         Assert.That(failed.Passed, Is.False)
-        Assert.That(failed.Detail, Does.Contain("reordered"))
+        Assert.That(failed.Detail, Does.Contain("hash mismatch"))
 
     /// Verifies every canonical scenario contributes exact raw stimulus baseline and terminal metric snapshots.
     [<Test>]
@@ -301,12 +269,12 @@ grace_manifest_contribution_messages_total{otel_scope_name="Grace.ManifestContri
             Is.True
         )
 
-    /// Verifies the exact raw-packet assertion closure contains every leaf ID and the 11 live Issue 763 IDs once.
+    /// Verifies the packet requires each of the 93 leaf and 9 grouped assertions exactly once.
     [<Test>]
     member _.``required assertion closure is exact and unique``() =
         Assert.That(GroupedMeasurement.leafAssertionIds.Length, Is.EqualTo(93))
-        Assert.That(GroupedMeasurement.groupedAssertionIds.Length, Is.EqualTo(11))
-        Assert.That(GroupedMeasurement.requiredAssertionIds.Length, Is.EqualTo(104))
+        Assert.That(GroupedMeasurement.groupedAssertionIds.Length, Is.EqualTo(9))
+        Assert.That(GroupedMeasurement.requiredAssertionIds.Length, Is.EqualTo(102))
         Assert.That(GroupedMeasurement.auditAssertionIds GroupedMeasurement.requiredAssertionIds, Is.Empty)
 
     /// Verifies missing, duplicate, and unknown assertion IDs each fail the closure audit.
@@ -348,7 +316,6 @@ grace_manifest_contribution_messages_total{otel_scope_name="Grace.ManifestContri
             {
                 ScenarioId = scenario
                 Outcome = "Passed"
-                AssertionIds = Array.empty
                 RepositoryId = repository
                 IdentityIds = [| identity |]
                 CleanupSucceeded = true
@@ -361,14 +328,6 @@ grace_manifest_contribution_messages_total{otel_scope_name="Grace.ManifestContri
                                                          result "hot-manifest" "repo" "identity" |]
 
         Assert.That(errors.Length, Is.EqualTo(2))
-
-    /// Verifies the exact local-only and Azure-only claim sets remain disjoint and complete.
-    [<Test>]
-    member _.``local and Azure claim boundary is exact``() =
-        Assert.That(GroupedMeasurement.auditClaimBoundary GroupedMeasurement.localClaims GroupedMeasurement.azureOnlyClaims, Is.Empty)
-
-        let invalidAzure = Array.append GroupedMeasurement.azureOnlyClaims [| GroupedMeasurement.localClaims[0] |]
-        Assert.That(GroupedMeasurement.auditClaimBoundary GroupedMeasurement.localClaims invalidAzure, Is.Not.Empty)
 
     /// Verifies raw packet records are both parseable and bounded after UTF-8 serialization.
     [<Test>]

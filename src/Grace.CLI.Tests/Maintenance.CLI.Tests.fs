@@ -16,6 +16,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Diagnostics
 open System.IO
+open System.IO.Compression
 open System.Net
 open System.Net.Sockets
 open System.Text
@@ -310,6 +311,55 @@ module MaintenanceCliTests =
     /// Removes ANSI styling, line wrapping, and spaces so full-hash assertions do not depend on console width.
     let private withoutWhitespace (value: string) = Text.RegularExpressions.Regex.Replace(value, @"\x1b\[[0-9;]*m|\s", String.Empty)
 
+    /// Uses a valid Spectre color name in the path and an unknown tag in the file name.
+    let private writeBracketedFile root =
+        let directory = Directory.CreateDirectory(Path.Combine(root, "app", "[red]pages"))
+        File.WriteAllText(Path.Combine(directory.FullName, "[id].tsx"), "page")
+
+    /// Both the indexed RelativePath and the file name should be printable as written.
+    [<Test>]
+    let ``maintenance list-contents prints literal brackets in paths and file names`` () =
+        withTempRepo (fun root ->
+            writeBracketedFile root
+            createIndex ()
+
+            let output =
+                runHumanMaintenance [| "list-contents" |]
+                |> withoutWhitespace
+
+            Assert.That(output, Does.Contain("/app/[red]pages"))
+            Assert.That(output, Does.Contain("|-[id].tsx")))
+
+    /// Scan prints differences and new DirectoryVersions separately, with and without progress.
+    [<TestCase("Normal")>]
+    [<TestCase("Minimal")>]
+    let ``maintenance scan prints literal brackets in differences and new DirectoryVersions`` (mode: string) =
+        withTempRepo (fun root ->
+            createIndex ()
+            writeBracketedFile root
+
+            let output =
+                runHumanMaintenance [| "scan"
+                                       "--output"
+                                       mode |]
+                |> withoutWhitespace
+
+            Assert.That(output, Does.Contain("app/[red]pages/[id].tsx"))
+            Assert.That(output, Does.Contain("RelativePath:app/[red]pages")))
+
+    /// Check both kinds of ignore entry, including the wildcard Grace adds to directory patterns.
+    [<Test>]
+    let ``maintenance check-ignore-entries prints literal brackets in both lists`` () =
+        withTempRepo (fun root ->
+            File.WriteAllLines(Path.Combine(root, Constants.GraceIgnoreFileName), [| "app/[red]pages"; "[id].tsx" |])
+
+            let output =
+                runHumanMaintenance [| "check-ignore-entries" |]
+                |> withoutWhitespace
+
+            Assert.That(output, Does.Contain("Directoryignoreentries:*app/[red]pages"))
+            Assert.That(output, Does.Contain("Fileignoreentries:[id].tsx")))
+
     /// Verifies that maintenance check ignore entries json emits one clean envelope.
     [<Test>]
     let ``maintenance check ignore entries json emits one clean envelope`` () =
@@ -424,11 +474,35 @@ module MaintenanceCliTests =
             rootElement.TryGetProperty("ReturnValue", &returnValue)
             |> should equal false)
 
+    /// Only fixed operation names may reach NUnit. Blob paths can include filenames and generated IDs.
+    let private loopbackOperation (route: string) =
+        match route.ToLowerInvariant() with
+        | "/libraries/catalog/get" -> "catalog.get"
+        | "/storage/getuploadmetadataforfiles" -> "getUploadMetadataForFiles"
+        | "/storage/startmanifestuploadsession" -> "startManifestUploadSession"
+        | "/storage/discovercontentblocks" -> "discoverContentBlocks"
+        | "/storage/registercontentblockupload" -> "registerContentBlockUpload"
+        | "/storage/getcontentblockuploaduri" -> "getContentBlockUploadUri"
+        | "/storage/confirmcontentblockupload" -> "confirmContentBlockUpload"
+        | "/storage/finalizemanifestupload" -> "finalizeManifestUpload"
+        | "/directory/getdirectoryversionsrecursive" -> "getDirectoryVersionsRecursive"
+        | "/directory/savedirectoryversions" -> "saveDirectoryVersions"
+        | "/branch/save" -> "branch.save"
+        | path when path.StartsWith("/blobs/", StringComparison.Ordinal) -> "blob"
+        | _ -> "other"
+
+    /// The last body each loopback server received for each blob, by the blob's full address. Every server has its own port.
+    let private receivedBlobs = ConcurrentDictionary<string, byte array>()
+
     /// Gives `action` a repository with three files, and a function that runs the real CLI there against a loopback stand-in for
     /// Grace Server and its object storage and returns the exit code, stdout, and stderr.
     /// `refuse` receives each request path and returns the HTTP status and error text to answer with, or None to succeed.
     /// Status 0 loses the connection partway through the answer.
-    let private withLoopbackServer (refuse: string -> (int * string) option) (action: string -> (string list -> int * string * string) -> unit) =
+    let private withLoopbackServer
+        (trace: string -> unit)
+        (refuse: string -> (int * string) option)
+        (action: string -> (string list -> int * string * string) -> unit)
+        =
         withTempRepo (fun root ->
             File.WriteAllText(Path.Combine(root, "second.txt"), "second content")
             File.WriteAllText(Path.Combine(root, "third.txt"), "third content")
@@ -449,18 +523,22 @@ module MaintenanceCliTests =
             use listener = new HttpListener()
             listener.Prefixes.Add(uri + "/")
             listener.Start()
+            trace "listener started"
             use stop = new CancellationTokenSource()
 
             let server =
                 task {
                     try
                         while not stop.IsCancellationRequested do
+                            trace "waiting for request"
                             let! context = listener.GetContextAsync().WaitAsync(stop.Token)
                             use response = context.Response
+                            let route = context.Request.Url.AbsolutePath
+                            trace $"accepted {loopbackOperation route}"
                             response.KeepAlive <- false
                             use content = new MemoryStream()
                             do! context.Request.InputStream.CopyToAsync(content)
-                            let route = context.Request.Url.AbsolutePath
+                            trace "request body read"
 
                             let body =
                                 match refuse route with
@@ -469,10 +547,13 @@ module MaintenanceCliTests =
                                     response.StatusCode <- status
                                     serialize (GraceError.Create error "loopback")
                                 | None when route.StartsWith("/blobs/", StringComparison.Ordinal) ->
+                                    receivedBlobs[uri + route] <- content.ToArray()
                                     response.StatusCode <- 201
                                     response.Headers[ "ETag" ] <- "\"loopback\""
                                     response.Headers[ "Last-Modified" ] <- "Tue, 01 Jan 2030 00:00:00 GMT"
                                     String.Empty
+                                | None when route.EndsWith("/isEmpty", StringComparison.OrdinalIgnoreCase) ->
+                                    serialize (GraceReturnValue.Create true "loopback")
                                 | None when route.EndsWith("/getUploadMetadataForFiles", StringComparison.OrdinalIgnoreCase) ->
                                     let request =
                                         deserialize<Grace.Shared.Parameters.Storage.GetUploadMetadataForFilesParameters> (
@@ -553,13 +634,15 @@ module MaintenanceCliTests =
                                 do! response.OutputStream.WriteAsync(Array.zeroCreate<byte> 1, 0, 1)
                                 do! response.OutputStream.FlushAsync()
                                 response.Abort()
+                                trace "response deliberately aborted"
                             else
                                 response.ContentType <- "application/json"
                                 let bytes = Encoding.UTF8.GetBytes(body)
                                 response.ContentLength64 <- int64 bytes.Length
                                 do! response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
+                                trace "response written"
                     with
-                    | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                    | :? OperationCanceledException when stop.IsCancellationRequested -> trace "listener wait cancelled"
                 }
 
             /// Runs one CLI command. A separate process gets its own console; the CLI's shared progress display keeps the first console it sees.
@@ -598,14 +681,34 @@ module MaintenanceCliTests =
             try
                 action root run
             finally
+                trace $"requesting cancellation, listener task {server.Status}"
                 stop.Cancel()
-                server.GetAwaiter().GetResult())
+
+                try
+                    server.GetAwaiter().GetResult()
+                finally
+                    trace $"listener task {server.Status}")
+
+    /// Keep the listener's ordered history in the test process and attach it only to a failed NUnit result.
+    let private withLoopbackHistory refuse action =
+        let elapsed = Stopwatch.StartNew()
+        let history = ConcurrentQueue<string>()
+
+        /// Record elapsed time for each listener event and command boundary.
+        let trace (event: string) = history.Enqueue($"+{elapsed.ElapsedMilliseconds} ms  {event}")
+
+        try
+            withLoopbackServer trace refuse (action trace)
+        with
+        | _ ->
+            TestContext.Out.WriteLine(String.Join(Environment.NewLine, history.ToArray()))
+            reraise ()
 
     /// Runs the real CLI's update-index against the loopback server and returns its exit code and everything it printed.
     let private runUpdateIndexAgainstLoopback outputMode refuse =
         let mutable result = -1, String.Empty
 
-        withLoopbackServer refuse (fun _ run ->
+        withLoopbackServer ignore refuse (fun _ run ->
             let exitCode, output, error =
                 run [ "--output"
                       outputMode
@@ -670,6 +773,130 @@ module MaintenanceCliTests =
         Assert.That(exitCode, Is.Zero, output)
         Assert.That(output, Does.Not.Contain("failed to upload"))
 
+    /// A cached file can have the right name and the wrong bytes. The next run must replace it, because uploads read their bytes from the
+    /// object cache and object storage keeps the first upload of each name. The damage keeps the file's size, so only its hash shows it.
+    [<TestCase("Normal", "maintenance", "update-index")>]
+    [<TestCase("Silent", "maintenance", "update-index")>]
+    [<TestCase("Normal", "repository", "init")>]
+    let ``a damaged file in the object cache is replaced before it is uploaded`` (outputMode: string) (group: string) (command: string) =
+        withLoopbackServer
+            ignore
+            (fun _ -> None)
+            (fun root run ->
+                let indexed, indexOutput, indexError = run [ "maintenance"; "update-index" ]
+                Assert.That(indexed, Is.Zero, indexOutput + indexError)
+
+                let cachedFile =
+                    Directory.GetFiles(Path.Combine(Current().ObjectDirectory, "second.txt"))
+                    |> Array.exactlyOne
+
+                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content")
+                File.WriteAllText(cachedFile, "damaged bytes!")
+                let blob = Current().ServerUri + "/blobs/second.txt"
+                receivedBlobs.TryRemove blob |> ignore
+
+                let exitCode, output, error =
+                    run [ "--output"
+                          outputMode
+                          group
+                          command
+                          if group = "repository" then
+                              "--directory"
+                              root ]
+
+                Assert.That(File.ReadAllText cachedFile, Is.EqualTo "second content", output + error)
+
+                use uploaded = new GZipStream(new MemoryStream(receivedBlobs[blob]), CompressionMode.Decompress)
+                use reader = new StreamReader(uploaded)
+                Assert.That(reader.ReadToEnd(), Is.EqualTo "second content", output + error)
+
+                // The stand-in server doesn't answer the requests that repository init makes after its uploads.
+                if group = "maintenance" then Assert.That(exitCode, Is.Zero, output + error))
+
+    /// Release the Windows reader only after it blocks replacement. A peer can finish the repair while Grace waits.
+    [<TestCase("release")>]
+    [<TestCase("peer")>]
+    [<TestCase("hold")>]
+    let ``cache repair rechecks the file after a reader blocks replacement`` (scenario: string) =
+        if not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Windows denies replacement while the reader is open.")
+
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "tracked.txt")
+
+            let scanned =
+                (Grace.CLI.Services.createLocalFileVersion (FileInfo path))
+                    .GetAwaiter()
+                    .GetResult()
+                |> Option.get
+
+            let cached = Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion
+
+            Directory.CreateDirectory(Path.GetDirectoryName cached)
+            |> ignore
+
+            File.WriteAllText(cached, "damaged content")
+            use reader = File.OpenRead cached
+            let waits = ResizeArray<int>()
+            let mutable peer: FileStream = null
+
+            /// Keep the peer's repaired file open so a blind second replacement would fail.
+            let wait delayMs =
+                waits.Add(delayMs)
+
+                if waits.Count = 1 && scenario <> "hold" then
+                    reader.Dispose()
+
+                    if scenario = "peer" then
+                        File.Copy(path, cached, true)
+                        peer <- File.OpenRead cached
+
+                Task.CompletedTask
+
+            let result =
+                try
+                    (Grace.CLI.Services.copyToObjectDirectoryWithRetryDelay wait path)
+                        .GetAwaiter()
+                        .GetResult()
+                finally
+                    if not (isNull peer) then peer.Dispose()
+
+            if scenario = "hold" then
+                Assert.That(waits.ToArray(), Is.EqualTo [| 50; 100; 200; 400 |])
+                Assert.That(result.IsNone, Is.True)
+                Assert.That(File.ReadAllText cached, Is.EqualTo "damaged content")
+            else
+                Assert.That(waits.ToArray(), Is.EqualTo [| 50 |])
+                Assert.That(result.Value.Sha256Hash, Is.EqualTo scanned.Sha256Hash)
+                Assert.That(result.Value.Blake3Hash, Is.EqualTo scanned.Blake3Hash)
+                Assert.That(File.ReadAllText cached, Is.EqualTo "tracked content")
+
+            Assert.That(Directory.GetFiles(Current().ObjectDirectory, "*.gracetmp"), Is.Empty))
+
+    /// A file edited after the scan no longer has the bytes its recorded hash names. Caching it under that hash would upload the wrong content.
+    [<Test>]
+    let ``a file edited after the scan is named and never cached under its old hash`` () =
+        withTempRepo (fun root ->
+            let path = Path.Combine(root, "edited.txt")
+            File.WriteAllText(path, "scanned content")
+
+            let scanned =
+                (Grace.CLI.Services.createLocalFileVersion (FileInfo path))
+                    .GetAwaiter()
+                    .GetResult()
+                |> Option.get
+
+            File.WriteAllText(path, "edited content!")
+
+            let error =
+                Assert.Throws<InvalidOperationException> (fun () ->
+                    (Grace.CLI.Services.ensureScannedFilesInObjectCache ignore [ scanned ])
+                        .GetAwaiter()
+                        .GetResult())
+
+            Assert.That(error.Message, Does.Contain "edited.txt")
+            Assert.That(File.Exists(Grace.CLI.Services.getLocalObjectCachePathForFileVersion scanned.ToFileVersion), Is.False))
+
     /// A quiet save that can't read or upload a changed file fails, creates no Reference, and prints only what its mode promises:
     /// one JSON document that names the problem, or nothing for Silent.
     [<TestCase("Json", true)>]
@@ -691,7 +918,7 @@ module MaintenanceCliTests =
             else
                 None
 
-        withLoopbackServer refuse (fun root run ->
+        withLoopbackServer ignore refuse (fun root run ->
             // Records all three files in local status, so the save finds one changed file.
             let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
             Assert.That(indexed, Is.Zero, indexOutput)
@@ -757,13 +984,16 @@ module MaintenanceCliTests =
             else
                 None
 
-        withLoopbackServer refuse (fun root run ->
+        withLoopbackHistory refuse (fun trace root run ->
+            trace "maintenance update-index"
             let indexed, indexOutput, _ = run [ "maintenance"; "update-index" ]
             Assert.That(indexed, Is.Zero, indexOutput)
 
             let content = Array.zeroCreate<byte> (2 * 1024 * 1024)
             Random(1639).NextBytes(content)
             File.WriteAllBytes(Path.Combine(root, "second.txt"), content)
+
+            trace "branch save"
 
             let exitCode, output, error =
                 run [ "branch"
