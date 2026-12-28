@@ -102,7 +102,10 @@ module QueueCommandTests =
     /// Builds the server's answer when it skips a queue action without storing an event.
     let private skipped (command: string) : GraceResult<string> =
         if command = "enqueue" then
-            Ok((GraceReturnValue.Create "The PromotionSet is already queued." "queue-output").enhance (nameof BranchId, branchId))
+            Ok(
+                (GraceReturnValue.Create "The PromotionSet is already queued." "queue-output")
+                    .enhance (nameof BranchId, branchId)
+            )
         else
             let commandName = if command = "resume" then "Resume" else "Pause"
             Ok(GraceReturnValue.Create $"{commandName} skipped because no caller-visible queue work exists." "queue-output")
@@ -230,12 +233,25 @@ module QueueCommandTests =
 
         exitCode |> should equal 0
 
-    /// Verifies that JSON and select output hold one JSON value and nothing else, and that Silent output is empty.
-    [<Test>]
-    let ``queue command keeps JSON, select and Silent output free of messages``
-        ([<Values("pause", "resume", "enqueue", "dequeue")>] command: string)
-        ([<Values("applied", "skipped", "rejected")>] kind: string)
-        =
+    /// Dequeue rejects a missing entry. Only pause, resume and enqueue can succeed without storing an event.
+    let private queueOutcomes =
+        [
+            for command in
+                [
+                    "pause"
+                    "resume"
+                    "enqueue"
+                    "dequeue"
+                ] do
+                yield TestCaseData(command, "applied")
+                yield TestCaseData(command, "rejected")
+
+                if command <> "dequeue" then yield TestCaseData(command, "skipped")
+        ]
+
+    /// Verifies the Verbose message and exit code, clean JSON and select output, and empty Silent output.
+    [<TestCaseSource(nameof queueOutcomes)>]
+    let ``queue command reports the outcome in Verbose, JSON, select and Silent output`` (command: string) (kind: string) =
         let answer =
             match kind with
             | "applied" -> applied (snd (success command))
@@ -246,6 +262,16 @@ module QueueCommandTests =
             match answer with
             | Ok value -> "ReturnValue", value.ReturnValue, 0
             | Error error -> "Error", error.Error, -1
+
+        let verboseExitCode, verboseStdout = run command [| "--output"; "Verbose" |] answer
+        verboseExitCode |> should equal expectedExitCode
+        let successLine, _ = success command
+        let expectedLine = if kind = "applied" then successLine else expectedText
+
+        // Verbose also prints the parsed command and diagnostics around the action's message.
+        lines verboseStdout
+        |> Array.filter (fun line -> line = successLine || line = expectedLine)
+        |> should equal [| expectedLine |]
 
         let silentExitCode, silentStdout = run command [| "--output"; "Silent" |] answer
         silentStdout |> should equal String.Empty
@@ -261,8 +287,9 @@ module QueueCommandTests =
             .GetString()
         |> should equal expectedText
 
-        // A queue action returns plain text, which has no properties to select, so only the JSON itself is checked.
-        let _, selectStdout = run command [| "--select"; "Status" |] answer
+        // A successful action returns plain text with no Status property. Rejections keep their original error.
+        let selectExitCode, selectStdout = run command [| "--select"; "Status" |] answer
+        selectExitCode |> should equal -1
         use selected = JsonDocument.Parse(selectStdout)
 
         selected.RootElement.ValueKind
