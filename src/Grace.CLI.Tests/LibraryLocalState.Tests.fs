@@ -207,16 +207,19 @@ type internal OwnedTemporaryDirectories(parent: string) =
 /// adds that error after the test's own error. It changes the temp directory of the whole process, so the module must also
 /// be NonParallelizable.
 [<AttributeUsage(AttributeTargets.Class)>]
-type internal OwnTempDirectoryAttribute() =
+type internal OwnTempDirectoryAttribute(directories: Lazy<OwnedTemporaryDirectories>) =
     inherit NUnitAttribute()
 
     /// The variables that choose the temp directory on Windows and Linux.
     static let variables = [| "TMP"; "TEMP"; "TMPDIR" |]
 
     /// Shared by every test in the run, so they all use one root in the original temp directory.
-    static let directories = lazy (OwnedTemporaryDirectories(Path.GetTempPath()))
+    static let shared = lazy (OwnedTemporaryDirectories(Path.GetTempPath()))
 
     let mutable current = None
+
+    /// NUnit uses the shared root. Tests of the action supply a separate owner so they can retry a failed delete.
+    new() = OwnTempDirectoryAttribute(shared)
 
     interface ITestAction with
         member _.Targets = ActionTargets.Test
@@ -247,6 +250,8 @@ type internal OwnTempDirectoryAttribute() =
 /// Checks that cleanup deletes what a test run created and nothing else. Every path is inside the test's own temp directory.
 [<NonParallelizable; OwnTempDirectory>]
 module OwnedTemporaryDirectoriesTests =
+
+    open NUnit.Framework.Internal.Commands
 
     /// Creates a directory with one file in it, as if it had been there before the test run.
     let private existing path =
@@ -438,6 +443,64 @@ module OwnedTemporaryDirectoriesTests =
         directories.Delete mine
         Assert.That(Directory.Exists directories.Root, Is.False)
         kept outside
+
+    /// Run one failing body through NUnit's action command and inspect its result after teardown.
+    [<TestCase(false); TestCase(true)>]
+    let ``cleanup after failure keeps the original error even when deletion fails`` blockDelete =
+        if blockDelete && not (OperatingSystem.IsWindows()) then
+            Assert.Ignore("Linux deletes open files.")
+
+        let parent = Path.GetTempPath()
+        let sibling = Path.Combine(parent, "unrelated")
+        existing sibling
+        let directories = OwnedTemporaryDirectories parent
+        let action = OwnTempDirectoryAttribute(lazy directories)
+        let original = "Deliberate failure in the test body"
+        let mutable mine = ""
+        let mutable held: FileStream option = None
+
+        let result =
+            use isolated = new NUnit.Framework.Internal.TestExecutionContext.IsolatedContext()
+            let context = NUnit.Framework.Internal.TestExecutionContext.CurrentContext
+
+            let body =
+                { new TestCommand(context.CurrentTest) with
+                    override _.Execute _ =
+                        mine <- Path.TrimEndingDirectorySeparator(Path.GetTempPath())
+
+                        if Path.GetDirectoryName mine <> directories.Root then
+                            invalidOp "The action did not redirect the temporary directory."
+
+                        existing (Path.Combine(mine, "nested"))
+
+                        if blockDelete then
+                            held <- Some(File.Create(Path.Combine(mine, "held.txt")))
+
+                        invalidOp original }
+
+            try
+                TestActionCommand(body, action).Execute(context)
+            finally
+                held |> Option.iter (fun stream -> stream.Dispose())
+
+        Assert.That(Path.GetTempPath(), Is.EqualTo parent)
+        Assert.That(File.ReadAllText(Path.Combine(sibling, "keep.txt")), Is.EqualTo "keep")
+        Assert.That(result.ResultState.Status, Is.EqualTo TestStatus.Failed)
+        Assert.That(result.AssertionResults, Has.Count.EqualTo(if blockDelete then 2 else 1))
+        Assert.That(result.AssertionResults[0].Message, Does.Contain original)
+        Assert.That(result.Message, Does.Contain original)
+
+        if blockDelete then
+            let first = result.Message.IndexOf(original, StringComparison.Ordinal)
+            let second = result.Message.IndexOf("IOException", StringComparison.Ordinal)
+            Assert.That(result.AssertionResults[1].Message, Does.Contain "IOException")
+            Assert.That(second, Is.GreaterThan first)
+            Assert.That(File.Exists(Path.Combine(mine, "held.txt")), Is.True)
+            directories.Delete mine
+            Assert.That(File.ReadAllText(Path.Combine(sibling, "keep.txt")), Is.EqualTo "keep")
+
+        Assert.That(Directory.Exists mine, Is.False)
+        Assert.That(Directory.Exists directories.Root, Is.False)
 
     /// An open file makes the delete fail visibly. The directory stays recorded, so a later delete works.
     [<Test>]
