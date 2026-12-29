@@ -46,7 +46,7 @@ export interface BranchVersionReturnValue {
      */
     CorrelationId: string;
     /**
-     * Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes every field of the route's bound parameter type, including fields its request schema does not list, under a "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId, OrganizationId, RepositoryId, BranchId, and the request Path as strings.
+     * Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes every field of the route's bound parameter type, including fields its request schema does not list, under a "parameter:<Name>" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId, OrganizationId, RepositoryId, BranchId, and the request Path as strings. When /branch/getVersion finds a version, it adds the selected ReferenceId as a string. When no version matches, it omits ReferenceId.
      * @type {{ [key: string]: BranchLookupResponsePropertiesValue; }}
      * @memberof BranchVersionReturnValue
      */

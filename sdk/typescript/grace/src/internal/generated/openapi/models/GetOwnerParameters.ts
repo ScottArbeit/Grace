@@ -14,23 +14,17 @@
 
 import { mapValues } from '../runtime.js';
 /**
- * Parameters for the /owner/get endpoint.
+ *
  * @export
  * @interface GetOwnerParameters
  */
 export interface GetOwnerParameters {
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-     * @type {string}
+     *
+     * @type {boolean}
      * @memberof GetOwnerParameters
      */
-    CorrelationId?: string;
-    /**
-     * The entity on whose behalf the action is being performed.
-     * @type {string}
-     * @memberof GetOwnerParameters
-     */
-    Principal?: string;
+    IncludeDeleted?: boolean;
     /**
      *
      * @type {string}
@@ -45,10 +39,16 @@ export interface GetOwnerParameters {
     OwnerName?: string;
     /**
      *
-     * @type {boolean}
+     * @type {string}
      * @memberof GetOwnerParameters
      */
-    IncludeDeleted?: boolean;
+    CorrelationId?: string;
+    /**
+     *
+     * @type {string}
+     * @memberof GetOwnerParameters
+     */
+    Principal?: string;
 }
 
 /**
@@ -68,11 +68,11 @@ export function GetOwnerParametersFromJSONTyped(json: any, ignoreDiscriminator: 
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
+        'IncludeDeleted': json['IncludeDeleted'] == null ? undefined : json['IncludeDeleted'],
         'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
         'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
-        'IncludeDeleted': json['IncludeDeleted'] == null ? undefined : json['IncludeDeleted'],
+        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
+        'Principal': json['Principal'] == null ? undefined : json['Principal'],
     };
 }
 
@@ -87,10 +87,10 @@ export function GetOwnerParametersToJSONTyped(value?: GetOwnerParameters | null,
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
+        'IncludeDeleted': value['IncludeDeleted'],
         'OwnerId': value['OwnerId'],
         'OwnerName': value['OwnerName'],
-        'IncludeDeleted': value['IncludeDeleted'],
+        'CorrelationId': value['CorrelationId'],
+        'Principal': value['Principal'],
     };
 }
