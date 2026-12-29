@@ -732,7 +732,6 @@ function Get-OpenApiMetadata {
     $text = Get-Content -LiteralPath $ProjectionPath -Raw
     $openApiVersion = [regex]::Match($text, '(?m)^openapi:\s*[''"]?([^''"\r\n]+)[''"]?\s*$').Groups[1].Value.Trim()
     $apiContractVersion = [regex]::Match($text, '(?m)^\s*version:\s*[''"]?([^''"\r\n]+)[''"]?\s*$').Groups[1].Value.Trim()
-    $title = [regex]::Match($text, '(?m)^\s*title:\s*[''"]?([^''"\r\n]+)[''"]?\s*$').Groups[1].Value.Trim()
     $pathCount = ([regex]::Matches($text, '(?m)^  /')).Count
 
     if ([string]::IsNullOrWhiteSpace($openApiVersion)) {
@@ -746,7 +745,6 @@ function Get-OpenApiMetadata {
     return [ordered]@{
         openApiVersion = $openApiVersion
         apiContractVersion = $apiContractVersion
-        title = $title
         pathCount = $pathCount
     }
 }
@@ -866,7 +864,6 @@ $toolVersions = @(
     Get-CommandVersion 'rustc' @('--version')
 )
 
-$reportPath = Join-Path $repoRoot 'sdk/generated/generator-report.json'
 $report = [ordered]@{
     schemaVersion = $HarnessSchemaVersion
     generatedBy = $HarnessName
