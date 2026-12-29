@@ -1455,6 +1455,10 @@ module internal LibrarySynchronization =
 
         request
 
+    /// Outside a submission pass, open the current local database separately at each persistence step.
+    let private updateLocalOperation (configuration: GraceConfiguration) expected updated =
+        updateOperation configuration.GraceStatusFile configuration.RepositoryId expected updated
+
     /// Stores the receipt Grace returned for a local operation's frozen request and returns the operation as stored: an
     /// acceptance as is. A save rejected as preparedContentExpired is retired and replaced by the same save under a new
     /// operation, in one transaction (#1145), and the retired save is returned; `afterRetire` and `afterInsert` run
@@ -1463,6 +1467,7 @@ module internal LibrarySynchronization =
     /// `uploadExpired` is true only for a save whose frozen request went in without an upload because Prepare answered
     /// that its upload expired (LibraryOperation.receiveWith).
     let private recordReceiptOf
+        update
         uploadExpired
         afterRetire
         afterInsert
@@ -1472,7 +1477,7 @@ module internal LibrarySynchronization =
         =
         let received = LibraryOperation.receiveWith uploadExpired receipt operation
 
-        updateOperation configuration.GraceStatusFile configuration.RepositoryId operation received
+        update operation received
 
         match receipt.Change with
         | Some _ -> received
@@ -1505,7 +1510,7 @@ module internal LibrarySynchronization =
 
     /// Stores a local operation's receipt (recordReceiptOf); `afterRetire` and `afterInsert` are test stops.
     let internal recordReceiptWith afterRetire afterInsert configuration operation receipt =
-        recordReceiptOf false afterRetire afterInsert configuration operation receipt
+        recordReceiptOf (updateLocalOperation configuration) false afterRetire afterInsert configuration operation receipt
 
     /// Stores a local operation's receipt without injected interruption (recordReceiptWith).
     let internal recordReceipt configuration operation receipt = recordReceiptWith (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
@@ -1514,7 +1519,7 @@ module internal LibrarySynchronization =
     /// that its upload expired. Grace's rejection is kept as it is: preparedContentExpired replaces the save, and any
     /// other rejection, such as pathTooLong found before the upload is read, raises and stays pending.
     let internal recordReceiptAfterExpiredPrepare configuration operation receipt =
-        recordReceiptOf true (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
+        recordReceiptOf (updateLocalOperation configuration) true (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
 
     /// #1145: whether Grace answered a prepare with 410 Gone because the operation's upload expired: its window passed
     /// or cleanup deleted it. Properties.ReasonCode is the reason code a submit's receipt carries.
@@ -1530,7 +1535,9 @@ module internal LibrarySynchronization =
     /// Freezes saved content or an explicit namespace intent; a chained save resolves only from its predecessor's
     /// recorded acceptance (see editBase). Returns the operation as stored after its acceptance, or, for a save that
     /// expired, as stored after its replacement.
-    let internal submitLocalWith
+    let private submitLocalUsing
+        validate
+        update
         (checkCatalog: GraceConfiguration -> string -> RepositoryState -> System.Threading.Tasks.Task<unit>)
         (prepare: PrepareLibraryContentParameters -> System.Threading.Tasks.Task<Result<GraceReturnValue<LibraryContentPreparationDto>, GraceError>>)
         (submit: SubmitLibraryChangeParameters -> System.Threading.Tasks.Task<Result<GraceReturnValue<LibraryOperationReceiptDto>, GraceError>>)
@@ -1550,7 +1557,7 @@ module internal LibrarySynchronization =
 
             if operation.Accepted.IsNone then
                 let prior =
-                    editBase (readOperations configuration.GraceStatusFile configuration.RepositoryId) operation
+                    editBase (validate operation) operation
                     |> Result.defaultWith (fun _ -> invalidOp "An earlier save or create of this Library file isn't ready for this one to upload.")
 
                 let current = state configuration
@@ -1589,7 +1596,7 @@ module internal LibrarySynchronization =
                             let request = changeRequest configuration correlationId operation prior sessionId
 
                             let updated = LibraryOperation.freezeRequest (serialize request) operation
-                            updateOperation configuration.GraceStatusFile configuration.RepositoryId operation updated
+                            update operation updated
                             operation <- updated
                             return request
                     }
@@ -1622,7 +1629,7 @@ module internal LibrarySynchronization =
                             correlationId
 
                     let updated = LibraryOperation.uploaded operation
-                    updateOperation configuration.GraceStatusFile configuration.RepositoryId operation updated
+                    update operation updated
                     operation <- updated
                 | None -> ()
 
@@ -1644,16 +1651,19 @@ module internal LibrarySynchronization =
                 then
                     invalidOp "Library receipt does not match the frozen request."
 
-                if uploadExpired then
-                    return recordReceiptAfterExpiredPrepare configuration operation receipt
-                else
-                    return recordReceipt configuration operation receipt
+                return recordReceiptOf update uploadExpired (fun _ _ -> ()) (fun _ _ -> ()) configuration operation receipt
             else
                 return operation
         }
 
+    /// A standalone submit has no previously validated pass. Read all operations after opening its source.
+    let internal submitLocalWith checkCatalog prepare submit transport (configuration: GraceConfiguration) correlationId operation =
+        let validate _ = readOperations configuration.GraceStatusFile configuration.RepositoryId
+        submitLocalUsing validate (updateLocalOperation configuration) checkCatalog prepare submit transport configuration correlationId operation
+
     /// Submits a local operation through the Library and manifest endpoints.
-    let private submitLocal = submitLocalWith checkCatalog Libraries.PrepareContent Libraries.SubmitChange ManifestUpload.serverClient
+    let private submitLocal validate update =
+        submitLocalUsing validate update checkCatalog Libraries.PrepareContent Libraries.SubmitChange ManifestUpload.serverClient
 
     /// Submits, in capture order, each unsubmitted local operation whose edit base is ready, and returns whether it
     /// submitted any. Readiness is decided from the operations already read plus each acceptance a submit in this pass
@@ -2352,19 +2362,19 @@ module internal LibrarySynchronization =
                         finishConflictCopyMoves configuration
                         captureSaved configuration |> ignore
                         let before = state configuration
-                        let pending = readOperations configuration.GraceStatusFile configuration.RepositoryId
 
                         let! submitted =
-                            submitReady
-                                cancellationToken
-                                (fun operation ->
-                                    task {
-                                        submitting.Value <- Some operation
-                                        let! received = submitLocal configuration correlationId operation
-                                        submitting.Value <- None
-                                        return received
-                                    })
-                                pending
+                            withSubmissionOperations configuration.GraceStatusFile configuration.RepositoryId (fun pending validate update ->
+                                submitReady
+                                    cancellationToken
+                                    (fun operation ->
+                                        task {
+                                            submitting.Value <- Some operation
+                                            let! received = submitLocal validate update configuration correlationId operation
+                                            submitting.Value <- None
+                                            return received
+                                        })
+                                    pending)
 
                         cancellationToken.ThrowIfCancellationRequested()
                         let! completePull = pull configuration correlationId pagesLeft cancellationToken
