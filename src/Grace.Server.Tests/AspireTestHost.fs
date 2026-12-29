@@ -88,7 +88,7 @@ module AspireTestHost =
     let private redisResourceName = "redis"
     let private sqlServerResourceName = "operations-sql"
 
-    /// Raised when Grace.Server can't start because the SQL Server container exited.
+    /// Raised when the SQL Server container exits during test startup.
     type internal SqlServerExitedException(message: string, innerException: exn) =
         inherit Exception(message, innerException)
 
@@ -2239,13 +2239,24 @@ module AspireTestHost =
     /// Starts a host, and once more when SQL Server exited during startup. SQL Server 2025 sometimes crashes while its
     /// container starts on a busy machine (https://github.com/microsoft/mssql-docker/issues/977). A failed cleanup wraps
     /// that failure in an AggregateException, so a second host never starts beside what the first one left behind.
-    let internal retryOnceAfterSqlServerExitAsync (startOnceAsync: unit -> Task<TestHostState>) =
+    let internal retryOnceAfterSqlServerExitAsync (startOnceAsync: unit -> Task<'T>) =
         task {
             try
                 return! startOnceAsync ()
             with :? SqlServerExitedException ->
                 logProgress "SQL Server exited while it was starting. Starting a new test host once more."
                 return! startOnceAsync ()
+        }
+
+    /// Start the SQL-only diagnostic and wait for its database.
+    let internal startOperationsAsync (notifications: ResourceNotificationService) (start: unit -> Task) (ct: CancellationToken) =
+        task {
+            try
+                do! start ()
+                let! _ = notifications.WaitForResourceHealthyAsync("operations", ct)
+                return ()
+            with :? DistributedApplicationException as ex when not ct.IsCancellationRequested && hasExited notifications sqlServerResourceName ->
+                raise (SqlServerExitedException("SQL Server exited while starting the Operations database.", ex))
         }
 
     /// Starts a new test host with the given Docker and Azure operations.
