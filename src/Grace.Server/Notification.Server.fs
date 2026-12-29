@@ -1268,7 +1268,7 @@ module Notification =
                         metadata.Properties[nameof RepositoryId] <- $"{repositoryId}"
                         metadata.Properties["ActorId"] <- $"{promotionSetId}"
 
-                        match! promotionSetActorProxy.Handle (Grace.Types.PromotionSet.PromotionSetCommand.RecomputeStepsIfStale(Some reason)) metadata with
+                        match! promotionSetActorProxy.Recompute (Some reason) metadata with
                         | Ok _ -> ()
                         | Error graceError ->
                             log.LogWarning(

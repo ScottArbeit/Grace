@@ -874,13 +874,6 @@ module Services =
                 | Ok route -> return! deleteUploadSessionStagingPayloadsForRoute route session correlationId
         }
 
-    /// Returns azure blob client for file version data from Services storage or actor state.
-    let getAzureBlobClientForFileVersion (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
-        task {
-            let blobName = StorageKeys.wholeFileContentObjectKey fileVersion
-            return! getAzureBlobClient repositoryDto blobName correlationId
-        }
-
     /// Returns readable whole file content object key data from Services storage or actor state.
     let private getReadableWholeFileContentObjectKey (repositoryDto: RepositoryDto) (fileVersion: FileVersion) (correlationId: CorrelationId) =
         task { return StorageKeys.wholeFileContentObjectKey fileVersion }
