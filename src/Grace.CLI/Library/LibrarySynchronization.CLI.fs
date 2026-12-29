@@ -1738,7 +1738,9 @@ module internal LibrarySynchronization =
             parent <- Path.GetDirectoryName(parent)
 
     /// Applies one ordered accepted result after saving any newer local bytes and rechecking exact local preconditions.
-    let internal applyChangeWithCancellation
+    let internal applyChangeUsing
+        (checkCatalog: GraceConfiguration -> string -> RepositoryState -> System.Threading.Tasks.Task<unit>)
+        (download: LibraryItemDto -> System.Threading.Tasks.Task<byte array>)
         afterPublication
         (cancellationToken: CancellationToken)
         (configuration: GraceConfiguration)
@@ -2054,6 +2056,24 @@ module internal LibrarySynchronization =
                     else
                         None
 
+                /// Verify both the pulled version and any original restored after a chained conflict Save.
+                let verifiedContent (item: LibraryItemDto) =
+                    task {
+                        let! bytes = download item
+                        let received = LibraryFilesystem.content bytes
+                        let content = item.Content.Value
+
+                        if
+                            received.Blake3Hash <> content.Blake3Hash
+                            || received.Sha256Hash <> content.Sha256Hash
+                            || received.Size <> content.Size
+                        then
+                            invalidOp "Downloaded Library bytes do not match accepted content."
+
+                        do! checkCatalog configuration correlationId expected
+                        return bytes
+                    }
+
                 requireMovedSource () |> ignore
 
                 // A saved target can change after preparation. Preserve it first, then refresh only the
@@ -2127,31 +2147,7 @@ module internal LibrarySynchronization =
                             Directory.CreateDirectory(target) |> ignore
                 else
                     if LibraryFilesystem.fingerprint target <> expectedContent then
-                        let content = change.Item.Content.Value
-                        let readParameters = scoped configuration correlationId (PrepareLibraryContentReadParameters())
-                        readParameters.ItemId <- change.Item.ItemId
-                        readParameters.ContentVersionId <- content.ContentVersionId
-                        readParameters.ContentRevision <- change.Item.ContentRevision.Value
-                        let! readResult = Libraries.PrepareContentRead readParameters
-                        let grant = value readResult
-                        let prefix = "/libraries/content/"
-
-                        if not (grant.DownloadPath.StartsWith(prefix, StringComparison.Ordinal)) then
-                            invalidOp "Library read descriptor has an unexpected route."
-
-                        let token = Uri.UnescapeDataString(grant.DownloadPath.Substring(prefix.Length))
-                        let! downloaded = Libraries.DownloadContent(token, correlationId)
-                        let bytes = value downloaded
-                        let received = LibraryFilesystem.content bytes
-
-                        if
-                            received.Blake3Hash <> content.Blake3Hash
-                            || received.Sha256Hash <> content.Sha256Hash
-                            || received.Size <> content.Size
-                        then
-                            invalidOp "Downloaded Library bytes do not match accepted content."
-
-                        do! checkCatalog configuration correlationId expected
+                        let! bytes = verifiedContent change.Item
                         let staged = Path.Combine(configuration.GraceDirectory, $"library-publish-{operation.OperationId:N}.tmp")
 
                         // A save after the last check is kept under the conflict-copy name, and capture syncs it.
@@ -2176,6 +2172,41 @@ module internal LibrarySynchronization =
                     if LibraryFilesystem.fingerprint target <> expectedContent then
                         invalidOp "Library final bytes do not match accepted content."
 
+                    // A chained Save can edit a conflict copy while its bytes still occupy the original path.
+                    // Restore the current original before completion makes those bytes look like a fresh edit.
+                    match operation.Work with
+                    | OperationWork.SavedFile({ Base = SavedBase.PendingSave(_, original); Object = saved }, _) when
+                        original.ItemId <> change.Item.ItemId
+                        && expectedContent = Some(LibraryOperation.fingerprint saved.Content)
+                        ->
+                        match items |> Array.tryFind (fun item -> item.ItemId = original.ItemId) with
+                        | Some current when current.Tombstone.IsNone && current.Content.IsSome ->
+                            // A parent rename can leave the saved SourcePath stale.
+                            let currentRelative = itemPath items current
+                            let path = fullPath configuration currentRelative
+
+                            if
+                                not (pathsEqual currentRelative targetRelative)
+                                && Some(contentFingerprint current.Content.Value) <> expectedContent
+                                && LibraryFilesystem.fingerprint path = expectedContent
+                            then
+                                let! bytes = verifiedContent current
+                                let staged = Path.Combine(configuration.GraceDirectory, $"library-publish-{operation.OperationId:N}.tmp")
+
+                                // publishAtomic checks the exact displaced bytes and keeps a racing edit.
+                                LibraryFilesystem.publishAtomic
+                                    (fun () ->
+                                        revalidate ()
+                                        requirePublicationParentsWith Directory.Exists File.GetAttributes configuration path)
+                                    operation.OperationId
+                                    staged
+                                    path
+                                    expectedContent
+                                    bytes
+                                    configuration.RootDirectory
+                        | _ -> ()
+                    | _ -> ()
+
                 afterPublication ()
                 do! checkCatalog configuration correlationId expected
                 revalidate ()
@@ -2190,6 +2221,39 @@ module internal LibrarySynchronization =
 
                 LibraryLocalState.complete configuration.GraceStatusFile expected operation
         }
+
+    /// Reads the specified content revision from Grace.
+    let private downloadContent configuration correlationId (item: LibraryItemDto) =
+        task {
+            let content = item.Content.Value
+            let readParameters = scoped configuration correlationId (PrepareLibraryContentReadParameters())
+            readParameters.ItemId <- item.ItemId
+            readParameters.ContentVersionId <- content.ContentVersionId
+            readParameters.ContentRevision <- item.ContentRevision.Value
+            let! readResult = Libraries.PrepareContentRead readParameters
+            let grant = value readResult
+            let prefix = "/libraries/content/"
+
+            if not (grant.DownloadPath.StartsWith(prefix, StringComparison.Ordinal)) then
+                invalidOp "Library read descriptor has an unexpected route."
+
+            let token = Uri.UnescapeDataString(grant.DownloadPath.Substring(prefix.Length))
+            let! downloaded = Libraries.DownloadContent(token, correlationId)
+            let bytes = value downloaded
+            return bytes
+        }
+
+    /// Applies a pulled change using the repository catalog and content service.
+    let internal applyChangeWithCancellation afterPublication cancellationToken configuration correlationId expected change =
+        applyChangeUsing
+            checkCatalog
+            (downloadContent configuration correlationId)
+            afterPublication
+            cancellationToken
+            configuration
+            correlationId
+            expected
+            change
 
     /// Keeps the existing deterministic interruption seam for callers without a cancellation request.
     let internal applyChangeWith afterPublication configuration correlationId expected change =
