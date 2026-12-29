@@ -161,12 +161,12 @@ module Application =
                     do! deleteSentinel ct
                     writeConfirmed <- false
                     ready <- true
-                with
-                | ex ->
+                with ex ->
                     lastFailure <- ex
                     log.LogWarning("Cosmos DB container write probe not ready, retry {Try}...", attempt)
 
-                    if attempt < maxAttempts then do! delay ct
+                    if attempt < maxAttempts then
+                        do! delay ct
 
             if not ready then
                 return raise (TimeoutException("Cosmos DB container did not become write-ready in time.", lastFailure))
@@ -195,10 +195,7 @@ module Application =
     /// Describes Grace Server in every trace and metric it exports. The service name is the same as Grace Server's
     /// resource name in the Aspire AppHost.
     let describeTelemetryResource (attributes: IEnumerable<KeyValuePair<string, obj>>) (resourceBuilder: ResourceBuilder) =
-        resourceBuilder
-            .AddService("grace-server")
-            .AddTelemetrySdk()
-            .AddAttributes(attributes)
+        resourceBuilder.AddService("grace-server").AddTelemetrySdk().AddAttributes(attributes)
 
     /// Represents cosmos warmup used by Grace Server APIs and background services.
     type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
@@ -223,12 +220,7 @@ module Application =
                     let container = cosmosClient.GetContainer(databaseName, containerName)
                     let sentinelId = $"grace-write-readiness-{Guid.NewGuid():N}"
 
-                    let sentinelPartitionKey =
-                        PartitionKeyBuilder()
-                            .Add(sentinelId)
-                            .Add("Readiness")
-                            .Add(sentinelId)
-                            .Build()
+                    let sentinelPartitionKey = PartitionKeyBuilder().Add(sentinelId).Add("Readiness").Add(sentinelId).Build()
 
                     let sentinel = Dictionary<string, obj>()
                     sentinel["id"] <- sentinelId
@@ -255,8 +247,7 @@ module Application =
                                 let! _ = container.DeleteItemAsync<Dictionary<string, obj>>(sentinelId, sentinelPartitionKey, cancellationToken = probeCt)
 
                                 return ()
-                            with
-                            | :? CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.NotFound ->
+                            with :? CosmosException as ex when ex.StatusCode = System.Net.HttpStatusCode.NotFound ->
                                 // A previous delete may have committed before its response was lost.
                                 // NotFound confirms that cleanup is complete.
                                 return ()
@@ -278,8 +269,7 @@ module Application =
                                     let! _ = cosmosClient.ReadAccountAsync()
                                     log.LogInformation("Cosmos DB emulator ready.")
                                     return ()
-                                with
-                                | ex ->
+                                with ex ->
                                     log.LogWarning("Cosmos DB emulator not ready, retry {Try}...", i)
                                     do! Task.Delay(1000, ct)
                                     return! loop (i + 1)
@@ -299,15 +289,9 @@ module Application =
             ApplicationContext.setConfiguration configuration
             ApplicationContext.loadContributorOwnedWorkEnabled ()
 
-            ApplicationContext.loadPubSubSettings ()
-            |> ApplicationContext.setPubSubSettings
+            ApplicationContext.loadPubSubSettings () |> ApplicationContext.setPubSubSettings
 
-        let graceServerVersion =
-            BuildInfo
-                .fromAssembly(
-                    Assembly.GetExecutingAssembly()
-                )
-                .InformationalVersion
+        let graceServerVersion = BuildInfo.fromAssembly(Assembly.GetExecutingAssembly()).InformationalVersion
 
         /// Authorizes a repository route against the repository's recorded owner and organization, without reading it.
         /// ValidateIds puts a repository in GraceIds only after confirming that its recorded owner and organization match
@@ -328,16 +312,10 @@ module Application =
                 /// Gets try get query guid data needed by the server flow.
                 let tryGetQueryGuid queryParameterName =
                     match context.Request.Query.TryGetValue queryParameterName with
-                    | true, values when
-                        values.Count > 0
-                        && not (String.IsNullOrWhiteSpace values[0])
-                        ->
+                    | true, values when values.Count > 0 && not (String.IsNullOrWhiteSpace values[0]) ->
                         let mutable parsed = Guid.Empty
 
-                        if
-                            Guid.TryParse(values[0], &parsed)
-                            && parsed <> Guid.Empty
-                        then
+                        if Guid.TryParse(values[0], &parsed) && parsed <> Guid.Empty then
                             Ok parsed
                         else
                             Error(GraceError.Create $"{queryParameterName} must be a non-empty GUID." correlationId)
@@ -378,8 +356,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Storage.GetUploadMetadataForFilesParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let graceIds = Services.getGraceIds context
 
@@ -392,8 +369,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Storage.GetUploadUriParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let graceIds = Services.getGraceIds context
 
@@ -421,8 +397,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Branch.AnnotateParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let correlationId = Services.getCorrelationId context
 
@@ -452,8 +427,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Storage.GetContentBlockUploadUriParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let correlationId = Services.getCorrelationId context
                 let graceIds = Services.getGraceIds context
@@ -476,8 +450,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Storage.GetContentBlockDownloadUriParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let correlationId = Services.getCorrelationId context
                 let graceIds = Services.getGraceIds context
@@ -494,7 +467,7 @@ module Application =
                             graceIds.OrganizationId
                             graceIds.RepositoryId
                             parameters
-                        with
+                    with
                     | Error error -> return Error error
                     | Ok resource -> return Ok(Operation.PathRead, resource)
             }
@@ -505,8 +478,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Storage.UploadSessionStorageParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let graceIds = Services.getGraceIds context
 
@@ -521,24 +493,14 @@ module Application =
 
         /// Handles the Grace Server require system operate or admin request.
         let requireSystemOperateOrAdmin: HttpHandler =
-            AuthorizationMiddleware.requiresAnyPermission
-                [
-                    Operation.SystemAdmin
-                    Operation.SystemOperate
-                ]
-                (fun _ -> task { return Resource.System })
+            AuthorizationMiddleware.requiresAnyPermission [ Operation.SystemAdmin; Operation.SystemOperate ] (fun _ -> task { return Resource.System })
 
         /// Handles the Grace Server require owner admin request.
         let requireOwnerAdmin: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OwnerAdmin ownerResourceFromContext
 
         /// Handles the Grace Server require owner write or admin request.
         let requireOwnerWriteOrAdmin: HttpHandler =
-            AuthorizationMiddleware.requiresAnyPermission
-                [
-                    Operation.OwnerAdmin
-                    Operation.OwnerWrite
-                ]
-                ownerResourceFromContext
+            AuthorizationMiddleware.requiresAnyPermission [ Operation.OwnerAdmin; Operation.OwnerWrite ] ownerResourceFromContext
 
         /// Handles the Grace Server require owner read request.
         let requireOwnerRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OwnerRead ownerResourceFromContext
@@ -554,12 +516,7 @@ module Application =
 
         /// Handles the Grace Server require organization write or admin request.
         let requireOrganizationWriteOrAdmin: HttpHandler =
-            AuthorizationMiddleware.requiresAnyPermission
-                [
-                    Operation.OrganizationAdmin
-                    Operation.OrganizationWrite
-                ]
-                organizationResourceFromContext
+            AuthorizationMiddleware.requiresAnyPermission [ Operation.OrganizationAdmin; Operation.OrganizationWrite ] organizationResourceFromContext
 
         /// Handles the Grace Server require organization read request.
         let requireOrganizationRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.OrganizationRead organizationResourceFromContext
@@ -569,12 +526,7 @@ module Application =
 
         /// Handles the Grace Server require repository write or admin request.
         let requireRepositoryWriteOrAdmin: HttpHandler =
-            AuthorizationMiddleware.requiresAnyPermission
-                [
-                    Operation.RepositoryAdmin
-                    Operation.RepositoryWrite
-                ]
-                repositoryResourceFromContext
+            AuthorizationMiddleware.requiresAnyPermission [ Operation.RepositoryAdmin; Operation.RepositoryWrite ] repositoryResourceFromContext
 
         /// Handles the Grace Server require repository read request.
         let requireRepositoryRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.RepositoryRead repositoryResourceFromContext
@@ -603,12 +555,7 @@ module Application =
         let requireBranchWriteOrAdmin: HttpHandler =
             composeHandlers
                 Branch.HiddenBranchCommandAsMissing
-                (AuthorizationMiddleware.requiresAnyPermission
-                    [
-                        Operation.BranchAdmin
-                        Operation.BranchWrite
-                    ]
-                    branchResourceFromContext)
+                (AuthorizationMiddleware.requiresAnyPermission [ Operation.BranchAdmin; Operation.BranchWrite ] branchResourceFromContext)
 
         /// Handles the Grace Server require branch read request.
         let requireBranchRead: HttpHandler = AuthorizationMiddleware.requiresPermission Operation.BranchRead branchResourceFromContext
@@ -623,8 +570,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Approval.ApprovalPolicyParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let scope = ApprovalCommon.scopeFromPolicyParameters parameters
                 return ApprovalCommon.resourceFromApprovalScope scope
@@ -636,8 +582,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Approval.ApprovalRequestParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let scope = ApprovalRequest.resolveRequestLookupScope context parameters
                 return ApprovalCommon.resourceFromApprovalScope scope
@@ -649,8 +594,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Webhook.WebhookRuleParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let scope = WebhookCommon.scopeFromRuleParameters parameters
                 return WebhookCommon.resourceFromWebhookScope scope
@@ -662,8 +606,7 @@ module Application =
                 context.Request.EnableBuffering()
                 let! parameters = context.BindJsonAsync<Webhook.WebhookDeliveryParameters>()
 
-                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, IO.SeekOrigin.Begin) |> ignore
 
                 let scope = WebhookCommon.scopeFromDeliveryParameters parameters
                 return WebhookCommon.resourceFromWebhookScope scope
@@ -754,14 +697,7 @@ module Application =
                 let ids = Services.getGraceIds context
                 let correlationId = Services.getCorrelationId context
                 let actor = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy branchId ids.RepositoryId correlationId
-                let! branch = actor.Get correlationId
-
-                return
-                    branch.BranchId = branchId
-                    && branch.RepositoryId = ids.RepositoryId
-                    && branch.OwnerId = ids.OwnerId
-                    && branch.OrganizationId = ids.OrganizationId
-                    && branch.DeletedAt.IsNone
+                return! actor.IsLiveInScope ids.OwnerId ids.OrganizationId ids.RepositoryId branchId
             }
 
         /// Handles the Grace Server require path write request.
@@ -803,9 +739,11 @@ module Application =
         let tryParseGuid (value: string) =
             let mutable parsed = Guid.Empty
 
-            if String.IsNullOrWhiteSpace value |> not
-               && Guid.TryParse(value, &parsed)
-               && parsed <> Guid.Empty then
+            if
+                String.IsNullOrWhiteSpace value |> not
+                && Guid.TryParse(value, &parsed)
+                && parsed <> Guid.Empty
+            then
                 Some parsed
             else
                 Option.None
@@ -831,8 +769,7 @@ module Application =
 
         /// Converts server authentication data into agent key.
         let toAgentKey (repositoryId: RepositoryId) (agentId: string) =
-            if repositoryId = RepositoryId.Empty
-               || String.IsNullOrWhiteSpace agentId then
+            if repositoryId = RepositoryId.Empty || String.IsNullOrWhiteSpace agentId then
                 String.Empty
             else
                 $"{repositoryId:N}:{agentId.Trim().ToLowerInvariant()}"
@@ -876,21 +813,19 @@ module Application =
             let metadata = Services.createMetadata context
 
             if repositoryId <> RepositoryId.Empty then
-                metadata.Properties[ nameof RepositoryId ] <- $"{repositoryId}"
+                metadata.Properties[nameof RepositoryId] <- $"{repositoryId}"
 
-            if String.IsNullOrWhiteSpace parameters.OwnerId
-               |> not then
-                metadata.Properties[ nameof OwnerId ] <- parameters.OwnerId
+            if String.IsNullOrWhiteSpace parameters.OwnerId |> not then
+                metadata.Properties[nameof OwnerId] <- parameters.OwnerId
 
-            if String.IsNullOrWhiteSpace parameters.OrganizationId
-               |> not then
-                metadata.Properties[ nameof OrganizationId ] <- parameters.OrganizationId
+            if String.IsNullOrWhiteSpace parameters.OrganizationId |> not then
+                metadata.Properties[nameof OrganizationId] <- parameters.OrganizationId
 
             if String.IsNullOrWhiteSpace session.AgentId |> not then
-                metadata.Properties[ "ActorId" ] <- session.AgentId
+                metadata.Properties["ActorId"] <- session.AgentId
 
             if String.IsNullOrWhiteSpace session.SessionId |> not then
-                metadata.Properties[ "SessionId" ] <- session.SessionId
+                metadata.Properties["SessionId"] <- session.SessionId
 
             metadata
 
@@ -917,15 +852,13 @@ module Application =
         let tryRemoveSessionByAgentKey (agentKey: string) =
             let mutable removedSession = AgentSessionInfo.Default
 
-            activeAgentSessionsByAgentKey.TryRemove(agentKey, &removedSession)
-            |> ignore
+            activeAgentSessionsByAgentKey.TryRemove(agentKey, &removedSession) |> ignore
 
         /// Attempts to remove session lookup and returns an option or result instead of throwing.
         let tryRemoveSessionLookup (sessionId: string) =
             let mutable removedAgentKey = String.Empty
 
-            activeAgentSessionsBySessionId.TryRemove(sessionId, &removedAgentKey)
-            |> ignore
+            activeAgentSessionsBySessionId.TryRemove(sessionId, &removedAgentKey) |> ignore
 
         /// Resolves try resolve active session data from request or repository state.
         let tryResolveActiveSession (repositoryId: RepositoryId) (agentId: string) (sessionId: string) (workItemIdOrNumber: string) =
@@ -938,8 +871,7 @@ module Application =
             elif String.IsNullOrWhiteSpace agentId |> not then
                 let agentKey = toAgentKey repositoryId agentId
                 tryGetActiveSessionByAgentKey agentKey
-            elif String.IsNullOrWhiteSpace workItemIdOrNumber
-                 |> not then
+            elif String.IsNullOrWhiteSpace workItemIdOrNumber |> not then
                 activeAgentSessionsByAgentKey
                 |> Seq.tryPick (fun keyValue ->
                     if
@@ -960,9 +892,7 @@ module Application =
                     let graceIds = Services.getGraceIds context
                     let correlationId = Services.getCorrelationId context
 
-                    let! parameters =
-                        context
-                        |> Services.parse<Common.StartAgentSessionParameters>
+                    let! parameters = context |> Services.parse<Common.StartAgentSessionParameters>
 
                     setAgentSessionParametersFromGraceIds graceIds (parameters :> Common.AgentSessionParameters)
 
@@ -989,15 +919,13 @@ module Application =
                             | true, replayResult ->
                                 let replay = { replayResult with WasIdempotentReplay = true }
 
-                                return!
-                                    context
-                                    |> Services.result200Ok (GraceReturnValue.Create replay correlationId)
+                                return! context |> Services.result200Ok (GraceReturnValue.Create replay correlationId)
                             | _ ->
                                 let agentKey = toAgentKey repositoryId parameters.AgentId
                                 let source = normalizeSessionSource parameters.Source
 
                                 match tryGetActiveSessionByAgentKey agentKey with
-                                | Some (_, existingSession) ->
+                                | Some(_, existingSession) ->
                                     if existingSession.WorkItemIdOrNumber.Equals(parameters.WorkItemIdOrNumber, StringComparison.OrdinalIgnoreCase) then
                                         let replayResult =
                                             createOperationResult existingSession "Work session is already active for this work item." operationId true
@@ -1060,9 +988,7 @@ module Application =
                     let graceIds = Services.getGraceIds context
                     let correlationId = Services.getCorrelationId context
 
-                    let! parameters =
-                        context
-                        |> Services.parse<Common.StopAgentSessionParameters>
+                    let! parameters = context |> Services.parse<Common.StopAgentSessionParameters>
 
                     setAgentSessionParametersFromGraceIds graceIds (parameters :> Common.AgentSessionParameters)
 
@@ -1076,14 +1002,11 @@ module Application =
                         let operationId = normalizeOperationId parameters.OperationId "stop" correlationId
 
                         let replayIdentity =
-                            if String.IsNullOrWhiteSpace parameters.AgentId
-                               |> not then
+                            if String.IsNullOrWhiteSpace parameters.AgentId |> not then
                                 parameters.AgentId
-                            elif String.IsNullOrWhiteSpace parameters.SessionId
-                                 |> not then
+                            elif String.IsNullOrWhiteSpace parameters.SessionId |> not then
                                 parameters.SessionId
-                            elif String.IsNullOrWhiteSpace parameters.WorkItemIdOrNumber
-                                 |> not then
+                            elif String.IsNullOrWhiteSpace parameters.WorkItemIdOrNumber |> not then
                                 parameters.WorkItemIdOrNumber
                             else
                                 "unknown"
@@ -1094,16 +1017,15 @@ module Application =
                         | true, replayResult ->
                             let replay = { replayResult with WasIdempotentReplay = true }
 
-                            return!
-                                context
-                                |> Services.result200Ok (GraceReturnValue.Create replay correlationId)
+                            return! context |> Services.result200Ok (GraceReturnValue.Create replay correlationId)
                         | _ ->
                             match tryResolveActiveSession repositoryId parameters.AgentId parameters.SessionId parameters.WorkItemIdOrNumber with
-                            | Some (agentKey, activeSession) ->
-                                if String.IsNullOrWhiteSpace parameters.WorkItemIdOrNumber
-                                   |> not
-                                   && not
-                                      <| activeSession.WorkItemIdOrNumber.Equals(parameters.WorkItemIdOrNumber, StringComparison.OrdinalIgnoreCase) then
+                            | Some(agentKey, activeSession) ->
+                                if
+                                    String.IsNullOrWhiteSpace parameters.WorkItemIdOrNumber |> not
+                                    && not
+                                       <| activeSession.WorkItemIdOrNumber.Equals(parameters.WorkItemIdOrNumber, StringComparison.OrdinalIgnoreCase)
+                                then
                                     return!
                                         context
                                         |> Services.result400BadRequest (
@@ -1173,9 +1095,7 @@ module Application =
                     let graceIds = Services.getGraceIds context
                     let correlationId = Services.getCorrelationId context
 
-                    let! parameters =
-                        context
-                        |> Services.parse<Common.GetAgentSessionStatusParameters>
+                    let! parameters = context |> Services.parse<Common.GetAgentSessionStatusParameters>
 
                     setAgentSessionParametersFromGraceIds graceIds (parameters :> Common.AgentSessionParameters)
 
@@ -1190,7 +1110,7 @@ module Application =
 
                         let result =
                             match tryResolveActiveSession repositoryId parameters.AgentId parameters.SessionId parameters.WorkItemIdOrNumber with
-                            | Some (_, activeSession) ->
+                            | Some(_, activeSession) ->
                                 createOperationResult
                                     activeSession
                                     "Active agent session found."
@@ -1213,9 +1133,7 @@ module Application =
                                     (normalizeOperationId String.Empty "status" correlationId)
                                     false
 
-                        return!
-                            context
-                            |> Services.result200Ok (GraceReturnValue.Create result correlationId)
+                        return! context |> Services.result200Ok (GraceReturnValue.Create result correlationId)
                 }
 
         /// Handles the Grace Server get active agent session request.
@@ -1225,9 +1143,7 @@ module Application =
                     let graceIds = Services.getGraceIds context
                     let correlationId = Services.getCorrelationId context
 
-                    let! parameters =
-                        context
-                        |> Services.parse<Common.GetActiveAgentSessionParameters>
+                    let! parameters = context |> Services.parse<Common.GetActiveAgentSessionParameters>
 
                     setAgentSessionParametersFromGraceIds graceIds (parameters :> Common.AgentSessionParameters)
 
@@ -1242,7 +1158,7 @@ module Application =
 
                         let result =
                             match tryResolveActiveSession repositoryId parameters.AgentId String.Empty parameters.WorkItemIdOrNumber with
-                            | Some (_, activeSession) ->
+                            | Some(_, activeSession) ->
                                 createOperationResult
                                     activeSession
                                     "Active agent session found."
@@ -1264,9 +1180,7 @@ module Application =
                                     (normalizeOperationId String.Empty "active" correlationId)
                                     false
 
-                        return!
-                            context
-                            |> Services.result200Ok (GraceReturnValue.Create result correlationId)
+                        return! context |> Services.result200Ok (GraceReturnValue.Create result correlationId)
                 }
 
         /// Handles the Grace Server list active agent sessions request.
@@ -1276,9 +1190,7 @@ module Application =
                     let graceIds = Services.getGraceIds context
                     let correlationId = Services.getCorrelationId context
 
-                    let! parameters =
-                        context
-                        |> Services.parse<Common.ListActiveAgentSessionsParameters>
+                    let! parameters = context |> Services.parse<Common.ListActiveAgentSessionsParameters>
 
                     setAgentSessionParametersFromGraceIds graceIds (parameters :> Common.AgentSessionParameters)
 
@@ -1317,805 +1229,885 @@ module Application =
                                 Message = $"Found {sessions.Length} active agent session(s)."
                             }
 
-                        return!
-                            context
-                            |> Services.result200Ok (GraceReturnValue.Create result correlationId)
+                        return! context |> Services.result200Ok (GraceReturnValue.Create result correlationId)
                 }
 
         let endpoints =
             [
-                GET [ route
-                          "/"
-                          (warbler (fun _ ->
-                              htmlString
-                                  $"<h1>Hello From Grace Server {graceServerVersion}!</h1><br/><p>The current server time is: {getCurrentInstantExtended ()}.</p>"))
-                      |> addMetadata (AllowAnonymousAttribute())
-                      route
-                          "/healthz"
-                          (warbler (fun _ ->
-                              htmlString $"<h1>Grace server seems healthy!</h1><br/><p>The current server time is: {getCurrentInstantExtended ()}.</p>"))
-                      |> addMetadata (AllowAnonymousAttribute()) ]
+                GET
+                    [
+                        route
+                            "/"
+                            (warbler (fun _ ->
+                                htmlString
+                                    $"<h1>Hello From Grace Server {graceServerVersion}!</h1><br/><p>The current server time is: {getCurrentInstantExtended ()}.</p>"))
+                        |> addMetadata (AllowAnonymousAttribute())
+                        route
+                            "/healthz"
+                            (warbler (fun _ ->
+                                htmlString $"<h1>Grace server seems healthy!</h1><br/><p>The current server time is: {getCurrentInstantExtended ()}.</p>"))
+                        |> addMetadata (AllowAnonymousAttribute())
+                    ]
                 PUT []
                 subRoute
                     "/approval/policy"
                     [
-                        POST [ route "/create" (composeHandlers requireApprovalPolicyManage ApprovalPolicy.Create)
-                               |> addMetadata typeof<Approval.CreateApprovalPolicyParameters>
+                        POST
+                            [
+                                route "/create" (composeHandlers requireApprovalPolicyManage ApprovalPolicy.Create)
+                                |> addMetadata typeof<Approval.CreateApprovalPolicyParameters>
 
-                               route "/list" (composeHandlers requireApprovalPolicyManage ApprovalPolicy.List)
-                               |> addMetadata typeof<Approval.ListApprovalPoliciesParameters>
+                                route "/list" (composeHandlers requireApprovalPolicyManage ApprovalPolicy.List)
+                                |> addMetadata typeof<Approval.ListApprovalPoliciesParameters>
 
-                               route "/show" (composeHandlers requireApprovalPolicyShow ApprovalPolicy.Show)
-                               |> addMetadata typeof<Approval.ShowApprovalPolicyParameters>
+                                route "/show" (composeHandlers requireApprovalPolicyShow ApprovalPolicy.Show)
+                                |> addMetadata typeof<Approval.ShowApprovalPolicyParameters>
 
-                               route "/update" (composeHandlers requireApprovalPolicyUpdate ApprovalPolicy.Update)
-                               |> addMetadata typeof<Approval.UpdateApprovalPolicyParameters>
+                                route "/update" (composeHandlers requireApprovalPolicyUpdate ApprovalPolicy.Update)
+                                |> addMetadata typeof<Approval.UpdateApprovalPolicyParameters>
 
-                               route "/enable" (composeHandlers requireApprovalPolicyEnable ApprovalPolicy.Enable)
-                               |> addMetadata typeof<Approval.EnableApprovalPolicyParameters>
+                                route "/enable" (composeHandlers requireApprovalPolicyEnable ApprovalPolicy.Enable)
+                                |> addMetadata typeof<Approval.EnableApprovalPolicyParameters>
 
-                               route "/disable" (composeHandlers requireApprovalPolicyDisable ApprovalPolicy.Disable)
-                               |> addMetadata typeof<Approval.DisableApprovalPolicyParameters>
+                                route "/disable" (composeHandlers requireApprovalPolicyDisable ApprovalPolicy.Disable)
+                                |> addMetadata typeof<Approval.DisableApprovalPolicyParameters>
 
-                               route "/delete" (composeHandlers requireApprovalPolicyDelete ApprovalPolicy.Delete)
-                               |> addMetadata typeof<Approval.DeleteApprovalPolicyParameters>
+                                route "/delete" (composeHandlers requireApprovalPolicyDelete ApprovalPolicy.Delete)
+                                |> addMetadata typeof<Approval.DeleteApprovalPolicyParameters>
 
-                               route "/evaluate" (composeHandlers requireApprovalPolicyManage ApprovalPolicy.Evaluate)
-                               |> addMetadata typeof<Approval.EvaluateApprovalPolicyParameters> ]
+                                route "/evaluate" (composeHandlers requireApprovalPolicyManage ApprovalPolicy.Evaluate)
+                                |> addMetadata typeof<Approval.EvaluateApprovalPolicyParameters>
+                            ]
                     ]
                 subRoute
                     "/approval/request"
                     [
-                        POST [ route "/list" (composeHandlers requireApprovalRequestRead ApprovalRequest.List)
-                               |> addMetadata typeof<Approval.ListApprovalRequestsParameters>
+                        POST
+                            [
+                                route "/list" (composeHandlers requireApprovalRequestRead ApprovalRequest.List)
+                                |> addMetadata typeof<Approval.ListApprovalRequestsParameters>
 
-                               route "/_seedGenerated" ApprovalRequest.SeedGenerated
-                               |> addMetadata typeof<Approval.SeedGeneratedApprovalRequestParameters>
+                                route "/_seedGenerated" ApprovalRequest.SeedGenerated
+                                |> addMetadata typeof<Approval.SeedGeneratedApprovalRequestParameters>
 
-                               route "/show" (composeHandlers requireApprovalRequestShow ApprovalRequest.Show)
-                               |> addMetadata typeof<Approval.ShowApprovalRequestParameters>
+                                route "/show" (composeHandlers requireApprovalRequestShow ApprovalRequest.Show)
+                                |> addMetadata typeof<Approval.ShowApprovalRequestParameters>
 
-                               route "/approve" (composeHandlers requireApprovalRequestApprove ApprovalRequest.Approve)
-                               |> addMetadata typeof<Approval.ApproveApprovalRequestParameters>
+                                route "/approve" (composeHandlers requireApprovalRequestApprove ApprovalRequest.Approve)
+                                |> addMetadata typeof<Approval.ApproveApprovalRequestParameters>
 
-                               route "/reject" (composeHandlers requireApprovalRequestReject ApprovalRequest.Reject)
-                               |> addMetadata typeof<Approval.RejectApprovalRequestParameters>
+                                route "/reject" (composeHandlers requireApprovalRequestReject ApprovalRequest.Reject)
+                                |> addMetadata typeof<Approval.RejectApprovalRequestParameters>
 
-                               route "/history" (composeHandlers requireApprovalRequestHistory ApprovalRequest.History)
-                               |> addMetadata typeof<Approval.ApprovalRequestHistoryParameters> ]
+                                route "/history" (composeHandlers requireApprovalRequestHistory ApprovalRequest.History)
+                                |> addMetadata typeof<Approval.ApprovalRequestHistoryParameters>
+                            ]
                     ]
                 subRoute
                     "/webhook/rule"
                     [
-                        POST [ route "/create" (composeHandlers requireWebhookRuleManage WebhookRule.Create)
-                               |> addMetadata typeof<Webhook.CreateWebhookRuleParameters>
+                        POST
+                            [
+                                route "/create" (composeHandlers requireWebhookRuleManage WebhookRule.Create)
+                                |> addMetadata typeof<Webhook.CreateWebhookRuleParameters>
 
-                               route "/list" (composeHandlers requireWebhookRuleManage WebhookRule.List)
-                               |> addMetadata typeof<Webhook.ListWebhookRulesParameters>
+                                route "/list" (composeHandlers requireWebhookRuleManage WebhookRule.List)
+                                |> addMetadata typeof<Webhook.ListWebhookRulesParameters>
 
-                               route "/show" (composeHandlers requireWebhookRuleShow WebhookRule.Show)
-                               |> addMetadata typeof<Webhook.ShowWebhookRuleParameters>
+                                route "/show" (composeHandlers requireWebhookRuleShow WebhookRule.Show)
+                                |> addMetadata typeof<Webhook.ShowWebhookRuleParameters>
 
-                               route "/update" (composeHandlers requireWebhookRuleUpdate WebhookRule.Update)
-                               |> addMetadata typeof<Webhook.UpdateWebhookRuleParameters>
+                                route "/update" (composeHandlers requireWebhookRuleUpdate WebhookRule.Update)
+                                |> addMetadata typeof<Webhook.UpdateWebhookRuleParameters>
 
-                               route "/enable" (composeHandlers requireWebhookRuleEnable WebhookRule.Enable)
-                               |> addMetadata typeof<Webhook.EnableWebhookRuleParameters>
+                                route "/enable" (composeHandlers requireWebhookRuleEnable WebhookRule.Enable)
+                                |> addMetadata typeof<Webhook.EnableWebhookRuleParameters>
 
-                               route "/disable" (composeHandlers requireWebhookRuleDisable WebhookRule.Disable)
-                               |> addMetadata typeof<Webhook.DisableWebhookRuleParameters>
+                                route "/disable" (composeHandlers requireWebhookRuleDisable WebhookRule.Disable)
+                                |> addMetadata typeof<Webhook.DisableWebhookRuleParameters>
 
-                               route "/delete" (composeHandlers requireWebhookRuleDelete WebhookRule.Delete)
-                               |> addMetadata typeof<Webhook.DeleteWebhookRuleParameters>
+                                route "/delete" (composeHandlers requireWebhookRuleDelete WebhookRule.Delete)
+                                |> addMetadata typeof<Webhook.DeleteWebhookRuleParameters>
 
-                               route "/test" (composeHandlers requireWebhookRuleTest WebhookRule.Test)
-                               |> addMetadata typeof<Webhook.TestWebhookRuleParameters> ]
+                                route "/test" (composeHandlers requireWebhookRuleTest WebhookRule.Test)
+                                |> addMetadata typeof<Webhook.TestWebhookRuleParameters>
+                            ]
                     ]
                 subRoute
                     "/webhook/delivery"
                     [
-                        POST [ route "/list" (composeHandlers requireWebhookDeliveryRead WebhookDelivery.List)
-                               |> addMetadata typeof<Webhook.ListWebhookDeliveriesParameters>
+                        POST
+                            [
+                                route "/list" (composeHandlers requireWebhookDeliveryRead WebhookDelivery.List)
+                                |> addMetadata typeof<Webhook.ListWebhookDeliveriesParameters>
 
-                               route "/show" (composeHandlers requireWebhookDeliveryShow WebhookDelivery.Show)
-                               |> addMetadata typeof<Webhook.ShowWebhookDeliveryParameters> ]
+                                route "/show" (composeHandlers requireWebhookDeliveryShow WebhookDelivery.Show)
+                                |> addMetadata typeof<Webhook.ShowWebhookDeliveryParameters>
+                            ]
                     ]
                 subRoute
                     "/branch"
                     [
-                        POST [ route "/assign" (composeHandlers requireBranchWriteOrAdmin Branch.Assign)
-                               |> addMetadata typeof<Branch.AssignParameters>
+                        POST
+                            [
+                                route "/assign" (composeHandlers requireBranchWriteOrAdmin Branch.Assign)
+                                |> addMetadata typeof<Branch.AssignParameters>
 
-                               route "/annotate" (composeHandlers requireBranchRead (composeHandlers requireAnnotatePathRead Branch.Annotate))
-                               |> addMetadata typeof<Branch.AnnotateParameters>
+                                route "/annotate" (composeHandlers requireBranchRead (composeHandlers requireAnnotatePathRead Branch.Annotate))
+                                |> addMetadata typeof<Branch.AnnotateParameters>
 
-                               (route "/checkpoint" (composeHandlers requireBranchWriteOrAdmin Branch.Checkpoint)
-                                |> addMetadata typeof<Branch.CreateReferenceParameters>)
+                                (route "/checkpoint" (composeHandlers requireBranchWriteOrAdmin Branch.Checkpoint)
+                                 |> addMetadata typeof<Branch.CreateReferenceParameters>)
 
-                               route "/commit" (composeHandlers requireBranchWriteOrAdmin Branch.Commit)
-                               |> addMetadata typeof<Branch.CreateReferenceParameters>
+                                route "/commit" (composeHandlers requireBranchWriteOrAdmin Branch.Commit)
+                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/create" (composeHandlers requireRepositoryWriteOrAdmin Branch.Create)
-                               |> addMetadata typeof<Branch.CreateBranchParameters>
+                                route "/create" (composeHandlers requireRepositoryWriteOrAdmin Branch.Create)
+                                |> addMetadata typeof<Branch.CreateBranchParameters>
 
-                               route "/createExternal" (composeHandlers requireBranchWriteOrAdmin Branch.CreateExternal)
-                               |> addMetadata typeof<Branch.CreateReferenceParameters>
+                                route "/createExternal" (composeHandlers requireBranchWriteOrAdmin Branch.CreateExternal)
+                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/delete" (composeHandlers requireBranchAdmin Branch.Delete)
-                               |> addMetadata typeof<Branch.DeleteBranchParameters>
+                                route "/delete" (composeHandlers requireBranchAdmin Branch.Delete)
+                                |> addMetadata typeof<Branch.DeleteBranchParameters>
 
-                               route "/enableAssign" (composeHandlers requireBranchAdmin Branch.EnableAssign)
-                               |> addMetadata typeof<Branch.EnableFeatureParameters>
+                                route "/enableAssign" (composeHandlers requireBranchAdmin Branch.EnableAssign)
+                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableAutoRebase" (composeHandlers requireBranchAdmin Branch.EnableAutoRebase)
-                               |> addMetadata typeof<Branch.EnableFeatureParameters>
+                                route "/enableAutoRebase" (composeHandlers requireBranchAdmin Branch.EnableAutoRebase)
+                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableCheckpoint" (composeHandlers requireBranchAdmin Branch.EnableCheckpoint)
-                               |> addMetadata typeof<Branch.EnableFeatureParameters>
+                                route "/enableCheckpoint" (composeHandlers requireBranchAdmin Branch.EnableCheckpoint)
+                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableCommit" (composeHandlers requireBranchAdmin Branch.EnableCommit)
-                               |> addMetadata typeof<Branch.EnableFeatureParameters>
+                                route "/enableCommit" (composeHandlers requireBranchAdmin Branch.EnableCommit)
+                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableExternal" (composeHandlers requireBranchAdmin Branch.EnableExternal)
-                               |> addMetadata typeof<Branch.EnableFeatureParameters>
+                                route "/enableExternal" (composeHandlers requireBranchAdmin Branch.EnableExternal)
+                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enablePromotion" (composeHandlers requireBranchAdmin Branch.EnablePromotion)
-                               |> addMetadata typeof<Branch.EnableFeatureParameters>
+                                route "/enablePromotion" (composeHandlers requireBranchAdmin Branch.EnablePromotion)
+                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableSave" (composeHandlers requireBranchAdmin Branch.EnableSave)
-                               |> addMetadata typeof<Branch.EnableFeatureParameters>
+                                route "/enableSave" (composeHandlers requireBranchAdmin Branch.EnableSave)
+                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/enableTag" (composeHandlers requireBranchAdmin Branch.EnableTag)
-                               |> addMetadata typeof<Branch.EnableFeatureParameters>
+                                route "/enableTag" (composeHandlers requireBranchAdmin Branch.EnableTag)
+                                |> addMetadata typeof<Branch.EnableFeatureParameters>
 
-                               route "/setPromotionMode" (composeHandlers requireBranchAdmin Branch.SetPromotionMode)
-                               |> addMetadata typeof<Branch.SetPromotionModeParameters>
+                                route "/setPromotionMode" (composeHandlers requireBranchAdmin Branch.SetPromotionMode)
+                                |> addMetadata typeof<Branch.SetPromotionModeParameters>
 
-                               route "/get" (composeHandlers requireBranchRead Branch.Get)
-                               |> addMetadata typeof<Branch.GetBranchParameters>
+                                route "/get" (composeHandlers requireBranchRead Branch.Get)
+                                |> addMetadata typeof<Branch.GetBranchParameters>
 
-                               route "/getEvents" Branch.GetEvents
-                               |> addMetadata typeof<Branch.GetBranchParameters>
+                                route "/getEvents" Branch.GetEvents
+                                |> addMetadata typeof<Branch.GetBranchParameters>
 
-                               route "/getConnect" (composeHandlers requireRepositoryRead (composeHandlers requireBranchRead Branch.GetConnect))
-                               |> addMetadata typeof<Branch.GetReferenceMaterializationBoundaryParameters>
+                                route "/getConnect" (composeHandlers requireRepositoryRead (composeHandlers requireBranchRead Branch.GetConnect))
+                                |> addMetadata typeof<Branch.GetReferenceMaterializationBoundaryParameters>
 
-                               route "/getReferenceMaterializationBoundary" (composeHandlers requireBranchRead Branch.GetReferenceMaterializationBoundary)
-                               |> addMetadata typeof<Branch.GetReferenceMaterializationBoundaryParameters>
+                                route "/getReferenceMaterializationBoundary" (composeHandlers requireBranchRead Branch.GetReferenceMaterializationBoundary)
+                                |> addMetadata typeof<Branch.GetReferenceMaterializationBoundaryParameters>
 
-                               route "/resolveReferenceEventBoundary" (composeHandlers requireBranchRead Branch.ResolveReferenceEventBoundary)
-                               |> addMetadata typeof<Branch.ResolveReferenceEventBoundaryParameters>
+                                route "/resolveReferenceEventBoundary" (composeHandlers requireBranchRead Branch.ResolveReferenceEventBoundary)
+                                |> addMetadata typeof<Branch.ResolveReferenceEventBoundaryParameters>
 
-                               route "/replayReferenceEvents" (composeHandlers requireBranchRead Branch.ReplayReferenceEvents)
-                               |> addMetadata typeof<Branch.ReplayReferenceEventsParameters>
+                                route "/replayReferenceEvents" (composeHandlers requireBranchRead Branch.ReplayReferenceEvents)
+                                |> addMetadata typeof<Branch.ReplayReferenceEventsParameters>
 
-                               route "/getExternals" Branch.GetExternals
-                               |> addMetadata typeof<Branch.GetReferenceParameters>
+                                route "/getExternals" Branch.GetExternals
+                                |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                               route "/getCheckpoints" Branch.GetCheckpoints
-                               |> addMetadata typeof<Branch.GetBranchParameters>
+                                route "/getCheckpoints" Branch.GetCheckpoints
+                                |> addMetadata typeof<Branch.GetBranchParameters>
 
-                               route "/getCommits" Branch.GetCommits
-                               |> addMetadata typeof<Branch.GetBranchParameters>
+                                route "/getCommits" Branch.GetCommits
+                                |> addMetadata typeof<Branch.GetBranchParameters>
 
-                               route "/getDiffsForReferenceType" Branch.GetDiffsForReferenceType
-                               |> addMetadata typeof<Branch.GetDiffsForReferenceTypeParameters>
+                                route "/getDiffsForReferenceType" Branch.GetDiffsForReferenceType
+                                |> addMetadata typeof<Branch.GetDiffsForReferenceTypeParameters>
 
-                               route "/getParentBranch" Branch.GetParentBranch
-                               |> addMetadata typeof<Branch.GetBranchParameters>
+                                route "/getParentBranch" Branch.GetParentBranch
+                                |> addMetadata typeof<Branch.GetBranchParameters>
 
-                               route "/getPromotions" Branch.GetPromotions
-                               |> addMetadata typeof<Branch.GetReferenceParameters>
+                                route "/getPromotions" Branch.GetPromotions
+                                |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                               route "/getRecursiveSize" Branch.GetRecursiveSize
-                               |> addMetadata typeof<Branch.ListContentsParameters>
+                                route "/getRecursiveSize" Branch.GetRecursiveSize
+                                |> addMetadata typeof<Branch.ListContentsParameters>
 
-                               route "/getReference" Branch.GetReference
-                               |> addMetadata typeof<Branch.GetReferenceParameters>
+                                route "/getReference" Branch.GetReference
+                                |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                               route "/getReferences" Branch.GetReferences
-                               |> addMetadata typeof<Branch.GetReferencesParameters>
+                                route "/getReferences" Branch.GetReferences
+                                |> addMetadata typeof<Branch.GetReferencesParameters>
 
-                               route "/getSaves" Branch.GetSaves
-                               |> addMetadata typeof<Branch.GetReferenceParameters>
+                                route "/getSaves" Branch.GetSaves
+                                |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                               route "/getTags" Branch.GetTags
-                               |> addMetadata typeof<Branch.GetReferenceParameters>
+                                route "/getTags" Branch.GetTags
+                                |> addMetadata typeof<Branch.GetReferenceParameters>
 
-                               route "/getVersion" Branch.GetVersion
-                               |> addMetadata typeof<Branch.GetBranchVersionParameters>
+                                route "/getVersion" Branch.GetVersion
+                                |> addMetadata typeof<Branch.GetBranchVersionParameters>
 
-                               route "/listContents" Branch.ListContents
-                               |> addMetadata typeof<Branch.ListContentsParameters>
+                                route "/listContents" Branch.ListContents
+                                |> addMetadata typeof<Branch.ListContentsParameters>
 
-                               route "/promote" (composeHandlers requireBranchWriteOrAdmin Branch.Promote)
-                               |> addMetadata typeof<Branch.CreateReferenceParameters>
+                                route "/promote" (composeHandlers requireBranchWriteOrAdmin Branch.Promote)
+                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/rebase" (composeHandlers requireBranchWrite Branch.Rebase)
-                               |> addMetadata typeof<Branch.RebaseParameters>
+                                route "/rebase" (composeHandlers requireBranchWrite Branch.Rebase)
+                                |> addMetadata typeof<Branch.RebaseParameters>
 
-                               route "/revealReference" (composeHandlers requireBranchWriteOrAdmin Branch.RevealReference)
-                               |> addMetadata typeof<Branch.RevealReferenceParameters>
+                                route "/revealReference" (composeHandlers requireBranchWriteOrAdmin Branch.RevealReference)
+                                |> addMetadata typeof<Branch.RevealReferenceParameters>
 
-                               route "/save" (composeHandlers requireBranchWriteOrAdmin Branch.Save)
-                               |> addMetadata typeof<Branch.CreateReferenceParameters>
+                                route "/save" (composeHandlers requireBranchWriteOrAdmin Branch.Save)
+                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/tag" (composeHandlers requireBranchWriteOrAdmin Branch.Tag)
-                               |> addMetadata typeof<Branch.CreateReferenceParameters>
+                                route "/tag" (composeHandlers requireBranchWriteOrAdmin Branch.Tag)
+                                |> addMetadata typeof<Branch.CreateReferenceParameters>
 
-                               route "/updateParentBranch" (composeHandlers requireBranchAdmin Branch.UpdateParentBranch)
-                               |> addMetadata typeof<Branch.UpdateParentBranchParameters> ]
+                                route "/updateParentBranch" (composeHandlers requireBranchAdmin Branch.UpdateParentBranch)
+                                |> addMetadata typeof<Branch.UpdateParentBranchParameters>
+                            ]
                     ]
                 subRoute
                     "/diff"
                     [
-                        POST [ route "/getDiff" (composeHandlers requireRepositoryRead Diff.GetDiff)
-                               |> addMetadata typeof<Diff.GetDiffParameters>
+                        POST
+                            [
+                                route "/getDiff" (composeHandlers requireRepositoryRead Diff.GetDiff)
+                                |> addMetadata typeof<Diff.GetDiffParameters>
 
-                               route "/getDiffBySha256Hash" (composeHandlers requireRepositoryRead Diff.GetDiffBySha256Hash)
-                               |> addMetadata typeof<Diff.GetDiffBySha256HashParameters>
+                                route "/getDiffBySha256Hash" (composeHandlers requireRepositoryRead Diff.GetDiffBySha256Hash)
+                                |> addMetadata typeof<Diff.GetDiffBySha256HashParameters>
 
-                               route "/getDiffByBlake3Hash" (composeHandlers requireRepositoryRead Diff.GetDiffByBlake3Hash)
-                               |> addMetadata typeof<Diff.GetDiffByBlake3HashParameters>
+                                route "/getDiffByBlake3Hash" (composeHandlers requireRepositoryRead Diff.GetDiffByBlake3Hash)
+                                |> addMetadata typeof<Diff.GetDiffByBlake3HashParameters>
 
-                               route "/populate" (composeHandlers requireRepositoryRead Diff.Populate)
-                               |> addMetadata typeof<Diff.PopulateParameters> ]
+                                route "/populate" (composeHandlers requireRepositoryRead Diff.Populate)
+                                |> addMetadata typeof<Diff.PopulateParameters>
+                            ]
                     ]
                 subRoute
                     "/cache"
                     [
-                        GET [ route "/artifact-grant-validation-key" Cache.GetArtifactGrantValidationKey
-                              |> addMetadata (AllowAnonymousAttribute()) ]
-                        POST [ route "/prepareDirectoryVersionZip" Cache.PrepareDirectoryVersionZip
-                               |> addMetadata typeof<Grace.Shared.Parameters.Cache.PrepareDirectoryVersionZipParameters>
+                        GET
+                            [
+                                route "/artifact-grant-validation-key" Cache.GetArtifactGrantValidationKey
+                                |> addMetadata (AllowAnonymousAttribute())
+                            ]
+                        POST
+                            [
+                                route "/prepareDirectoryVersionZip" Cache.PrepareDirectoryVersionZip
+                                |> addMetadata typeof<Grace.Shared.Parameters.Cache.PrepareDirectoryVersionZipParameters>
 
-                               route "/redeemDirectoryVersionZipFill" Cache.RedeemDirectoryVersionZipFill
-                               |> addMetadata typeof<Grace.Shared.Parameters.Cache.RedeemDirectoryVersionZipFillParameters>
-                               |> addMetadata (AllowAnonymousAttribute()) ]
+                                route "/redeemDirectoryVersionZipFill" Cache.RedeemDirectoryVersionZipFill
+                                |> addMetadata typeof<Grace.Shared.Parameters.Cache.RedeemDirectoryVersionZipFillParameters>
+                                |> addMetadata (AllowAnonymousAttribute())
+                            ]
                     ]
                 subRoute
                     "/directory"
                     [
-                        POST [ route "/create" (composeHandlers requireRepositoryRead DirectoryVersion.Create)
-                               |> addMetadata typeof<DirectoryVersion.CreateParameters>
+                        POST
+                            [
+                                route "/create" (composeHandlers requireRepositoryRead DirectoryVersion.Create)
+                                |> addMetadata typeof<DirectoryVersion.CreateParameters>
 
-                               route "/get" (composeHandlers requireRepositoryRead DirectoryVersion.Get)
-                               |> addMetadata typeof<DirectoryVersion.GetParameters>
+                                route "/get" (composeHandlers requireRepositoryRead DirectoryVersion.Get)
+                                |> addMetadata typeof<DirectoryVersion.GetParameters>
 
-                               route "/getByDirectoryIds" (composeHandlers requireRepositoryRead DirectoryVersion.GetByDirectoryIds)
-                               |> addMetadata typeof<DirectoryVersion.GetByDirectoryIdsParameters>
+                                route "/getByDirectoryIds" (composeHandlers requireRepositoryRead DirectoryVersion.GetByDirectoryIds)
+                                |> addMetadata typeof<DirectoryVersion.GetByDirectoryIdsParameters>
 
-                               route "/getBySha256Hash" (composeHandlers requireRepositoryRead DirectoryVersion.GetBySha256Hash)
-                               |> addMetadata typeof<DirectoryVersion.GetBySha256HashParameters>
+                                route "/getBySha256Hash" (composeHandlers requireRepositoryRead DirectoryVersion.GetBySha256Hash)
+                                |> addMetadata typeof<DirectoryVersion.GetBySha256HashParameters>
 
-                               route "/getByBlake3Hash" (composeHandlers requireRepositoryRead DirectoryVersion.GetByBlake3Hash)
-                               |> addMetadata typeof<DirectoryVersion.GetByBlake3HashParameters>
+                                route "/getByBlake3Hash" (composeHandlers requireRepositoryRead DirectoryVersion.GetByBlake3Hash)
+                                |> addMetadata typeof<DirectoryVersion.GetByBlake3HashParameters>
 
-                               route "/getDirectoryVersionsRecursive" (composeHandlers requireRepositoryRead DirectoryVersion.GetDirectoryVersionsRecursive)
-                               |> addMetadata typeof<DirectoryVersion.GetParameters>
+                                route "/getDirectoryVersionsRecursive" (composeHandlers requireRepositoryRead DirectoryVersion.GetDirectoryVersionsRecursive)
+                                |> addMetadata typeof<DirectoryVersion.GetParameters>
 
-                               route "/getZipFile" (composeHandlers requireWholeRootRead DirectoryVersion.GetZipFile)
-                               |> addMetadata typeof<DirectoryVersion.GetZipFileParameters>
+                                route "/getZipFile" (composeHandlers requireWholeRootRead DirectoryVersion.GetZipFile)
+                                |> addMetadata typeof<DirectoryVersion.GetZipFileParameters>
 
-                               route "/saveDirectoryVersions" (composeHandlers requireRepositoryRead DirectoryVersion.SaveDirectoryVersions)
-                               |> addMetadata typeof<DirectoryVersion.SaveDirectoryVersionsParameters> ]
+                                route "/saveDirectoryVersions" (composeHandlers requireRepositoryRead DirectoryVersion.SaveDirectoryVersions)
+                                |> addMetadata typeof<DirectoryVersion.SaveDirectoryVersionsParameters>
+                            ]
                     ]
                 subRoute "/notifications" [ GET [] ]
                 subRoute
                     "/organization"
                     [
-                        POST [ route "/create" (composeHandlers requireOwnerWriteOrAdmin Organization.Create)
-                               |> addMetadata typeof<Organization.CreateOrganizationParameters>
+                        POST
+                            [
+                                route "/create" (composeHandlers requireOwnerWriteOrAdmin Organization.Create)
+                                |> addMetadata typeof<Organization.CreateOrganizationParameters>
 
-                               route "/delete" (composeHandlers requireOrganizationAdmin Organization.Delete)
-                               |> addMetadata typeof<Organization.DeleteOrganizationParameters>
+                                route "/delete" (composeHandlers requireOrganizationAdmin Organization.Delete)
+                                |> addMetadata typeof<Organization.DeleteOrganizationParameters>
 
-                               route "/get" (composeHandlers requireOrganizationRead Organization.Get)
-                               |> addMetadata typeof<Organization.GetOrganizationParameters>
+                                route "/get" (composeHandlers requireOrganizationRead Organization.Get)
+                                |> addMetadata typeof<Organization.GetOrganizationParameters>
 
-                               route "/listRepositories" Organization.ListRepositories
-                               |> addMetadata typeof<Organization.GetOrganizationParameters>
+                                route "/listRepositories" Organization.ListRepositories
+                                |> addMetadata typeof<Organization.GetOrganizationParameters>
 
-                               route "/setDescription" Organization.SetDescription
-                               |> addMetadata typeof<Organization.SetOrganizationDescriptionParameters>
+                                route "/setDescription" Organization.SetDescription
+                                |> addMetadata typeof<Organization.SetOrganizationDescriptionParameters>
 
-                               route "/setName" (composeHandlers requireOrganizationAdmin Organization.SetName)
-                               |> addMetadata typeof<Organization.SetOrganizationNameParameters>
+                                route "/setName" (composeHandlers requireOrganizationAdmin Organization.SetName)
+                                |> addMetadata typeof<Organization.SetOrganizationNameParameters>
 
-                               route "/setSearchVisibility" Organization.SetSearchVisibility
-                               |> addMetadata typeof<Organization.SetOrganizationSearchVisibilityParameters>
+                                route "/setSearchVisibility" Organization.SetSearchVisibility
+                                |> addMetadata typeof<Organization.SetOrganizationSearchVisibilityParameters>
 
-                               route "/setType" Organization.SetType
-                               |> addMetadata typeof<Organization.SetOrganizationTypeParameters>
+                                route "/setType" Organization.SetType
+                                |> addMetadata typeof<Organization.SetOrganizationTypeParameters>
 
-                               route "/undelete" (composeHandlers requireOrganizationAdmin Organization.Undelete)
-                               |> addMetadata typeof<Organization.UndeleteOrganizationParameters> ]
+                                route "/undelete" (composeHandlers requireOrganizationAdmin Organization.Undelete)
+                                |> addMetadata typeof<Organization.UndeleteOrganizationParameters>
+                            ]
                     ]
                 subRoute
                     "/owner"
                     [
-                        POST [ route "/create" (composeHandlers requireSystemOperateOrAdmin Owner.Create)
-                               |> addMetadata typeof<Owner.CreateOwnerParameters>
+                        POST
+                            [
+                                route "/create" (composeHandlers requireSystemOperateOrAdmin Owner.Create)
+                                |> addMetadata typeof<Owner.CreateOwnerParameters>
 
-                               route "/delete" (composeHandlers requireOwnerAdmin Owner.Delete)
-                               |> addMetadata typeof<Owner.DeleteOwnerParameters>
+                                route "/delete" (composeHandlers requireOwnerAdmin Owner.Delete)
+                                |> addMetadata typeof<Owner.DeleteOwnerParameters>
 
-                               route "/get" (composeHandlers requireOwnerRead Owner.Get)
-                               |> addMetadata typeof<Owner.GetOwnerParameters>
+                                route "/get" (composeHandlers requireOwnerRead Owner.Get)
+                                |> addMetadata typeof<Owner.GetOwnerParameters>
 
-                               route "/listOrganizations" Owner.ListOrganizations
-                               |> addMetadata typeof<Owner.GetOwnerParameters>
+                                route "/listOrganizations" Owner.ListOrganizations
+                                |> addMetadata typeof<Owner.GetOwnerParameters>
 
-                               route "/setDescription" Owner.SetDescription
-                               |> addMetadata typeof<Owner.SetOwnerDescriptionParameters>
+                                route "/setDescription" Owner.SetDescription
+                                |> addMetadata typeof<Owner.SetOwnerDescriptionParameters>
 
-                               route "/setName" (composeHandlers requireOwnerAdmin Owner.SetName)
-                               |> addMetadata typeof<Owner.SetOwnerNameParameters>
+                                route "/setName" (composeHandlers requireOwnerAdmin Owner.SetName)
+                                |> addMetadata typeof<Owner.SetOwnerNameParameters>
 
-                               route "/setSearchVisibility" Owner.SetSearchVisibility
-                               |> addMetadata typeof<Owner.SetOwnerSearchVisibilityParameters>
+                                route "/setSearchVisibility" Owner.SetSearchVisibility
+                                |> addMetadata typeof<Owner.SetOwnerSearchVisibilityParameters>
 
-                               route "/setType" Owner.SetType
-                               |> addMetadata typeof<Owner.SetOwnerTypeParameters>
+                                route "/setType" Owner.SetType
+                                |> addMetadata typeof<Owner.SetOwnerTypeParameters>
 
-                               route "/undelete" (composeHandlers requireOwnerAdmin Owner.Undelete)
-                               |> addMetadata typeof<Owner.UndeleteOwnerParameters> ]
+                                route "/undelete" (composeHandlers requireOwnerAdmin Owner.Undelete)
+                                |> addMetadata typeof<Owner.UndeleteOwnerParameters>
+                            ]
                     ]
                 subRoute
                     "/agent"
                     [
-                        POST [ route "/session/start" (composeHandlers requireRepositoryWrite startAgentSession)
-                               |> addMetadata typeof<Grace.Shared.Parameters.Common.StartAgentSessionParameters>
+                        POST
+                            [
+                                route "/session/start" (composeHandlers requireRepositoryWrite startAgentSession)
+                                |> addMetadata typeof<Grace.Shared.Parameters.Common.StartAgentSessionParameters>
 
-                               route "/session/stop" (composeHandlers requireRepositoryWrite stopAgentSession)
-                               |> addMetadata typeof<Grace.Shared.Parameters.Common.StopAgentSessionParameters>
+                                route "/session/stop" (composeHandlers requireRepositoryWrite stopAgentSession)
+                                |> addMetadata typeof<Grace.Shared.Parameters.Common.StopAgentSessionParameters>
 
-                               route "/session/status" (composeHandlers requireRepositoryRead getAgentSessionStatus)
-                               |> addMetadata typeof<Grace.Shared.Parameters.Common.GetAgentSessionStatusParameters>
+                                route "/session/status" (composeHandlers requireRepositoryRead getAgentSessionStatus)
+                                |> addMetadata typeof<Grace.Shared.Parameters.Common.GetAgentSessionStatusParameters>
 
-                               route "/session/active" (composeHandlers requireRepositoryRead getActiveAgentSession)
-                               |> addMetadata typeof<Grace.Shared.Parameters.Common.GetActiveAgentSessionParameters>
+                                route "/session/active" (composeHandlers requireRepositoryRead getActiveAgentSession)
+                                |> addMetadata typeof<Grace.Shared.Parameters.Common.GetActiveAgentSessionParameters>
 
-                               route "/session/listActive" (composeHandlers requireRepositoryRead listActiveAgentSessions)
-                               |> addMetadata typeof<Grace.Shared.Parameters.Common.ListActiveAgentSessionsParameters> ]
+                                route "/session/listActive" (composeHandlers requireRepositoryRead listActiveAgentSessions)
+                                |> addMetadata typeof<Grace.Shared.Parameters.Common.ListActiveAgentSessionsParameters>
+                            ]
                     ]
                 subRoute
                     "/work"
                     [
-                        POST [ route "/create" (composeHandlers requireRepositoryWriteOrAdmin WorkItem.Create)
-                               |> addMetadata typeof<WorkItem.CreateWorkItemParameters>
+                        POST
+                            [
+                                route "/create" (composeHandlers requireRepositoryWriteOrAdmin WorkItem.Create)
+                                |> addMetadata typeof<WorkItem.CreateWorkItemParameters>
 
-                               route "/get" (composeHandlers requireRepositoryRead WorkItem.Get)
-                               |> addMetadata typeof<WorkItem.GetWorkItemParameters>
+                                route "/get" (composeHandlers requireRepositoryRead WorkItem.Get)
+                                |> addMetadata typeof<WorkItem.GetWorkItemParameters>
 
-                               route "/update" (composeHandlers requireRepositoryWrite WorkItem.Update)
-                               |> addMetadata typeof<WorkItem.UpdateWorkItemParameters>
+                                route "/update" (composeHandlers requireRepositoryWrite WorkItem.Update)
+                                |> addMetadata typeof<WorkItem.UpdateWorkItemParameters>
 
-                               route "/description/set" (composeHandlers requireRepositoryWrite WorkItem.SetDescription)
-                               |> addMetadata typeof<WorkItem.SetWorkItemDescriptionParameters>
+                                route "/description/set" (composeHandlers requireRepositoryWrite WorkItem.SetDescription)
+                                |> addMetadata typeof<WorkItem.SetWorkItemDescriptionParameters>
 
-                               route "/description/clear" (composeHandlers requireRepositoryWrite WorkItem.ClearDescription)
-                               |> addMetadata typeof<WorkItem.ClearWorkItemDescriptionParameters>
+                                route "/description/clear" (composeHandlers requireRepositoryWrite WorkItem.ClearDescription)
+                                |> addMetadata typeof<WorkItem.ClearWorkItemDescriptionParameters>
 
-                               route "/add-summary" (composeHandlers requireRepositoryWrite WorkItem.AddSummary)
-                               |> addMetadata typeof<WorkItem.AddSummaryParameters>
+                                route "/add-summary" (composeHandlers requireRepositoryWrite WorkItem.AddSummary)
+                                |> addMetadata typeof<WorkItem.AddSummaryParameters>
 
-                               route "/link/reference" (composeHandlers requireRepositoryWrite WorkItem.LinkReference)
-                               |> addMetadata typeof<WorkItem.LinkReferenceParameters>
+                                route "/link/reference" (composeHandlers requireRepositoryWrite WorkItem.LinkReference)
+                                |> addMetadata typeof<WorkItem.LinkReferenceParameters>
 
-                               route "/link/artifact" (composeHandlers requireRepositoryWrite WorkItem.LinkArtifact)
-                               |> addMetadata typeof<WorkItem.LinkArtifactParameters>
+                                route "/link/artifact" (composeHandlers requireRepositoryWrite WorkItem.LinkArtifact)
+                                |> addMetadata typeof<WorkItem.LinkArtifactParameters>
 
-                               route "/link/promotion-set" (composeHandlers requireRepositoryWrite WorkItem.LinkPromotionSet)
-                               |> addMetadata typeof<WorkItem.LinkPromotionSetParameters>
+                                route "/link/promotion-set" (composeHandlers requireRepositoryWrite WorkItem.LinkPromotionSet)
+                                |> addMetadata typeof<WorkItem.LinkPromotionSetParameters>
 
-                               route "/links/list" (composeHandlers requireRepositoryRead WorkItem.GetLinks)
-                               |> addMetadata typeof<WorkItem.GetWorkItemLinksParameters>
+                                route "/links/list" (composeHandlers requireRepositoryRead WorkItem.GetLinks)
+                                |> addMetadata typeof<WorkItem.GetWorkItemLinksParameters>
 
-                               route "/attachments/list" (composeHandlers requireRepositoryRead WorkItem.ListAttachments)
-                               |> addMetadata typeof<WorkItem.ListWorkItemAttachmentsParameters>
+                                route "/attachments/list" (composeHandlers requireRepositoryRead WorkItem.ListAttachments)
+                                |> addMetadata typeof<WorkItem.ListWorkItemAttachmentsParameters>
 
-                               route "/attachments/show" (composeHandlers requireRepositoryRead WorkItem.ShowAttachment)
-                               |> addMetadata typeof<WorkItem.ShowWorkItemAttachmentParameters>
+                                route "/attachments/show" (composeHandlers requireRepositoryRead WorkItem.ShowAttachment)
+                                |> addMetadata typeof<WorkItem.ShowWorkItemAttachmentParameters>
 
-                               route "/attachments/download" (composeHandlers requireRepositoryRead WorkItem.DownloadAttachment)
-                               |> addMetadata typeof<WorkItem.DownloadWorkItemAttachmentParameters>
+                                route "/attachments/download" (composeHandlers requireRepositoryRead WorkItem.DownloadAttachment)
+                                |> addMetadata typeof<WorkItem.DownloadWorkItemAttachmentParameters>
 
-                               route "/attachments/delete" (composeHandlers requireRepositoryWrite WorkItem.DeleteAttachment)
-                               |> addMetadata typeof<WorkItem.DeleteWorkItemAttachmentParameters>
+                                route "/attachments/delete" (composeHandlers requireRepositoryWrite WorkItem.DeleteAttachment)
+                                |> addMetadata typeof<WorkItem.DeleteWorkItemAttachmentParameters>
 
-                               route "/attachments/undelete" (composeHandlers requireRepositoryWrite WorkItem.UndeleteAttachment)
-                               |> addMetadata typeof<WorkItem.UndeleteWorkItemAttachmentParameters>
+                                route "/attachments/undelete" (composeHandlers requireRepositoryWrite WorkItem.UndeleteAttachment)
+                                |> addMetadata typeof<WorkItem.UndeleteWorkItemAttachmentParameters>
 
-                               route "/links/remove/reference" (composeHandlers requireRepositoryWrite WorkItem.RemoveReferenceLink)
-                               |> addMetadata typeof<WorkItem.RemoveReferenceLinkParameters>
+                                route "/links/remove/reference" (composeHandlers requireRepositoryWrite WorkItem.RemoveReferenceLink)
+                                |> addMetadata typeof<WorkItem.RemoveReferenceLinkParameters>
 
-                               route "/links/remove/promotion-set" (composeHandlers requireRepositoryWrite WorkItem.RemovePromotionSetLink)
-                               |> addMetadata typeof<WorkItem.RemovePromotionSetLinkParameters>
+                                route "/links/remove/promotion-set" (composeHandlers requireRepositoryWrite WorkItem.RemovePromotionSetLink)
+                                |> addMetadata typeof<WorkItem.RemovePromotionSetLinkParameters>
 
-                               route "/links/remove/artifact" (composeHandlers requireRepositoryWrite WorkItem.RemoveArtifactLink)
-                               |> addMetadata typeof<WorkItem.RemoveArtifactLinkParameters>
+                                route "/links/remove/artifact" (composeHandlers requireRepositoryWrite WorkItem.RemoveArtifactLink)
+                                |> addMetadata typeof<WorkItem.RemoveArtifactLinkParameters>
 
-                               route "/links/remove/artifact-type" (composeHandlers requireRepositoryWrite WorkItem.RemoveArtifactTypeLinks)
-                               |> addMetadata typeof<WorkItem.RemoveArtifactTypeLinksParameters> ]
+                                route "/links/remove/artifact-type" (composeHandlers requireRepositoryWrite WorkItem.RemoveArtifactTypeLinks)
+                                |> addMetadata typeof<WorkItem.RemoveArtifactTypeLinksParameters>
+                            ]
                     ]
                 subRoute
                     "/policy"
                     [
-                        POST [ route "/current" Policy.GetCurrent
-                               |> addMetadata typeof<Policy.GetPolicyParameters>
+                        POST
+                            [
+                                route "/current" Policy.GetCurrent
+                                |> addMetadata typeof<Policy.GetPolicyParameters>
 
-                               route "/acknowledge" Policy.Acknowledge
-                               |> addMetadata typeof<Policy.AcknowledgePolicyParameters>
+                                route "/acknowledge" Policy.Acknowledge
+                                |> addMetadata typeof<Policy.AcknowledgePolicyParameters>
 
-                               route "/_seedSnapshot" Policy.SeedSnapshot
-                               |> addMetadata typeof<Policy.SeedPolicySnapshotParameters> ]
+                                route "/_seedSnapshot" Policy.SeedSnapshot
+                                |> addMetadata typeof<Policy.SeedPolicySnapshotParameters>
+                            ]
                     ]
                 subRoute
                     "/review"
                     [
-                        POST [ route "/notes" Review.GetNotes
-                               |> addMetadata typeof<Review.GetReviewNotesParameters>
+                        POST
+                            [
+                                route "/notes" Review.GetNotes
+                                |> addMetadata typeof<Review.GetReviewNotesParameters>
 
-                               route "/candidate/resolve" Review.ResolveCandidateIdentity
-                               |> addMetadata typeof<Review.ResolveCandidateIdentityParameters>
+                                route "/candidate/resolve" Review.ResolveCandidateIdentity
+                                |> addMetadata typeof<Review.ResolveCandidateIdentityParameters>
 
-                               route "/candidate/get" Review.GetCandidate
-                               |> addMetadata typeof<Review.CandidateProjectionParameters>
+                                route "/candidate/get" Review.GetCandidate
+                                |> addMetadata typeof<Review.CandidateProjectionParameters>
 
-                               route "/candidate/required-actions" Review.GetCandidateRequiredActions
-                               |> addMetadata typeof<Review.CandidateProjectionParameters>
+                                route "/candidate/required-actions" Review.GetCandidateRequiredActions
+                                |> addMetadata typeof<Review.CandidateProjectionParameters>
 
-                               route "/candidate/attestations" Review.GetCandidateAttestations
-                               |> addMetadata typeof<Review.CandidateProjectionParameters>
+                                route "/candidate/attestations" Review.GetCandidateAttestations
+                                |> addMetadata typeof<Review.CandidateProjectionParameters>
 
-                               route "/report/get" Review.GetReviewReport
-                               |> addMetadata typeof<Review.CandidateProjectionParameters>
+                                route "/report/get" Review.GetReviewReport
+                                |> addMetadata typeof<Review.CandidateProjectionParameters>
 
-                               route "/candidate/retry" Review.RetryCandidate
-                               |> addMetadata typeof<Review.CandidateProjectionParameters>
+                                route "/candidate/retry" Review.RetryCandidate
+                                |> addMetadata typeof<Review.CandidateProjectionParameters>
 
-                               route "/candidate/cancel" Review.CancelCandidate
-                               |> addMetadata typeof<Review.CandidateProjectionParameters>
+                                route "/candidate/cancel" Review.CancelCandidate
+                                |> addMetadata typeof<Review.CandidateProjectionParameters>
 
-                               route "/candidate/gate-rerun" Review.RerunCandidateGate
-                               |> addMetadata typeof<Review.CandidateGateRerunParameters>
+                                route "/candidate/gate-rerun" Review.RerunCandidateGate
+                                |> addMetadata typeof<Review.CandidateGateRerunParameters>
 
-                               route "/checkpoint" Review.Checkpoint
-                               |> addMetadata typeof<Review.ReviewCheckpointParameters>
+                                route "/checkpoint" Review.Checkpoint
+                                |> addMetadata typeof<Review.ReviewCheckpointParameters>
 
-                               route "/resolve" Review.ResolveFinding
-                               |> addMetadata typeof<Review.ResolveFindingParameters> ]
+                                route "/resolve" Review.ResolveFinding
+                                |> addMetadata typeof<Review.ResolveFindingParameters>
+                            ]
                     ]
                 subRoute
                     "/queue"
                     [
-                        POST [ route "/status" Queue.Status
-                               |> addMetadata typeof<Queue.QueueStatusParameters>
+                        POST
+                            [
+                                route "/status" Queue.Status |> addMetadata typeof<Queue.QueueStatusParameters>
 
-                               route "/enqueue" Queue.Enqueue
-                               |> addMetadata typeof<Queue.EnqueueParameters>
+                                route "/enqueue" Queue.Enqueue |> addMetadata typeof<Queue.EnqueueParameters>
 
-                               route "/pause" Queue.Pause
-                               |> addMetadata typeof<Queue.QueueActionParameters>
+                                route "/pause" Queue.Pause |> addMetadata typeof<Queue.QueueActionParameters>
 
-                               route "/resume" Queue.Resume
-                               |> addMetadata typeof<Queue.QueueActionParameters>
+                                route "/resume" Queue.Resume |> addMetadata typeof<Queue.QueueActionParameters>
 
-                               route "/dequeue" Queue.Dequeue
-                               |> addMetadata typeof<Queue.PromotionSetActionParameters> ]
+                                route "/dequeue" Queue.Dequeue
+                                |> addMetadata typeof<Queue.PromotionSetActionParameters>
+                            ]
                     ]
                 subRoute
                     "/promotion-set"
                     [
-                        POST [ route "/create" (composeHandlers requireRepositoryWriteOrAdmin PromotionSet.Create)
-                               |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.CreatePromotionSetParameters>
+                        POST
+                            [
+                                route "/create" (composeHandlers requireRepositoryWriteOrAdmin PromotionSet.Create)
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.CreatePromotionSetParameters>
 
-                               route "/get" PromotionSet.Get
-                               |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.GetPromotionSetParameters>
+                                route "/get" PromotionSet.Get
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.GetPromotionSetParameters>
 
-                               route "/get-events" PromotionSet.GetEvents
-                               |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.GetPromotionSetEventsParameters>
+                                route "/get-events" PromotionSet.GetEvents
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.GetPromotionSetEventsParameters>
 
-                               route "/update-input-promotions" PromotionSet.UpdateInputPromotions
-                               |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters>
+                                route "/update-input-promotions" PromotionSet.UpdateInputPromotions
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.UpdatePromotionSetInputPromotionsParameters>
 
-                               route "/recompute" PromotionSet.Recompute
-                               |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RecomputePromotionSetParameters>
+                                route "/recompute" PromotionSet.Recompute
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.RecomputePromotionSetParameters>
 
-                               route "/apply" PromotionSet.Apply
-                               |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.ApplyPromotionSetParameters>
+                                route "/apply" PromotionSet.Apply
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.ApplyPromotionSetParameters>
 
-                               routef "/%O/resolve-conflicts" PromotionSet.ResolveConflicts
-                               |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.ResolvePromotionSetConflictsParameters>
+                                routef "/%O/resolve-conflicts" PromotionSet.ResolveConflicts
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.ResolvePromotionSetConflictsParameters>
 
-                               route "/delete" PromotionSet.Delete
-                               |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.DeletePromotionSetParameters> ]
+                                route "/delete" PromotionSet.Delete
+                                |> addMetadata typeof<Grace.Shared.Parameters.PromotionSet.DeletePromotionSetParameters>
+                            ]
                     ]
                 subRoute
                     "/validation-set"
                     [
-                        POST [ route "/create" (composeHandlers requireRepositoryWriteOrAdmin ValidationSet.Create)
-                               |> addMetadata typeof<Grace.Shared.Parameters.Validation.CreateValidationSetParameters>
+                        POST
+                            [
+                                route "/create" (composeHandlers requireRepositoryWriteOrAdmin ValidationSet.Create)
+                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.CreateValidationSetParameters>
 
-                               route "/get" ValidationSet.Get
-                               |> addMetadata typeof<Grace.Shared.Parameters.Validation.GetValidationSetParameters>
+                                route "/get" ValidationSet.Get
+                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.GetValidationSetParameters>
 
-                               route "/list" (composeHandlers requireRepositoryRead ValidationSet.List)
-                               |> addMetadata typeof<Grace.Shared.Parameters.Validation.ListValidationSetsParameters>
+                                route "/list" (composeHandlers requireRepositoryRead ValidationSet.List)
+                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.ListValidationSetsParameters>
 
-                               route "/update" ValidationSet.Update
-                               |> addMetadata typeof<Grace.Shared.Parameters.Validation.UpdateValidationSetParameters>
+                                route "/update" ValidationSet.Update
+                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.UpdateValidationSetParameters>
 
-                               route "/delete" ValidationSet.Delete
-                               |> addMetadata typeof<Grace.Shared.Parameters.Validation.DeleteValidationSetParameters> ]
+                                route "/delete" ValidationSet.Delete
+                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.DeleteValidationSetParameters>
+                            ]
                     ]
                 subRoute
                     "/validation-result"
                     [
-                        POST [ route "/record" (composeHandlers requireRepositoryWriteOrAdmin ValidationResult.Record)
-                               |> addMetadata typeof<Grace.Shared.Parameters.Validation.RecordValidationResultParameters> ]
+                        POST
+                            [
+                                route "/record" (composeHandlers requireRepositoryWriteOrAdmin ValidationResult.Record)
+                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.RecordValidationResultParameters>
+                            ]
                     ]
                 subRoute
                     "/artifact"
                     [
-                        POST [ route "/create" (composeHandlers requireRepositoryWriteOrAdmin Artifact.Create)
-                               |> addMetadata typeof<Grace.Shared.Parameters.Artifact.CreateArtifactParameters> ]
+                        POST
+                            [
+                                route "/create" (composeHandlers requireRepositoryWriteOrAdmin Artifact.Create)
+                                |> addMetadata typeof<Grace.Shared.Parameters.Artifact.CreateArtifactParameters>
+                            ]
 
-                        GET [ routef "/%O/download-uri" (fun artifactId -> composeHandlers requireArtifactRepositoryRead (Artifact.GetDownloadUri artifactId)) ]
+                        GET
+                            [
+                                routef "/%O/download-uri" (fun artifactId -> composeHandlers requireArtifactRepositoryRead (Artifact.GetDownloadUri artifactId))
+                            ]
                     ]
                 subRoute
                     "/libraries"
                     [
-                        POST [ route "/catalog/get" (composeHandlers requireRepositoryRead Library.GetCatalog)
-                               |> addMetadata typeof<GetLibraryCatalogParameters>
+                        POST
+                            [
+                                route "/catalog/get" (composeHandlers requireRepositoryRead Library.GetCatalog)
+                                |> addMetadata typeof<GetLibraryCatalogParameters>
 
-                               route "/list" (composeHandlers requireLibraryRead Library.ListLibraries)
-                               |> addMetadata typeof<ListLibrariesParameters>
+                                route "/list" (composeHandlers requireLibraryRead Library.ListLibraries)
+                                |> addMetadata typeof<ListLibrariesParameters>
 
-                               route "/add" (composeHandlers requireRepositoryAdmin Library.AddLibrary)
-                               |> addMetadata typeof<AddLibraryParameters>
+                                route "/add" (composeHandlers requireRepositoryAdmin Library.AddLibrary)
+                                |> addMetadata typeof<AddLibraryParameters>
 
-                               route "/remove" (composeHandlers requireRepositoryAdmin Library.RemoveLibrary)
-                               |> addMetadata typeof<RemoveLibraryParameters>
+                                route "/remove" (composeHandlers requireRepositoryAdmin Library.RemoveLibrary)
+                                |> addMetadata typeof<RemoveLibraryParameters>
 
-                               route "/bootstrap/start" (composeHandlers requireLibraryRead Library.StartBootstrap)
-                               |> addMetadata typeof<StartLibraryBootstrapParameters>
+                                route "/bootstrap/start" (composeHandlers requireLibraryRead Library.StartBootstrap)
+                                |> addMetadata typeof<StartLibraryBootstrapParameters>
 
-                               route "/bootstrap/continue" (composeHandlers requireLibraryRead Library.ContinueBootstrap)
-                               |> addMetadata typeof<ContinueLibraryBootstrapParameters>
+                                route "/bootstrap/continue" (composeHandlers requireLibraryRead Library.ContinueBootstrap)
+                                |> addMetadata typeof<ContinueLibraryBootstrapParameters>
 
-                               route "/changes/get" (composeHandlers requireLibraryRead Library.GetChanges)
-                               |> addMetadata typeof<GetLibraryChangesParameters>
+                                route "/changes/get" (composeHandlers requireLibraryRead Library.GetChanges)
+                                |> addMetadata typeof<GetLibraryChangesParameters>
 
-                               route "/changes/submit" (composeHandlers requireLibraryWrite Library.SubmitChange)
-                               |> addMetadata typeof<SubmitLibraryChangeParameters>
+                                route "/changes/submit" (composeHandlers requireLibraryWrite Library.SubmitChange)
+                                |> addMetadata typeof<SubmitLibraryChangeParameters>
 
-                               route "/content/prepare" (composeHandlers requireLibraryWrite Library.PrepareContent)
-                               |> addMetadata typeof<PrepareLibraryContentParameters>
+                                route "/content/prepare" (composeHandlers requireLibraryWrite Library.PrepareContent)
+                                |> addMetadata typeof<PrepareLibraryContentParameters>
 
-                               route "/content/read" (composeHandlers requireLibraryRead Library.PrepareContentRead)
-                               |> addMetadata typeof<PrepareLibraryContentReadParameters>
+                                route "/content/read" (composeHandlers requireLibraryRead Library.PrepareContentRead)
+                                |> addMetadata typeof<PrepareLibraryContentReadParameters>
 
-                               route "/status/get" (composeHandlers requireLibraryRead Library.GetStatus)
-                               |> addMetadata typeof<GetLibraryStatusParameters> ]
+                                route "/status/get" (composeHandlers requireLibraryRead Library.GetStatus)
+                                |> addMetadata typeof<GetLibraryStatusParameters>
+                            ]
 
-                        GET [ routef "/content/%s" Library.DownloadContent
-                              |> addMetadata (AllowAnonymousAttribute()) ]
+                        GET
+                            [
+                                routef "/content/%s" Library.DownloadContent
+                                |> addMetadata (AllowAnonymousAttribute())
+                            ]
                     ]
                 subRoute
                     "/repository"
                     [
-                        POST [ route "/create" (composeHandlers requireOrganizationWriteOrAdmin Repository.Create)
-                               |> addMetadata typeof<Repository.CreateRepositoryParameters>
+                        POST
+                            [
+                                route "/create" (composeHandlers requireOrganizationWriteOrAdmin Repository.Create)
+                                |> addMetadata typeof<Repository.CreateRepositoryParameters>
 
-                               route "/delete" (composeHandlers requireRepositoryAdmin Repository.Delete)
-                               |> addMetadata typeof<Repository.DeleteRepositoryParameters>
+                                route "/delete" (composeHandlers requireRepositoryAdmin Repository.Delete)
+                                |> addMetadata typeof<Repository.DeleteRepositoryParameters>
 
-                               route "/exists" Repository.Exists
-                               |> addMetadata typeof<Repository.RepositoryParameters>
+                                route "/exists" Repository.Exists
+                                |> addMetadata typeof<Repository.RepositoryParameters>
 
-                               route "/get" (composeHandlers requireRepositoryRead Repository.Get)
-                               |> addMetadata typeof<Repository.RepositoryParameters>
+                                route "/get" (composeHandlers requireRepositoryRead Repository.Get)
+                                |> addMetadata typeof<Repository.RepositoryParameters>
 
-                               route "/getBranches" Repository.GetBranches
-                               |> addMetadata typeof<Repository.GetBranchesParameters>
+                                route "/getBranches" Repository.GetBranches
+                                |> addMetadata typeof<Repository.GetBranchesParameters>
 
-                               route "/getBranchesByBranchId" Repository.GetBranchesByBranchId
-                               |> addMetadata typeof<Repository.GetBranchesByBranchIdParameters>
+                                route "/getBranchesByBranchId" Repository.GetBranchesByBranchId
+                                |> addMetadata typeof<Repository.GetBranchesByBranchIdParameters>
 
-                               route "/getReferencesByReferenceId" (composeHandlers requireRepositoryRead Repository.GetReferencesByReferenceId)
-                               |> addMetadata typeof<Repository.GetReferencesByReferenceIdParameters>
+                                route "/getReferencesByReferenceId" (composeHandlers requireRepositoryRead Repository.GetReferencesByReferenceId)
+                                |> addMetadata typeof<Repository.GetReferencesByReferenceIdParameters>
 
-                               route "/isEmpty" Repository.IsEmpty
-                               |> addMetadata typeof<Repository.IsEmptyParameters>
+                                route "/isEmpty" Repository.IsEmpty
+                                |> addMetadata typeof<Repository.IsEmptyParameters>
 
-                               route "/setAllowsLargeFiles" Repository.SetAllowsLargeFiles
-                               |> addMetadata typeof<Repository.SetAllowsLargeFilesParameters>
+                                route "/setAllowsLargeFiles" Repository.SetAllowsLargeFiles
+                                |> addMetadata typeof<Repository.SetAllowsLargeFilesParameters>
 
-                               route "/setAnonymousAccess" (composeHandlers requireRepositoryAdmin Repository.SetAnonymousAccess)
-                               |> addMetadata typeof<Repository.SetAnonymousAccessParameters>
+                                route "/setAnonymousAccess" (composeHandlers requireRepositoryAdmin Repository.SetAnonymousAccess)
+                                |> addMetadata typeof<Repository.SetAnonymousAccessParameters>
 
-                               route "/setCheckpointDays" (composeHandlers requireRepositoryAdmin Repository.SetCheckpointDays)
-                               |> addMetadata typeof<Repository.SetCheckpointDaysParameters>
+                                route "/setCheckpointDays" (composeHandlers requireRepositoryAdmin Repository.SetCheckpointDays)
+                                |> addMetadata typeof<Repository.SetCheckpointDaysParameters>
 
-                               route "/setDiffCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDiffCacheDays)
-                               |> addMetadata typeof<Repository.SetDiffCacheDaysParameters>
+                                route "/setDiffCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDiffCacheDays)
+                                |> addMetadata typeof<Repository.SetDiffCacheDaysParameters>
 
-                               route "/setDirectoryVersionCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDirectoryVersionCacheDays)
-                               |> addMetadata typeof<Repository.SetDirectoryVersionCacheDaysParameters>
+                                route "/setDirectoryVersionCacheDays" (composeHandlers requireRepositoryAdmin Repository.SetDirectoryVersionCacheDays)
+                                |> addMetadata typeof<Repository.SetDirectoryVersionCacheDaysParameters>
 
-                               route "/setDefaultServerApiVersion" Repository.SetDefaultServerApiVersion
-                               |> addMetadata typeof<Repository.SetDefaultServerApiVersionParameters>
+                                route "/setDefaultServerApiVersion" Repository.SetDefaultServerApiVersion
+                                |> addMetadata typeof<Repository.SetDefaultServerApiVersionParameters>
 
-                               route "/setConflictResolutionPolicy" Repository.SetConflictResolutionPolicy
-                               |> addMetadata typeof<Repository.SetConflictResolutionPolicyParameters>
+                                route "/setConflictResolutionPolicy" Repository.SetConflictResolutionPolicy
+                                |> addMetadata typeof<Repository.SetConflictResolutionPolicyParameters>
 
-                               route "/setDescription" (composeHandlers requireRepositoryAdmin Repository.SetDescription)
-                               |> addMetadata typeof<Repository.SetRepositoryDescriptionParameters>
+                                route "/setDescription" (composeHandlers requireRepositoryAdmin Repository.SetDescription)
+                                |> addMetadata typeof<Repository.SetRepositoryDescriptionParameters>
 
-                               route "/setLogicalDeleteDays" (composeHandlers requireRepositoryAdmin Repository.SetLogicalDeleteDays)
-                               |> addMetadata typeof<Repository.SetLogicalDeleteDaysParameters>
+                                route "/setLogicalDeleteDays" (composeHandlers requireRepositoryAdmin Repository.SetLogicalDeleteDays)
+                                |> addMetadata typeof<Repository.SetLogicalDeleteDaysParameters>
 
-                               route "/setName" Repository.SetName
-                               |> addMetadata typeof<Repository.SetRepositoryNameParameters>
+                                route "/setName" Repository.SetName
+                                |> addMetadata typeof<Repository.SetRepositoryNameParameters>
 
-                               route "/setRecordSaves" Repository.SetRecordSaves
-                               |> addMetadata typeof<Repository.RecordSavesParameters>
+                                route "/setRecordSaves" Repository.SetRecordSaves
+                                |> addMetadata typeof<Repository.RecordSavesParameters>
 
-                               route "/setSaveDays" (composeHandlers requireRepositoryAdmin Repository.SetSaveDays)
-                               |> addMetadata typeof<Repository.SetSaveDaysParameters>
+                                route "/setSaveDays" (composeHandlers requireRepositoryAdmin Repository.SetSaveDays)
+                                |> addMetadata typeof<Repository.SetSaveDaysParameters>
 
-                               route "/setStatus" (composeHandlers requireRepositoryAdmin Repository.SetStatus)
-                               |> addMetadata typeof<Repository.SetRepositoryStatusParameters>
+                                route "/setStatus" (composeHandlers requireRepositoryAdmin Repository.SetStatus)
+                                |> addMetadata typeof<Repository.SetRepositoryStatusParameters>
 
-                               route "/setVisibility" (composeHandlers requireRepositoryAdmin Repository.SetVisibility)
-                               |> addMetadata typeof<Repository.SetRepositoryVisibilityParameters>
+                                route "/setVisibility" (composeHandlers requireRepositoryAdmin Repository.SetVisibility)
+                                |> addMetadata typeof<Repository.SetRepositoryVisibilityParameters>
 
-                               route "/undelete" (composeHandlers requireRepositoryAdmin Repository.Undelete)
-                               |> addMetadata typeof<Repository.UndeleteRepositoryParameters> ]
+                                route "/undelete" (composeHandlers requireRepositoryAdmin Repository.Undelete)
+                                |> addMetadata typeof<Repository.UndeleteRepositoryParameters>
+                            ]
                     ]
                 subRoute
                     "/storage"
                     [
-                        POST [ route "/getUploadMetadataForFiles" (composeHandlers requirePathWrite Storage.GetUploadMetadataForFiles)
-                               |> addMetadata typeof<Storage.GetUploadMetadataForFilesParameters>
+                        POST
+                            [
+                                route "/getUploadMetadataForFiles" (composeHandlers requirePathWrite Storage.GetUploadMetadataForFiles)
+                                |> addMetadata typeof<Storage.GetUploadMetadataForFilesParameters>
 
-                               route "/discoverContentBlocks" (composeHandlers requireRepositoryRead Storage.DiscoverContentBlocks)
-                               |> addMetadata typeof<Storage.DiscoverContentBlocksParameters>
+                                route "/discoverContentBlocks" (composeHandlers requireRepositoryRead Storage.DiscoverContentBlocks)
+                                |> addMetadata typeof<Storage.DiscoverContentBlocksParameters>
 
-                               route "/startManifestUploadSession" (composeHandlers requirePathWriteForUploadSession Storage.StartManifestUploadSession)
-                               |> addMetadata typeof<Storage.StartManifestUploadSessionParameters>
+                                route "/startManifestUploadSession" (composeHandlers requirePathWriteForUploadSession Storage.StartManifestUploadSession)
+                                |> addMetadata typeof<Storage.StartManifestUploadSessionParameters>
 
-                               route "/issueDedupeDiscovery" (composeHandlers requirePathWriteForUploadSession Storage.IssueDedupeDiscovery)
-                               |> addMetadata typeof<Storage.IssueDedupeDiscoveryParameters>
+                                route "/issueDedupeDiscovery" (composeHandlers requirePathWriteForUploadSession Storage.IssueDedupeDiscovery)
+                                |> addMetadata typeof<Storage.IssueDedupeDiscoveryParameters>
 
-                               route "/claimReuseRanges" (composeHandlers requirePathWriteForUploadSession Storage.ClaimReuseRanges)
-                               |> addMetadata typeof<Storage.ClaimReuseRangesParameters>
+                                route "/claimReuseRanges" (composeHandlers requirePathWriteForUploadSession Storage.ClaimReuseRanges)
+                                |> addMetadata typeof<Storage.ClaimReuseRangesParameters>
 
-                               route "/registerContentBlockUpload" (composeHandlers requirePathWriteForUploadSession Storage.RegisterContentBlockUpload)
-                               |> addMetadata typeof<Storage.RegisterContentBlockUploadParameters>
+                                route "/registerContentBlockUpload" (composeHandlers requirePathWriteForUploadSession Storage.RegisterContentBlockUpload)
+                                |> addMetadata typeof<Storage.RegisterContentBlockUploadParameters>
 
-                               route "/confirmContentBlockUpload" (composeHandlers requirePathWriteForUploadSession Storage.ConfirmContentBlockUpload)
-                               |> addMetadata typeof<Storage.ConfirmContentBlockUploadParameters>
+                                route "/confirmContentBlockUpload" (composeHandlers requirePathWriteForUploadSession Storage.ConfirmContentBlockUpload)
+                                |> addMetadata typeof<Storage.ConfirmContentBlockUploadParameters>
 
-                               route "/finalizeManifestUpload" (composeHandlers requirePathWriteForUploadSession Storage.FinalizeManifestUpload)
-                               |> addMetadata typeof<Storage.FinalizeManifestUploadParameters>
+                                route "/finalizeManifestUpload" (composeHandlers requirePathWriteForUploadSession Storage.FinalizeManifestUpload)
+                                |> addMetadata typeof<Storage.FinalizeManifestUploadParameters>
 
-                               route "/getDownloadUri" (composeHandlers requirePathRead Storage.GetDownloadUri)
-                               |> addMetadata typeof<Storage.GetDownloadUriParameters>
+                                route "/getDownloadUri" (composeHandlers requirePathRead Storage.GetDownloadUri)
+                                |> addMetadata typeof<Storage.GetDownloadUriParameters>
 
-                               route "/getContentBlockUploadUri" (composeHandlers requirePathWriteForContentBlockUploadUri Storage.GetContentBlockUploadUri)
-                               |> addMetadata typeof<Storage.GetContentBlockUploadUriParameters>
+                                route "/getContentBlockUploadUri" (composeHandlers requirePathWriteForContentBlockUploadUri Storage.GetContentBlockUploadUri)
+                                |> addMetadata typeof<Storage.GetContentBlockUploadUriParameters>
 
-                               route
-                                   "/getContentBlockDownloadUri"
-                                   (composeHandlers requirePathReadForContentBlockDownloadUri Storage.GetContentBlockDownloadUri)
-                               |> addMetadata typeof<Storage.GetContentBlockDownloadUriParameters>
+                                route
+                                    "/getContentBlockDownloadUri"
+                                    (composeHandlers requirePathReadForContentBlockDownloadUri Storage.GetContentBlockDownloadUri)
+                                |> addMetadata typeof<Storage.GetContentBlockDownloadUriParameters>
 
-                               route "/getUploadUri" (composeHandlers requirePathWriteForUploadUri Storage.GetUploadUris)
-                               |> addMetadata typeof<Storage.GetUploadUriParameters> ]
+                                route "/getUploadUri" (composeHandlers requirePathWriteForUploadUri Storage.GetUploadUris)
+                                |> addMetadata typeof<Storage.GetUploadUriParameters>
+                            ]
                     ]
                 subRoute
                     "/authorize"
                     [
-                        POST [ route "/grant-role" Access.GrantRole
-                               |> addMetadata typeof<Access.GrantRoleParameters>
+                        POST
+                            [
+                                route "/grant-role" Access.GrantRole
+                                |> addMetadata typeof<Access.GrantRoleParameters>
 
-                               route "/revoke-role" Access.RevokeRole
-                               |> addMetadata typeof<Access.RevokeRoleParameters>
+                                route "/revoke-role" Access.RevokeRole
+                                |> addMetadata typeof<Access.RevokeRoleParameters>
 
-                               route "/list-role-assignments" Access.ListRoleAssignments
-                               |> addMetadata typeof<Access.ListRoleAssignmentsParameters>
+                                route "/list-role-assignments" Access.ListRoleAssignments
+                                |> addMetadata typeof<Access.ListRoleAssignmentsParameters>
 
-                               route "/show" Access.ShowRoleAssignments
-                               |> addMetadata typeof<Access.ShowRoleAssignmentsParameters>
+                                route "/show" Access.ShowRoleAssignments
+                                |> addMetadata typeof<Access.ShowRoleAssignmentsParameters>
 
-                               route "/upsert-path-permission" Access.UpsertPathPermission
-                               |> addMetadata typeof<Access.UpsertPathPermissionParameters>
+                                route "/upsert-path-permission" Access.UpsertPathPermission
+                                |> addMetadata typeof<Access.UpsertPathPermissionParameters>
 
-                               route "/remove-path-permission" Access.RemovePathPermission
-                               |> addMetadata typeof<Access.RemovePathPermissionParameters>
+                                route "/remove-path-permission" Access.RemovePathPermission
+                                |> addMetadata typeof<Access.RemovePathPermissionParameters>
 
-                               route "/list-path-permissions" Access.ListPathPermissions
-                               |> addMetadata typeof<Access.ListPathPermissionsParameters>
+                                route "/list-path-permissions" Access.ListPathPermissions
+                                |> addMetadata typeof<Access.ListPathPermissionsParameters>
 
-                               route "/check-permission" Access.CheckPermission
-                               |> addMetadata typeof<Access.CheckPermissionParameters> ]
+                                route "/check-permission" Access.CheckPermission
+                                |> addMetadata typeof<Access.CheckPermissionParameters>
+                            ]
                         GET [ route "/list-roles" Access.ListRoles ]
                     ]
                 subRoute
                     "/authenticate"
                     [
-                        GET [ route "/me" Auth.Me
-                              route "/oidc/config" (Auth.OidcConfig configuration)
-                              |> addMetadata (AllowAnonymousAttribute())
-                              route "/login" Auth.Login
-                              |> addMetadata (AllowAnonymousAttribute())
-                              routef "/login/%s" (fun providerId -> Auth.LoginProvider providerId)
-                              |> addMetadata (AllowAnonymousAttribute())
-                              route "/logout" Auth.Logout ]
-                        POST [ route "/token/create" (Auth.TokenCreate configuration)
-                               |> addMetadata typeof<Auth.CreatePersonalAccessTokenParameters>
-                               route "/token/list" (Auth.TokenList configuration)
-                               |> addMetadata typeof<Auth.ListPersonalAccessTokensParameters>
-                               route "/token/revoke" (Auth.TokenRevoke configuration)
-                               |> addMetadata typeof<Auth.RevokePersonalAccessTokenParameters> ]
+                        GET
+                            [
+                                route "/me" Auth.Me
+                                route "/oidc/config" (Auth.OidcConfig configuration)
+                                |> addMetadata (AllowAnonymousAttribute())
+                                route "/login" Auth.Login |> addMetadata (AllowAnonymousAttribute())
+                                routef "/login/%s" (fun providerId -> Auth.LoginProvider providerId)
+                                |> addMetadata (AllowAnonymousAttribute())
+                                route "/logout" Auth.Logout
+                            ]
+                        POST
+                            [
+                                route "/token/create" (Auth.TokenCreate configuration)
+                                |> addMetadata typeof<Auth.CreatePersonalAccessTokenParameters>
+                                route "/token/list" (Auth.TokenList configuration)
+                                |> addMetadata typeof<Auth.ListPersonalAccessTokensParameters>
+                                route "/token/revoke" (Auth.TokenRevoke configuration)
+                                |> addMetadata typeof<Auth.RevokePersonalAccessTokenParameters>
+                            ]
                     ]
                 subRoute
                     "/reminder"
                     [
-                        POST [ route "/list" Reminder.List
-                               |> addMetadata typeof<Reminder.ListRemindersParameters>
+                        POST
+                            [
+                                route "/list" Reminder.List
+                                |> addMetadata typeof<Reminder.ListRemindersParameters>
 
-                               route "/get" Reminder.Get
-                               |> addMetadata typeof<Reminder.GetReminderParameters>
+                                route "/get" Reminder.Get |> addMetadata typeof<Reminder.GetReminderParameters>
 
-                               route "/delete" Reminder.Delete
-                               |> addMetadata typeof<Reminder.DeleteReminderParameters>
+                                route "/delete" Reminder.Delete
+                                |> addMetadata typeof<Reminder.DeleteReminderParameters>
 
-                               route "/updateTime" Reminder.UpdateTime
-                               |> addMetadata typeof<Reminder.UpdateReminderTimeParameters>
+                                route "/updateTime" Reminder.UpdateTime
+                                |> addMetadata typeof<Reminder.UpdateReminderTimeParameters>
 
-                               route "/reschedule" Reminder.Reschedule
-                               |> addMetadata typeof<Reminder.RescheduleReminderParameters>
+                                route "/reschedule" Reminder.Reschedule
+                                |> addMetadata typeof<Reminder.RescheduleReminderParameters>
 
-                               route "/create" (composeHandlers requireRepositoryWriteOrAdmin Reminder.Create)
-                               |> addMetadata typeof<Reminder.CreateReminderParameters> ]
+                                route "/create" (composeHandlers requireRepositoryWriteOrAdmin Reminder.Create)
+                                |> addMetadata typeof<Reminder.CreateReminderParameters>
+                            ]
                     ]
-                subRoute
-                    "/usage"
-                    [
-                        GET [ route "/storage" StorageUsage.GetStorage ]
-                    ]
+                subRoute "/usage" [ GET [ route "/storage" StorageUsage.GetStorage ] ]
                 subRoute
                     "/admin"
                     [
-                        POST [ route "/directory-version-size/diagnose" (composeHandlers requireSystemAdmin DirectoryVersion.DiagnoseSize)
-                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+                        POST
+                            [
+                                route "/directory-version-size/diagnose" (composeHandlers requireSystemAdmin DirectoryVersion.DiagnoseSize)
+                                |> addMetadata typeof<Repository.GetRepositoryParameters>
 
-                               route "/text-content-size/diagnose" (composeHandlers requireSystemAdmin WorkItem.DiagnoseTextContentSize)
-                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+                                route "/text-content-size/diagnose" (composeHandlers requireSystemAdmin WorkItem.DiagnoseTextContentSize)
+                                |> addMetadata typeof<Repository.GetRepositoryParameters>
 
-                               route "/artifact-size/diagnose" (composeHandlers requireSystemAdmin Artifact.DiagnoseSize)
-                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+                                route "/artifact-size/diagnose" (composeHandlers requireSystemAdmin Artifact.DiagnoseSize)
+                                |> addMetadata typeof<Repository.GetRepositoryParameters>
 
-                               route "/library-content-size/diagnose" (composeHandlers requireSystemAdmin Library.DiagnoseContentSize)
-                               |> addMetadata typeof<Repository.GetRepositoryParameters>
+                                route "/library-content-size/diagnose" (composeHandlers requireSystemAdmin Library.DiagnoseContentSize)
+                                |> addMetadata typeof<Repository.GetRepositoryParameters>
 
-                               route "/manifest-contribution/diagnose" (composeHandlers requireSystemAdmin ManifestContributionDiagnosis.Diagnose)
-                               |> addMetadata typeof<ManifestContributionDiagnosis.DiagnoseManifestContributionParameters>
+                                route "/manifest-contribution/diagnose" (composeHandlers requireSystemAdmin ManifestContributionDiagnosis.Diagnose)
+                                |> addMetadata typeof<ManifestContributionDiagnosis.DiagnoseManifestContributionParameters>
 
-                               // Without a registered body type, ValidateIds can't look up the Repository before this permission check.
-                               // The handler makes the deleted-Repository check itself.
-                               route "/manifest-contribution/compare" (composeHandlers requireSystemAdmin ManifestHolderComparison.Compare)
+                                // Without a registered body type, ValidateIds can't look up the Repository before this permission check.
+                                // The handler makes the deleted-Repository check itself.
+                                route "/manifest-contribution/compare" (composeHandlers requireSystemAdmin ManifestHolderComparison.Compare)
 
-                               route "/manifest-contribution/repair" (composeHandlers requireSystemAdmin ManifestContributionRepair.Repair)
+                                route "/manifest-contribution/repair" (composeHandlers requireSystemAdmin ManifestContributionRepair.Repair)
 #if DEBUG
-                               route "/deleteAllFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllFromCosmosDB)
-                               route "/deleteAllRemindersFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllRemindersFromCosmosDB)
+                                route "/deleteAllFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllFromCosmosDB)
+                                route "/deleteAllRemindersFromCosmosDB" (composeHandlers requireSystemAdmin Storage.DeleteAllRemindersFromCosmosDB)
 #endif
-                                ]
+                            ]
                     ]
             ]
 
@@ -2182,13 +2174,7 @@ module Application =
             globalOpenTelemetryAttributes.Add("host.name", Environment.MachineName)
             globalOpenTelemetryAttributes.Add("process.pid", Environment.ProcessId)
 
-            globalOpenTelemetryAttributes.Add(
-                "process.starttime",
-                Process
-                    .GetCurrentProcess()
-                    .StartTime.ToUniversalTime()
-                    .ToString("u")
-            )
+            globalOpenTelemetryAttributes.Add("process.starttime", Process.GetCurrentProcess().StartTime.ToUniversalTime().ToString("u"))
 
             globalOpenTelemetryAttributes.Add("process.executable.name", Process.GetCurrentProcess().ProcessName)
             globalOpenTelemetryAttributes.Add("process.runtime.version", System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription)
@@ -2221,34 +2207,22 @@ module Application =
                         .AddPrometheusExporter(fun prometheusOptions -> prometheusOptions.ScrapeEndpointPath <- "/metrics")
                     |> ignore
 
-                    if
-                        not
-                        <| String.IsNullOrWhiteSpace(azureMonitorConnectionString)
-                    then
+                    if not <| String.IsNullOrWhiteSpace(azureMonitorConnectionString) then
                         logToConsole "OpenTelemetry: Configuring Azure Monitor metrics exporter"
 
                         metricsBuilder.AddAzureMonitorMetricExporter(fun options -> options.ConnectionString <- azureMonitorConnectionString)
                         |> ignore)
                 .WithTracing(fun traceBuilder ->
-                    traceBuilder
-                        .AddAspNetCoreInstrumentation()
-                        .AddHttpClientInstrumentation()
-                        .AddSource(ManifestContributionTelemetry.InstrumentationName)
+                    traceBuilder.AddAspNetCoreInstrumentation().AddHttpClientInstrumentation().AddSource(ManifestContributionTelemetry.InstrumentationName)
                     |> ignore
 
-                    if
-                        not
-                        <| String.IsNullOrWhiteSpace(tracingOtlpEndpoint)
-                    then
+                    if not <| String.IsNullOrWhiteSpace(tracingOtlpEndpoint) then
                         logToConsole $"OpenTelemetry: Configuring OTLP exporter to {tracingOtlpEndpoint}"
 
                         traceBuilder.AddOtlpExporter(fun options -> options.Endpoint <- Uri(tracingOtlpEndpoint))
                         |> ignore
 
-                    if
-                        not
-                        <| String.IsNullOrWhiteSpace(azureMonitorConnectionString)
-                    then
+                    if not <| String.IsNullOrWhiteSpace(azureMonitorConnectionString) then
                         logToConsole "OpenTelemetry: Configuring Azure Monitor trace exporter"
 
                         traceBuilder.AddAzureMonitorTraceExporter(fun options -> options.ConnectionString <- azureMonitorConnectionString)
@@ -2267,7 +2241,7 @@ module Application =
             let hasOidc = oidcConfig |> Option.isSome
 
             let authBuilder =
-                services.AddAuthentication (fun options ->
+                services.AddAuthentication(fun options ->
                     options.DefaultScheme <- "GraceAuth"
                     options.DefaultChallengeScheme <- "GraceAuth")
 
@@ -2281,11 +2255,7 @@ module Application =
                                 fun context ->
                                     let authorization = context.Request.Headers.Authorization.ToString()
 
-                                    let testUserId =
-                                        context
-                                            .Request
-                                            .Headers[ TestAuth.UserIdHeader ]
-                                            .ToString()
+                                    let testUserId = context.Request.Headers[TestAuth.UserIdHeader].ToString()
 
                                     AuthSchemeSelection.selectScheme isTesting hasOidc authorization testUserId
                     )
@@ -2320,11 +2290,7 @@ module Application =
                 |> ignore
             | None -> ()
 
-            services.AddAuthorization (fun options ->
-                options.FallbackPolicy <-
-                    AuthorizationPolicyBuilder()
-                        .RequireAuthenticatedUser()
-                        .Build())
+            services.AddAuthorization(fun options -> options.FallbackPolicy <- AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build())
             |> ignore
 
             services.AddTransient<IClaimsTransformation, GraceClaimsTransformation>()
@@ -2333,31 +2299,26 @@ module Application =
             services.AddSingleton<IGracePermissionEvaluator, GracePermissionEvaluator>()
             |> ignore
 
-            services.AddSingleton<IBranchScopeRoleReader, BranchScopeRoleReader>()
-            |> ignore
+            services.AddSingleton<IBranchScopeRoleReader, BranchScopeRoleReader>() |> ignore
 
             services.AddSingleton<Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>>(
-                Func<IServiceProvider, Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>> (fun serviceProvider ->
+                Func<IServiceProvider, Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>>(fun serviceProvider ->
                     let evaluator = serviceProvider.GetRequiredService<IGracePermissionEvaluator>()
 
-                    let libraryAuthorizationLog =
-                        serviceProvider
-                            .GetRequiredService<ILoggerFactory>()
-                            .CreateLogger("LibraryWriteAuthorization.Server")
+                    let libraryAuthorizationLog = serviceProvider.GetRequiredService<ILoggerFactory>().CreateLogger("LibraryWriteAuthorization.Server")
 
                     // The Library actor refuses any write that is not Allowed. A check that cannot run is refused with the
                     // unavailable message, which the Library routes answer as a retryable 503.
-                    Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>> (fun repositoryId authorization _ ->
+                    Func<RepositoryId, LibraryWriteAuthorization, CancellationToken, Task<PermissionCheckResult>>(fun repositoryId authorization _ ->
                         task {
                             match!
-                                evaluator.CheckAsync
-                                    (
-                                        authorization.Principals |> Array.toList,
-                                        authorization.EffectiveClaims |> Set.ofArray,
-                                        Operation.LibraryWrite,
-                                        Resource.Repository(authorization.OwnerId, authorization.OrganizationId, repositoryId)
-                                    )
-                                with
+                                evaluator.CheckAsync(
+                                    authorization.Principals |> Array.toList,
+                                    authorization.EffectiveClaims |> Set.ofArray,
+                                    Operation.LibraryWrite,
+                                    Resource.Repository(authorization.OwnerId, authorization.OrganizationId, repositoryId)
+                                )
+                            with
                             | Decided decision -> return decision
                             | CouldNotEvaluate ex ->
                                 libraryAuthorizationLog.LogWarning(
@@ -2373,7 +2334,7 @@ module Application =
             )
             |> ignore
 
-            services.AddW3CLogging (fun options ->
+            services.AddW3CLogging(fun options ->
                 options.FileName <- "Grace.Server.log-"
 
                 let tempPath =
@@ -2388,9 +2349,7 @@ module Application =
                 .AddHostedService<CosmosWarmup>()
                 .AddGiraffe()
                 // Next line adds the Json serializer that Giraffe uses internally.
-                .AddSingleton<Json.ISerializer>(
-                    Json.Serializer(Constants.JsonSerializerOptions)
-                )
+                .AddSingleton<Json.ISerializer>(Json.Serializer(Constants.JsonSerializerOptions))
                 .AddSingleton<IPartitionKeyProvider, GracePartitionKeyProvider>()
                 .AddSingleton<IApprovalPolicySnapshotResolver, PromotionSet.ApprovalPolicySnapshotResolver>()
                 .AddRouting()
@@ -2401,13 +2360,11 @@ module Application =
                 .AddHostedService<WebhookRetryHostedService>()
                 .AddHttpLogging()
                 .AddOrleans(fun siloBuilder ->
-                    siloBuilder.Services.AddSerializer (fun serializerBuilder ->
-                        serializerBuilder.AddNodaTimeSerializers()
-                        |> ignore)
+                    siloBuilder.Services.AddSerializer(fun serializerBuilder -> serializerBuilder.AddNodaTimeSerializers() |> ignore)
                     |> ignore)
             |> ignore
 
-            services.AddSingleton<CosmosClient> (fun _ ->
+            services.AddSingleton<CosmosClient>(fun _ ->
                 let cosmosConnectionString = configuration.GetValue<string>(getConfigKey Constants.EnvironmentVariables.AzureCosmosDBConnectionString)
                 let debugEnvironment = configuration.GetValue<string>(getConfigKey Constants.EnvironmentVariables.DebugEnvironment)
                 let isLocal = String.Equals(debugEnvironment, "Local", StringComparison.OrdinalIgnoreCase)
@@ -2416,9 +2373,7 @@ module Application =
                 options.LimitToEndpoint <- false
                 options.UseSystemTextJsonSerializerWithOptions <- Grace.Actors.BranchStorage.options
 
-                if isLocal
-                   && not
-                      <| AzureEnvironment.useManagedIdentityForCosmos then
+                if isLocal && not <| AzureEnvironment.useManagedIdentityForCosmos then
                     options.LimitToEndpoint <- true
                     options.ConnectionMode <- ConnectionMode.Gateway
                     options.EnableContentResponseOnWrite <- true
@@ -2451,26 +2406,25 @@ module Application =
             let libraryTokenKey =
                 try
                     Convert.FromBase64String libraryTokenSecret
-                with
-                | :? FormatException -> invalidOp "The library token secret must be valid base64."
+                with :? FormatException ->
+                    invalidOp "The library token secret must be valid base64."
 
             if libraryTokenKey.Length < 32 then
                 invalidOp "The library token secret must decode to at least 32 bytes."
 
-            services.AddSingleton<byte array>(libraryTokenKey)
-            |> ignore
+            services.AddSingleton<byte array>(libraryTokenKey) |> ignore
 
             let isDevelopment = String.Equals(Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"), "Development", StringComparison.OrdinalIgnoreCase)
 
             let recordChanges = selectRecordChanges configuration isDevelopment isTesting
 
             services.AddSingleton<RepositoryStorageMeter.RecordChanges>(
-                Func<IServiceProvider, RepositoryStorageMeter.RecordChanges> (fun serviceProvider ->
+                Func<IServiceProvider, RepositoryStorageMeter.RecordChanges>(fun serviceProvider ->
                     recordChanges (serviceProvider.GetRequiredService<ILoggerFactory>()))
             )
             |> ignore
 
-            services.AddSingleton<IRepositoryCounterRecentResult> (fun serviceProvider ->
+            services.AddSingleton<IRepositoryCounterRecentResult>(fun serviceProvider ->
                 let redisHost = configuration.GetValue<string>(getConfigKey Constants.EnvironmentVariables.RedisHost)
 
                 let redisPort = configuration.GetValue<int>(getConfigKey Constants.EnvironmentVariables.RedisPort)
@@ -2500,15 +2454,14 @@ module Application =
                         let redisPassword = configuration[getConfigKey Constants.EnvironmentVariables.RedisPassword]
                         let encodedCaCertificate = configuration[getConfigKey Constants.EnvironmentVariables.RedisCaCertificate]
 
-                        if String.IsNullOrWhiteSpace redisUsername
-                           || String.IsNullOrWhiteSpace redisPassword
-                           || String.IsNullOrWhiteSpace encodedCaCertificate then
+                        if
+                            String.IsNullOrWhiteSpace redisUsername
+                            || String.IsNullOrWhiteSpace redisPassword
+                            || String.IsNullOrWhiteSpace encodedCaCertificate
+                        then
                             invalidOp "Redis TLS requires an ACL username, password, and custom CA certificate."
 
-                        let caCertificatePem =
-                            encodedCaCertificate
-                            |> Convert.FromBase64String
-                            |> Encoding.UTF8.GetString
+                        let caCertificatePem = encodedCaCertificate |> Convert.FromBase64String |> Encoding.UTF8.GetString
 
                         new RepositoryCounterRecentResult.RedisRepositoryCounterRecentResult(
                             redisHost,
@@ -2527,12 +2480,12 @@ module Application =
             services.AddHostedService<RepositoryCounterRecentResult.RedisRepositoryCounterRecentResultWarmup>()
             |> ignore
 
-            services.AddSingleton<IExactRelationshipStore> (fun _ ->
+            services.AddSingleton<IExactRelationshipStore>(fun _ ->
                 ManifestContributionAccounting.CosmosExactRelationshipStore(ApplicationContext.cosmosContainer) :> IExactRelationshipStore)
             |> ignore
 
             let apiVersioningBuilder =
-                services.AddApiVersioning (fun options ->
+                services.AddApiVersioning(fun options ->
                     options.ReportApiVersions <- true
                     options.DefaultApiVersion <- ApiVersion(ApiContractVersion.CurrentReleasedDate)
                     options.AssumeDefaultVersionWhenUnspecified <- true
@@ -2544,7 +2497,7 @@ module Application =
                             new MediaTypeApiVersionReader(Constants.ServerApiVersionHeaderKey)
                         ))
 
-            apiVersioningBuilder.AddApiExplorer (fun options ->
+            apiVersioningBuilder.AddApiExplorer(fun options ->
                 // add the versioned api explorer, which also adds IApiVersionDescriptionProvider service
                 // note: the specified format code will format the version as "'v'major[.minor][-status]"
                 options.GroupNameFormat <- "'v'VVV"
@@ -2571,7 +2524,7 @@ module Application =
             services.AddSingleton<ReviewModels.IReviewModelProvider>(fun _ -> ReviewModels.createProvider configuration)
             |> ignore
 
-            services.AddSingleton<Grace.Types.PromotionSetConflictModel.IConflictResolutionModelProvider> (fun _ ->
+            services.AddSingleton<Grace.Types.PromotionSetConflictModel.IConflictResolutionModelProvider>(fun _ ->
                 Grace.Types.PromotionSetConflictModel.createProvider configuration)
             |> ignore
 
@@ -2582,7 +2535,8 @@ module Application =
 
         /// Builds the ASP.NET Core middleware and endpoint pipeline for Grace Server.
         member _.Configure(app: IApplicationBuilder, env: IWebHostEnvironment) =
-            if env.IsDevelopment() then app.UseDeveloperExceptionPage() |> ignore
+            if env.IsDevelopment() then
+                app.UseDeveloperExceptionPage() |> ignore
 
             app
                 .UseMiddleware<HttpSecurityHeadersMiddleware>()
@@ -2597,9 +2551,10 @@ module Application =
                 .UseMiddleware<LogAuthorizationFailureMiddleware>()
                 .UseAuthorization()
                 .Use(
-                    Func<HttpContext, RequestDelegate, Task> (fun (context: HttpContext) (next: RequestDelegate) ->
+                    Func<HttpContext, RequestDelegate, Task>(fun (context: HttpContext) (next: RequestDelegate) ->
                         task {
-                            let gateDecision = MetricsAuthorization.decideBeforePermissionCheck context.Request.Path (PrincipalMapper.tryGetUserId context.User)
+                            let gateDecision =
+                                MetricsAuthorization.decideBeforePermissionCheck context.Request.Path (PrincipalMapper.tryGetUserId context.User)
 
                             match gateDecision with
                             | PassThrough -> return! next.Invoke(context)
@@ -2620,11 +2575,11 @@ module Application =
 
                                     match finalDecision with
                                     | PassThrough -> return! next.Invoke(context)
-                                    | RejectRequest (statusCode, message) ->
+                                    | RejectRequest(statusCode, message) ->
                                         context.Response.StatusCode <- statusCode
                                         do! context.Response.WriteAsync(message)
                                     | RequirePermissionCheck -> invalidOp "Metrics authorization produced an unexpected repeated permission check."
-                            | RejectRequest (statusCode, message) ->
+                            | RejectRequest(statusCode, message) ->
                                 context.Response.StatusCode <- statusCode
                                 do! context.Response.WriteAsync(message)
                         }
@@ -2633,25 +2588,19 @@ module Application =
                 .UseStatusCodePages()
                 .UseMiddleware<ValidateIdsMiddleware>()
                 // A handler that lets a failure escape still answers the retryable 503 when a visibility check could not run.
-                .Use(
-                    AuthorizationMiddleware.answerUnavailableVisibilityChecks
-                )
+                .Use(AuthorizationMiddleware.answerUnavailableVisibilityChecks)
                 .UseEndpoints(fun endpointBuilder ->
                     // Add Giraffe (Web API) endpoints
                     endpointBuilder.MapGiraffeEndpoints(endpoints)
 
                     // Add Prometheus scraping endpoint
-                    endpointBuilder.MapPrometheusScrapingEndpoint()
-                    |> ignore
+                    endpointBuilder.MapPrometheusScrapingEndpoint() |> ignore
 
                     // Add SignalR hub endpoints
-                    endpointBuilder.MapHub<Notification.NotificationHub>("/notifications")
-                    |> ignore)
+                    endpointBuilder.MapHub<Notification.NotificationHub>("/notifications") |> ignore)
 
                 // If we get here, we didn't find a route.
-                .UseGiraffe(
-                    notFoundHandler
-                )
+                .UseGiraffe(notFoundHandler)
 
             // Set the global ApplicationContext.
             ApplicationContext.serviceProvider <- app.ApplicationServices
