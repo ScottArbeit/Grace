@@ -53,7 +53,7 @@ type ReminderDeliveryFixture() =
     let sessionEvents =
         StoredGrainDocument<List<UploadSessionEvent>>(
             (fun events -> box (ActorTestHarness.toCosmosGrainDocument events)),
-            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> document)),
+            (fun document -> ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>>(unbox<string> document)),
             (fun () -> List<UploadSessionEvent>())
         )
 
@@ -61,7 +61,7 @@ type ReminderDeliveryFixture() =
     let factory = ref Unchecked.defaultof<IGrainFactory>
 
     let grainContext (grainId: GrainId) =
-        ActorTestHarness.dispatchProxy<IGrainContext> (fun methodInfo _ ->
+        ActorTestHarness.dispatchProxy<IGrainContext>(fun methodInfo _ ->
             match methodInfo.Name with
             | "get_GrainId" -> box grainId
             | name -> failwith $"Unexpected grain context call {name}.")
@@ -69,8 +69,8 @@ type ReminderDeliveryFixture() =
     let invoke (methodInfo: MethodInfo) (target: obj) (arguments: obj array) =
         try
             methodInfo.Invoke(target, arguments)
-        with
-        | :? TargetInvocationException as ex when not (isNull ex.InnerException) -> raise ex.InnerException
+        with :? TargetInvocationException as ex when not (isNull ex.InnerException) ->
+            raise ex.InnerException
 
     let reminderDocument reminderId =
         match reminderDocuments.TryGetValue reminderId with
@@ -103,9 +103,7 @@ type ReminderDeliveryFixture() =
                 factory.Value
                 ignore
 
-            (grain.OnActivateAsync CancellationToken.None)
-                .GetAwaiter()
-                .GetResult()
+            (grain.OnActivateAsync CancellationToken.None).GetAwaiter().GetResult()
 
             reminderGrains[reminderId] <- grain
             grain
@@ -114,29 +112,24 @@ type ReminderDeliveryFixture() =
     let reminderReference (reminderId: ReminderId) =
         let context = grainContext (GrainId.Create(GrainType.Create("reminder"), GrainIdKeyExtensions.CreateGuidKey(reminderId)))
 
-        ActorTestHarness.dispatchProxy<IGatedReminderActor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<IGatedReminderActor>(fun methodInfo arguments ->
             if methodInfo.Name = "get_GrainContext" then
                 box context
             else
                 calls.Add($"Reminder.{methodInfo.Name}")
 
-                Interlocked.Increment(&reminderCallsRunning)
-                |> ignore
+                Interlocked.Increment(&reminderCallsRunning) |> ignore
 
                 let result = invoke methodInfo (reminderGrain reminderId) arguments
 
                 match result with
                 | :? Task as running ->
                     running.ContinueWith(
-                        (fun (_: Task) ->
-                            Interlocked.Decrement(&reminderCallsRunning)
-                            |> ignore),
+                        (fun (_: Task) -> Interlocked.Decrement(&reminderCallsRunning) |> ignore),
                         TaskContinuationOptions.ExecuteSynchronously
                     )
                     |> ignore
-                | _ ->
-                    Interlocked.Decrement(&reminderCallsRunning)
-                    |> ignore
+                | _ -> Interlocked.Decrement(&reminderCallsRunning) |> ignore
 
                 if methodInfo.Name = "Remind" then
                     // The Reminder grain's turn has ended; a call queued behind it runs before the caller's next call.
@@ -157,7 +150,7 @@ type ReminderDeliveryFixture() =
     let directoryVersionReference (directoryVersionId: Guid) =
         let context = grainContext (GrainId.Create(GrainType.Create("directoryversion"), GrainIdKeyExtensions.CreateGuidKey(directoryVersionId)))
 
-        ActorTestHarness.dispatchProxy<IRecordedDirectoryVersionActor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<IRecordedDirectoryVersionActor>(fun methodInfo arguments ->
             match methodInfo.Name with
             | "get_GrainContext" -> box context
             | "ReceiveReminderAsync" ->
@@ -174,7 +167,7 @@ type ReminderDeliveryFixture() =
     let sessionReference =
         let context = grainContext sessionGrainId
 
-        ActorTestHarness.dispatchProxy<IRecordedUploadSessionActor> (fun methodInfo arguments ->
+        ActorTestHarness.dispatchProxy<IRecordedUploadSessionActor>(fun methodInfo arguments ->
             if methodInfo.Name = "get_GrainContext" then
                 box context
             else
@@ -240,7 +233,7 @@ type ReminderDeliveryFixture() =
     member _.StoredSession =
         match sessionEvents.Document with
         | Some document ->
-            (ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>> (unbox<string> document))
+            (ActorTestHarness.fromCosmosGrainDocument<List<UploadSessionEvent>>(unbox<string> document))
             |> Seq.fold (fun dto event -> UploadSessionDto.UpdateDto event dto) UploadSessionDto.Default
         | None -> UploadSessionDto.Default
 
@@ -324,11 +317,7 @@ type ReminderDeliveryFixture() =
     /// Stores a Reminder for this session directly, as a scheduled Reminder would be.
     member _.StoreReminder(reminder: ReminderDto) =
         task {
-            do!
-                (reminderGrain reminder.ReminderId :> IReminderActor)
-                    .Create
-                    reminder
-                    "store"
+            do! (reminderGrain reminder.ReminderId :> IReminderActor).Create reminder "store"
 
             return reminder.ReminderId
         }
@@ -368,8 +357,8 @@ type ReminderDeliveryTests() =
                 try
                     do! fixture.Start()
                     Assert.Fail "Start succeeded without writing its Reminder"
-                with
-                | :? System.IO.IOException as e -> Assert.That(e.Message, Is.EqualTo "start reminder")
+                with :? System.IO.IOException as e ->
+                    Assert.That(e.Message, Is.EqualTo "start reminder")
 
                 Assert.That(fixture.SessionWrites, Is.Zero)
                 document.BeforeCommit <- ignore
@@ -403,8 +392,8 @@ type ReminderDeliveryTests() =
                 try
                     do! fixture.Start()
                     Assert.Fail "Expected interrupted session write"
-                with
-                | :? System.IO.IOException as error -> Assert.That(error.Message, Is.EqualTo "start write")
+                with :? System.IO.IOException as error ->
+                    Assert.That(error.Message, Is.EqualTo "start write")
 
                 fixture.SessionDocument.AfterCommit <- ignore
                 fixture.SessionDocument.BeforeCommit <- ignore
@@ -461,8 +450,8 @@ type ReminderDeliveryTests() =
                     try
                         let! _ = deliver ()
                         Assert.Fail "Expected interrupted expiry write"
-                    with
-                    | :? System.IO.IOException as e -> Assert.That(e.Message, Is.EqualTo "expiry write")
+                    with :? System.IO.IOException as e ->
+                        Assert.That(e.Message, Is.EqualTo "expiry write")
 
                     fixture.SessionDocument.BeforeCommit <- ignore
                     fixture.SessionDocument.AfterCommit <- ignore
@@ -536,8 +525,8 @@ type ReminderDeliveryTests() =
                 try
                     let! _ = fixture.Read()
                     Assert.Fail "Expected a failed Reminder write"
-                with
-                | :? System.IO.IOException as e -> Assert.That(e.Message, Is.EqualTo "schedule")
+                with :? System.IO.IOException as e ->
+                    Assert.That(e.Message, Is.EqualTo "schedule")
 
                 document.BeforeCommit <- ignore
                 document.AfterCommit <- ignore
@@ -632,32 +621,25 @@ type ReminderDeliveryTests() =
                 let! result = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(sprintf "%A" result, Is.EqualTo(sprintf "%A" (Ok(): Result<unit, GraceError>)), "The session answers Ok")
 
                         Assert.That(
                             fixture.Calls,
-                            Is.EqualTo [| "Reminder.Get"
-                                          "UploadSession.ReceiveReminderAsync (Reminder calls running: 0)"
-                                          "Reminder.DeleteIfUnchanged" |],
+                            Is.EqualTo
+                                [|
+                                    "Reminder.Get"
+                                    "UploadSession.ReceiveReminderAsync (Reminder calls running: 0)"
+                                    "Reminder.DeleteIfUnchanged"
+                                |],
                             "Read the Reminder, hand it to the session with no Reminder call running, then delete it if unchanged"
                         )
 
                         Assert.That(reminderDocument.Writes - reminderWritesBefore, Is.Zero, "The delivery writes no Reminder")
 
-                        Assert.That(
-                            reminderDocument.ClearAttempts
-                            - reminderClearsBefore,
-                            Is.EqualTo 1,
-                            "The delivery clears the Reminder once"
-                        )
+                        Assert.That(reminderDocument.ClearAttempts - reminderClearsBefore, Is.EqualTo 1, "The delivery clears the Reminder once")
 
-                        Assert.That(
-                            fixture.ReminderReads reminderId
-                            - reminderReadsBefore,
-                            Is.Zero,
-                            "The delivery reloads no Reminder"
-                        )
+                        Assert.That(fixture.ReminderReads reminderId - reminderReadsBefore, Is.Zero, "The delivery reloads no Reminder")
 
                         Assert.That(reminderDocument.Document, Is.EqualTo(None: obj option), "The Reminder is deleted")
                         Assert.That(fixture.SessionWrites - sessionWritesBefore, Is.EqualTo 2, "The session's usual cleanup writes")
@@ -705,13 +687,16 @@ type ReminderDeliveryTests() =
                 let! result = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(Result.isError result, Is.True, "The session refuses the cleanup")
 
                         Assert.That(
                             fixture.Calls,
-                            Is.EqualTo [| "Reminder.Get"
-                                          "UploadSession.ReceiveReminderAsync (Reminder calls running: 0)" |],
+                            Is.EqualTo
+                                [|
+                                    "Reminder.Get"
+                                    "UploadSession.ReceiveReminderAsync (Reminder calls running: 0)"
+                                |],
                             "Read the Reminder and hand it to the session; nothing deletes it"
                         )
 
@@ -763,11 +748,7 @@ type ReminderDeliveryTests() =
                 fixture.AdvanceTo fixture.StoredSession.CleanupReminderScheduledAt.Value
                 let reminderDocument = fixture.ReminderDocuments[reminderId]
 
-                let rescheduledTo =
-                    SystemClock
-                        .Instance
-                        .GetCurrentInstant()
-                        .Plus(Duration.FromHours 1.0)
+                let rescheduledTo = SystemClock.Instance.GetCurrentInstant().Plus(Duration.FromHours 1.0)
 
                 fixture.WhileSessionHandles <-
                     fun () ->
@@ -786,15 +767,13 @@ type ReminderDeliveryTests() =
                 let! result = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(sprintf "%A" result, Is.EqualTo(sprintf "%A" (Ok(): Result<unit, GraceError>)), "The session answers Ok")
 
                         Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The delivered cleanup ran")
 
                         Assert.That(
-                            (reminderDocument.Writes - reminderWritesBefore,
-                             reminderDocument.ClearAttempts
-                             - reminderClearsBefore),
+                            (reminderDocument.Writes - reminderWritesBefore, reminderDocument.ClearAttempts - reminderClearsBefore),
                             Is.EqualTo((1, 1)),
                             "Only the reschedule's own delete and write; the delivery clears nothing"
                         )
@@ -832,8 +811,8 @@ type ReminderDeliveryTests() =
                         try
                             let! result = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
                             return Choice1Of2 result
-                        with
-                        | ex -> return Choice2Of2 ex
+                        with ex ->
+                            return Choice2Of2 ex
                     }
 
                 let deliveryCalls = fixture.Calls
@@ -843,12 +822,12 @@ type ReminderDeliveryTests() =
                         try
                             let! deleted = fixture.Reminder(reminderId).DeleteIfUnchanged delivered "direct"
                             return Choice1Of2 deleted
-                        with
-                        | ex -> return Choice2Of2 ex
+                        with ex ->
+                            return Choice2Of2 ex
                     }
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(
                             (match delivery with
                              | Choice2Of2 _ -> true
@@ -859,9 +838,12 @@ type ReminderDeliveryTests() =
 
                         Assert.That(
                             deliveryCalls,
-                            Is.EqualTo [| "Reminder.Get"
-                                          "UploadSession.ReceiveReminderAsync (Reminder calls running: 0)"
-                                          "Reminder.DeleteIfUnchanged" |],
+                            Is.EqualTo
+                                [|
+                                    "Reminder.Get"
+                                    "UploadSession.ReceiveReminderAsync (Reminder calls running: 0)"
+                                    "Reminder.DeleteIfUnchanged"
+                                |],
                             "Nothing else deletes the Reminder"
                         )
 
@@ -876,7 +858,11 @@ type ReminderDeliveryTests() =
                         Assert.That(reminderDocument.ClearAttempts - clearsBefore, Is.EqualTo 2, "One rejected clear per attempt")
                         Assert.That(reminderDocument.Document, Is.EqualTo storedBefore, "The Reminder stays stored, unchanged, for the next pass")
 
-                        Assert.That(fixture.StoredSession.LifecycleState, Is.EqualTo UploadSessionLifecycleState.StateDeleted, "The session cleanup itself ran"))
+                        Assert.That(
+                            fixture.StoredSession.LifecycleState,
+                            Is.EqualTo UploadSessionLifecycleState.StateDeleted,
+                            "The session cleanup itself ran"
+                        ))
                 )
             })
 
@@ -909,9 +895,7 @@ type ReminderDeliveryTests() =
 
                 let document = fixture.ReminderDocuments[reminderId]
 
-                let stored () =
-                    document.Document
-                    |> Option.map (fun stored -> unbox<ReminderDto> stored)
+                let stored () = document.Document |> Option.map (fun stored -> unbox<ReminderDto> stored)
 
                 if storedCreatedAt = "stored-later" then
                     match stored () with
@@ -947,7 +931,7 @@ type ReminderDeliveryTests() =
                 let ok = sprintf "%A" (Ok(): Result<unit, GraceError>)
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(sprintf "%A" firstResult, Is.EqualTo ok, "The DirectoryVersion keeps itself and answers Ok")
 
                         Assert.That(
@@ -988,7 +972,8 @@ type ReminderDeliveryTests() =
                 CorrelationId = "accounting"
                 State =
                     ReminderState.DirectoryVersionPhysicalDeletion(
-                        { DeleteReason = "Accounting removed a late reference-root edge."; CorrelationId = "accounting"; ReclaimPosition = 0 }: Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
+                        { DeleteReason = "Accounting removed a late reference-root edge."; CorrelationId = "accounting"; ReclaimPosition = 0 }
+                        : Grace.Types.DirectoryVersion.PhysicalDeletionReminderState
                     )
             }
 
@@ -1014,7 +999,7 @@ type ReminderDeliveryTests() =
                 .Reminder
 
         Assert.Multiple(
-            Action (fun () ->
+            Action(fun () ->
                 Assert.That(roundTrip stored, Is.EqualTo stored, "The stored reminder equals itself after a round trip")
                 Assert.That(roundTrip replacement, Is.EqualTo replacement, "The replacement equals itself after a round trip")
                 Assert.That(roundTrip replacement, Is.Not.EqualTo(roundTrip stored), "The replacement never equals the stored reminder")
@@ -1096,7 +1081,7 @@ type ReminderDeliveryTests() =
                 let! _, _, fourthCalls, _, _ = deliver ()
 
                 Assert.Multiple(
-                    Action (fun () ->
+                    Action(fun () ->
                         Assert.That(Result.isError firstResult, Is.True, "A reclaim that stops at its limit answers a retryable error")
                         Assert.That(firstCalls, Does.Contain "DirectoryVersion.ReceiveReminderAsync (position 0)", "The first delivery starts at 0")
                         Assert.That(position afterFirst, Is.EqualTo 100, "The deferral saves the next position")
@@ -1130,9 +1115,7 @@ type ReminderBatchSizeSetting() =
         if not (isNull configured) then
             settings.Add("grace:reminder:batch:size", configured)
 
-        ConfigurationBuilder()
-            .AddInMemoryCollection(settings)
-            .Build()
+        ConfigurationBuilder().AddInMemoryCollection(settings).Build()
         |> Grace.Server.ReminderService.getReminderBatchSize
 
     /// Unset or blank uses 1,000. A positive whole number is used as given.

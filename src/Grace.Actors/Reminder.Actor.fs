@@ -40,16 +40,18 @@ module Reminder =
     let private persistReminderWith overwrite recordExists (writeState: unit -> Task) (reminderState: ReminderWrapper) (requestedReminder: ReminderDto) =
         task {
             let reminder =
-                if overwrite
-                   || (not recordExists
-                       && reminderState.Reminder.ReminderId = ReminderId.Empty) then
+                if
+                    overwrite
+                    || (not recordExists && reminderState.Reminder.ReminderId = ReminderId.Empty)
+                then
                     requestedReminder
                 else
                     reminderState.Reminder
 
             reminderState.Reminder <- reminder
 
-            if overwrite || not recordExists then do! writeState ()
+            if overwrite || not recordExists then
+                do! writeState ()
 
             return reminder
         }
@@ -71,22 +73,14 @@ module Reminder =
     let internal heldExpiryError (heldUntil: Instant) correlationId =
         (GraceError.Create "The Reference is kept because its Repository was deleted; its expiry is due later." correlationId)
             .enhance(HeldUntilProperty, NodaTime.Text.InstantPattern.ExtendedIso.Format heldUntil)
-            .enhance ("IsRetryable", "true")
+            .enhance("IsRetryable", "true")
 
     /// Reads the time a held expiry's answer says its reminder is due again.
     let private heldUntil (result: Result<unit, GraceError>) =
         match result with
         | Error error ->
             match error.Properties.TryGetValue HeldUntilProperty with
-            | true, value ->
-                Some(
-                    NodaTime
-                        .Text
-                        .InstantPattern
-                        .ExtendedIso
-                        .Parse(string value)
-                        .GetValueOrThrow()
-                )
+            | true, value -> Some(NodaTime.Text.InstantPattern.ExtendedIso.Parse(string value).GetValueOrThrow())
             | _ -> None
         | Ok _ -> None
 
@@ -161,8 +155,8 @@ module Reminder =
                             try
                                 do! reminderState.ReadStateAsync()
                                 return None
-                            with
-                            | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                            with ex ->
+                                return Some(ExceptionDispatchInfo.Capture ex)
                         }
 
                     match reloadFailure with
@@ -201,8 +195,7 @@ module Reminder =
                     )
 
                     return reminder
-                with
-                | ex ->
+                with ex ->
                     log.LogError(
                         ex,
                         "{CurrentInstant}: Node: {HostName}; CorrelationId: {CorrelationId}; Error persisting reminder {ReminderId}. Actor {ActorName}||{ActorId}.",
@@ -239,8 +232,8 @@ module Reminder =
                                         try
                                             do! reminderState.WriteStateAsync()
                                             return None
-                                        with
-                                        | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                                        with ex ->
+                                            return Some(ExceptionDispatchInfo.Capture ex)
                                     }
 
                                 match writeFailure with
@@ -256,8 +249,8 @@ module Reminder =
                                             try
                                                 do! this.EnsurePersistedStateIsCurrentAsync()
                                                 return true
-                                            with
-                                            | _ -> return false
+                                            with _ ->
+                                                return false
                                         }
 
                                     writeFailure.Throw()
@@ -339,8 +332,7 @@ module Reminder =
                             invalidOp $"Storage still reports Reminder {reminderDto.ReminderId} after deletion."
 
                         return ()
-                    with
-                    | ex ->
+                    with ex ->
                         log.LogError(
                             "{CurrentInstant}:  Node: {HostName}; CorrelationId: {CorrelationId}; Error deleting reminder {ReminderId}. Actor {ActorName}||{ActorId}. {ExceptionDetails}",
                             getCurrentInstantExtended (),
@@ -365,15 +357,14 @@ module Reminder =
                     this.correlationId <- correlationId
                     do! this.EnsurePersistedStateIsCurrentAsync()
 
-                    if reminderState.RecordExists
-                       && reminderState.State.Reminder = delivered then
+                    if reminderState.RecordExists && reminderState.State.Reminder = delivered then
                         let! clearFailure =
                             task {
                                 try
                                     do! reminderState.ClearStateAsync()
                                     return None
-                                with
-                                | ex -> return Some(ExceptionDispatchInfo.Capture ex)
+                                with ex ->
+                                    return Some(ExceptionDispatchInfo.Capture ex)
                             }
 
                         match clearFailure with
@@ -537,6 +528,6 @@ module Reminder =
                             Error(
                                 (GraceError.Create "Failed to execute reminder." correlationId)
                                     .enhance("reminder", (serialize reminderDto))
-                                    .enhance ("exception", $"{ExceptionResponse.Create ex}")
+                                    .enhance("exception", $"{ExceptionResponse.Create ex}")
                             )
                 }

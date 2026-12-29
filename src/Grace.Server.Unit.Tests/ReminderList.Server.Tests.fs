@@ -54,19 +54,13 @@ type ReminderListTests() =
         ]
 
     /// The names of these reminders, in order.
-    let names (reminders: ReminderDto seq) =
-        reminders
-        |> Seq.map (fun reminder -> reminder.ActorId)
-        |> String.concat " "
+    let names (reminders: ReminderDto seq) = reminders |> Seq.map (fun reminder -> reminder.ActorId) |> String.concat " "
 
     /// A reminder's ReminderTime as Cosmos DB stores it.
     let storedText (reminder: ReminderDto) =
         use document = JsonDocument.Parse(JsonSerializer.Serialize(reminder, Constants.JsonSerializerOptions))
 
-        document
-            .RootElement
-            .GetProperty("ReminderTime")
-            .GetString()
+        document.RootElement.GetProperty("ReminderTime").GetString()
 
     /// The left side of a due condition that Cosmos DB can look up in its index.
     let indexed = "c.State.Reminder.ReminderTime"
@@ -144,7 +138,7 @@ type ReminderListTests() =
                                 Grace.Actors.Context.setCosmosContainer container
                                 let context = EntityNotFoundAnswers.createContext []
 
-                                context.Items[ nameof GraceIds ] <-
+                                context.Items[nameof GraceIds] <-
                                     { GraceIds.Default with
                                         OwnerId = ownerId
                                         OwnerIdString = string ownerId
@@ -172,8 +166,7 @@ type ReminderListTests() =
     let returned (written: WrittenAnswer) =
         Assert.That(written.Status, Is.EqualTo 200, written.Body)
 
-        (deserialize<GraceReturnValue<ReminderDto array>> written.Body)
-            .ReturnValue
+        (deserialize<GraceReturnValue<ReminderDto array>> written.Body).ReturnValue
         |> names
 
     /// Runs a manual Reminder command against the same simulated documents used for delivery.
@@ -223,8 +216,7 @@ type ReminderListTests() =
                 if text = "" then
                     fallback
                 else
-                    (InstantPattern.ExtendedIso.Parse text)
-                        .Value.ToUnixTimeSeconds()
+                    (InstantPattern.ExtendedIso.Parse text).Value.ToUnixTimeSeconds()
 
             let expectedFromIndex =
                 stored
@@ -287,10 +279,7 @@ type ReminderListTests() =
         task {
             let failure: Result<obj array, exn> = Error(CosmosException("made-up failure", Net.HttpStatusCode.ServiceUnavailable, 0, "1696", 0.0))
 
-            let! written, container =
-                list 100 "" "" (fun _ ->
-                    List.replicate pagesBeforeFailure (page stored)
-                    @ [ failure ])
+            let! written, container = list 100 "" "" (fun _ -> List.replicate pagesBeforeFailure (page stored) @ [ failure ])
 
             Assert.That(container.PagesRead, Is.EqualTo(pagesBeforeFailure + 1))
             Assert.That(written.Status, Is.EqualTo 500, written.Body)

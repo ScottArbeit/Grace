@@ -65,7 +65,7 @@ module Reminder =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result200Ok graceReturnValue
                 else
@@ -77,11 +77,10 @@ module Reminder =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with
-            | ex ->
+            with ex ->
                 log.LogError(
                     ex,
                     "{CurrentInstant}: Exception in Reminder.Server.processQuery; Path: {path}; CorrelationId: {correlationId}.",
@@ -96,7 +95,7 @@ module Reminder =
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return! context |> result500ServerError graceError
         }
@@ -128,7 +127,7 @@ module Reminder =
                                 .enhance(nameof OwnerId, graceIds.OwnerId)
                                 .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                 .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
 
                         return! context |> result200Ok graceReturnValue
                     | Error errorMessage ->
@@ -138,7 +137,7 @@ module Reminder =
                                 .enhance(nameof OwnerId, graceIds.OwnerId)
                                 .enhance(nameof OrganizationId, graceIds.OrganizationId)
                                 .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                                .enhance ("Path", context.Request.Path.Value)
+                                .enhance("Path", context.Request.Path.Value)
 
                         return! context |> result400BadRequest graceError
                 else
@@ -150,11 +149,10 @@ module Reminder =
                             .enhance(nameof OwnerId, graceIds.OwnerId)
                             .enhance(nameof OrganizationId, graceIds.OrganizationId)
                             .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                            .enhance ("Path", context.Request.Path.Value)
+                            .enhance("Path", context.Request.Path.Value)
 
                     return! context |> result400BadRequest graceError
-            with
-            | ex ->
+            with ex ->
                 log.LogError(
                     ex,
                     "{CurrentInstant}: Exception in Reminder.Server.processCommand; Path: {path}; CorrelationId: {correlationId}.",
@@ -169,7 +167,7 @@ module Reminder =
                         .enhance(nameof OwnerId, graceIds.OwnerId)
                         .enhance(nameof OrganizationId, graceIds.OrganizationId)
                         .enhance(nameof RepositoryId, graceIds.RepositoryId)
-                        .enhance ("Path", context.Request.Path.Value)
+                        .enhance("Path", context.Request.Path.Value)
 
                 return! context |> result500ServerError graceError
         }
@@ -253,8 +251,7 @@ module Reminder =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -282,10 +279,7 @@ module Reminder =
 
                 try
                     /// Implements validations for the server request pipeline.
-                    let validations (parameters: GetReminderParameters) =
-                        [|
-                            String.isNotEmpty parameters.ReminderId ReminderIdIsRequired
-                        |]
+                    let validations (parameters: GetReminderParameters) = [| String.isNotEmpty parameters.ReminderId ReminderIdIsRequired |]
 
                     /// Implements query for the server request pipeline.
                     let query (context: HttpContext) (parameters: GetReminderParameters) =
@@ -316,8 +310,7 @@ module Reminder =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -344,10 +337,7 @@ module Reminder =
 
                 try
                     /// Implements validations for the server request pipeline.
-                    let validations (parameters: DeleteReminderParameters) =
-                        [|
-                            String.isNotEmpty parameters.ReminderId ReminderIdIsRequired
-                        |]
+                    let validations (parameters: DeleteReminderParameters) = [| String.isNotEmpty parameters.ReminderId ReminderIdIsRequired |]
 
                     /// Implements command for the server request pipeline.
                     let command (context: HttpContext) (parameters: DeleteReminderParameters) =
@@ -358,7 +348,7 @@ module Reminder =
 
                             return
                                 match result with
-                                | Ok () -> Ok "Reminder deleted successfully."
+                                | Ok() -> Ok "Reminder deleted successfully."
                                 | Error msg -> Error msg
                         }
 
@@ -378,8 +368,7 @@ module Reminder =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -455,8 +444,7 @@ module Reminder =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -499,8 +487,8 @@ module Reminder =
                     | _ -> None
                 else
                     None
-            with
-            | _ -> None
+            with _ ->
+                None
 
     /// Reschedules a reminder relative to now.
     let Reschedule: HttpHandler =
@@ -558,8 +546,7 @@ module Reminder =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
@@ -648,8 +635,7 @@ module Reminder =
                     )
 
                     return result
-                with
-                | ex ->
+                with ex ->
                     let duration_ms = getDurationRightAligned_ms startTime
 
                     log.LogError(
