@@ -247,6 +247,7 @@ module WorkingDirectoryUpdateWatchTests =
                 File.WriteAllBytes(fullPath, bytes)
                 trackedFile path bytes (File.GetLastWriteTimeUtc(fullPath))
 
+            configuration.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
             let files = [| write "child.txt" "local"; write "parent.txt" "promoted" |]
             let merged, mergedRoot = rootStatus configuration (Guid.NewGuid()) files
 
@@ -280,6 +281,12 @@ module WorkingDirectoryUpdateWatchTests =
 
                 let after = write "after.txt" "after rebase"
                 let saved = Dictionary<DirectoryVersionId, DirectoryVersion>()
+
+                let savedRoot =
+                    Services.applyUploadedFileVersionsToDirectoryVersions Array.empty [| mergedRoot |]
+                    |> Seq.exactlyOne
+
+                saved.Add(savedRoot.DirectoryVersionId, savedRoot)
                 let requests = ResizeArray<Grace.Shared.Parameters.Branch.CreateReferenceParameters>()
 
                 /// Records the DirectoryVersions sent for storage. A healthy save needs no recovery.
@@ -301,11 +308,7 @@ module WorkingDirectoryUpdateWatchTests =
                 let readTree (id: DirectoryVersionId) _ =
                     Assert.That(id, Is.EqualTo(merged.RootDirectoryId))
 
-                    let tree =
-                        Services.applyUploadedFileVersionsToDirectoryVersions Array.empty [| mergedRoot |]
-                        |> Seq.toArray
-
-                    Task.FromResult(Ok tree)
+                    Task.FromResult(Ok [| savedRoot |])
 
                 /// Supplies the successful SDK reply without dispatching the command.
                 let reply value = Task.FromResult(Ok(GraceReturnValue.Create value "post-rebase"))
