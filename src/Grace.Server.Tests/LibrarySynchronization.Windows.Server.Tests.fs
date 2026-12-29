@@ -5615,6 +5615,7 @@ module LibrarySynchronizationWindowsServerTests =
       TestCase(false, true, "pull");
       TestCase(true, false, "pull");
       TestCase(true, true, "pull");
+      TestCase(false, false, "reuse");
       TestCase(true, false, "retry")>]
     let DeletedLocationCreation (nested: bool) (emptyDirectory: bool) (scenario: string) =
         task {
@@ -5624,6 +5625,14 @@ module LibrarySynchronizationWindowsServerTests =
             let! copyA, copyB, repositoryId, createdProxy = enableCopiesAsync "deleted-location"
             use proxy = createdProxy
             let! originals, relative = deleteLocationAsync copyA copyB repositoryId proxy nested
+
+            // A replacement directory owns the name, but B still submits against the deleted directory's ID.
+            let! destination =
+                if scenario = "reuse" then
+                    occupyDirectoryAsync repositoryId { Kind = "root"; LibraryPath = Some "Library"; ItemId = None } relative
+                else
+                    Task.FromResult(Array.last originals)
+
             let childName = if emptyDirectory then "Empty" else "new.txt"
             let child = $"{relative}/{childName}"
             let path = Path.Combine(copyB, "Library", child)
@@ -5636,27 +5645,27 @@ module LibrarySynchronizationWindowsServerTests =
                 else
                     File.WriteAllText(path, text)
 
-            let observed = ConcurrentQueue<Guid array * bool>()
+            let observed = ConcurrentQueue<LibraryItemDto array * string * int * bool>()
 
-            if scenario = "pull" then
-                proxy.BeforeNextChangesGet(save)
+            /// Observe B's applied cursor before any pull can deliver A's deletes.
+            let cursor () = (Grace.CLI.LibraryLocalState.readRepository (localDb copyB) repositoryId).Value.AppliedCursor
+            let staleCursor = cursor ()
+            let priorPulls = proxy.RequestedCursors.Length
 
-                proxy.BeforeNextSubmit(fun () ->
-                    let deleted =
-                        Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
-                        |> Array.filter (fun item -> item.Tombstone.IsSome)
-                        |> Array.map (fun item -> item.ItemId)
+            if scenario = "pull" then proxy.BeforeNextChangesGet(save) else save ()
 
-                    let kept =
-                        if emptyDirectory then
-                            Directory.Exists(path)
-                        else
-                            File.Exists(path) && File.ReadAllText(path) = text
+            proxy.BeforeNextSubmit(fun () ->
+                let items = Grace.CLI.LibraryLocalState.readItems (localDb copyB) repositoryId
 
-                    observed.Enqueue((deleted, kept))
-                    Task.CompletedTask)
-            else
-                save ()
+                let kept =
+                    if emptyDirectory then
+                        Directory.Exists(path)
+                        && Directory.EnumerateFileSystemEntries(path) |> Seq.isEmpty
+                    else
+                        File.Exists(path) && File.ReadAllText(path) = text
+
+                observed.Enqueue((items, cursor (), proxy.RequestedCursors.Length - priorPulls, kept))
+                Task.CompletedTask)
 
             if scenario = "retry" then
                 do! recoverBlockedCreateAsync copyB repositoryId proxy
@@ -5665,11 +5674,18 @@ module LibrarySynchronizationWindowsServerTests =
                 ()
 
             let ids = originals |> Array.map (fun item -> item.ItemId)
+            let items, atSubmit, pulls, kept = observed.ToArray() |> Array.exactlyOne
+            Assert.That(kept, Is.True)
+            Assert.That(items |> Array.map (fun item -> item.ItemId), Is.EquivalentTo ids)
 
             if scenario = "pull" then
-                let deleted, kept = observed.ToArray() |> Array.exactlyOne
-                Assert.That(deleted, Is.EquivalentTo ids)
-                Assert.That(kept, Is.True)
+                Assert.That(pulls, Is.Positive)
+                Assert.That(items |> Array.forall (fun item -> item.Tombstone.IsSome), Is.True)
+                Assert.That(atSubmit, Is.Not.EqualTo staleCursor)
+            else
+                Assert.That(pulls, Is.Zero, "B must submit before requesting A's deletes.")
+                Assert.That(items |> Array.forall (fun item -> item.Tombstone.IsNone), Is.True)
+                Assert.That(atSubmit, Is.EqualTo staleCursor)
 
             let! _ = requireGraceSuccessAsync copyA proxy.BaseAddress (syncCommand "run")
             let! _ = requireGraceSuccessAsync copyB proxy.BaseAddress (syncCommand "run")
@@ -5688,15 +5704,23 @@ module LibrarySynchronizationWindowsServerTests =
             let parent = (Array.last originals).ItemId
             Assert.That((frozenRequest creation).DestinationParent.Value.ItemId, Is.EqualTo(Some parent))
             let created = creation.Receipt.Value.Change.Value.Item
-            Assert.That(created.Namespace.Value.Parent.ItemId, Is.EqualTo(Some parent))
+            Assert.That(created.Namespace.Value.Parent.ItemId, Is.EqualTo(Some destination.ItemId))
+            let expectedParents = if scenario = "reuse" then [| destination.ItemId |] else ids
 
             for copy in [| copyA; copyB |] do
+                if scenario = "reuse" then
+                    let original =
+                        Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
+                        |> Array.find (fun item -> item.ItemId = parent)
+
+                    Assert.That(original.Tombstone.IsSome, Is.True, copy)
+
                 let live =
                     Grace.CLI.LibraryLocalState.readItems (localDb copy) repositoryId
                     |> Array.filter (fun item -> item.Tombstone.IsNone)
                     |> Array.map (fun item -> item.ItemId)
 
-                Assert.That(live, Is.EquivalentTo(Array.append ids [| created.ItemId |]), copy)
+                Assert.That(live, Is.EquivalentTo(Array.append expectedParents [| created.ItemId |]), copy)
                 Assert.That((liveItemNamed copy repositoryId childName).ItemId, Is.EqualTo created.ItemId)
 
             if scenario = "retry" then
