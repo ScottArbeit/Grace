@@ -9259,15 +9259,11 @@ module Watch =
                         let canceledFileUploadDeleteRelativePathsForStatus = canceledFileUploadDeleteRelativePathsSnapshot ()
                         let processedFileStatusSnapshotsForStatus = processedFileRelativePathsPendingStatusSnapshot ()
 
-                        let processedFileRelativePathsForStatus = List<RelativePath>()
-
-                        for processedFile in processedFileStatusSnapshotsForStatus do
-                            let alreadyCaptured =
-                                processedFileRelativePathsForStatus.Exists(fun relativePath ->
-                                    String.Equals(normalizeRelativePath relativePath, normalizeRelativePath processedFile.RelativePath, watchPathComparison))
-
-                            if not alreadyCaptured then
-                                processedFileRelativePathsForStatus.Add(processedFile.RelativePath)
+                        let processedFileRelativePathsForStatus =
+                            processedFileStatusSnapshotsForStatus
+                            |> Seq.map (fun processedFile -> processedFile.RelativePath)
+                            |> distinctNormalizedRelativePathsForWatch
+                            |> List<RelativePath>
 
                         let startupPendingDifferences = pendingStatusDifferencesSnapshot ()
 
