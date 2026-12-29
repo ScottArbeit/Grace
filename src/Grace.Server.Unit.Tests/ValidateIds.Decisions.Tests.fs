@@ -492,9 +492,11 @@ type DeletedRepositoryGateCoverageTests() =
               "/admin/deleteAllRemindersFromCosmosDB" ]
 
     /// Reads each route Startup registers: its method, full path, and the body type named by addMetadata, if any.
-    let startupRoutes () =
+    let parseStartupRoutes source =
         // Keep a route and its path together for both discovery and the metadata lookahead.
-        let startup = Text.RegularExpressions.Regex.Replace(IO.File.ReadAllText startupPath, "\\b(routef?)\\s+(?=\")", "$1 ")
+        let startup = Text.RegularExpressions.Regex.Replace(source, "\\b(routef?)\\s+(?=\")", "$1 ")
+        // Fantomas can put the opening bracket on the next line after the method.
+        let startup = Text.RegularExpressions.Regex.Replace(startup, @"\b(GET|POST|PUT)\s+(?=\[)", "$1 ")
         let lines = startup.Split('\n')
 
         let subRoute = Text.RegularExpressions.Regex("subRoute\\s*(\"(?<path>[^\"]+)\")?\\s*$|subRoute\\s+\"(?<inline>[^\"]+)\"")
@@ -549,6 +551,22 @@ type DeletedRepositoryGateCoverageTests() =
 
         List.ofSeq routes
 
+    /// Read the routes from the server source for the coverage checks.
+    let startupRoutes () = IO.File.ReadAllText startupPath |> parseStartupRoutes
+
+    /// Check the same body registrations for Startup and for deliberately incomplete examples.
+    let assertBodyRegistrations (routes: (string * string * string option) list) =
+        let unregistered =
+            routes
+            |> List.filter (fun (method_, path, bodyType) ->
+                (method_ = "POST" || method_ = "PUT")
+                && bodyType.IsNone
+                && not (routesWithoutRepositoryBody.Contains path)
+                && path <> routeThatChecksDeletionAfterPermission)
+            |> List.map (fun (method_, path, _) -> $"{method_} {path}")
+
+        Assert.That(unregistered, Is.Empty, "Register the body type with addMetadata, so the deleted-repository gate can read it.")
+
     /// Finds the one type a Startup `typeof<...>` names, among the assemblies that hold request bodies.
     let resolveBodyType (name: string) =
         let types =
@@ -587,16 +605,34 @@ type DeletedRepositoryGateCoverageTests() =
     /// Every route that takes a body registers its type, so ValidateIds can read it, unless its body names no repository.
     [<Test>]
     member _.EveryRouteWithABodyRegistersItsBodyType() =
-        let unregistered =
-            startupRoutes ()
-            |> List.filter (fun (method_, path, bodyType) ->
-                (method_ = "POST" || method_ = "PUT")
-                && bodyType.IsNone
-                && not (routesWithoutRepositoryBody.Contains path)
-                && path <> routeThatChecksDeletionAfterPermission)
-            |> List.map (fun (method_, path, _) -> $"{method_} {path}")
+        startupRoutes () |> assertBodyRegistrations
 
-        Assert.That(unregistered, Is.Empty, "Register the body type with addMetadata, so the deleted-repository gate can read it.")
+    /// A line break before the list must preserve each method, path and body type.
+    [<Test>]
+    member _.StartupRoutesPreserveMethodsAndBodiesAcrossLineBreaks() =
+        let source =
+            """subRoute "/sample" [
+      GET [ route "/read" read ]
+      POST [ route "/create" create |> addMetadata typeof<CreateBody> ]
+      PUT [ route "/update" update |> addMetadata typeof<UpdateBody> ] ]"""
+
+        let expected =
+            [
+                "GET", "/sample/read", None
+                "POST", "/sample/create", Some "CreateBody"
+                "PUT", "/sample/update", Some "UpdateBody"
+            ]
+
+        Assert.That(parseStartupRoutes source, Is.EqualTo(box expected))
+        Assert.That(parseStartupRoutes (source.Replace(" [ route", "\n          [ route")), Is.EqualTo(box expected))
+
+    /// A split method must not inherit GET and let a missing body registration pass.
+    [<TestCase("POST")>]
+    [<TestCase("PUT")>]
+    member _.SplitMethodStillRequiresBodyMetadata(verb: string) =
+        let source = $"GET [ route \"/read\" read ]\n{verb}\n    [ route \"/write\" write ]"
+        let error = Assert.Throws<AssertionException>(fun () -> parseStartupRoutes source |> assertBodyRegistrations)
+        Assert.That(error.Message, Does.Contain($"{verb} /write"))
 
     /// ValidateIds must not know the body of the route that checks permission first.
     [<Test>]
