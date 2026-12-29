@@ -96,6 +96,35 @@ module Diff =
             return differences
         }
 
+    /// Creates the FileDiff for a file that changed between two DirectoryVersions, with the older DirectoryVersion's file first.
+    /// The DirectoryVersions' own creation times decide the order, as they do for the line diff.
+    let internal createFileDiff
+        (createdAt1: Instant)
+        (fileVersion1: FileVersion)
+        (createdAt2: Instant)
+        (fileVersion2: FileVersion)
+        isBinary
+        inlineDiff
+        sideBySideOld
+        sideBySideNew
+        =
+        let olderFile, newerFile =
+            if createdAt1.CompareTo(createdAt2) < 0 then
+                fileVersion1, fileVersion2
+            else
+                fileVersion2, fileVersion1
+
+        FileDiff.Create
+            olderFile.RelativePath
+            olderFile.Sha256Hash
+            olderFile.CreatedAt
+            newerFile.Sha256Hash
+            newerFile.CreatedAt
+            isBinary
+            inlineDiff
+            sideBySideOld
+            sideBySideNew
+
     /// Implements the Orleans grain for diff actor.
     type DiffActor([<PersistentState(StateName.Diff, Constants.GraceDiffStorage)>] state: IPersistentState<DiffDto>) =
         inherit Grain()
@@ -140,7 +169,7 @@ module Diff =
 
                 match belongsToRepository, createdAt with
                 | true, Some timestamp ->
-                    // Traversal can return a partial tree after a child read fails.
+                    // A failed read raises, but a tree can still name a DirectoryVersion that doesn't exist.
                     match Grace.Actors.DirectoryVersion.validateRecursiveDirectoryVersionsComplete directoryId directories correlationId with
                     | Error error -> return invalidOp error.Error
                     | Ok _ -> return Some(graceIndex, timestamp)
@@ -230,6 +259,9 @@ module Diff =
                 this.correlationId <- correlationId
 
                 task {
+                    // A first read can fail before the computed Diff replaces DiffDto.Default.
+                    let mutable inputIds = None
+
                     try
                         if repositoryId = RepositoryId.Empty then
                             return None
@@ -240,7 +272,8 @@ module Diff =
                             else
                                 return None
                         else
-                            let directoryVersionId1, directoryVersionId2 = deconstructActorId (string (this.GetGrainId().Key))
+                            let (directoryVersionId1, directoryVersionId2) as ids = deconstructActorId (string (this.GetGrainId().Key))
+                            inputIds <- Some ids
                             let! first = this.buildGraceIndex directoryVersionId1 repositoryId correlationId
                             let! second = this.buildGraceIndex directoryVersionId2 repositoryId correlationId
 
@@ -315,28 +348,15 @@ module Diff =
 
                                                                 // Create a FileDiff with the DiffPlex results and corresponding Sha256Hash values.
                                                                 let fileDiff =
-                                                                    if createdAt1.CompareTo(createdAt2) < 0 then
-                                                                        FileDiff.Create
-                                                                            fileVersion1.RelativePath
-                                                                            fileVersion1.Sha256Hash
-                                                                            fileVersion1.CreatedAt
-                                                                            fileVersion2.Sha256Hash
-                                                                            fileVersion2.CreatedAt
-                                                                            isBinary
-                                                                            inlineDiff
-                                                                            sideBySideOld
-                                                                            sideBySideNew
-                                                                    else
-                                                                        FileDiff.Create
-                                                                            fileVersion1.RelativePath
-                                                                            fileVersion2.Sha256Hash
-                                                                            fileVersion1.CreatedAt
-                                                                            fileVersion1.Sha256Hash
-                                                                            fileVersion2.CreatedAt
-                                                                            isBinary
-                                                                            inlineDiff
-                                                                            sideBySideOld
-                                                                            sideBySideNew
+                                                                    createFileDiff
+                                                                        createdAt1
+                                                                        fileVersion1
+                                                                        createdAt2
+                                                                        fileVersion2
+                                                                        isBinary
+                                                                        inlineDiff
+                                                                        sideBySideOld
+                                                                        sideBySideNew
 
                                                                 fileDiffs.Add(fileDiff)
                                                         | Add -> ()
@@ -378,22 +398,24 @@ module Diff =
                             | _ -> return None
                     with
                     | ex ->
-                        logToConsole $"Exception in DiffActor.Compute(): {ExceptionResponse.Create ex}"
-                        logToConsole $"directoryVersionId1: {diffDto.DirectoryVersionId1}; directoryVersionId2: {diffDto.DirectoryVersionId2}"
+                        // Storage exceptions can include signed URLs. Report only the exception type and parsed IDs.
+                        let failure = $"Exception in DiffActor.Compute(): {ex.GetType().Name}"
+                        let activity = Activity.Current
 
-                        if not <| isNull Activity.Current then
-                            Activity
-                                .Current
-                                .SetStatus(ActivityStatusCode.Error, "Exception while creating diff.")
-                                .AddTag("ex.Message", ex.Message)
-                                .AddTag("ex.StackTrace", ex.StackTrace)
-
-                                .AddTag(
-                                    "directoryVersionId1",
-                                    $"{diffDto.DirectoryVersionId1}"
-                                )
-                                .AddTag("directoryVersionId2", $"{diffDto.DirectoryVersionId2}")
+                        if not (isNull activity) then
+                            activity.SetStatus(ActivityStatusCode.Error, "Exception while creating diff.")
                             |> ignore
+
+                        match inputIds with
+                        | Some (id1, id2) ->
+                            logToConsole $"{failure}; directoryVersionId1: {id1}; directoryVersionId2: {id2}"
+
+                            if not (isNull activity) then
+                                activity
+                                    .SetTag("directoryVersionId1", string id1)
+                                    .SetTag("directoryVersionId2", string id2)
+                                |> ignore
+                        | None -> logToConsole failure
 
                         return Some(Error(GraceError.Create "Exception while creating diff." correlationId))
                 }

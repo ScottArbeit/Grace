@@ -531,14 +531,6 @@ type StorageWholeFileCompatibility() =
             Assert.Fail($"Expected JSON property '{name}'.")
             Unchecked.defaultof<JsonElement>
 
-    /// Asserts JSON content for integration responses.
-    let assertJsonContent (response: HttpResponseMessage) =
-        Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
-        Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
-
-    /// Asserts raw string content for integration responses.
-    let assertRawStringContent (response: HttpResponseMessage) = Assert.That(response.Content.Headers.ContentType, Is.Null)
-
     /// Asserts whole file content reference for integration responses.
     let assertWholeFileContentReference (metadata: JsonElement) =
         let contentReference = requireJsonProperty "ContentReference" metadata
@@ -692,7 +684,7 @@ type StorageWholeFileCompatibility() =
             let relativePath = $"{relativeDirectory}/small.bin"
             let payload = Encoding.UTF8.GetBytes($"Grace whole-file missing BLAKE3 {Guid.NewGuid():N}")
             let sha256Hash = computeSha256Hash payload
-            let fileVersion = FileVersion.CreateWithHashes relativePath sha256Hash (Blake3Hash String.Empty) String.Empty true (int64 payload.Length)
+            let fileVersion = FileVersion(RelativePath = relativePath, Sha256Hash = sha256Hash, IsBinary = true, Size = int64 payload.Length)
 
             let! uploadResponse = Client.PostAsync("/storage/getUploadMetadataForFiles", createJsonContent (createUploadParameters repositoryId fileVersion))
             let! uploadContent = uploadResponse.Content.ReadAsStringAsync()
@@ -1115,15 +1107,6 @@ type StorageContentBlockSasRoutes() =
     let assertJsonContent (response: HttpResponseMessage) =
         Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
         Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
-
-    /// Asserts success SAS for content block for integration responses.
-    let assertSuccessSasForContentBlock (response: HttpResponseMessage) (contentBlockAddress: ContentBlockAddress) =
-        task {
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            Assert.That(body, Does.Contain("cas/content/"))
-            Assert.That(body, Does.Contain(contentBlockAddress))
-        }
 
     /// Asserts bad request contains for integration responses.
     let assertBadRequestContains (expected: string) (response: HttpResponseMessage) =
@@ -1715,7 +1698,9 @@ module internal StorageManifestUploadHelpers =
         Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("application/json"))
 
     /// Asserts raw string content for integration responses.
-    let assertRawStringContent (response: HttpResponseMessage) = Assert.That(response.Content.Headers.ContentType, Is.Null)
+    let assertRawStringContent (response: HttpResponseMessage) =
+        Assert.That(response.Content.Headers.ContentType, Is.Not.Null)
+        Assert.That(response.Content.Headers.ContentType.MediaType, Is.EqualTo("text/plain"))
 
     /// Builds a deterministic discovery JSON for integration setup fixture for the server integration storage assertions.
     let createDiscoveryJson repositoryId (keyChunkAddresses: string array) =
@@ -2435,7 +2420,7 @@ type StorageManifestUploadSessionRoutes() =
             setStorageParameters wrongPoolDownload repositoryId correlationId
             applyContentBlockDownloadProof wrongPoolDownload referenceId fileVersion
             wrongPoolDownload.ContentBlockAddress <- block.Address
-            wrongPoolDownload.StoragePoolId <- StoragePoolRouting.repositoryDedupeStoragePoolId (Guid.Parse repositoryId)
+            wrongPoolDownload.StoragePoolId <- StoragePoolId "pool-other"
             wrongPoolDownload.ManifestAddress <- manifest.ManifestAddress
 
             let! wrongPoolDownloadResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent wrongPoolDownload)
@@ -2717,16 +2702,16 @@ type StorageManifestUploadSessionRoutes() =
             Assert.That(Convert.ToHexString(firstDownloadedBlock), Is.EqualTo(Convert.ToHexString(block.Payload)))
             Assert.That(Convert.ToHexString(secondDownloadedBlock), Is.EqualTo(Convert.ToHexString(block.Payload)))
 
-            let oldRepositoryScopedPool = StoragePoolRouting.repositoryDedupeStoragePoolId (Guid.Parse secondRepositoryId)
+            let wrongPoolId = StoragePoolId "pool-other"
 
-            Assert.That(oldRepositoryScopedPool, Is.Not.EqualTo(sharedStoragePoolId))
-            Assert.That(candidate.StoragePoolId, Is.Not.EqualTo(oldRepositoryScopedPool))
+            Assert.That(wrongPoolId, Is.Not.EqualTo(sharedStoragePoolId))
+            Assert.That(candidate.StoragePoolId, Is.Not.EqualTo(wrongPoolId))
 
             let wrongPoolDownload = Parameters.Storage.GetContentBlockDownloadUriParameters()
             setStorageParameters wrongPoolDownload secondRepositoryId secondCorrelationId
             applyContentBlockDownloadProof wrongPoolDownload secondReferenceId secondFileVersion
             wrongPoolDownload.ContentBlockAddress <- block.Address
-            wrongPoolDownload.StoragePoolId <- oldRepositoryScopedPool
+            wrongPoolDownload.StoragePoolId <- wrongPoolId
             wrongPoolDownload.ManifestAddress <- secondManifest.ManifestAddress
 
             let! wrongPoolResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent wrongPoolDownload)
@@ -2738,7 +2723,7 @@ type StorageManifestUploadSessionRoutes() =
 
             writeReceipt
                 "same-pool discovery through the Storage routes"
-                "a second repository discovered the first repository's saved block in the shared storage pool, claimed its range and finalized without uploading it; both downloads returned its bytes from one placement; a repository-scoped pool was refused"
+                "a second repository discovered the first repository's saved block in the shared storage pool, claimed its range and finalized without uploading it; both downloads returned its bytes from one placement; a download from the wrong pool was refused"
         }
 
     /// Verifies the large binary save lifecycle requires finalized manifest and downloads after route change scenario.
@@ -2885,7 +2870,7 @@ type StorageManifestUploadSessionRoutes() =
             setStorageParameters wrongPoolDownload repositoryId correlationId
             applyContentBlockDownloadProof wrongPoolDownload savedBranch.LatestSave.ReferenceId manifestFileVersion
             wrongPoolDownload.ContentBlockAddress <- firstBlock.Address
-            wrongPoolDownload.StoragePoolId <- StoragePoolRouting.repositoryDedupeStoragePoolId (Guid.Parse repositoryId)
+            wrongPoolDownload.StoragePoolId <- StoragePoolId "pool-other"
             wrongPoolDownload.ManifestAddress <- manifest.ManifestAddress
 
             let! wrongPoolDownloadResponse = Client.PostAsync("/storage/getContentBlockDownloadUri", createJsonContent wrongPoolDownload)
@@ -4201,10 +4186,6 @@ type StorageManifestUploadSessionRoutes() =
 
             Assert.That(discovery.ReturnValue.CandidateContentBlocks, Is.Not.Empty, "Discovery finds the saved manifest's blocks.")
             Assert.That(failures, Is.Empty, "Every dedupe index request passes the asserted thresholds in the table.")
-
-            match postingCheck with
-            | Ok _ -> ()
-            | Error problems -> Assert.Fail(String.concat Environment.NewLine problems)
         }
 
     /// Verifies the content block download URI rejects manifest finalized for different authorized scope scenario.

@@ -750,10 +750,12 @@ module internal WorkingDirectoryUpdate =
                         if File.Exists(temporary) then File.Delete(temporary)
             }
 
-        /// Verifies every target path and file BLAKE3 against the complete prepared manifest.
+        /// Verifies every target path and file BLAKE3 against the complete prepared manifest. Returns the write time each file had just before it
+        /// was read, so an edit during or after the read leaves a different time on the file.
         let verifyTarget root manifest =
             task {
                 let mutable error = None
+                let writeTimes = Dictionary<RelativePath, DateTime>()
 
                 for entry in WorkingDirectoryUpdateContracts.PreparedManifest.entries manifest do
                     if Option.isNone error then
@@ -767,6 +769,7 @@ module internal WorkingDirectoryUpdate =
                             if not (File.Exists(fullPath)) then
                                 error <- Some $"Target file '{path}' is missing after application."
                             else
+                                writeTimes[path] <- File.GetLastWriteTimeUtc(fullPath)
                                 let bytes = File.ReadAllBytes(fullPath)
 
                                 let actualBlake3 = Blake3Hash(ContentAddress.computeBlake3Hex bytes)
@@ -774,7 +777,10 @@ module internal WorkingDirectoryUpdate =
                                 if actualBlake3 <> blake3Hash then
                                     error <- Some $"Target file '{path}' failed final BLAKE3 verification."
 
-                return error
+                return
+                    match error with
+                    | Some error -> Error error
+                    | None -> Ok writeTimes
             }
 
         /// Checks the working tree against one ordered plan. The lookups are built once because one check runs before every action.
@@ -1344,10 +1350,11 @@ module internal WorkingDirectoryUpdate =
                                 failureInjection.ThrowAt BeforeTargetVerification
 
                                 match! verifyTarget root manifest with
-                                | Some verifyError when not mutationStarted -> return! rejectAndClean scope attemptToken verifyError
-                                | Some verifyError -> return UpdateIncomplete(failure verifyError)
-                                | None ->
+                                | Error verifyError when not mutationStarted -> return! rejectAndClean scope attemptToken verifyError
+                                | Error verifyError -> return UpdateIncomplete(failure verifyError)
+                                | Ok writeTimes ->
                                     if not mutationStarted then persistFilteredConnect operation
+                                    Services.recordVerifiedWriteTimes writeTimes targetStatus
 
                                     let changed =
                                         exactAdoption
@@ -1416,9 +1423,7 @@ module internal WorkingDirectoryUpdate =
             task {
                 let target = WorkingDirectoryUpdateContracts.Request.target request
                 let operation = WorkingDirectoryUpdateContracts.Request.operation request
-                let preparedContent = WorkingDirectoryUpdateContracts.Request.preparedContent request
                 let attemptToken = WorkingDirectoryUpdateContracts.AttemptToken.create ()
-                let mutable mutationStarted = false
                 let mutable verifiedRoot = false
                 let mutable verifiedBytesChanged = false
                 let mutable committed = false
@@ -1467,8 +1472,8 @@ module internal WorkingDirectoryUpdate =
                                                 )
                                         else
                                             match! verifyTarget root manifest with
-                                            | Some error -> return WorkingDirectoryUpdateContracts.Outcome.Rejected(failure error)
-                                            | None ->
+                                            | Error error -> return WorkingDirectoryUpdateContracts.Outcome.Rejected(failure error)
+                                            | Ok _ ->
                                                 let receipt =
                                                     WorkingDirectoryUpdateContracts.Receipt.create target operation false
                                                     |> Result.defaultWith invalidOp
@@ -1640,7 +1645,6 @@ module internal WorkingDirectoryUpdate =
                         else
                             WorkingDirectoryUpdateContracts.Outcome.Unchanged receipt
                 | ex when verifiedRoot -> return WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete(failure ex.Message)
-                | ex when mutationStarted -> return WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete(failure ex.Message)
                 | ex -> return WorkingDirectoryUpdateContracts.Outcome.Rejected(failure ex.Message)
             }
 
@@ -2141,7 +2145,6 @@ module internal WorkingDirectoryUpdate =
         task {
             let target = WorkingDirectoryUpdateContracts.Request.target request
             let operation = WorkingDirectoryUpdateContracts.Request.operation request
-            let preparedContent = WorkingDirectoryUpdateContracts.Request.preparedContent request
             let attemptToken = WorkingDirectoryUpdateContracts.AttemptToken.create ()
             let mutable verifiedRoot = false
 

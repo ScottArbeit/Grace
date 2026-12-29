@@ -350,13 +350,6 @@ module Common =
             | Blake3
             | Sha256Compatibility
 
-        /// Models version hash lookup mode values passed between the parser and common handlers.
-        type VersionHashLookupMode =
-            | NoVersionHashLookup
-            | Blake3VersionHashLookup of blake3HashPrefix: string
-            | Sha256CompatibilityVersionHashLookup of sha256HashPrefix: string
-            | PairedVersionHashLookup of sha256HashPrefix: string * blake3HashPrefix: string
-
         /// Defines structured data exchanged by CLI helpers.
         type VersionHashDisplayMode = { FullHashes: bool; ShowSha256: bool; UsedDeprecatedFullSha: bool }
 
@@ -454,17 +447,6 @@ module Common =
                     with
                 | Ok normalized -> Some normalized
                 | Error _ -> None
-
-        /// Normalizes bind version hash lookup mode values used by hash-based version lookup and display options.
-        let bindVersionHashLookupMode (parseResult: ParseResult) =
-            let sha256Hash = explicitOptionValue OptionName.Sha256Hash Sha256Compatibility parseResult
-            let blake3Hash = explicitOptionValue OptionName.Blake3Hash Blake3 parseResult
-
-            match sha256Hash, blake3Hash with
-            | Some sha256Hash, Some blake3Hash -> PairedVersionHashLookup(sha256Hash, blake3Hash)
-            | Some sha256Hash, None -> Sha256CompatibilityVersionHashLookup sha256Hash
-            | None, Some blake3Hash -> Blake3VersionHashLookup blake3Hash
-            | None, None -> NoVersionHashLookup
 
         /// Reads sha256 compatibility hash prefix from ParseResult, local configuration, or Grace ids.
         let getSha256CompatibilityHashPrefix (parseResult: ParseResult) =
@@ -757,9 +739,6 @@ module Common =
 
     /// Centralizes shared CLI set progress task value behavior used across command modules.
     let setProgressTaskValue showOutput (value: float) (t: ProgressTask) = if showOutput then t.Value <- value
-
-    /// Centralizes shared CLI increment progress task value behavior used across command modules.
-    let incrementProgressTaskValue showOutput (value: float) (t: ProgressTask) = if showOutput then t.Increment(value)
 
     let emptyTask = ProgressTask(0, "Empty progress task", 0.0, autoStart = false)
 
@@ -1189,33 +1168,18 @@ module Common =
         | Error error ->
             renderLifecycleWarningOnce parseResult outputFormat error.Properties
 
-            // A 400 reaches the CLI with the server's GraceError serialized inside Error, so a typed missing answer's ids
-            // would only appear inside that text. Lift them into this error's properties so JSON output carries them.
-            let error =
-                match Grace.Types.DirectoryVersion.MissingDirectoryVersions.get error with
-                | [||] ->
-                    match Grace.CLI.Services.missingDirectoryVersionIds error with
-                    | [||] -> error
-                    | missingIds ->
-                        error
-                        |> Grace.Types.DirectoryVersion.MissingDirectoryVersions.addTo missingIds
-                | _ -> error
+            let hasStackTrace = error.Error.Contains("Stack trace")
 
-            let json =
-                if error.Error.Contains("Stack trace") then
-                    Uri.UnescapeDataString(error.Error)
-                else
-                    Uri.UnescapeDataString(serialize error)
-
+            // The SDK supplies JSON or plain text. Percent escapes in either form belong to the message.
             let errorText =
-                if error.Error.Contains("Stack trace") then
+                if hasStackTrace then
                     try
                         let exceptionResponse = deserialize<ExceptionResponse> error.Error
-                        Uri.UnescapeDataString($"{exceptionResponse}")
+                        $"{exceptionResponse}"
                     with
-                    | ex -> Uri.UnescapeDataString(error.Error)
+                    | _ -> error.Error
                 else
-                    Uri.UnescapeDataString(error.Error)
+                    error.Error
 
             match outputFormat with
             | _ when parseResult |> hasSelect -> writeJsonErrorStdout error
@@ -1226,13 +1190,12 @@ module Common =
                 AnsiConsole.MarkupLine($"[{Colors.Error}]{Markup.Escape(errorText)}[/]")
                 AnsiConsole.WriteLine()
 
-                let sanitizedError = { error with Properties = sanitizeLifecyclePropertiesForHumanOutput error.Properties }
-
                 let verboseJson =
-                    if error.Error.Contains("Stack trace") then
-                        json
+                    if hasStackTrace then
+                        error.Error
                     else
-                        Uri.UnescapeDataString(serialize sanitizedError)
+                        let sanitizedError = { error with Properties = sanitizeLifecyclePropertiesForHumanOutput error.Properties }
+                        serialize sanitizedError
 
                 AnsiConsole.MarkupLine($"[{Colors.Verbose}]{Markup.Escape(verboseJson)}[/]")
                 AnsiConsole.WriteLine()

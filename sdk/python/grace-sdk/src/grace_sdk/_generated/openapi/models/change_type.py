@@ -19,7 +19,7 @@ from enum import Enum
 from typing_extensions import Self
 
 
-class ChangeType(int, Enum):
+class ChangeType(str, Enum):
     """
     ChangeType
     """
@@ -27,11 +27,11 @@ class ChangeType(int, Enum):
     """
     allowed enum values
     """
-    NUMBER_0 = 0
-    NUMBER_1 = 1
-    NUMBER_2 = 2
-    NUMBER_3 = 3
-    NUMBER_4 = 4
+    UNCHANGED = 'unchanged'
+    DELETED = 'deleted'
+    INSERTED = 'inserted'
+    IMAGINARY = 'imaginary'
+    MODIFIED = 'modified'
 
     @classmethod
     def from_json(cls, json_str: str) -> Self:

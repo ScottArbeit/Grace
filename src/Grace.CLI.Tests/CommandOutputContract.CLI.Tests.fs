@@ -24,6 +24,7 @@ module CommandOutputContractRegistryTests =
         | "--after" -> "+15m"
         | "--allows-large-files"
         | "--anonymous-access"
+        | "--enabled"
         | "--record-saves" -> "true"
         | "--branch-name"
         | "--display-name"
@@ -74,6 +75,7 @@ module CommandOutputContractRegistryTests =
         | "--role" -> "RepositoryReader"
         | "--search-visibility" -> "Visible"
         | "--status" -> "Active"
+        | "--steps-computation-attempt" -> "1"
         | "--type" -> "summary"
         | "--url" -> "https://example.test/webhook"
         | name when name.EndsWith("-file", StringComparison.OrdinalIgnoreCase) -> "input.txt"
@@ -171,6 +173,70 @@ module CommandOutputContractRegistryTests =
         document.RootElement.ValueKind
         |> should equal JsonValueKind.Object
 
+    /// Captures the introspection response in process without reading user configuration or writing history.
+    let private introspect args =
+        let history: GraceCommand.InvocationHistory =
+            { PreloadUserConfiguration = (fun () -> None); RecordInvocation = (fun _ _ -> Assert.Fail("Introspection must not record an invocation.")) }
+
+        captureStdout (fun () -> GraceCommand.runWithHistory history args)
+
+    /// Exercises both documents for each setting without supplying a value to store.
+    let private settingIntrospectionCases =
+        [
+            for group, command, _ in BooleanSettingParsingTests.settings do
+                for kind in [ "schema"; "examples" ] do
+                    TestCaseData(group, command, kind)
+        ]
+
+    /// System.CommandLine translates the missing option error into Spanish. Neither document needs that option.
+    [<SetUICulture("es-ES")>]
+    [<TestCaseSource(nameof settingIntrospectionCases)>]
+    let ``setting introspection needs no boolean`` (group: string, command: string, kind: string) =
+        let exitCode, output =
+            introspect [| group
+                          command
+                          $"--{kind}" |]
+
+        Assert.That(exitCode, Is.Zero, output)
+        use document = parseJsonDocument output
+        let root = document.RootElement
+        Assert.That(root.GetProperty("Kind").GetString(), Is.EqualTo(kind))
+
+        Assert.That(
+            root
+                .GetProperty("Command")
+                .GetProperty("Id")
+                .GetString(),
+            Is.EqualTo($"{group}.{command}")
+        )
+
+    /// Only the absent setting is optional. Bad input and other required options still block introspection.
+    [<TestCase("branch", "enable-save", "--schema", "--enabled=invalid", "invalid")>]
+    [<TestCase("repository", "set-record-saves", "--examples", "--record-saves=invalid", "invalid")>]
+    [<TestCase("repository", "set-anonymous-access", "--schema", "--anonymous-access", "--anonymous-access")>]
+    [<TestCase("branch", "enable-save", "--examples", "--unknown", "--unknown")>]
+    [<TestCase("repository", "set-visibility", "--schema", "", "--visibility")>]
+    let ``setting introspection reports other parse errors`` (group: string, command: string, mode: string, extra: string, expected: string) =
+        let args =
+            [|
+                group
+                command
+                mode
+                if extra <> "" then extra
+            |]
+
+        let exitCode, output = introspect args
+        Assert.That(exitCode, Is.EqualTo(-1), output)
+        use document = parseJsonDocument output
+
+        Assert.That(
+            document
+                .RootElement
+                .GetProperty("Error")
+                .GetString(),
+            Does.Contain(expected)
+        )
+
     /// Lists the dotted IDs of commands whose JSON output matches the predicate.
     let private commandIdsWith predicate =
         CommandOutputContract.entries
@@ -196,6 +262,7 @@ module CommandOutputContractRegistryTests =
                 "diff.sha"
                 "diff.tag"
                 "history.run"
+                "update"
             ]
 
         for entry in
@@ -258,6 +325,36 @@ module CommandOutputContractRegistryTests =
 
             document.Support.Select |> should equal true
         | None -> Assert.Fail("connect should have a registry entry.")
+
+    /// Verifies that `--select` may read every property in each command's example. The serializer writes the example, so this
+    /// catches a field the schema check would refuse even though the command returns it.
+    [<Test>]
+    let ``every property in a command example can be selected`` () =
+        /// Lists the path to every property that can be reached without passing through an array.
+        let rec propertyPaths path (element: JsonElement) =
+            [
+                if element.ValueKind = JsonValueKind.Object then
+                    for property in element.EnumerateObject() do
+                        let propertyPath = path @ [ property.Name ]
+                        yield propertyPath
+                        yield! propertyPaths propertyPath property.Value
+            ]
+
+        let checkedPaths =
+            [
+                for entry in CommandOutputContract.entries do
+                    if entry.SupportsSelect then
+                        let example = JsonSerializer.SerializeToElement(entry.ReturnValueContract.Example, Constants.JsonSerializerOptions)
+
+                        for path in propertyPaths [] example do
+                            yield entry.Identity.CommandId, String.Join(".", path), CommandOutputContract.returnValueAllowsPath entry path
+            ]
+
+        checkedPaths |> should not' (be Empty)
+
+        checkedPaths
+        |> List.filter (fun (_, _, allowed) -> not allowed)
+        |> should be Empty
 
     /// Verifies that the work item status change has only its explicit registry identity.
     [<Test>]

@@ -33,7 +33,6 @@ open Microsoft.Extensions.Logging
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
-open System.Diagnostics
 open System.Globalization
 open System.Linq
 open System.Text.Json
@@ -242,8 +241,6 @@ module Branch =
 
     /// Represents validations used by Grace Server APIs and background services.
     type Validations<'T when 'T :> BranchParameters> = 'T -> ValueTask<Result<unit, BranchError>> array
-
-    let activitySource = new ActivitySource("Branch")
 
     /// Implements branch logger for the server request pipeline.
     let private branchLogger () = ApplicationContext.loggerFactory.CreateLogger("Branch.Server")
@@ -703,6 +700,14 @@ module Branch =
                         .ToArray()
         }
 
+    /// Checks whether a Reveal may keep its BasedOn link. A Public base qualifies. So does a RepositoryOwned base on the same
+    /// Branch, because everyone who can read the Branch already sees it. Private contributor work and a private base on
+    /// another Branch don't.
+    let private canRevealBasedOn (referenceDto: Reference.ReferenceDto) (basedOnReference: Reference.ReferenceDto) =
+        basedOnReference.Visibility = ResourceVisibility.Public
+        || (basedOnReference.Ownership = ResourceOwnership.RepositoryOwned
+            && basedOnReference.BranchId = referenceDto.BranchId)
+
     /// Validates that a reveal will not disclose hidden reference or non-terminal promotion-review links.
     let private validateRevealLinks context branchDto repositoryId selectedReferenceId (referenceDto: Reference.ReferenceDto) correlationId =
         task {
@@ -723,8 +728,7 @@ module Branch =
                                     .enhance(nameof ReferenceId, selectedReferenceId)
                                     .enhance ("BasedOnReferenceId", basedOnReferenceId)
                             )
-                    elif basedOnReference.Visibility
-                         <> ResourceVisibility.Public then
+                    elif not (canRevealBasedOn referenceDto basedOnReference) then
                         error <-
                             Some(
                                 (GraceError.Create "Reference reveal cannot disclose a private BasedOn reference." correlationId)
@@ -890,24 +894,241 @@ module Branch =
             | _ -> Some basedOnReferenceId
         | None -> None
 
-    /// Implements materialize annotation document for the server request pipeline.
-    let private materializeAnnotationDocument
-        (context: HttpContext)
-        (repositoryDto: Grace.Types.Repository.RepositoryDto)
-        (path: RelativePath)
-        (referenceDto: Reference.ReferenceDto)
-        =
-        task {
-            let correlationId = getCorrelationId context
-            let! contents = getReferenceContents repositoryDto.RepositoryId correlationId referenceDto
+    /// Finds one path in the trees of many References and reads its content, for the length of one annotate request.
+    ///
+    /// A DirectoryVersion never changes, so a file found through one is reused, and a file's bytes are reused by content.
+    /// After one whole-tree listing, a later tree needs only the DirectoryVersions that differ from those already seen, down
+    /// the path. The walk only ever answers that it found the file. When it doesn't, the tree's listing decides whether the
+    /// file is there, because a tree may hold a file somewhere other than under its RelativePath. Failed reads are never
+    /// remembered.
+    type internal AnnotationPathReader(repositoryDto: RepositoryDto, path: RelativePath, correlationId: CorrelationId, cancellationToken) =
+        /// The most DirectoryVersions read for one tree, its root included, before its listing is read instead.
+        let maxDirectoryVersionReads = 8
 
-            match tryFindFileVersion path contents with
+        let normalizedPath = normalizeAnnotationPath path
+
+        /// The RelativePath of each DirectoryVersion in the last listing read, and of each one read since.
+        let relativePaths = Dictionary<DirectoryVersionId, string>()
+
+        /// The file at the path, by each DirectoryVersion that holds it or leads to it.
+        let files = Dictionary<DirectoryVersionId, FileVersion>()
+
+        /// The bytes of each distinct content. Each array is also held by the history that is being built.
+        let contents =
+            Dictionary<struct (RelativePath * Sha256Hash * Blake3Hash * int64 * bool * FileContentReferenceType * StoragePoolId * ManifestAddress), byte array>
+                ()
+
+        /// How many more DirectoryVersions the current tree may read.
+        let mutable readsLeft = 0
+
+        /// How many more requests than listings alone this annotate request may make before it reads only listings.
+        let maxExtraRequests = 16
+
+        /// The requests saved so far compared with reading every listing, less those spent on trees that needed one anyway.
+        let mutable requestsSaved = 0
+
+        /// False once DirectoryVersion reads have failed or cost too much, so later trees go straight to their listings.
+        let mutable readsDirectoryVersions = true
+
+        /// False after a listing without the file. The next tree probably lacks it too, so it goes straight to its listing.
+        let mutable lastListingHadFile = true
+
+        /// Whether a FileVersion is the file at the path.
+        let isAtPath (fileVersion: FileVersion) = String.Equals(normalizeAnnotationPath fileVersion.RelativePath, normalizedPath, StringComparison.Ordinal)
+
+        /// Whether a DirectoryVersion's normalized RelativePath leads to the path.
+        let isOnPath relativePath = normalizedPath.StartsWith($"{relativePath}/", StringComparison.Ordinal)
+
+        /// Everything that decides how a FileVersion is checked and where its bytes are stored. A FileVersion without a
+        /// ContentReference has no key, so its bytes are never reused.
+        let contentKey (fileVersion: FileVersion) =
+            let contentReference = fileVersion.ContentReference
+
+            if isNull (box contentReference) then
+                ValueNone
+            else
+                let struct (storagePoolId, manifestAddress) =
+                    match contentReference.Manifest with
+                    | Some manifest -> struct (manifest.StoragePoolId, manifest.ManifestAddress)
+                    | None -> struct (String.Empty, String.Empty)
+
+                ValueSome(
+                    struct (fileVersion.RelativePath,
+                            fileVersion.Sha256Hash,
+                            fileVersion.Blake3Hash,
+                            fileVersion.Size,
+                            fileVersion.IsBinary,
+                            contentReference.ReferenceType,
+                            storagePoolId,
+                            manifestAddress)
+                )
+
+        /// Finds the path in a tree's whole listing, and remembers the listing's DirectoryVersions.
+        let findInListing (referenceDto: Reference.ReferenceDto) =
+            task {
+                let! listing = getReferenceContents repositoryDto.RepositoryId correlationId referenceDto
+                let file = tryFindFileVersion path listing
+                lastListingHadFile <- file.IsSome
+                relativePaths.Clear()
+
+                for directoryVersionDto in listing do
+                    let directoryVersion = directoryVersionDto.DirectoryVersion
+                    relativePaths[directoryVersion.DirectoryVersionId] <- normalizeAnnotationPath directoryVersion.RelativePath
+
+                match file with
+                | None -> ()
+                | Some fileVersion ->
+                    // Remember the DirectoryVersion that holds the file, then its parent, and so on up to the root.
+                    let mutable holder =
+                        listing
+                        |> Array.tryFind (fun dto -> dto.DirectoryVersion.Files |> Seq.exists isAtPath)
+
+                    while holder.IsSome do
+                        let holderId = holder.Value.DirectoryVersion.DirectoryVersionId
+                        files[holderId] <- fileVersion
+
+                        holder <-
+                            listing
+                            |> Array.tryFind (fun dto -> dto.DirectoryVersion.Directories.Contains holderId)
+
+                return file
+            }
+
+        /// Reads one DirectoryVersion's own state, or ValueNone when it has none or this tree has used its reads.
+        let readDirectoryVersion directoryVersionId =
+            task {
+                if readsLeft = 0 then
+                    return ValueNone
+                else
+                    readsLeft <- readsLeft - 1
+                    let actorProxy = DirectoryVersion.CreateActorProxy directoryVersionId repositoryDto.RepositoryId correlationId
+                    let! directoryVersionDto = actorProxy.Get correlationId
+                    let directoryVersion = directoryVersionDto.DirectoryVersion
+
+                    if directoryVersion.DirectoryVersionId = directoryVersionId then
+                        return ValueSome directoryVersion
+                    else
+                        return ValueNone
+            }
+
+        /// Looks for the file in one DirectoryVersion, which may already be in hand, and then down the path. None means the
+        /// walk didn't find it, not that the tree lacks it.
+        let rec findBelow directoryVersionId (inHand: DirectoryVersion voption) : Task<FileVersion option> =
+            task {
+                match files.TryGetValue directoryVersionId with
+                | true, file -> return Some file
+                | false, _ ->
+                    let! directoryVersion =
+                        if inHand.IsSome then
+                            Task.FromResult inHand
+                        else
+                            readDirectoryVersion directoryVersionId
+
+                    match directoryVersion with
+                    | ValueNone -> return None
+                    | ValueSome directoryVersion ->
+                        let! found =
+                            match directoryVersion.Files |> Seq.tryFind isAtPath with
+                            | Some file -> Task.FromResult(Some file)
+                            | None -> findInChildren directoryVersion
+
+                        if found.IsSome then files[directoryVersionId] <- found.Value
+                        return found
+            }
+
+        /// Follows the child on the way to the path, reading the children not seen yet only when no known child is it.
+        and findInChildren (directoryVersion: DirectoryVersion) : Task<FileVersion option> =
+            task {
+                let knownChild =
+                    directoryVersion.Directories
+                    |> Seq.tryFind (fun childId ->
+                        match relativePaths.TryGetValue childId with
+                        | true, relativePath -> isOnPath relativePath
+                        | false, _ -> false)
+
+                match knownChild with
+                | Some childId -> return! findBelow childId ValueNone
+                | None ->
+                    let unseen =
+                        directoryVersion.Directories
+                        |> Seq.filter (relativePaths.ContainsKey >> not)
+                        |> Seq.toArray
+
+                    let mutable next: DirectoryVersion voption = ValueNone
+                    // More unseen children than reads left means the walk may read them all for nothing.
+                    let mutable index = if unseen.Length <= readsLeft then 0 else unseen.Length
+
+                    while next.IsNone && index < unseen.Length do
+                        match! readDirectoryVersion unseen[index] with
+                        | ValueNone -> index <- unseen.Length
+                        | ValueSome child ->
+                            let relativePath = normalizeAnnotationPath child.RelativePath
+                            relativePaths[child.DirectoryVersionId] <- relativePath
+                            if isOnPath relativePath then next <- ValueSome child
+                            index <- index + 1
+
+                    match next with
+                    | ValueSome child -> return! findBelow child.DirectoryVersionId next
+                    | ValueNone -> return None
+            }
+
+        /// Finds the file at the path in the tree of the Reference being annotated. This reads the whole listing.
+        member _.FindInAnnotatedReference(referenceDto: Reference.ReferenceDto) = findInListing referenceDto
+
+        /// Finds the file at the path in one Reference's tree.
+        member _.Find(referenceDto: Reference.ReferenceDto) =
+            task {
+                let! found =
+                    task {
+                        try
+                            if readsDirectoryVersions && lastListingHadFile then
+                                readsLeft <- maxDirectoryVersionReads
+                                let! found = findBelow referenceDto.DirectoryId ValueNone
+
+                                // A listing takes three blob requests and one read of the root DirectoryVersion.
+                                let listingRequests = if found.IsSome then 4 else 1
+
+                                requestsSaved <-
+                                    requestsSaved + listingRequests
+                                    - (maxDirectoryVersionReads - readsLeft)
+
+                                readsDirectoryVersions <- requestsSaved > -maxExtraRequests
+                                return found
+                            else
+                                return None
+                        with
+                        | _ ->
+                            readsDirectoryVersions <- false
+                            return None
+                    }
+
+                if found.IsSome then return found else return! findInListing referenceDto
+            }
+
+        /// Reads the verified text bytes of a file at the path, once for each distinct content.
+        member _.Read(fileVersion: FileVersion) =
+            task {
+                let key = contentKey fileVersion
+
+                match (if key.IsSome then contents.TryGetValue key.Value else (false, null)) with
+                | true, bytes -> return Ok bytes
+                | false, _ ->
+                    match! AnnotationMaterialization.materializeTargetText repositoryDto path fileVersion correlationId cancellationToken with
+                    | Ok materialized ->
+                        if key.IsSome then contents[key.Value] <- materialized.Bytes
+                        return Ok materialized.Bytes
+                    | Error error -> return Error error
+            }
+
+    /// Implements materialize annotation document for the server request pipeline.
+    let private materializeAnnotationDocument (reader: AnnotationPathReader) (path: RelativePath) (referenceDto: Reference.ReferenceDto) =
+        task {
+            match! reader.Find referenceDto with
             | None -> return Ok None
             | Some fileVersion ->
-                match! AnnotationMaterialization.materializeTargetText repositoryDto path fileVersion correlationId context.RequestAborted with
-                | Ok materialized ->
-                    let document =
-                        { SourceReference = toAnnotationSourceReference referenceDto; Path = normalizeAnnotationPath path; Content = materialized.Bytes }
+                match! reader.Read fileVersion with
+                | Ok bytes ->
+                    let document = { SourceReference = toAnnotationSourceReference referenceDto; Path = normalizeAnnotationPath path; Content = bytes }
 
                     return Ok(Some document)
                 | Error error -> return Error error
@@ -949,7 +1170,7 @@ module Branch =
     /// Materializes annotation history across references while preserving unreadable ancestor boundaries for the caller.
     let internal buildEffectiveHistory
         (context: HttpContext)
-        (repositoryDto: Grace.Types.Repository.RepositoryDto)
+        (reader: AnnotationPathReader)
         (path: RelativePath)
         (targetReferenceId: ReferenceId)
         (references: Reference.ReferenceDto array)
@@ -1007,7 +1228,7 @@ module Branch =
                     match readCheck with
                     | Error failure -> error <- Some failure
                     | Ok true ->
-                        match! materializeAnnotationDocument context repositoryDto path referenceDto with
+                        match! materializeAnnotationDocument reader path referenceDto with
                         | materializationResult ->
                             match effectiveHistoryFromMaterializationResult path targetReferenceId referenceDto basedOnReferenceId materializationResult with
                             | Ok document ->
@@ -1086,11 +1307,6 @@ module Branch =
                 syntheticBasedOnByReferenceId[window[0].ReferenceId] <- basedOnReferenceId
 
             { References = window; SyntheticBasedOnByReferenceId = syntheticBasedOnByReferenceId }
-
-    /// Implements ordered history window for the server request pipeline.
-    let internal orderedHistoryWindow targetReferenceId maxReferences (references: Reference.ReferenceDto array) =
-        (orderedHistoryWindowWithSyntheticBoundaries targetReferenceId maxReferences references)
-            .References
 
     /// Implements include stored based on references for the server request pipeline.
     let private includeStoredBasedOnReferences
@@ -1216,9 +1432,9 @@ module Branch =
                             return
                                 Error(InvalidAnnotationRequest(annotationError correlationId (BranchError.getErrorMessage BranchError.ReferenceIdDoesNotExist)))
                         else
-                            let! targetContents = getReferenceContents repositoryDto.RepositoryId correlationId targetReference
+                            let reader = AnnotationPathReader(repositoryDto, normalizedPath, correlationId, context.RequestAborted)
 
-                            match tryFindFileVersion normalizedPath targetContents with
+                            match! reader.FindInAnnotatedReference targetReference with
                             | None ->
                                 return
                                     Error(
@@ -1247,7 +1463,7 @@ module Branch =
                                         localHistoryWindow.SyntheticBasedOnByReferenceId
                                         localHistoryWindow.References
 
-                                match! buildEffectiveHistory context repositoryDto normalizedPath targetReference.ReferenceId references with
+                                match! buildEffectiveHistory context reader normalizedPath targetReference.ReferenceId references with
                                 | Error error -> return Error error
                                 | Ok history ->
                                     let traversal =
@@ -1288,7 +1504,6 @@ module Branch =
 
             try
                 let commandName = context.Items["Command"] :?> string
-                use activity = activitySource.StartActivity("processCommand", ActivityKind.Server)
                 let! parameters = context |> parse<'T>
                 parameterDictionary.AddRange(getParametersAsDictionary parameters)
 
@@ -1531,14 +1746,6 @@ module Branch =
                 return Services.NoMatches
         }
 
-    /// Resolves try resolve root directory version for hash query data from request or repository state.
-    let private tryResolveRootDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
-        task { return! getRootDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
-
-    /// Resolves try resolve directory version for hash query data from request or repository state.
-    let private tryResolveDirectoryVersionForHashQuery repositoryId sha256Hash blake3Hash correlationId =
-        task { return! Services.getDirectoryVersionByHashQuery repositoryId sha256Hash blake3Hash correlationId }
-
     /// Checks every path under one resolved root against the Library catalog in a single read. A path the catalog owns
     /// is recorded as this request's rejection, so the Branch command is never sent. Otherwise the command carries the
     /// Library anchor from that same read. A failed read throws, and the request fails before anything is sent.
@@ -1645,6 +1852,9 @@ module Branch =
     /// Validates the caller-supplied stable identity required by every Reference producer.
     let validateReferenceId referenceId = Guid.isNotEmpty referenceId BranchError.InvalidReferenceId
 
+    /// Assign permits an empty message and has no length limit. Use the optional Reference message null check.
+    let internal validateAssignMessage (parameters: AssignParameters) = String.maxLength parameters.Message Int32.MaxValue BranchError.StringIsTooLong
+
     /// Preserves the focused Commit validation seam while using the Reference-wide identity rule.
     let validateCommitReferenceId (parameters: CommitReferenceParameters) = validateReferenceId parameters.ReferenceId
 
@@ -1657,7 +1867,6 @@ module Branch =
         (query: QueryResult<IBranchActor, 'U>)
         =
         task {
-            use activity = activitySource.StartActivity("processQuery", ActivityKind.Server)
             let graceIds = getGraceIds context
             let correlationId = getCorrelationId context
             let parameterDictionary = getParametersAsDictionary parameters
@@ -1854,25 +2063,6 @@ module Branch =
                 return if isObservable then referenceDto else Reference.ReferenceDto.Default
         }
 
-    /// Checks whether an observable reference's root directory owns the requested directory version.
-    let private referenceOwnsDirectoryVersion
-        (repositoryId: RepositoryId)
-        (correlationId: CorrelationId)
-        (targetDirectoryVersionId: DirectoryVersionId)
-        (referenceDto: Reference.ReferenceDto)
-        =
-        task {
-            if referenceDto.DirectoryId = targetDirectoryVersionId then
-                return true
-            else
-                let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId repositoryId correlationId
-                let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
-
-                return
-                    directoryVersionDtos.Value.Any (fun directoryVersionDto ->
-                        directoryVersionDto.DirectoryVersion.DirectoryVersionId = targetDirectoryVersionId)
-        }
-
     /// Checks whether a directory version satisfies the caller's optional SHA-256 and BLAKE3 prefix evidence.
     let private directoryVersionMatchesHashQuery (sha256Hash: Sha256Hash) (blake3Hash: Blake3Hash) (directoryVersion: Grace.Types.Common.DirectoryVersion) =
         let requestedSha256Hash = string sha256Hash
@@ -1895,7 +2085,41 @@ module Branch =
         directoryVersion.RelativePath = Constants.RootDirectoryPath
         || directoryVersion.RelativePath = "/"
 
+    /// Loads the References that a hash lookup must consider. A root lookup reads only those whose root hashes match, after
+    /// the permission checks that could decide any Reference on the Branch. When those checks can't run it reads every
+    /// Reference instead: if all are public the lookup still answers, and if any is hidden it fails the same way whether or
+    /// not the hash exists. A nested DirectoryVersion's hashes aren't recorded on its Reference, so that lookup always reads
+    /// every Reference.
+    let private getReferencesForHashLookup (context: HttpContext) (branchDto: BranchDto) includeOnlyReferenceRoots sha256Hash blake3Hash =
+        task {
+            let correlationId = getCorrelationId context
+
+            let! canReadMatchesOnly =
+                task {
+                    if includeOnlyReferenceRoots then
+                        try
+                            do! BranchAudience.resolveBranchAudience context branchDto
+                            return true
+                        with
+                        // The visibility filter meets the same failed check again if it needs one. Any other failure, and a
+                        // canceled request, stops here.
+                        | ex when
+                            not context.RequestAborted.IsCancellationRequested
+                            && AuthorizationMiddleware.isUnavailableVisibilityCheck context ex
+                            ->
+                            return false
+                    else
+                        return false
+                }
+
+            if canReadMatchesOnly then
+                return! getReferencesByRootHashPrefix branchDto.RepositoryId branchDto.BranchId sha256Hash blake3Hash correlationId
+            else
+                return! getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
+        }
+
     /// Resolves caller-supplied hash evidence only across directories owned by observable references in the requested branch.
+    /// Also returns, for each match, the observable roots that contain it.
     let private resolveObservableDirectoryVersionByHash
         (context: HttpContext)
         (branchDto: BranchDto)
@@ -1905,64 +2129,76 @@ module Branch =
         =
         task {
             let correlationId = getCorrelationId context
-            let! branchReferences = getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
+            let! branchReferences = getReferencesForHashLookup context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
             let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
+
+            let rootDirectoryVersionIds =
+                visibleReferences
+                |> Array.map (fun referenceDto -> referenceDto.DirectoryId)
+                |> Array.distinct
+
             let matchesByDirectoryVersionId = Dictionary<DirectoryVersionId, Grace.Types.Common.DirectoryVersion>()
 
-            /// Multiple visible References can name the same DirectoryVersion.
-            let addMatch directoryVersion =
-                if directoryVersionMatchesHashQuery sha256Hash blake3Hash directoryVersion then
-                    matchesByDirectoryVersionId[directoryVersion.DirectoryVersionId] <- directoryVersion
+            let owningRootIds = Dictionary<DirectoryVersionId, List<DirectoryVersionId>>()
 
-            for referenceDto in visibleReferences do
-                let directoryActorProxy = DirectoryVersion.CreateActorProxy referenceDto.DirectoryId branchDto.RepositoryId correlationId
+            /// Multiple visible roots can contain the same DirectoryVersion.
+            let addMatch rootDirectoryVersionId directoryVersion =
+                if directoryVersionMatchesHashQuery sha256Hash blake3Hash directoryVersion then
+                    let directoryVersionId = directoryVersion.DirectoryVersionId
+
+                    if matchesByDirectoryVersionId.TryAdd(directoryVersionId, directoryVersion) then
+                        owningRootIds[directoryVersionId] <- List()
+
+                    owningRootIds[directoryVersionId]
+                        .Add rootDirectoryVersionId
+
+            for rootDirectoryVersionId in rootDirectoryVersionIds do
+                let directoryActorProxy = DirectoryVersion.CreateActorProxy rootDirectoryVersionId branchDto.RepositoryId correlationId
 
                 if includeOnlyReferenceRoots then
-                    // An empty recursive listing must not hide a matching root or resolve an ambiguous prefix.
+                    // Only roots can match, so read each root alone. A failed recursive read must not fail this lookup.
                     let! root = directoryActorProxy.Get correlationId
 
                     if isReferenceRootDirectoryVersion root.DirectoryVersion then
-                        addMatch root.DirectoryVersion
+                        addMatch rootDirectoryVersionId root.DirectoryVersion
                 else
                     let! directoryVersionDtos = directoryActorProxy.GetRecursiveDirectoryVersions false correlationId
 
                     for dto in directoryVersionDtos.Value do
-                        addMatch dto.DirectoryVersion
+                        addMatch rootDirectoryVersionId dto.DirectoryVersion
 
             let matches = matchesByDirectoryVersionId.Values.ToArray()
 
-            match matches.Length with
-            | 0 -> return Services.NoMatches
-            | 1 -> return Services.UniqueMatch matches[0]
-            | _ -> return Services.AmbiguousMatches matches
+            let resolution =
+                match matches.Length with
+                | 0 -> Services.NoMatches
+                | 1 -> Services.UniqueMatch matches[0]
+                | _ -> Services.AmbiguousMatches matches
+
+            return resolution, owningRootIds
         }
 
-    /// Finds an observable branch reference that owns a directory resolved by caller-supplied hash evidence.
-    let private tryFindObservableDirectoryOwnerReference (context: HttpContext) (branchDto: BranchDto) (targetDirectoryVersionId: DirectoryVersionId) =
+    /// Checks whether the caller can still observe a Reference on the Branch to any of these roots. References are deleted
+    /// when they expire, which can happen while a lookup runs. Stops at the first root that still has one.
+    let private anyRootStillObservable (context: HttpContext) (branchDto: BranchDto) (rootDirectoryVersionIds: List<DirectoryVersionId>) =
         task {
-            let correlationId = getCorrelationId context
-
-            let! branchReferences = getReferences branchDto.RepositoryId branchDto.BranchId Int32.MaxValue correlationId
-            let! references = filterVisibleReferenceWindowForBranch context branchDto -1 branchReferences
-
             let mutable index = 0
-            let mutable ownerReference = Reference.ReferenceDto.Default
+            let mutable isObservable = false
 
-            while index < references.Length
-                  && ownerReference.ReferenceId = ReferenceId.Empty do
-                let! ownsDirectory = referenceOwnsDirectoryVersion branchDto.RepositoryId correlationId targetDirectoryVersionId references[index]
+            while not isObservable
+                  && index < rootDirectoryVersionIds.Count do
+                let! references =
+                    getReferencesByDirectoryVersionId branchDto.RepositoryId branchDto.BranchId rootDirectoryVersionIds[index] (getCorrelationId context)
 
-                if ownsDirectory then ownerReference <- references[index]
-
+                let! visibleReferences = filterVisibleReferenceWindowForBranch context branchDto 1 references
+                isObservable <- visibleReferences.Length > 0
                 index <- index + 1
 
-            if ownerReference.ReferenceId = ReferenceId.Empty then
-                return None
-            else
-                return Some ownerReference
+            return isObservable
         }
 
-    /// Resolves hash-addressed directory data only when the requested branch has an observable owning reference.
+    /// Resolves hash-addressed directory data only when the requested branch has an observable owning reference, and reads
+    /// that Reference again before answering.
     let private tryResolveObservableDirectoryVersionByHash
         (context: HttpContext)
         (actorProxy: IBranchActor)
@@ -1975,15 +2211,12 @@ module Branch =
         task {
             let correlationId = getCorrelationId context
             let! branchDto = actorProxy.Get correlationId
-            let! resolution = resolveObservableDirectoryVersionByHash context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
+            let! resolution, owningRootIds = resolveObservableDirectoryVersionByHash context branchDto includeOnlyReferenceRoots sha256Hash blake3Hash
 
             match! restrict resolution with
             | Services.UniqueMatch directoryVersion ->
-                let! ownerReference = tryFindObservableDirectoryOwnerReference context branchDto directoryVersion.DirectoryVersionId
-
-                match ownerReference with
-                | Some _ -> return Some directoryVersion
-                | None -> return None
+                let! isObservable = anyRootStillObservable context branchDto owningRootIds[directoryVersion.DirectoryVersionId]
+                return if isObservable then Some directoryVersion else None
             | Services.NoMatches -> return None
             | Services.AmbiguousMatches _ ->
                 setAmbiguousBranchHashLookupError context sha256Hash blake3Hash correlationId
@@ -2225,6 +2458,7 @@ module Branch =
                 let validations (parameters: AssignParameters) =
                     [|
                         validateReferenceId parameters.ReferenceId
+                        validateAssignMessage parameters
                         String.isEmptyOrValidSha256HashPrefix parameters.Sha256Hash BranchError.InvalidSha256Hash
                         String.isEmptyOrValidBlake3HashPrefix parameters.Blake3Hash BranchError.InvalidBlake3Hash
                         Input.oneOfTheseValuesMustBeProvided
@@ -2274,7 +2508,6 @@ module Branch =
 
                 let! parameters = context |> parse<AssignParameters>
                 context.Items.Add("Command", nameof Assign)
-                context.Items[ "AssignParameters" ] <- parameters
 
                 context.Request.Body.Seek(0L, IO.SeekOrigin.Begin)
                 |> ignore
@@ -4542,16 +4775,25 @@ module Branch =
                             Number.isPositiveOrZero parameters.MaxCount BranchError.ValueMustBePositive
                         |]
 
-                    /// Implements query for the server request pipeline.
+                    let! parameters = context |> parse<GetReferencesParameters>
+
+                    /// Keep ordinary listing bounded. A named lookup must continue past hidden duplicates.
                     let query (context: HttpContext) maxCount (actorProxy: IBranchActor) =
                         task {
                             let! branchDto = actorProxy.Get(getCorrelationId context)
-                            let! results = getVisibleReferencesByType context branchDto ReferenceType.Tag maxCount
-                            return results
+
+                            if isNull parameters.TagName then
+                                return! getVisibleReferencesByType context branchDto ReferenceType.Tag maxCount
+                            elif maxCount = 0 then
+                                return Array.empty
+                            else
+                                let canObserve = BranchAudience.canObserveReferenceInBranch context branchDto
+                                let! latest = getLatestNamedTag branchDto.RepositoryId branchDto.BranchId parameters.TagName canObserve
+
+                                return latest |> Option.toArray
                         }
 
-                    let! parameters = context |> parse<GetReferencesParameters>
-                    let! result = processObservableQuery context parameters validations (parameters.MaxCount) query
+                    let! result = processObservableQuery context parameters validations parameters.MaxCount query
 
                     let duration_ms = getDurationRightAligned_ms startTime
 

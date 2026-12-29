@@ -84,7 +84,7 @@ type WorkItemSummaryRetrySiloTests() =
                     }
 
                 let artifactGrainId = GrainExtensions.GetGrainId(silo.GrainFactory.GetGrain<IArtifactActor>(artifactId))
-                let workItemGrainId = GrainExtensions.GetGrainId(silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId))
+                let workItemGrainId = GrainExtensions.GetGrainId(silo.GrainFactory.GetGrain<IWorkItemActor>(workItemId, string repositoryId))
 
                 silo.Storage.Seed(
                     workItemGrainId,
@@ -112,7 +112,7 @@ type WorkItemSummaryRetrySiloTests() =
                         elif kind = typeof<IArtifactActor> then
                             box (silo.GrainFactory.GetGrain<IArtifactActor>(unbox<Guid> key))
                         elif kind = typeof<IWorkItemActor> then
-                            box (silo.GrainFactory.GetGrain<IWorkItemActor>(unbox<Guid> key))
+                            box (silo.GrainFactory.GetGrain<IWorkItemActor>(unbox<Guid> key, string repositoryId))
                         else
                             failwith $"Unexpected grain {kind.Name}/{key}.")
 
@@ -215,6 +215,13 @@ type WorkItemSummaryRetrySiloTests() =
                                             ]
                                         )
                                     )
+
+                                    let link =
+                                        (silo.Storage.Stored<List<WorkItemEvent>>(workItemGrainId))
+                                            .Value
+                                        |> Seq.last
+
+                                    Assert.That(link.Metadata.Properties["ObservedArtifactLength"], Is.EqualTo "5", "The upload's confirmed length")
 
                                     Assert.That(attempts, Is.EqualTo(refusals + 1), "Artifact save attempts")
 

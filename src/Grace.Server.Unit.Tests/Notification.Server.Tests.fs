@@ -75,7 +75,11 @@ type NotificationServerTests() =
         { Grace.Types.Branch.BranchDto.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId; BranchId = branchId }
 
     /// Creates a fake SignalR hub context that records current-branch group sends without a hosted server.
-    let recordingHubContext (observedTargets: ResizeArray<string * string * string array>) (observedPayloads: ResizeArray<CurrentBranchReferenceNotification>) =
+    let recordingHubContext
+        (observedTargets: ResizeArray<string * string * string array>)
+        (observedPayloads: ResizeArray<CurrentBranchReferenceNotification>)
+        (parentUpdates: ResizeArray<RepositoryId * BranchId>)
+        =
         let client =
             { new IGraceClientConnection with
                 member _.RegisterRepository _ = Task.CompletedTask
@@ -84,6 +88,11 @@ type NotificationServerTests() =
                 member _.RegisterLibraryContent _ = Task.CompletedTask
                 member _.NotifyRepository(_, _) = Task.CompletedTask
                 member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
+                member _.NotifyLibraryCatalogChanged _ = Task.CompletedTask
+
+                member _.NotifyParentBranchUpdated(repositoryId, branchId) =
+                    parentUpdates.Add(repositoryId, branchId)
+                    Task.CompletedTask
 
                 member _.NotifyCurrentBranchReference payload =
                     observedPayloads.Add payload
@@ -205,7 +214,13 @@ type NotificationServerTests() =
                 }
 
             let! result =
-                deliverCurrentBranchReference (recordingHubContext observedTargets (ResizeArray())) services "delivery-test" branchDto referenceDto payload
+                deliverCurrentBranchReference
+                    (recordingHubContext observedTargets (ResizeArray()) (ResizeArray()))
+                    services
+                    "delivery-test"
+                    branchDto
+                    referenceDto
+                    payload
 
             let reached =
                 observedTargets
@@ -238,7 +253,10 @@ type NotificationServerTests() =
                         observedPayloads.Add payload
                         Task.CompletedTask
 
+                member _.NotifyLibraryCatalogChanged _ = Task.CompletedTask
+
                 member _.NotifyCurrentBranchReference _ = Task.CompletedTask
+                member _.NotifyParentBranchUpdated(_, _) = Task.CompletedTask
                 member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask
                 member _.NotifyOnCheckpoint(_, _, _, _) = Task.CompletedTask
                 member _.NotifyOnSave(_, _, _, _) = Task.CompletedTask
@@ -363,7 +381,9 @@ type NotificationServerTests() =
                 member _.RegisterLibraryContent _ = Task.CompletedTask
                 member _.NotifyRepository(_, _) = Task.CompletedTask
                 member _.NotifyLibraryContentAvailable _ = Task.CompletedTask
+                member _.NotifyLibraryCatalogChanged _ = Task.CompletedTask
                 member _.NotifyCurrentBranchReference _ = Task.CompletedTask
+                member _.NotifyParentBranchUpdated(_, _) = Task.CompletedTask
                 member _.NotifyOnCommit(_, _, _, _) = Task.CompletedTask
                 member _.NotifyOnCheckpoint(_, _, _, _) = Task.CompletedTask
                 member _.NotifyOnSave(_, _, _, _) = Task.CompletedTask
@@ -399,6 +419,171 @@ type NotificationServerTests() =
         |> Seq.map (fun matched -> matched.Value)
         |> Seq.toList
 
+    /// Replays an Apply after all its Promotions are visible. Each step adds one file and shares the same timestamp.
+    [<TestCase(10)>]
+    [<TestCase(50)>]
+    member _.PromotionDiffUsesEachStepsOwnPredecessor(stepCount: int) =
+        task {
+            let promotionSetId = Guid.NewGuid()
+            let createdAt = Instant.FromUtc(2026, 12, 26, 10, 0)
+
+            // Step zero is the Branch's previous terminal Promotion. The ReferenceIds sort out of step order.
+            let promotions =
+                Array.init (stepCount + 1) (fun step ->
+                    { ReferenceDto.Default with
+                        ReferenceId = Guid((step * 17) % 53 + 1, 0s, 0s, Array.zeroCreate<byte> 8)
+                        DirectoryId = Guid.NewGuid()
+                        ReferenceType = ReferenceType.Promotion
+                        CreatedAt = if step = 0 then createdAt.Minus(Duration.FromMinutes(1L)) else createdAt
+                    })
+
+            let byId =
+                promotions
+                |> Array.map (fun p -> p.ReferenceId, p)
+                |> dict
+
+            let files =
+                promotions
+                |> Array.mapi (fun step p -> p.DirectoryId, Set.ofList [ 1..step ])
+                |> dict
+
+            let reads = ResizeArray<ReferenceId>()
+            let diffs = ResizeArray<DirectoryVersionId * DirectoryVersionId>()
+
+            /// Records one Reference.Get per call, regardless of whether its actor would already be active.
+            let readReference id =
+                reads.Add id
+                Task.FromResult byId[id]
+
+            /// Records the ordered roots sent to the Diff actor.
+            let compareVersions before after =
+                diffs.Add(before, after)
+                Task.FromResult()
+
+            for step in stepCount .. -1 .. 1 do
+                let links =
+                    [
+                        ReferenceLinkType.IncludedInPromotionSet promotionSetId
+                        if step = stepCount then ReferenceLinkType.PromotionSetTerminal promotionSetId
+                        ReferenceLinkType.BasedOn promotions[step - 1].ReferenceId
+                    ]
+
+                do! Subscriber.preparePromotionDiff readReference compareVersions promotions[step].DirectoryId links
+
+            TestContext.Out.WriteLine($"Steps {stepCount}, predecessor reads {reads.Count}, comparisons {diffs.Count}")
+            Assert.That(diffs, Has.Count.EqualTo(stepCount))
+            Assert.That(reads, Has.Count.EqualTo(stepCount))
+
+            for index in 0 .. stepCount - 1 do
+                let step = stepCount - index
+                let before, after = diffs[index]
+                Assert.That(diffs[index], Is.EqualTo((promotions[step - 1].DirectoryId, promotions[step].DirectoryId)))
+                Assert.That(reads[index], Is.EqualTo(promotions[step - 1].ReferenceId))
+                Assert.That(Set.difference files[after] files[before], Is.EqualTo(Set.singleton step))
+        }
+
+    /// A Branch's first Promotion needs neither a predecessor read nor a diff, even on delayed delivery.
+    [<Test>]
+    member _.PromotionDiffSkipsFirstPromotion() =
+        task {
+            /// Any lookup would spend a read without a linked Reference.
+            let noRead _ = failwith "The first Promotion has no predecessor to read."
+
+            /// A later Promotion must never supply a comparison for the first one.
+            let noDiff _ _ = failwith "The first Promotion has no previous version to compare."
+
+            do! Subscriber.preparePromotionDiff noRead noDiff (Guid.NewGuid()) []
+
+            do!
+                Subscriber.preparePromotionDiff
+                    noRead
+                    noDiff
+                    (Guid.NewGuid())
+                    [
+                        ReferenceLinkType.IncludedInPromotionSet(Guid.NewGuid())
+                    ]
+
+            do!
+                Subscriber.preparePromotionDiff
+                    noRead
+                    noDiff
+                    (Guid.NewGuid())
+                    [
+                        ReferenceLinkType.BasedOn ReferenceId.Empty
+                    ]
+        }
+
+    /// Assign has an earlier Promotion but no BasedOn link. A later Promote can still name the assigned Promotion as its base.
+    [<Test>]
+    member _.PromotionDiffSkipsAssignButUsesItAsALinkedPredecessor() =
+        task {
+            let branchId = Guid.NewGuid()
+            let history = Dictionary<ReferenceId, ReferenceDto>()
+            let reads = ResizeArray<ReferenceId>()
+            let diffs = ResizeArray<DirectoryVersionId * DirectoryVersionId>()
+
+            /// Makes each Promotion available to the subscriber as soon as it is created.
+            let recordPromotion links =
+                let promotion =
+                    { ReferenceDto.Default with
+                        BranchId = branchId
+                        ReferenceId = Guid.NewGuid()
+                        ReferenceType = ReferenceType.Promotion
+                        DirectoryId = Guid.NewGuid()
+                        Links = links
+                    }
+
+                history.Add(promotion.ReferenceId, promotion)
+                promotion
+
+            /// Records lookups even if the requested Promotion is already in memory.
+            let readReference id =
+                reads.Add id
+                Task.FromResult history[id]
+
+            /// Records the ordered roots without starting a Diff actor.
+            let compareVersions before after =
+                diffs.Add(before, after)
+                Task.FromResult()
+
+            let initial = recordPromotion (Grace.Actors.Branch.promotionLinks ReferenceId.Empty)
+            do! Subscriber.preparePromotionDiff readReference compareVersions initial.DirectoryId initial.Links
+            Assert.That(reads, Is.Empty, "Initial Promotion")
+            Assert.That(diffs, Is.Empty, "Initial Promotion")
+
+            let assigned = recordPromotion List.empty
+            do! Subscriber.preparePromotionDiff readReference compareVersions assigned.DirectoryId assigned.Links
+            Assert.That(reads, Is.Empty, "Assign must not look up the earlier Promotion.")
+            Assert.That(diffs, Is.Empty, "Assign must not prepare a diff against the earlier Promotion.")
+
+            let next = recordPromotion (Grace.Actors.Branch.promotionLinks assigned.ReferenceId)
+            do! Subscriber.preparePromotionDiff readReference compareVersions next.DirectoryId next.Links
+            Assert.That(reads, Is.EqualTo([ assigned.ReferenceId ]))
+
+            Assert.That(diffs, Has.Count.EqualTo(1))
+            Assert.That(diffs[0], Is.EqualTo((assigned.DirectoryId, next.DirectoryId)))
+        }
+
+    /// The linked Reference must supply the previous Promotion's root before the server asks for a diff.
+    [<Test>]
+    member _.PromotionDiffSkipsUnavailablePredecessor() =
+        task {
+            let id = Guid.NewGuid()
+            let previous = { ReferenceDto.Default with ReferenceId = id; ReferenceType = ReferenceType.Promotion; DirectoryId = Guid.NewGuid() }
+
+            /// These reads supply no usable predecessor.
+            let noDiff _ _ = failwith "Only the linked Promotion can supply the previous root."
+
+            for result in
+                [
+                    ReferenceDto.Default
+                    { previous with ReferenceId = Guid.NewGuid() }
+                    { previous with ReferenceType = ReferenceType.Save }
+                    { previous with DirectoryId = DirectoryVersionId.Empty }
+                ] do
+                do! Subscriber.preparePromotionDiff (fun _ -> Task.FromResult result) noDiff (Guid.NewGuid()) [ ReferenceLinkType.BasedOn id ]
+        }
+
     /// Verifies that branch Name Glob Matching Is Case Insensitive And Supports Wildcard.
     [<TestCase("main", "main", true)>]
     [<TestCase("MAIN", "main", true)>]
@@ -431,15 +616,6 @@ type NotificationServerTests() =
 
         Assert.That(Subscriber.referenceDtoAllowsPublicProjection referenceDto, Is.False)
 
-    /// Verifies that derived quick-scan fanout observes the current reference projection decision.
-    [<Test>]
-    member _.DerivedReferenceProjectionSuppressesCurrentHiddenReference() =
-        Assert.That(Subscriber.shouldRecordDerivedReferenceProjection (Some false), Is.False)
-
-    /// Verifies that derived quick-scan fanout is suppressed when the current reference cannot be established.
-    [<Test>]
-    member _.DerivedReferenceProjectionSuppressesUnestablishedReference() = Assert.That(Subscriber.shouldRecordDerivedReferenceProjection None, Is.False)
-
     /// Verifies that private reference creation metadata stays suppressed even after the current reference is public.
     [<Test>]
     member _.PrivateReferenceCreatedProjectionStaysSuppressedAfterReveal() =
@@ -448,7 +624,6 @@ type NotificationServerTests() =
             |> markPrivateContributorOwned
 
         Assert.That(Subscriber.shouldNotifyReferenceCreatedProjection eventMetadata (Some true), Is.False)
-        Assert.That(Subscriber.shouldRecordDerivedReferenceCreatedProjection eventMetadata (Some true), Is.False)
 
     /// Verifies that public reference creation still publishes when the current reference is public.
     [<Test>]
@@ -456,7 +631,6 @@ type NotificationServerTests() =
         let eventMetadata = metadata "corr-public-created" (Guid.NewGuid())
 
         Assert.That(Subscriber.shouldNotifyReferenceCreatedProjection eventMetadata (Some true), Is.True)
-        Assert.That(Subscriber.shouldRecordDerivedReferenceCreatedProjection eventMetadata (Some true), Is.True)
 
     /// Verifies that PromotionSet created events carry their own source id for projection rechecks.
     [<Test>]
@@ -1192,6 +1366,55 @@ type NotificationServerTests() =
             |> Set.ofArray
 
         Assert.That(hubMethodNames, Does.Not.Contain("NotifyCurrentBranchReference"))
+
+    /// Only current subscribers who can still read C receive its identity. No parent identity is sent.
+    [<Test>]
+    member _.ParentBranchUpdatedNotifiesOnlyCurrentReadersOfTheChild() =
+        task {
+            let repositoryId, branchC, parentB = Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()
+            let reader, revoked, moved = string (Guid.NewGuid()), string (Guid.NewGuid()), string (Guid.NewGuid())
+            let evaluator = countingEvaluator (repositoryReaders [ "reader" ]) (ConcurrentQueue())
+            let services = servicesOf [ typeof<IGracePermissionEvaluator>, box evaluator ]
+            let branch, _ = deliverySource repositoryId branchC (Guid.NewGuid()) ResourceVisibility.Public ResourceOwnership.RepositoryOwned "reader"
+
+            let change: Grace.Types.Branch.BranchEvent =
+                { Event = Grace.Types.Branch.BranchEventType.ParentBranchUpdated parentB; Metadata = metadata "parent-change" repositoryId }
+
+            change.Metadata.Properties[ nameof BranchId ] <- string branchC
+            let sends = ResizeArray<string * string * string array>()
+            let payloads = ResizeArray<RepositoryId * BranchId>()
+            let hub = recordingHubContext sends (ResizeArray()) payloads
+            let reads = ResizeArray<BranchId * RepositoryId>()
+
+            /// One connection changes Branches while the subscriber awaits the Branch read.
+            let load branchId repoId _ =
+                reads.Add(branchId, repoId)
+                registerCurrentBranchRecipient moved (watchPrincipal "reader") repositoryId parentB
+                Task.FromResult { branch with ParentBranchId = parentB }
+
+            try
+                do! Subscriber.notifyParentBranchUpdated hub services load change
+                Assert.That(reads, Is.Empty)
+                registerCurrentBranchRecipient reader (watchPrincipal "reader") repositoryId branchC
+                registerCurrentBranchRecipient revoked (watchPrincipal "revoked") repositoryId branchC
+                registerCurrentBranchRecipient moved (watchPrincipal "reader") repositoryId branchC
+                do! Subscriber.notifyParentBranchUpdated hub services load change
+                Assert.That(payloads.ToArray(), Is.EqualTo([| repositoryId, branchC |]))
+
+                Assert.That(
+                    sends.ToArray(),
+                    Is.EqualTo(
+                        [|
+                            "Clients", String.Empty, [| reader |]
+                        |]
+                    )
+                )
+
+                Assert.That(reads.ToArray(), Is.EqualTo([| branchC, repositoryId |]))
+            finally
+                for connection in [ reader; revoked; moved ] do
+                    unregisterCurrentBranchRecipient connection
+        }
 
     /// Verifies that each registered Watch connection is decided at delivery from its own identity against one read of
     /// each of the Branch's five scopes: the two readers are reached, the identity without a grant is withheld, and the
@@ -2287,6 +2510,42 @@ type NotificationServerTests() =
 
                     Assert.That(loadedFrom, Is.EqualTo([ subscriberRepositoryId ]))
                     Assert.That(requestedScopes, Does.Contain subscriberScope))
+            )
+        }
+
+    /// Changing C's parent replaces its old SignalR group on the same authorized connection.
+    [<Test>]
+    member _.ParentBranchSubscriptionReplacesThePreviousGroup() =
+        task {
+            let operations = ResizeArray<string * string>()
+            let evaluator = subscriptionEvaluator [ subscriberScope ] false (ResizeArray())
+            let! items = connectionWithCurrentBranch subscriberRepositoryId subscriberBranchId
+            let parentA, parentB = Guid.NewGuid(), Guid.NewGuid()
+
+            /// Run the hub's normal parent registration with a stored parent in the same Repository.
+            let register parentId =
+                registerParentBranchSubscription
+                    evaluator
+                    signedInSubscriber
+                    (recordingGroupManager operations)
+                    "connection-1"
+                    items
+                    subscriberBranchId
+                    parentId
+                    (fun repo -> Task.FromResult(subscriptionBranch subscriberOwnerId subscriberOrganizationId repo parentId))
+
+            do! register parentA
+            do! register parentB
+
+            Assert.That(
+                operations.ToArray(),
+                Is.EqualTo(
+                    [|
+                        "add", parentBranchGroupKey parentA
+                        "remove", parentBranchGroupKey parentA
+                        "add", parentBranchGroupKey parentB
+                    |]
+                )
             )
         }
 

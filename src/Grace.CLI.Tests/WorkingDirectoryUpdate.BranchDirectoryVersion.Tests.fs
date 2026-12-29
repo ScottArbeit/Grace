@@ -1930,6 +1930,127 @@ module WorkingDirectoryUpdateBranchDirectoryVersionTests =
             File.Exists(Path.Combine(root, "selected.txt"))
             |> should equal false)
 
+    /// Switches from a tree with `kept.txt` to one that adds `written.txt`, and returns the paths of both files. The incoming status holds the
+    /// given write time for both files, or else the current time.
+    let private switchKeepingOneFile
+        (configuration: GraceConfiguration)
+        root
+        (incomingWriteTime: DateTime option)
+        (failureInjection: WorkingDirectoryUpdate.BranchDirectoryVersion.FailureInjection)
+        =
+        let kept = "kept.txt", Encoding.UTF8.GetBytes("kept by the switch")
+        let written = "written.txt", Encoding.UTF8.GetBytes("written by the switch")
+        let contents = [| kept; written |]
+        let acceptedStatus, _ = statusWithFiles configuration (Guid.NewGuid()) [| kept |]
+        let targetStatus, targetRoot = statusWithFiles configuration (Guid.NewGuid()) contents
+
+        match incomingWriteTime with
+        | Some lastWriteTimeUtc ->
+            targetRoot.Files <-
+                targetRoot.Files
+                |> Seq.map (fun file -> { file with LastWriteTimeUtc = lastWriteTimeUtc })
+                |> List<LocalFileVersion>
+        | None -> ()
+
+        File.WriteAllBytes(Path.Combine(root, fst kept), snd kept)
+
+        LocalStateDb.replaceStatusSnapshot configuration.GraceStatusFile acceptedStatus
+        |> fun task -> task.GetAwaiter().GetResult() |> ignore
+
+        let updateRequest, manifest, metadata = requestWithFiles configuration targetStatus targetRoot contents
+
+        WorkingDirectoryUpdate.BranchDirectoryVersion.run
+            updateRequest
+            acceptedStatus
+            targetStatus
+            metadata
+            manifest
+            root
+            configuration.GraceStatusFile
+            CancellationToken.None
+            failureInjection
+        |> fun task -> task.GetAwaiter().GetResult()
+        |> function
+            | WorkingDirectoryUpdateContracts.Outcome.Updated _ -> ()
+            | outcome -> Assert.Fail($"Expected Updated, got {outcome}.")
+
+        contents
+        |> Array.map (fun (path, _) -> Path.Combine(root, path))
+
+    /// Lists the RelativePaths of the changes that the next command's scan finds.
+    let private scannedChanges () =
+        let status =
+            (Services.readGraceStatusFile ())
+                .GetAwaiter()
+                .GetResult()
+
+        let differences =
+            (Services.scanForDifferences status)
+                .GetAwaiter()
+                .GetResult()
+
+        Services.wasLastScanForDifferencesSuccessful ()
+        |> should equal true
+
+        differences
+        |> Seq.map (fun difference -> string difference.RelativePath)
+        |> Seq.sort
+        |> Seq.toArray
+
+    /// Replaces a file's content with other content of the same size, and gives the file a later write time without waiting for the clock.
+    let private editKeepingSize (path: string) =
+        let lastWriteTimeUtc = File.GetLastWriteTimeUtc path
+        File.WriteAllBytes(path, File.ReadAllBytes path |> Array.rev)
+        File.SetLastWriteTimeUtc(path, lastWriteTimeUtc.AddSeconds 3.)
+
+    /// The switch hashes every file before it saves local status. An edit between those two steps must be found by the next scan.
+    [<Test>]
+    let ``edit made after a switch checked the files is found by the next scan`` () =
+        withRepo (fun root configuration ->
+            let edit point =
+                if point = WorkingDirectoryUpdate.BranchDirectoryVersion.BeforeCommit then
+                    editKeepingSize (Path.Combine(root, "kept.txt"))
+                    editKeepingSize (Path.Combine(root, "written.txt"))
+
+            switchKeepingOneFile configuration root None { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = edit }
+            |> ignore
+
+            scannedChanges ()
+            |> should equal [| "kept.txt"; "written.txt" |])
+
+    /// Some file systems keep write times to 1 or 2 seconds (HFS+, FAT) or 10 ms (exFAT). An edit just after the switch can then get the write
+    /// time the file already had. The test gives the files such times itself. The incoming status can already hold that same time, because Watch
+    /// fills in the time on disk for files that a remote update leaves alone.
+    [<TestCase(10_000_000L, false)>]
+    [<TestCase(100_000L, false)>]
+    [<TestCase(10_000_000L, true)>]
+    [<TestCase(100_000L, true)>]
+    let ``edit that a coarse file system clock cannot tell apart is found after a switch`` (clockTicks: int64, incomingStatusHasTime: bool) =
+        withRepo (fun root configuration ->
+            let coarseTime =
+                DateTime(
+                    DateTime.UtcNow.Ticks / 10_000_000L * 10_000_000L
+                    + clockTicks,
+                    DateTimeKind.Utc
+                )
+
+            let useCoarseClock point =
+                if point = WorkingDirectoryUpdate.LocalApplication.BeforeTargetVerification then
+                    for path in Directory.GetFiles(root, "*.txt") do
+                        File.SetLastWriteTimeUtc(path, coarseTime)
+
+            let incomingWriteTime = if incomingStatusHasTime then Some coarseTime else None
+
+            let paths =
+                switchKeepingOneFile configuration root incomingWriteTime { WorkingDirectoryUpdate.BranchDirectoryVersion.none with ThrowAt = useCoarseClock }
+
+            for path in paths do
+                editKeepingSize path
+                File.SetLastWriteTimeUtc(path, coarseTime)
+
+            scannedChanges ()
+            |> should equal [| "kept.txt"; "written.txt" |])
+
     /// Proves a damaged object already in the cache is replaced with the right bytes during a switch, next to an object that was already right.
     [<TestCase("wrong bytes")>]
     [<TestCase("truncated")>]

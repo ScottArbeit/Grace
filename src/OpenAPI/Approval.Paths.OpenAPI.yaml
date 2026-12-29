@@ -24,7 +24,7 @@
                 Subject: promotion-set.apply
                 RequiredResponder: user:bob
                 NotificationUrl: https://approvals.example.net/grace
-                NotificationUrlSafety: PublicHttps
+                NotificationUrlSafety: publicHttps
                 AcknowledgeUnsafeLocalDevelopment: false
                 TimeoutSeconds: 3600
                 OnTimeout: Reject
