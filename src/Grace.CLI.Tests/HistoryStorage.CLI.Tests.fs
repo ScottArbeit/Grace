@@ -661,3 +661,56 @@ module HistoryStorageTests =
             HistoryStorage.recordInvocationWith (Some failedPreload) (branchStatusInput ())
             |> Option.isSome
             |> should equal true)
+
+    /// Checks the saved command after the selector and the history setting have both been applied.
+    [<Test>]
+    let ``history show with a Count selector is saved only when history commands are enabled`` () =
+        withHistoryLimits 100 8192L 7 (fun _ ->
+            let argv = [| "--output"; "Json"; "--select"; "Count"; "history"; "show" |]
+            let start = getCurrentInstant ()
+            changeHistorySettings (fun history -> history.RecordHistoryCommands <- false)
+            recordCommand argv start
+            recordedCommandLines () |> should be Empty
+            changeHistorySettings (fun history -> history.RecordHistoryCommands <- true)
+            recordCommand argv (start.Plus(Duration.FromSeconds(1.0)))
+
+            recordedCommandLines ()
+            |> should equal [ "--output Json --select Count history show" ])
+
+    /// Twenty equal lines fit. The next command leaves eighteen, with room for two ordinary appends.
+    [<Test>]
+    let ``size pruning leaves room for appends even after an oversized command`` () =
+        withHistoryLimits 100 1048576L 7 (fun path ->
+            let start = Instant.FromUnixTimeSeconds(getCurrentInstant().ToUnixTimeSeconds())
+            /// Uses fixed width arguments and whole seconds so that each line occupies the same space.
+            let record (index: int) = recordCommand [| "branch"; $"command{index:D2}" |] (start.Plus(Duration.FromSeconds(float index)))
+
+            record 0
+            let lineBytes = FileInfo(path).Length - 3L
+            let limit = 20L * lineBytes + 10L
+            changeHistorySettings (fun history -> history.MaxFileBytes <- limit)
+
+            for index in 1..19 do
+                record index
+
+            FileInfo(path).Length |> should equal (20L * lineBytes + 3L)
+            record 20
+
+            recordedCommandLines ()
+            |> should equal [ for index in 3..20 -> $"branch command{index:D2}" ]
+
+            // A rewrite serializes the JSON again and removes this optional space.
+            let spaced = " " + File.ReadAllText(path)
+            File.WriteAllText(path, spaced, Text.Encoding.UTF8)
+            recordCommand [| "branch"; String('x', int limit) |] (start.Plus(Duration.FromSeconds(21.0)))
+            File.ReadAllText(path) |> should equal spaced
+            record 22
+            record 23
+
+            File.ReadAllText(path).StartsWith(spaced, StringComparison.Ordinal)
+            |> should equal true
+
+            FileInfo(path).Length |> should be (lessThanOrEqualTo limit)
+
+            recordedCommandLines ()
+            |> should equal [ for index in [ 3..20 ] @ [ 22; 23 ] -> $"branch command{index:D2}" ])
