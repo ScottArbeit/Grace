@@ -370,16 +370,22 @@ type ManifestDownloadSdkTests() =
                     Assert.That(Array.forall2 (=) downloadedBytes payload, Is.True)
             })
 
-    /// Simulate an interrupted transfer's leftover sibling and check refusal, repair and reuse without network access.
-    [<TestCase("text")>]
-    [<TestCase("binary")>]
-    [<TestCase("manifest")>]
-    member _.CliIgnoresInterruptedSibling(kind: string) =
+    /// Retry beside a partial sibling with either a missing final file or a same-size corrupt one.
+    [<TestCase("text", false)>]
+    [<TestCase("text", true)>]
+    [<TestCase("binary", false)>]
+    [<TestCase("binary", true)>]
+    [<TestCase("manifest", false)>]
+    [<TestCase("manifest", true)>]
+    member _.CliIgnoresInterruptedSibling(kind: string, corrupt: bool) =
         ManifestDownloadSdkTests.WithTempConfiguration(fun _ ->
             task {
                 let payload =
                     if kind = "text" then
                         System.Text.Encoding.UTF8.GetBytes("Grace text sample")
+                    elif kind = "manifest" then
+                        // Exceed the planner's 1.5 MiB maximum block size.
+                        ManifestDownloadSdkTests.PseudoRandomBytes(2 * 1024 * 1024)
                     else
                         ManifestDownloadSdkTests.PseudoRandomBytes 220000
 
@@ -388,7 +394,9 @@ type ManifestDownloadSdkTests() =
 
                 let version =
                     if kind = "manifest" then
-                        ManifestDownloadSdkTests.CreateManifestFileVersion "retry.bin" payload (ManifestDownloadSdkTests.ManifestFor plan)
+                        let manifest = ManifestDownloadSdkTests.ManifestFor plan
+                        Assert.That(manifest.Blocks.Count, Is.GreaterThan 1)
+                        ManifestDownloadSdkTests.CreateManifestFileVersion "retry.bin" payload manifest
                     else
                         let hash = Blake3Hash(ContentAddress.computeBlake3Hex payload)
 
@@ -409,7 +417,7 @@ type ManifestDownloadSdkTests() =
                 File.WriteAllBytes(orphan, partial)
                 let mutable calls = 0
 
-                /// Stand in for whole-file storage after decompression.
+                /// Supply decoded bytes directly, bypassing the SDK's transfer, verification and publication.
                 let whole _ _ correlationId =
                     calls <- calls + 1
 
@@ -450,23 +458,23 @@ type ManifestDownloadSdkTests() =
                 let damaged = Array.copy payload
                 damaged[0] <- damaged[0] ^^^ 1uy
 
+                if corrupt then
+                    File.WriteAllBytes(path, damaged)
+
                 for provider in providers do
                     Current().ObjectStorageProvider <- provider
 
-                    for corrupt in [ false; true ] do
-                        if corrupt then File.WriteAllBytes(path, damaged) else File.Delete path
+                    match! fetch () with
+                    | Ok() -> Assert.Fail "A required download succeeded."
+                    | Error error -> Assert.That(error, Does.Contain(string provider))
 
-                        match! fetch () with
-                        | Ok() -> Assert.Fail "A required download succeeded."
-                        | Error error -> Assert.That(error, Does.Contain(string provider))
+                    Assert.That(calls, Is.Zero)
+                    Assert.That(File.ReadAllBytes orphan, Is.EqualTo partial)
 
-                        Assert.That(calls, Is.Zero)
-                        Assert.That(File.ReadAllBytes orphan, Is.EqualTo partial)
-
-                        if corrupt then
-                            Assert.That(File.ReadAllBytes path, Is.EqualTo damaged)
-                        else
-                            Assert.That(File.Exists path, Is.False)
+                    if corrupt then
+                        Assert.That(File.ReadAllBytes path, Is.EqualTo damaged)
+                    else
+                        Assert.That(File.Exists path, Is.False)
 
                 Current().ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
                 let! repaired = fetch ()
