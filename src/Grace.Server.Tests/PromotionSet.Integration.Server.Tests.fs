@@ -407,8 +407,17 @@ type PromotionSetRouteIntegrationTests() =
         task {
             let! repositoryId = BranchServerTestHelpers.createRepositoryAsync "Override"
             do! BranchServerTestHelpers.grantRepositoryRoleAsync repositoryId testUserId "RepositoryAdmin"
-            let! branch, pointer = BranchServerTestHelpers.conflictingPromotionAsync repositoryId
+            let! branch, pointer, assignedId, assignedRoot = BranchServerTestHelpers.conflictingPromotionAsync repositoryId Threading.CancellationToken.None
             let branchId = string branch.BranchId
+
+            /// Neither blocking nor refusing an obsolete decision may publish a Promotion.
+            let assertUnchangedAsync () =
+                task {
+                    let! receiving = BranchServerTestHelpers.getBranchAsync repositoryId branchId
+                    Assert.That(receiving.LatestPromotion.ReferenceId, Is.EqualTo assignedId)
+                    Assert.That(receiving.LatestPromotion.DirectoryId, Is.EqualTo assignedRoot)
+                }
+
             let! setId, status, body = PromotionBaseHelpers.submitInputsAsync repositoryId branch [ pointer ]
             Assert.That(status, Is.EqualTo HttpStatusCode.BadRequest, body)
             let firstId = (deserialize<GraceError> body).CorrelationId
@@ -425,6 +434,7 @@ type PromotionSetRouteIntegrationTests() =
                 }
 
             let! first = inspect firstId
+            do! assertUnchangedAsync ()
             let bytes = Text.Encoding.UTF8.GetBytes($"resolved café {setId}\r\nlast line")
             let! artifactId = PromotionSetIntegrationHelpers.uploadOverrideAsync repositoryId bytes
             /// Keep the Artifact fixed across both attempts.
@@ -437,6 +447,7 @@ type PromotionSetRouteIntegrationTests() =
             Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.BadRequest, error)
             let currentId = (deserialize<GraceError> error).CorrelationId
             Assert.That(currentId, Is.Not.EqualTo firstId)
+            do! assertUnchangedAsync ()
             let route = $"/promotion-set/{setId}/resolve-conflicts"
             /// Read the saved events on each side of the rejected request.
             let events () = PromotionSetIntegrationHelpers.getEventsAsync repositoryId setId
@@ -452,6 +463,7 @@ type PromotionSetRouteIntegrationTests() =
             Assert.That(PromotionSetIntegrationHelpers.eventHistory after, Is.EqualTo(PromotionSetIntegrationHelpers.eventHistory before))
             let! current = inspect currentId
             Assert.That(current.StepId, Is.EqualTo first.StepId)
+            do! assertUnchangedAsync ()
             let! _ = PromotionSetIntegrationHelpers.postOkAsync route (decide current)
             let! resolved = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
             Assert.That(resolved.Status, Is.EqualTo PromotionSetStatus.Ready)
@@ -461,6 +473,8 @@ type PromotionSetRouteIntegrationTests() =
 
             // The download route needs a Reference. Apply and verify it publishes the root we inspected.
             do! PromotionBaseHelpers.applyOkAsync repositoryId setId
+            let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
+            Assert.That(applied.Status, Is.EqualTo PromotionSetStatus.Succeeded)
             let! published = BranchServerTestHelpers.getBranchAsync repositoryId branchId
             let terminal = published.LatestPromotion
             Assert.That(terminal.DirectoryId, Is.EqualTo step.AppliedDirectoryVersionId)

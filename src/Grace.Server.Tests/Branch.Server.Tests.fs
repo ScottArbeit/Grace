@@ -1205,7 +1205,7 @@ module BranchServerTestHelpers =
         }
 
     /// Add conflict.txt independently on both Branches so NoConflicts blocks this Promotion.
-    let conflictingPromotionAsync (repository: string) =
+    let conflictingPromotionAsync (repository: string) (ct: Threading.CancellationToken) =
         task {
             let policy =
                 Parameters.Repository.SetConflictResolutionPolicyParameters(
@@ -1216,8 +1216,9 @@ module BranchServerTestHelpers =
                     CorrelationId = generateCorrelationId ()
                 )
 
-            use! response = Client.PostAsync("/repository/setConflictResolutionPolicy", createJsonContent policy)
-            do! assertOk response
+            use! response = Client.PostAsync("/repository/setConflictResolutionPolicy", createJsonContent policy, ct)
+            let! body = response.Content.ReadAsStringAsync ct
+            Assert.That(response.StatusCode, Is.EqualTo HttpStatusCode.OK, body)
             let upload path content = uploadTextFileAsync repository path content
             let! theirs = upload "conflict.txt" $"theirs {repository}\n"
             let! receivingFile = upload "receiving.txt" $"receiving {repository}\n"
@@ -1229,7 +1230,7 @@ module BranchServerTestHelpers =
             do! enableAssignAsync repository target
             let! ours = upload "conflict.txt" $"ours {repository}\n"
             let! targetRoot = saveRootWithFilesAsync repository [ ours ]
-            let! _ = createRootReferenceAsync repository "/branch/assign" target targetRoot
+            let! assignedId = createRootReferenceAsync repository "/branch/assign" target targetRoot
 
             let pointer: PromotionSet.PromotionPointer =
                 {
@@ -1238,7 +1239,7 @@ module BranchServerTestHelpers =
                     DirectoryVersionId = promotion.PromotedRoot.DirectoryVersionId
                 }
 
-            return target, pointer
+            return target, pointer, assignedId, targetRoot.DirectoryVersionId
         }
 
     /// Saves branch reference through the branch test routes.

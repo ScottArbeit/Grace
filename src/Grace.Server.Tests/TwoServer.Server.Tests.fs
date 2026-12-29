@@ -285,7 +285,7 @@ type TwoServerTests() =
             let createBlockedPromotionSet (repositoryId: Guid) =
                 task {
                     let repository = string repositoryId
-                    let! target, pointer = BranchServerTestHelpers.conflictingPromotionAsync repository
+                    let! target, pointer, _, _ = BranchServerTestHelpers.conflictingPromotionAsync repository ct
                     let promotionSetId = Guid.NewGuid()
 
                     let! _ =
