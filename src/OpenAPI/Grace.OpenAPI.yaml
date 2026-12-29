@@ -2840,6 +2840,8 @@ paths:
           $ref: '#/components/responses/OwnerCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/setSearchVisibility:
@@ -2869,6 +2871,8 @@ paths:
           $ref: '#/components/responses/OwnerCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/setDescription:
@@ -2898,6 +2902,8 @@ paths:
           $ref: '#/components/responses/OwnerCommandResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/listOrganizations:
@@ -2926,6 +2932,8 @@ paths:
           $ref: '#/components/responses/OwnerOrganizationsResponse'
         '400':
           $ref: '#/components/responses/400'
+        '403':
+          $ref: '#/components/responses/403'
         '500':
           $ref: '#/components/responses/500'
   /owner/delete:

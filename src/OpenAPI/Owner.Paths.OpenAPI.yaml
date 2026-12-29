@@ -82,6 +82,8 @@
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -109,6 +111,8 @@
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -136,6 +140,8 @@
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerCommandResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 
@@ -161,6 +167,8 @@
           $ref: './Owner.Components.OpenAPI.yaml#/OwnerOrganizationsResponse'
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
+        '403':
+          $ref: './Responses.OpenAPI.yaml#/403'
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
 

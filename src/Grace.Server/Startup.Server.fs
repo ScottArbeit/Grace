@@ -1557,19 +1557,19 @@ module Application =
                                 route "/get" (composeHandlers requireOrganizationRead Organization.Get)
                                 |> addMetadata typeof<Organization.GetOrganizationParameters>
 
-                                route "/listRepositories" Organization.ListRepositories
+                                route "/listRepositories" (composeHandlers requireOrganizationRead Organization.ListRepositories)
                                 |> addMetadata typeof<Organization.GetOrganizationParameters>
 
-                                route "/setDescription" Organization.SetDescription
+                                route "/setDescription" (composeHandlers requireOrganizationAdmin Organization.SetDescription)
                                 |> addMetadata typeof<Organization.SetOrganizationDescriptionParameters>
 
                                 route "/setName" (composeHandlers requireOrganizationAdmin Organization.SetName)
                                 |> addMetadata typeof<Organization.SetOrganizationNameParameters>
 
-                                route "/setSearchVisibility" Organization.SetSearchVisibility
+                                route "/setSearchVisibility" (composeHandlers requireOrganizationAdmin Organization.SetSearchVisibility)
                                 |> addMetadata typeof<Organization.SetOrganizationSearchVisibilityParameters>
 
-                                route "/setType" Organization.SetType
+                                route "/setType" (composeHandlers requireOrganizationAdmin Organization.SetType)
                                 |> addMetadata typeof<Organization.SetOrganizationTypeParameters>
 
                                 route "/undelete" (composeHandlers requireOrganizationAdmin Organization.Undelete)
@@ -1590,19 +1590,19 @@ module Application =
                                 route "/get" (composeHandlers requireOwnerRead Owner.Get)
                                 |> addMetadata typeof<Owner.GetOwnerParameters>
 
-                                route "/listOrganizations" Owner.ListOrganizations
+                                route "/listOrganizations" (composeHandlers requireOwnerRead Owner.ListOrganizations)
                                 |> addMetadata typeof<Owner.GetOwnerParameters>
 
-                                route "/setDescription" Owner.SetDescription
+                                route "/setDescription" (composeHandlers requireOwnerAdmin Owner.SetDescription)
                                 |> addMetadata typeof<Owner.SetOwnerDescriptionParameters>
 
                                 route "/setName" (composeHandlers requireOwnerAdmin Owner.SetName)
                                 |> addMetadata typeof<Owner.SetOwnerNameParameters>
 
-                                route "/setSearchVisibility" Owner.SetSearchVisibility
+                                route "/setSearchVisibility" (composeHandlers requireOwnerAdmin Owner.SetSearchVisibility)
                                 |> addMetadata typeof<Owner.SetOwnerSearchVisibilityParameters>
 
-                                route "/setType" Owner.SetType
+                                route "/setType" (composeHandlers requireOwnerAdmin Owner.SetType)
                                 |> addMetadata typeof<Owner.SetOwnerTypeParameters>
 
                                 route "/undelete" (composeHandlers requireOwnerAdmin Owner.Undelete)

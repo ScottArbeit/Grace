@@ -1689,14 +1689,8 @@ type EndpointAuthorizationTests() =
                     let organization = (deserialize<GraceReturnValue<Grace.Types.Organization.OrganizationDto>> organizationBody).ReturnValue
 
                     return
-                        [
-                            $"{owner.Description}"
-                            $"{owner.SearchVisibility}"
-                            $"{owner.OwnerType}"
-                            $"{organization.Description}"
-                            $"{organization.SearchVisibility}"
-                            $"{organization.OrganizationType}"
-                        ]
+                        (owner.Description, owner.SearchVisibility, owner.OwnerType),
+                        (organization.Description, organization.SearchVisibility, organization.OrganizationType)
                 }
 
             let ownerSettings: (string * obj) list =
@@ -1772,15 +1766,10 @@ type EndpointAuthorizationTests() =
 
             Assert.That(
                 changed,
-                Is.EqualTo
-                    [
-                        "New Owner description"
-                        "NotVisible"
-                        "Private"
-                        "New Organization description"
-                        "NotVisible"
-                        "Private"
-                    ]
+                Is.EqualTo(
+                    (("New Owner description", SearchVisibility.NotVisible, OwnerType.Private),
+                     ("New Organization description", SearchVisibility.NotVisible, OrganizationType.Private))
+                )
             )
         }
 
