@@ -1269,7 +1269,7 @@ module WatchOutageServerTests =
                     // Keep observing after acceptance so a queued second application cannot pass on equal bytes alone.
                     do! Task.Delay(2000)
                     Assert.That(watch.HasExited, Is.False)
-                    do! wait (Stopwatch.StartNew()) 10.0 "Fresh Commit cursor retained" (fun () -> acknowledged (deliveriesFor next).[0])
+                    do! wait (Stopwatch.StartNew()) 10.0 "Fresh Commit cursor retained" (fun () -> acknowledged ((deliveriesFor next)[0]))
                     Assert.That(File.GetLastWriteTimeUtc(Path.Combine(watched, "during.txt")), Is.EqualTo(missedWrite))
                     Assert.That(errors, Is.Empty)
                     Assert.That(endpoint.Errors, Is.Empty)
