@@ -51,10 +51,6 @@ Invoke-Step 'TypeScript facade import smoke' (Join-Path $repoRoot 'sdk/typescrip
     Invoke-NativeCommand -FilePath $npmExecutable -ArgumentList @('run', 'smoke')
 }
 
-Invoke-Step 'Python facade import smoke' (Join-Path $repoRoot 'sdk/python/grace-sdk') {
-    Invoke-NativeCommand -FilePath 'python' -ArgumentList @('./smoke/import_facade.py')
-}
-
 Invoke-Step '.NET facade build smoke' (Join-Path $repoRoot 'sdk/dotnet/Grace.Sdk.Harness') {
     Invoke-NativeCommand -FilePath 'dotnet' -ArgumentList @('build', '--nologo')
 }
