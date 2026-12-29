@@ -103,7 +103,7 @@ pub enum UndeleteOwnerError {
 
 
 /// Creates an owner with the specified id and name.
-pub async fn create_owner(configuration: &configuration::Configuration, create_owner_parameters: models::CreateOwnerParameters) -> Result<models::OwnerCommandReturnValue, Error<CreateOwnerError>> {
+pub async fn create_owner(configuration: &configuration::Configuration, create_owner_parameters: models::CreateOwnerParameters) -> Result<models::GraceReturnValueOfString, Error<CreateOwnerError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_create_owner_parameters = create_owner_parameters;
 
@@ -133,8 +133,8 @@ pub async fn create_owner(configuration: &configuration::Configuration, create_o
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::OwnerCommandReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::OwnerCommandReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfString`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfString`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -144,7 +144,7 @@ pub async fn create_owner(configuration: &configuration::Configuration, create_o
 }
 
 /// Logically deletes an owner that exists and has not already been deleted.
-pub async fn delete_owner(configuration: &configuration::Configuration, delete_owner_parameters: models::DeleteOwnerParameters) -> Result<models::OwnerCommandReturnValue, Error<DeleteOwnerError>> {
+pub async fn delete_owner(configuration: &configuration::Configuration, delete_owner_parameters: models::DeleteOwnerParameters) -> Result<models::GraceReturnValueOfString, Error<DeleteOwnerError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_delete_owner_parameters = delete_owner_parameters;
 
@@ -174,8 +174,8 @@ pub async fn delete_owner(configuration: &configuration::Configuration, delete_o
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::OwnerCommandReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::OwnerCommandReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfString`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfString`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -185,7 +185,7 @@ pub async fn delete_owner(configuration: &configuration::Configuration, delete_o
 }
 
 /// Gets owner metadata.
-pub async fn get_owner(configuration: &configuration::Configuration, get_owner_parameters: models::GetOwnerParameters) -> Result<models::OwnerReturnValue, Error<GetOwnerError>> {
+pub async fn get_owner(configuration: &configuration::Configuration, get_owner_parameters: models::GetOwnerParameters) -> Result<models::GraceReturnValueOfOwnerDto, Error<GetOwnerError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_get_owner_parameters = get_owner_parameters;
 
@@ -215,8 +215,8 @@ pub async fn get_owner(configuration: &configuration::Configuration, get_owner_p
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::OwnerReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::OwnerReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfOwnerDto`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfOwnerDto`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -267,7 +267,7 @@ pub async fn list_owner_organizations(configuration: &configuration::Configurati
 }
 
 /// Sets the owner description.
-pub async fn set_owner_description(configuration: &configuration::Configuration, set_owner_description_parameters: models::SetOwnerDescriptionParameters) -> Result<models::OwnerCommandReturnValue, Error<SetOwnerDescriptionError>> {
+pub async fn set_owner_description(configuration: &configuration::Configuration, set_owner_description_parameters: models::SetOwnerDescriptionParameters) -> Result<models::GraceReturnValueOfString, Error<SetOwnerDescriptionError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_set_owner_description_parameters = set_owner_description_parameters;
 
@@ -297,8 +297,8 @@ pub async fn set_owner_description(configuration: &configuration::Configuration,
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::OwnerCommandReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::OwnerCommandReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfString`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfString`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -308,7 +308,7 @@ pub async fn set_owner_description(configuration: &configuration::Configuration,
 }
 
 /// Renames an owner that exists and has not been deleted.
-pub async fn set_owner_name(configuration: &configuration::Configuration, set_owner_name_parameters: models::SetOwnerNameParameters) -> Result<models::OwnerCommandReturnValue, Error<SetOwnerNameError>> {
+pub async fn set_owner_name(configuration: &configuration::Configuration, set_owner_name_parameters: models::SetOwnerNameParameters) -> Result<models::GraceReturnValueOfString, Error<SetOwnerNameError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_set_owner_name_parameters = set_owner_name_parameters;
 
@@ -338,8 +338,8 @@ pub async fn set_owner_name(configuration: &configuration::Configuration, set_ow
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::OwnerCommandReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::OwnerCommandReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfString`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfString`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -349,7 +349,7 @@ pub async fn set_owner_name(configuration: &configuration::Configuration, set_ow
 }
 
 /// Sets whether the owner appears in search results.
-pub async fn set_owner_search_visibility(configuration: &configuration::Configuration, set_owner_search_visibility_parameters: models::SetOwnerSearchVisibilityParameters) -> Result<models::OwnerCommandReturnValue, Error<SetOwnerSearchVisibilityError>> {
+pub async fn set_owner_search_visibility(configuration: &configuration::Configuration, set_owner_search_visibility_parameters: models::SetOwnerSearchVisibilityParameters) -> Result<models::GraceReturnValueOfString, Error<SetOwnerSearchVisibilityError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_set_owner_search_visibility_parameters = set_owner_search_visibility_parameters;
 
@@ -379,8 +379,8 @@ pub async fn set_owner_search_visibility(configuration: &configuration::Configur
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::OwnerCommandReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::OwnerCommandReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfString`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfString`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -390,7 +390,7 @@ pub async fn set_owner_search_visibility(configuration: &configuration::Configur
 }
 
 /// Sets the owner type to a public or private value accepted by the server.
-pub async fn set_owner_type(configuration: &configuration::Configuration, set_owner_type_parameters: models::SetOwnerTypeParameters) -> Result<models::OwnerCommandReturnValue, Error<SetOwnerTypeError>> {
+pub async fn set_owner_type(configuration: &configuration::Configuration, set_owner_type_parameters: models::SetOwnerTypeParameters) -> Result<models::GraceReturnValueOfString, Error<SetOwnerTypeError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_set_owner_type_parameters = set_owner_type_parameters;
 
@@ -420,8 +420,8 @@ pub async fn set_owner_type(configuration: &configuration::Configuration, set_ow
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::OwnerCommandReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::OwnerCommandReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfString`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfString`")))),
         }
     } else {
         let content = resp.text().await?;
@@ -431,7 +431,7 @@ pub async fn set_owner_type(configuration: &configuration::Configuration, set_ow
 }
 
 /// Restores a logically deleted owner.
-pub async fn undelete_owner(configuration: &configuration::Configuration, undelete_owner_parameters: models::UndeleteOwnerParameters) -> Result<models::OwnerCommandReturnValue, Error<UndeleteOwnerError>> {
+pub async fn undelete_owner(configuration: &configuration::Configuration, undelete_owner_parameters: models::UndeleteOwnerParameters) -> Result<models::GraceReturnValueOfString, Error<UndeleteOwnerError>> {
     // add a prefix to parameters to efficiently prevent name collisions
     let p_body_undelete_owner_parameters = undelete_owner_parameters;
 
@@ -461,8 +461,8 @@ pub async fn undelete_owner(configuration: &configuration::Configuration, undele
         let content = resp.text().await?;
         match content_type {
             ContentType::Json => serde_json::from_str(&content).map_err(Error::from),
-            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::OwnerCommandReturnValue`"))),
-            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::OwnerCommandReturnValue`")))),
+            ContentType::Text => return Err(Error::from(serde_json::Error::custom("Received `text/plain` content type response that cannot be converted to `models::GraceReturnValueOfString`"))),
+            ContentType::Unsupported(unknown_type) => return Err(Error::from(serde_json::Error::custom(format!("Received `{unknown_type}` content type response that cannot be converted to `models::GraceReturnValueOfString`")))),
         }
     } else {
         let content = resp.text().await?;

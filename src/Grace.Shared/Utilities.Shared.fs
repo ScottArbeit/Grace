@@ -308,21 +308,8 @@ module Utilities =
         else
             generateCorrelationId ()
 
-    /// Formats a byte array as a string. For example, [0xab, 0x15, 0x03] -> "ab1503"
-    ///
-    /// Each byte is formatted as a two-character hexadecimal number.
-    ///
-    /// NOTE: This is different from Encoding.UTF8.GetString, which interprets the bytes as UTF-8 characters.
-    let byteArrayToString (array: Span<byte>) =
-        let sb = stringBuilderPool.Get()
-
-        try
-            for b in array do
-                sb.Append($"{b:x2}") |> ignore
-
-            sb.ToString()
-        finally
-            stringBuilderPool.Return(sb)
+    /// Formats each byte in the span as two lowercase hexadecimal digits.
+    let byteArrayToString (array: Span<byte>) = Convert.ToHexStringLower(array)
 
     /// The universal Grace exception response type
     type ExceptionResponse =

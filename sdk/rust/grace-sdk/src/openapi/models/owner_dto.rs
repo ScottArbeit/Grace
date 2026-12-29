@@ -11,45 +11,43 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// OwnerDto : (automatically generated)
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OwnerDto {
-    #[serde(rename = "Class", skip_serializing_if = "Option::is_none")]
-    pub class: Option<String>,
-    #[serde(rename = "OwnerId", skip_serializing_if = "Option::is_none")]
-    pub owner_id: Option<uuid::Uuid>,
-    #[serde(rename = "OwnerName", skip_serializing_if = "Option::is_none")]
-    pub owner_name: Option<String>,
-    #[serde(rename = "OwnerType", skip_serializing_if = "Option::is_none")]
-    pub owner_type: Option<models::OwnerType>,
-    #[serde(rename = "Description", skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(rename = "SearchVisibility", skip_serializing_if = "Option::is_none")]
-    pub search_visibility: Option<models::SearchVisibility>,
-    #[serde(rename = "CreatedAt", skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-    #[serde(rename = "UpdatedAt", skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<Box<models::BranchDtoUpdatedAt>>,
-    #[serde(rename = "DeletedAt", skip_serializing_if = "Option::is_none")]
-    pub deleted_at: Option<Box<models::BranchDtoUpdatedAt>>,
-    #[serde(rename = "DeleteReason", skip_serializing_if = "Option::is_none")]
-    pub delete_reason: Option<String>,
+    #[serde(rename = "Class")]
+    pub class: String,
+    #[serde(rename = "OwnerId")]
+    pub owner_id: uuid::Uuid,
+    #[serde(rename = "OwnerName")]
+    pub owner_name: String,
+    #[serde(rename = "OwnerType")]
+    pub owner_type: models::OwnerType,
+    #[serde(rename = "Description")]
+    pub description: String,
+    #[serde(rename = "SearchVisibility")]
+    pub search_visibility: models::SearchVisibility,
+    #[serde(rename = "CreatedAt")]
+    pub created_at: chrono::DateTime<chrono::FixedOffset>,
+    #[serde(rename = "UpdatedAt", deserialize_with = "Option::deserialize")]
+    pub updated_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    #[serde(rename = "DeletedAt", deserialize_with = "Option::deserialize")]
+    pub deleted_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    #[serde(rename = "DeleteReason")]
+    pub delete_reason: String,
 }
 
 impl OwnerDto {
-    /// (automatically generated)
-    pub fn new() -> OwnerDto {
+    pub fn new(class: String, owner_id: uuid::Uuid, owner_name: String, owner_type: models::OwnerType, description: String, search_visibility: models::SearchVisibility, created_at: chrono::DateTime<chrono::FixedOffset>, updated_at: Option<chrono::DateTime<chrono::FixedOffset>>, deleted_at: Option<chrono::DateTime<chrono::FixedOffset>>, delete_reason: String) -> OwnerDto {
         OwnerDto {
-            class: None,
-            owner_id: None,
-            owner_name: None,
-            owner_type: None,
-            description: None,
-            search_visibility: None,
-            created_at: None,
-            updated_at: None,
-            deleted_at: None,
-            delete_reason: None,
+            class,
+            owner_id,
+            owner_name,
+            owner_type,
+            description,
+            search_visibility,
+            created_at,
+            updated_at,
+            deleted_at,
+            delete_reason,
         }
     }
 }
