@@ -6,11 +6,11 @@
     "OrganizationId": "12345678-1234-4234-8234-123456789abc",
     "RepositoryId": "12345678-1234-4234-8234-123456789abc",
     "StoragePoolId": "pool",
-    "AuthorizedScope": ".",
-    "FileContentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "AuthorizedScope": "/src",
+    "FileContentHash": "b177ea239703cb8f4b30eef7ca4e5e4c592ed4ef07ba0ee4e32d89be22c4ab4b",
     "ExpectedSize": 12,
-    "ChunkingSuiteId": "suite",
-    "SamplingPolicySnapshot": "policy",
+    "ChunkingSuiteId": "grace-rabin-blake3-64k-v1",
+    "SamplingPolicySnapshot": "sparse-key-v1",
     "LifecycleState": "started",
     "StartedAt": "2026-01-01T00:00:00Z",
     "CompletedAt": null,
@@ -33,11 +33,11 @@
     "OrganizationId": "12345678-1234-4234-8234-123456789abc",
     "RepositoryId": "12345678-1234-4234-8234-123456789abc",
     "StoragePoolId": "pool",
-    "AuthorizedScope": ".",
-    "FileContentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "AuthorizedScope": "/src",
+    "FileContentHash": "b177ea239703cb8f4b30eef7ca4e5e4c592ed4ef07ba0ee4e32d89be22c4ab4b",
     "ExpectedSize": 12,
-    "ChunkingSuiteId": "suite",
-    "SamplingPolicySnapshot": "policy",
+    "ChunkingSuiteId": "grace-rabin-blake3-64k-v1",
+    "SamplingPolicySnapshot": "sparse-key-v1",
     "LifecycleState": "started",
     "StartedAt": "2026-01-01T00:00:00Z",
     "CompletedAt": null,
@@ -60,29 +60,149 @@
     "OrganizationId": "12345678-1234-4234-8234-123456789abc",
     "RepositoryId": "12345678-1234-4234-8234-123456789abc",
     "StoragePoolId": "pool",
-    "AuthorizedScope": ".",
-    "FileContentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "AuthorizedScope": "/src",
+    "FileContentHash": "b177ea239703cb8f4b30eef7ca4e5e4c592ed4ef07ba0ee4e32d89be22c4ab4b",
     "ExpectedSize": 12,
-    "ChunkingSuiteId": "suite",
-    "SamplingPolicySnapshot": "policy",
+    "ChunkingSuiteId": "grace-rabin-blake3-64k-v1",
+    "SamplingPolicySnapshot": "sparse-key-v1",
     "LifecycleState": "finalized",
     "StartedAt": "2026-01-01T00:00:00Z",
     "CompletedAt": "2026-01-01T00:01:00Z",
-    "FinalizedManifestAddress": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "FinalizedManifest": null,
+    "FinalizedManifestAddress": "57b13ddf7809c057952153d571f8919a0eeac025d70757fa88b2fcead76b3a44",
+    "FinalizedManifest": {
+      "Class": "FileManifest",
+      "ManifestAddress": "57b13ddf7809c057952153d571f8919a0eeac025d70757fa88b2fcead76b3a44",
+      "Size": 12,
+      "Blocks": [
+        {
+          "Class": "ContentBlock",
+          "Address": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+          "Offset": 0,
+          "Size": 12
+        }
+      ],
+      "ChunkingSuiteId": "grace-rabin-blake3-64k-v1",
+      "FileContentHash": "b177ea239703cb8f4b30eef7ca4e5e4c592ed4ef07ba0ee4e32d89be22c4ab4b",
+      "StoragePoolId": "pool"
+    },
     "LibraryPreparation": null,
-    "BlockUploadIntents": [],
-    "ConfirmedBlockUploads": [],
+    "BlockUploadIntents": [
+      {
+        "ContentBlockAddress": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+        "LogicalOffset": 0,
+        "LogicalLength": 12,
+        "ExpectedPayloadLength": 116,
+        "RegisteredAt": "2026-01-01T00:00:20Z"
+      }
+    ],
+    "ConfirmedBlockUploads": [
+      {
+        "ContentBlockAddress": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+        "PayloadLength": 116,
+        "StoragePlacement": {
+          "StorageAccountName": "storageaccount",
+          "StorageContainerName": "container",
+          "ObjectKey": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+          "ETag": null
+        },
+        "Ranges": [
+          {
+            "OrdinalStart": 0,
+            "OrdinalCount": 1,
+            "ActiveManifestCount": 0,
+            "PhysicalOffset": 0,
+            "PhysicalLength": 12
+          }
+        ],
+        "ConfirmedAt": "2026-01-01T00:00:30Z"
+      }
+    ],
     "DedupeDiscovery": {
       "OperationId": "discover",
-      "ExpiresAt": "2026-01-01T00:00:00Z",
+      "ExpiresAt": "2026-01-01T00:10:00Z",
       "MinimumReuseRunLength": 1,
       "Hints": []
     },
     "ClaimedReuseRanges": [],
-    "CleanupReminderScheduledAt": "2026-01-01T00:00:00Z",
-    "CleanupReminderOperationId": "cleanup",
+    "CleanupReminderScheduledAt": null,
+    "CleanupReminderOperationId": null,
     "LastOperationId": "finish",
+    "BranchId": null
+  },
+  "pending": {
+    "Class": "UploadSessionDto",
+    "UploadSessionId": "12345678-1234-4234-8234-123456789abc",
+    "OwnerId": "12345678-1234-4234-8234-123456789abc",
+    "OrganizationId": "12345678-1234-4234-8234-123456789abc",
+    "RepositoryId": "12345678-1234-4234-8234-123456789abc",
+    "StoragePoolId": "pool",
+    "AuthorizedScope": "/src",
+    "FileContentHash": "b177ea239703cb8f4b30eef7ca4e5e4c592ed4ef07ba0ee4e32d89be22c4ab4b",
+    "ExpectedSize": 12,
+    "ChunkingSuiteId": "grace-rabin-blake3-64k-v1",
+    "SamplingPolicySnapshot": "sparse-key-v1",
+    "LifecycleState": "retentionPending",
+    "StartedAt": "2026-01-01T00:00:00Z",
+    "CompletedAt": "2026-01-01T00:01:00Z",
+    "FinalizedManifestAddress": "57b13ddf7809c057952153d571f8919a0eeac025d70757fa88b2fcead76b3a44",
+    "FinalizedManifest": {
+      "Class": "FileManifest",
+      "ManifestAddress": "57b13ddf7809c057952153d571f8919a0eeac025d70757fa88b2fcead76b3a44",
+      "Size": 12,
+      "Blocks": [
+        {
+          "Class": "ContentBlock",
+          "Address": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+          "Offset": 0,
+          "Size": 12
+        }
+      ],
+      "ChunkingSuiteId": "grace-rabin-blake3-64k-v1",
+      "FileContentHash": "b177ea239703cb8f4b30eef7ca4e5e4c592ed4ef07ba0ee4e32d89be22c4ab4b",
+      "StoragePoolId": "pool"
+    },
+    "LibraryPreparation": null,
+    "BlockUploadIntents": [
+      {
+        "ContentBlockAddress": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+        "LogicalOffset": 0,
+        "LogicalLength": 12,
+        "ExpectedPayloadLength": 116,
+        "RegisteredAt": "2026-01-01T00:00:20Z"
+      }
+    ],
+    "ConfirmedBlockUploads": [
+      {
+        "ContentBlockAddress": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+        "PayloadLength": 116,
+        "StoragePlacement": {
+          "StorageAccountName": "storageaccount",
+          "StorageContainerName": "container",
+          "ObjectKey": "666c6d1e3b6dce2f1f5358def9a78ddcd8cf639cc2817de7e5ba701bfc1773d0",
+          "ETag": null
+        },
+        "Ranges": [
+          {
+            "OrdinalStart": 0,
+            "OrdinalCount": 1,
+            "ActiveManifestCount": 0,
+            "PhysicalOffset": 0,
+            "PhysicalLength": 12
+          }
+        ],
+        "ConfirmedAt": "2026-01-01T00:00:30Z"
+      }
+    ],
+    "DedupeDiscovery": {
+      "OperationId": "discover",
+      "ExpiresAt": "2026-01-01T00:10:00Z",
+      "MinimumReuseRunLength": 1,
+      "Hints": []
+    },
+    "ClaimedReuseRanges": [],
+    "CleanupReminderScheduledAt": "2026-01-02T00:00:00Z",
+    "CleanupReminderOperationId": "cleanup",
+    "LastOperationId": "cleanup",
     "BranchId": null
   }
 }

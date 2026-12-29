@@ -7,10 +7,11 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from grace_sdk._generated.openapi.api_client import ApiClient
+from grace_sdk._generated.openapi.models.upload_session_dto import UploadSessionDto
 
-SESSIONS = json.loads(
-    (Path(__file__).resolve().parents[4] / "test-vectors" / "sdk" / "upload-sessions.json").read_text(encoding="utf-8")
-)
+VECTORS = Path(__file__).resolve().parents[4] / "test-vectors" / "sdk"
+PLACEMENTS = json.loads((VECTORS / "upload-placements.json").read_text(encoding="utf-8"))
+SESSIONS = json.loads((VECTORS / "upload-sessions.json").read_text(encoding="utf-8"))
 
 
 def decode(session):
@@ -37,11 +38,40 @@ class UploadSessionTests(unittest.TestCase):
         """Populated dates and discovery retain their generated types."""
         session = decode(SESSIONS["final"])
         self.assertEqual(session.completed_at, datetime(2026, 1, 1, 0, 1, tzinfo=timezone.utc))
-        self.assertEqual(session.finalized_manifest_address, "b" * 64)
+        self.assertEqual(session.finalized_manifest_address, SESSIONS["final"]["FinalizedManifest"]["ManifestAddress"])
         self.assertEqual(session.dedupe_discovery.operation_id, "discover")
-        self.assertEqual(session.cleanup_reminder_scheduled_at, session.started_at)
-        self.assertEqual(session.cleanup_reminder_operation_id, "cleanup")
+        self.assertIsNone(session.cleanup_reminder_scheduled_at)
+        self.assertIsNone(session.cleanup_reminder_operation_id)
         self.assertEqual(session.last_operation_id, "finish")
+        self.assertIsNone(session.confirmed_block_uploads[0].storage_placement.e_tag)
+        pending = decode(SESSIONS["pending"])
+        self.assertEqual(pending.cleanup_reminder_scheduled_at, datetime(2026, 1, 2, tzinfo=timezone.utc))
+        self.assertEqual(pending.cleanup_reminder_operation_id, "cleanup")
+        self.assertEqual(pending.last_operation_id, "cleanup")
+
+    def test_required_nullable_keys(self):
+        """Direct model validation checks presence. The response decoder uses dict.get."""
+        UploadSessionDto.model_validate(SESSIONS["new"])
+        for field in ("CompletedAt", "FinalizedManifestAddress", "DedupeDiscovery",
+                      "CleanupReminderScheduledAt", "CleanupReminderOperationId", "LastOperationId"):
+            with self.subTest(field=field):
+                missing = dict(SESSIONS["new"])
+                del missing[field]
+                with self.assertRaises(ValidationError) as error:
+                    UploadSessionDto.model_validate(missing)
+                self.assertEqual(error.exception.errors()[0]["loc"], (field,))
+                self.assertEqual(error.exception.errors()[0]["type"], "missing")
+
+    def test_optional_etag(self):
+        """Accept missing and null ETags and preserve a supplied tag."""
+        missing = dict(PLACEMENTS["null"])
+        del missing["ETag"]
+        for value in (missing, PLACEMENTS["null"], PLACEMENTS["tagged"]):
+            with self.subTest(value=value):
+                placement = ApiClient().deserialize(json.dumps(value), "ContentBlockStoragePlacement", "application/json")
+                self.assertEqual(placement.e_tag, value.get("ETag"))
+        with self.assertRaises(ValidationError):
+            ApiClient().deserialize(json.dumps({**missing, "ETag": 3}), "ContentBlockStoragePlacement", "application/json")
 
     def test_invalid_values(self):
         """A non-null address still has a pattern, and StartedAt requires a timestamp."""
