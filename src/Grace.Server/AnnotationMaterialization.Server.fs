@@ -450,36 +450,30 @@ module internal AnnotationMaterialization =
                     )
         }
 
-    /// Implements finalized manifest metadata resolver for the server request pipeline.
+    /// Share the manifest check for one file. Each distinct block still resolves its own placement just before its read.
     let private finalizedManifestMetadataResolver
         (repositoryDto: RepositoryDto)
         (fileVersion: FileVersion)
         (authorizedScope: string)
-        (manifest: FileManifest)
-        contentBlockAddress
         correlationId
-        _
+        : ContentBlockMetadataResolver
         =
-        task {
-            let! metadata =
-                Grace.Actors.DedupeIndexActor.tryGetFinalizedScopedContentBlockMetadata
-                    correlationId
-                    manifest.StoragePoolId
-                    repositoryDto.RepositoryId
-                    authorizedScope
-                    manifest.ManifestAddress
-                    contentBlockAddress
+        let resolve = Grace.Actors.DedupeIndexActor.scopedContentBlockMetadataResolver correlationId
 
-            match metadata with
-            | Some metadata -> return Ok metadata
-            | None ->
-                return
-                    Error(
-                        error
-                            correlationId
-                            $"Annotation target '{fileVersion.RelativePath}' has no finalized StoragePool placement evidence for FileManifest block {contentBlockAddress}."
-                    )
-        }
+        fun manifest contentBlockAddress correlationId _ ->
+            task {
+                let! metadata = resolve manifest.StoragePoolId repositoryDto.RepositoryId authorizedScope manifest.ManifestAddress contentBlockAddress
+
+                match metadata with
+                | Some metadata -> return Ok metadata
+                | None ->
+                    return
+                        Error(
+                            error
+                                correlationId
+                                $"Annotation target '{fileVersion.RelativePath}' has no finalized StoragePool placement evidence for FileManifest block {contentBlockAddress}."
+                        )
+            }
 
     /// Implements materialize target text for the server request pipeline.
     let materializeTargetText (repositoryDto: RepositoryDto) authorizedScope (fileVersion: FileVersion) correlationId cancellationToken =
@@ -487,9 +481,7 @@ module internal AnnotationMaterialization =
         let wholeFileReader (objectKey: string) correlationId cancellationToken =
             azureObjectPayloadReader repositoryDto MaxContentBlockPayloadBytes objectKey correlationId cancellationToken
 
-        /// Computes metadata resolver data used by Grace Server.
-        let metadataResolver manifest contentBlockAddress correlationId cancellationToken =
-            finalizedManifestMetadataResolver repositoryDto fileVersion authorizedScope manifest contentBlockAddress correlationId cancellationToken
+        let metadataResolver = finalizedManifestMetadataResolver repositoryDto fileVersion authorizedScope correlationId
 
         /// Implements content block reader for the server request pipeline.
         let contentBlockReader placement contentBlockAddress correlationId cancellationToken =

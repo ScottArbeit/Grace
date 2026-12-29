@@ -1629,6 +1629,51 @@ type DedupeIndexActorTests() =
                 Assert.That(refused |> Array.forall Option.isNone, Is.True, "Another repository is still refused")
             })
 
+    /// Annotation asks for one block at a time. A second annotation must read its own record, and a block
+    /// registered under another manifest must never reach the metadata grain through the first one.
+    [<Test>]
+    [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.AnnotationReadsOneManifestRecordAndOnlyTheMetadataItRequests() =
+        let cluster = DedupeIndexCluster(storagePoolId)
+
+        cluster.Run (fun () ->
+            task {
+                let file = distinctFile "annotation" 3
+                let other = distinctFile "other" 1
+
+                for uploadFile in [ file; other ] do
+                    let! actor = upload cluster uploadFile
+                    let! _ = handle actor (finalizeCommand uploadFile) "finalize"
+                    ()
+
+                let manifest = file.Manifest.ManifestAddress
+                let manifestReads, metadataReads = cluster.Calls "Manifest.Get", cluster.Calls "Metadata.Get"
+                let resolve = DedupeIndexActor.scopedContentBlockMetadataResolver "annotation"
+                let read = resolve storagePoolId repositoryId authorizedScope manifest
+                let! first = read file.Blocks[0].Address
+                Assert.That(first.Value.ContentBlockAddress, Is.EqualTo file.Blocks[0].Address)
+                Assert.That(cluster.Calls "Metadata.Get" - metadataReads, Is.EqualTo 1, "No other block was requested yet")
+
+                let! second = read file.Blocks[1].Address
+                Assert.That(second.Value.ContentBlockAddress, Is.EqualTo file.Blocks[1].Address)
+                let! outside = read other.Blocks[0].Address
+                Assert.That(outside.IsNone, Is.True)
+                Assert.That(cluster.Calls "Manifest.Get" - manifestReads, Is.EqualTo 1)
+
+                let! wrongPath = resolve storagePoolId repositoryId "/other" manifest file.Blocks[0].Address
+                let! wrongRepository = resolve storagePoolId otherRepositoryId authorizedScope manifest file.Blocks[0].Address
+                let! wrongPool = resolve "other-pool" repositoryId authorizedScope manifest file.Blocks[0].Address
+                let! wrongManifest = resolve storagePoolId repositoryId authorizedScope other.Manifest.ManifestAddress file.Blocks[0].Address
+                Assert.That([ wrongPath; wrongRepository; wrongPool; wrongManifest ] |> List.forall Option.isNone, Is.True)
+                Assert.That(cluster.Calls "Metadata.Get" - metadataReads, Is.EqualTo 2)
+
+                let before = cluster.Calls "Manifest.Get"
+                let next = DedupeIndexActor.scopedContentBlockMetadataResolver "annotation"
+                let! again = next storagePoolId repositoryId authorizedScope manifest file.Blocks[0].Address
+                Assert.That(again.Value.ContentBlockAddress, Is.EqualTo file.Blocks[0].Address)
+                Assert.That(cluster.Calls "Manifest.Get" - before, Is.EqualTo 1, "No reuse across annotations with the same correlation id")
+            })
+
     /// Counts the dedupe index's application-level I/O for one upload at each size, operation by operation: point reads
     /// and writes of index records, one-way hints, and index grain calls (#1175). The table it prints is offline in-process
     /// point-operation counts, not Cosmos RU. Before discovery every index grain is

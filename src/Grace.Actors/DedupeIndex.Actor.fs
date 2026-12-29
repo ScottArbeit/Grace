@@ -106,25 +106,19 @@ module DedupeIndexActor =
                         correlationId
         }
 
-    /// Returns each block's authoritative metadata when the repository finalized the manifest under exactly this scope and
-    /// the manifest contains the block, in the order asked. It reads the manifest record once, then each authorized
-    /// block's ContentBlockMetadata, in parallel. A block the record does not authorize reads as None without a read.
-    let tryGetFinalizedScopedContentBlockMetadatas
+    /// Checks the stored manifest once. The returned reader checks membership before reading each block's current metadata.
+    let private tryGetScopedManifestBlockReader
         correlationId
         (storagePoolId: StoragePoolId)
         (repositoryId: RepositoryId)
         (authorizedScope: RelativePath)
         (manifestAddress: ManifestAddress)
-        (contentBlockAddresses: ContentBlockAddress array)
         =
         task {
-            let contentBlockAddresses = if isNull contentBlockAddresses then Array.empty else contentBlockAddresses
-
-            if contentBlockAddresses.Length = 0
-               || String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
+            if String.IsNullOrWhiteSpace(DedupeIndex.normalizeScopePath authorizedScope)
                || String.IsNullOrWhiteSpace storagePoolId
                || String.IsNullOrWhiteSpace manifestAddress then
-                return Array.create contentBlockAddresses.Length None
+                return None
             else
                 let key = DedupeIndex.manifestRecordKey storagePoolId repositoryId manifestAddress
 
@@ -136,23 +130,57 @@ module DedupeIndexActor =
                 | Some found when DedupeIndex.manifestRecordAuthorizesScope storagePoolId repositoryId authorizedScope manifestAddress found ->
                     let manifestBlocks = Collections.Generic.HashSet<ContentBlockAddress>(found.ContentBlockAddresses)
 
-                    return!
-                        contentBlockAddresses
-                        |> Array.map (fun contentBlockAddress ->
-                            task {
-                                if
-                                    String.IsNullOrWhiteSpace contentBlockAddress
-                                    || not (manifestBlocks.Contains contentBlockAddress)
-                                then
-                                    return None
-                                else
-                                    let! metadata =
-                                        (metadataActor correlationId storagePoolId contentBlockAddress)
-                                            .Get correlationId
+                    /// Only the registered blocks in this pool can supply placement evidence.
+                    let readBlock contentBlockAddress =
+                        task {
+                            if String.IsNullOrWhiteSpace contentBlockAddress || not (manifestBlocks.Contains contentBlockAddress) then
+                                return None
+                            else
+                                let! metadata =
+                                    (metadataActor correlationId storagePoolId contentBlockAddress)
+                                        .Get correlationId
 
-                                    return DedupeIndex.authoritativeMetadataForBlock storagePoolId contentBlockAddress metadata
-                            })
-                        |> Task.WhenAll
+                                return DedupeIndex.authoritativeMetadataForBlock storagePoolId contentBlockAddress metadata
+                        }
+
+                    return Some readBlock
+                | _ -> return None
+        }
+
+    /// One annotation reads its blocks in order. Register adds scopes and keeps the block list for the same manifest,
+    /// so the first successful scope check holds for that read. Never share the reader between annotations.
+    let internal scopedContentBlockMetadataResolver correlationId =
+        let mutable cached = None
+
+        fun storagePoolId repositoryId authorizedScope manifestAddress contentBlockAddress ->
+            task {
+                let key = struct (storagePoolId, repositoryId, authorizedScope, manifestAddress)
+
+                match cached with
+                | Some (cachedKey, readBlock) when cachedKey = key -> return! readBlock contentBlockAddress
+                | _ ->
+                    match! tryGetScopedManifestBlockReader correlationId storagePoolId repositoryId authorizedScope manifestAddress with
+                    | None -> return None
+                    | Some readBlock ->
+                        cached <- Some(key, readBlock)
+                        return! readBlock contentBlockAddress
+            }
+
+    /// Reads one manifest record, then each authorized block's current metadata in parallel, in the order requested.
+    let tryGetFinalizedScopedContentBlockMetadatas
+        correlationId
+        (storagePoolId: StoragePoolId)
+        (repositoryId: RepositoryId)
+        (authorizedScope: RelativePath)
+        (manifestAddress: ManifestAddress)
+        (contentBlockAddresses: ContentBlockAddress array)
+        =
+        task {
+            if isNull contentBlockAddresses || contentBlockAddresses.Length = 0 then
+                return Array.empty
+            else
+                match! tryGetScopedManifestBlockReader correlationId storagePoolId repositoryId authorizedScope manifestAddress with
+                | Some readBlock -> return! contentBlockAddresses |> Array.map readBlock |> Task.WhenAll
                 | _ -> return Array.create contentBlockAddresses.Length None
         }
 
