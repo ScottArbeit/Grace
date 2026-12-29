@@ -5380,12 +5380,6 @@ module Services =
         | :? string as s -> s
         | _ -> String.Empty
 
-    /// Gets the OrganizationId from an Orleans grain's RequestContext.
-    let getOrganizationId () =
-        match RequestContext.Get(nameof OrganizationId) with
-        | :? OrganizationId as organizationId -> organizationId
-        | _ -> Guid.Empty
-
     /// Gets the RepositoryId that the caller's actor proxy set in the Orleans RequestContext. A missing value raises,
     ///   because an empty RepositoryId would silently read and write state in the wrong partition.
     let getRepositoryId () =
