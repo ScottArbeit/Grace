@@ -144,24 +144,6 @@ type SignInOnlyRouteListTests() =
                 // #1253's table of routes not yet filed.
                 gaps "/repository" [ "setDefaultServerApiVersion"; "setRecordSaves" ]
                 gaps
-                    "/branch"
-                    [
-                        "getEvents"
-                        "getExternals"
-                        "getCheckpoints"
-                        "getCommits"
-                        "getDiffsForReferenceType"
-                        "getParentBranch"
-                        "getPromotions"
-                        "getRecursiveSize"
-                        "getReference"
-                        "getReferences"
-                        "getSaves"
-                        "getTags"
-                        "getVersion"
-                        "listContents"
-                    ]
-                gaps
                     "/promotion-set"
                     [
                         "get"
