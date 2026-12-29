@@ -30,13 +30,7 @@ module ManifestDownload =
 
     /// Reports whether manifest reconstruction was used and how many bytes and blocks were written.
     type ManifestDownloadResult =
-        {
-            FileVersion: FileVersion
-            Manifest: FileManifest option
-            BytesWritten: int64
-            DownloadedBlockCount: int
-            UsedManifestDownload: bool
-        }
+        { FileVersion: FileVersion; Manifest: FileManifest option; BytesWritten: int64; DownloadedBlockCount: int; UsedManifestDownload: bool }
 
     /// Storage callbacks that let tests or hosts provide URI resolution and ContentBlock downloads.
     type ManifestDownloadClient =
@@ -86,14 +80,14 @@ module ManifestDownload =
     /// Converts manifest validation failures into user-facing download error text.
     let private describeValidationError validationError =
         match validationError with
-        | ManifestValidation.ContentBlockPayloadInvalid (_, contentBlockError) -> $"ContentBlock payload is invalid: {contentBlockError}"
-        | ManifestValidation.MissingContentBlockPayload (index, address) -> $"Manifest block {index} is missing ContentBlock payload {address}."
-        | ManifestValidation.ContentBlockPayloadSizeMismatch (index, expected, actual) ->
+        | ManifestValidation.ContentBlockPayloadInvalid(_, contentBlockError) -> $"ContentBlock payload is invalid: {contentBlockError}"
+        | ManifestValidation.MissingContentBlockPayload(index, address) -> $"Manifest block {index} is missing ContentBlock payload {address}."
+        | ManifestValidation.ContentBlockPayloadSizeMismatch(index, expected, actual) ->
             $"Manifest block {index} size mismatch. Expected {expected}, actual {actual}."
-        | ManifestValidation.FileContentHashMismatch (expected, actual) -> $"File content hash mismatch. Expected {expected}, actual {actual}."
-        | ManifestValidation.ManifestSizeMismatch (expected, actual) -> $"Manifest size mismatch. Expected {expected}, actual {actual}."
-        | ManifestValidation.ChunkingSuiteMismatch (expected, actual) -> $"Chunking suite mismatch. Expected {expected}, actual {actual}."
-        | ManifestValidation.ManifestAddressMismatch (expected, actual) -> $"Manifest address mismatch. Expected {expected}, actual {actual}."
+        | ManifestValidation.FileContentHashMismatch(expected, actual) -> $"File content hash mismatch. Expected {expected}, actual {actual}."
+        | ManifestValidation.ManifestSizeMismatch(expected, actual) -> $"Manifest size mismatch. Expected {expected}, actual {actual}."
+        | ManifestValidation.ChunkingSuiteMismatch(expected, actual) -> $"Chunking suite mismatch. Expected {expected}, actual {actual}."
+        | ManifestValidation.ManifestAddressMismatch(expected, actual) -> $"Manifest address mismatch. Expected {expected}, actual {actual}."
         | other -> $"{other}"
 
     /// Checks required manifest metadata before any ContentBlock downloads are attempted.
@@ -104,8 +98,7 @@ module ManifestDownload =
             Error(ManifestValidation.InvalidChunkingSuiteId expectedChunkingSuiteId)
         elif manifest.Size <= 0L then
             Error ManifestValidation.InvalidManifestSize
-        elif isNull manifest.Blocks
-             || manifest.Blocks.Count = 0 then
+        elif isNull manifest.Blocks || manifest.Blocks.Count = 0 then
             Error ManifestValidation.EmptyManifest
         elif String.IsNullOrWhiteSpace(manifest.ChunkingSuiteId) then
             Error(ManifestValidation.InvalidChunkingSuiteId manifest.ChunkingSuiteId)
@@ -113,8 +106,7 @@ module ManifestDownload =
             Error(ManifestValidation.InvalidFileContentHash manifest.FileContentHash)
         elif not (ContentAddress.isValidAddress manifest.ManifestAddress) then
             Error(ManifestValidation.InvalidManifestAddress manifest.ManifestAddress)
-        elif manifest.ChunkingSuiteId
-             <> expectedChunkingSuiteId then
+        elif manifest.ChunkingSuiteId <> expectedChunkingSuiteId then
             Error(ManifestValidation.ChunkingSuiteMismatch(expectedChunkingSuiteId, manifest.ChunkingSuiteId))
         else
             Ok()
@@ -125,8 +117,7 @@ module ManifestDownload =
         let mutable validationError = None
         let mutable index = 0
 
-        while index < manifest.Blocks.Count
-              && Option.isNone validationError do
+        while index < manifest.Blocks.Count && Option.isNone validationError do
             let block = manifest.Blocks[index]
 
             if isNull (box block) then
@@ -170,8 +161,7 @@ module ManifestDownload =
             let mutable index = 0
             let mutable bytesWritten = 0L
 
-            while index < manifest.Blocks.Count
-                  && Option.isNone errorResult do
+            while index < manifest.Blocks.Count && Option.isNone errorResult do
                 let block = manifest.Blocks[index]
                 let parameters = buildDownloadUriParameters request block.Address
 
@@ -202,7 +192,7 @@ module ManifestDownload =
                                                 $"Manifest download reconstruction failed: {describeValidationError (ManifestValidation.ContentBlockPayloadInvalid(block.Address, addressError))}"
                                                 request.CorrelationId
                                         )
-                                | Ok () ->
+                                | Ok() ->
                                     let actualSize = int64 decodedBlock.Payload.Length
 
                                     if actualSize <> block.Size then
@@ -217,8 +207,7 @@ module ManifestDownload =
                                             do! outputStream.WriteAsync(decodedBlock.Payload, 0, decodedBlock.Payload.Length)
                                             hasher.Update(decodedBlock.Payload)
                                             bytesWritten <- bytesWritten + actualSize
-                                        with
-                                        | ex ->
+                                        with ex ->
                                             errorResult <-
                                                 Some(
                                                     GraceError.Create
@@ -279,7 +268,7 @@ module ManifestDownload =
                     match validateManifest request.ExpectedChunkingSuiteId manifest with
                     | Error validationError ->
                         Task.FromResult(error request.CorrelationId $"Manifest download reconstruction failed: {describeValidationError validationError}")
-                    | Ok () -> writeManifestToStream client request manifest outputStream
+                    | Ok() -> writeManifestToStream client request manifest outputStream
 
     /// Wires manifest download callbacks to the live Grace storage endpoints and object-storage transfer helper.
     let serverClient correlationId =
