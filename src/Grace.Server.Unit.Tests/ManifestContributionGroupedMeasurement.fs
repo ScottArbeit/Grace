@@ -9,15 +9,14 @@ open System.Text.RegularExpressions
 open System.Text
 open System.Text.Json
 
-/// Declares one scenario's canonical dependency and mutation position in the grouped run.
-type GroupedScenarioPlan = { ScenarioId: string; DependsOn: string array; MutatesLifecycleOrBroker: bool }
+/// Lists the prerequisites for one scenario in the grouped run.
+type GroupedScenarioPlan = { ScenarioId: string; DependsOn: string array }
 
-/// Captures the composition-visible outcome without redefining any leaf scenario evidence.
+/// Records one scenario's outcome and side effects for the grouped audits.
 type GroupedScenarioResult =
     {
         ScenarioId: string
         Outcome: string
-        AssertionIds: string array
         RepositoryId: string
         IdentityIds: string array
         CleanupSucceeded: bool
@@ -66,17 +65,7 @@ module GroupedMeasurement =
     /// Lists the canonical dependency chain that prevents later mutations from running after contamination.
     let scenarioPlan =
         scenarioIds
-        |> Array.mapi (fun index scenarioId ->
-            {
-                ScenarioId = scenarioId
-                DependsOn = if index = 0 then Array.empty else [| scenarioIds[index - 1] |]
-                MutatesLifecycleOrBroker =
-                    scenarioId = "duplicate-backlog"
-                    || scenarioId = "redis-restart"
-                    || scenarioId = "server-restart"
-                    || scenarioId = "repair"
-                    || scenarioId = "dead-letter"
-            })
+        |> Array.mapi (fun index scenarioId -> { ScenarioId = scenarioId; DependsOn = if index = 0 then Array.empty else [| scenarioIds[index - 1] |] })
 
     /// Lists the exact Issue 763 grouped assertion identifiers accepted by the final coverage audit.
     let groupedAssertionIds =
@@ -142,30 +131,6 @@ module GroupedMeasurement =
         | Some reason -> Skip reason
         | None -> Execute
 
-    /// Executes only runnable scenarios and derives side-effect-free skips for every failed dependency.
-    let compose (execute: GroupedScenarioPlan -> GroupedScenarioResult) =
-        let results = ResizeArray<GroupedScenarioResult>()
-
-        scenarioPlan
-        |> Array.iter (fun scenario ->
-            match decideScenario (results.ToArray()) scenario with
-            | Execute -> results.Add(execute scenario)
-            | Skip reason ->
-                results.Add(
-                    {
-                        ScenarioId = scenario.ScenarioId
-                        Outcome = "Skipped"
-                        AssertionIds = Array.empty
-                        RepositoryId = String.Empty
-                        IdentityIds = Array.empty
-                        CleanupSucceeded = false
-                        SideEffectsStarted = false
-                        FailureReason = reason
-                    }
-                ))
-
-        results.ToArray()
-
     /// Converts leaf summaries, and attempted scenarios that left no summary, into the results observed by the grouped run.
     let observeResults
         (attemptedScenarioIds: IReadOnlySet<string>)
@@ -178,13 +143,12 @@ module GroupedMeasurement =
             | true, value -> value
             | _ -> String.Empty
 
-        let observed scenarioId outcome assertionIds sideEffectsStarted failureReason =
+        let observed scenarioId outcome sideEffectsStarted failureReason =
             let repositoryId = repositoryIdFor scenarioId
 
             {
                 ScenarioId = scenarioId
                 Outcome = outcome
-                AssertionIds = assertionIds
                 RepositoryId = repositoryId
                 IdentityIds =
                     if String.IsNullOrWhiteSpace repositoryId then
@@ -207,7 +171,7 @@ module GroupedMeasurement =
                     else
                         String.Empty
 
-                observed summary.ScenarioId summary.Outcome summary.RequiredAssertionIds (summary.Outcome <> "Skipped") failureReason)
+                observed summary.ScenarioId summary.Outcome (summary.Outcome <> "Skipped") failureReason)
 
         let withoutSummaries =
             scenarioPlan
@@ -231,7 +195,7 @@ module GroupedMeasurement =
                     not prerequisiteFailed
                     || repositories.ContainsKey scenario.ScenarioId
 
-                observed scenario.ScenarioId "Failed" Array.empty started failureReason)
+                observed scenario.ScenarioId "Failed" started failureReason)
 
         Array.append fromSummaries withoutSummaries
 
@@ -264,7 +228,6 @@ module GroupedMeasurement =
                     {
                         ScenarioId = scenario.ScenarioId
                         Outcome = "Skipped"
-                        AssertionIds = Array.empty
                         RepositoryId = String.Empty
                         IdentityIds = Array.empty
                         CleanupSucceeded = false
@@ -280,7 +243,6 @@ module GroupedMeasurement =
                         {
                             ScenarioId = scenario.ScenarioId
                             Outcome = "Failed"
-                            AssertionIds = Array.empty
                             RepositoryId = String.Empty
                             IdentityIds = Array.empty
                             CleanupSucceeded = false
@@ -293,7 +255,6 @@ module GroupedMeasurement =
                         {
                             ScenarioId = scenario.ScenarioId
                             Outcome = "Failed"
-                            AssertionIds = Array.empty
                             RepositoryId = String.Empty
                             IdentityIds = Array.empty
                             CleanupSucceeded = false

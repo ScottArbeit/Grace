@@ -108,6 +108,9 @@ module Interfaces =
         /// Retrieves the current state of the branch.
         abstract member Get: correlationId: CorrelationId -> Task<BranchDto>
 
+        /// Checks the recorded IDs and deletion state without reading References.
+        abstract member IsLiveInScope: ownerId: OwnerId -> organizationId: OrganizationId -> repositoryId: RepositoryId -> branchId: BranchId -> Task<bool>
+
         /// Confirms the live default without rebuilding any Reference projections.
         abstract member IsPublicDefault:
             ownerId: OwnerId -> organizationId: OrganizationId -> repositoryId: RepositoryId -> branchName: BranchName -> Task<bool>
@@ -823,10 +826,9 @@ module Interfaces =
         /// Returns a record with the current state of the repository.
         abstract member Get: correlationId: CorrelationId -> Task<RepositoryDto>
 
-        /// Returns the current state of the repository when its first event created it with this name, ignoring case,
-        /// the test a cold by-name lookup applies; otherwise RepositoryDto.Default. A request by name reads this instead
-        /// of Get, so a cached name for an erased repository can't answer for a new one that reuses its ID (#1155).
-        abstract member GetIfCreatedAs: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
+        /// Returns the selected record only if its current or created name matches, ignoring case.
+        /// A cached name for an erased repository must still match the record now using its ID (#1155).
+        abstract member GetIfNamed: repositoryName: string -> correlationId: CorrelationId -> Task<RepositoryDto>
 
         /// Returns the time this repository's committed deletions hold a Save's or Checkpoint's expiry until, when it came
         /// due at `due`, or None when no deletion holds it (#1219). It takes a bool because a ReferenceType loses its value
@@ -1072,8 +1074,4 @@ module Interfaces =
 
         /// Validates token before the operation continues.
         abstract member ValidateToken:
-            tokenId: PersonalAccessTokenId ->
-            secret: byte [] ->
-            now: Instant ->
-            correlationId: CorrelationId ->
-                Task<PersonalAccessTokenValidationResult option>
+            tokenId: PersonalAccessTokenId -> secret: byte[] -> now: Instant -> correlationId: CorrelationId -> Task<PersonalAccessTokenValidationResult option>

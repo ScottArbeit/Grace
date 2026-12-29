@@ -334,6 +334,16 @@ module Maintenance =
 
         failedFiles
 
+    /// Reject colliding paths before update-index writes cached files or local status.
+    let private validateUpdatedIndex (status: GraceStatus) =
+        tryFindSavePathCollision status (System.Collections.Generic.List<FileSystemDifference>())
+        |> Option.iter invalidOp
+
+    /// Validate the scan before replacing local status in the JSON path.
+    let internal writeUpdatedIndexStatus write (status: GraceStatus) =
+        validateUpdatedIndex status
+        write status
+
     /// Routes the update index command from parsed options through validation, the SDK call, and result rendering.
     let private updateIndexHandler (parseResult: ParseResult) =
         task {
@@ -344,7 +354,7 @@ module Maintenance =
                 if parseResult |> json then
                     let! previousGraceStatus = readGraceStatusFile ()
                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
-                    do! writeGraceStatusFile graceStatus
+                    do! writeUpdatedIndexStatus writeGraceStatusFile graceStatus
                     do! upsertObjectCache graceStatus.Index.Values
                     return renderLocalJson parseResult (toStatsDto graceStatus)
                 elif parseResult |> hasOutput then
@@ -388,10 +398,7 @@ module Maintenance =
 
                                     t1.Value <- 100.0
 
-                                    // Write the new Grace status file to disk.
-                                    t2.StartTask()
-                                    do! writeGraceStatusFile graceStatus
-                                    t2.Value <- 100.0
+                                    validateUpdatedIndex graceStatus
 
                                     // Ensure all files are in the object cache.
                                     t3.StartTask()
@@ -410,25 +417,15 @@ module Maintenance =
 
                                     let incrementAmount = 100.0 / double fileVersions.Count
 
-                                    // Loop through the files, and copy them to the object cache if they don't already exist.
-                                    let plr =
-                                        Parallel.ForEach(
-                                            fileVersions,
-                                            Constants.ParallelOptions,
-                                            (fun kvp _ ->
-                                                let fileVersion = kvp.Value
-                                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                                if not <| File.Exists(fullObjectPath) then
-                                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                                    |> ignore // If the directory already exists, this will do nothing.
-
-                                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath)
-
-                                                t3.Increment(incrementAmount))
-                                        )
+                                    // Check every file in the object cache, and copy in the ones that are missing or damaged.
+                                    do! ensureScannedFilesInObjectCache (fun () -> t3.Increment(incrementAmount)) fileVersions.Values
 
                                     t3.Value <- 100.0
+
+                                    // Write the new Grace status file to disk, now that the object cache has every file it lists.
+                                    t2.StartTask()
+                                    do! writeGraceStatusFile graceStatus
+                                    t2.Value <- 100.0
 
                                     // Ensure the object cache index is up-to-date.
                                     t4.StartTask()
@@ -626,7 +623,7 @@ module Maintenance =
                 else
                     let! previousGraceStatus = readGraceStatusFile ()
                     let! graceStatus = createNewGraceStatusFile previousGraceStatus parseResult
-                    do! writeGraceStatusFile graceStatus
+                    validateUpdatedIndex graceStatus
 
                     let fileVersions = ConcurrentDictionary<RelativePath, LocalFileVersion>()
 
@@ -640,20 +637,8 @@ module Maintenance =
                                     |> ignore)
                         )
 
-                    let plr =
-                        Parallel.ForEach(
-                            fileVersions,
-                            Constants.ParallelOptions,
-                            (fun kvp _ ->
-                                let fileVersion = kvp.Value
-                                let fullObjectPath = fileVersion.FullObjectPath
-
-                                if not <| File.Exists(fullObjectPath) then
-                                    Directory.CreateDirectory(Path.GetDirectoryName(fullObjectPath))
-                                    |> ignore
-
-                                    File.Copy(Path.Combine(Current().RootDirectory, fileVersion.RelativePath), fullObjectPath))
-                        )
+                    do! ensureScannedFilesInObjectCache ignore fileVersions.Values
+                    do! writeGraceStatusFile graceStatus
 
                     match Current().ObjectStorageProvider with
                     | ObjectStorageProvider.Unknown -> return -1

@@ -68,6 +68,7 @@ try {
 
     Write-Section "Restore Tools"
     Invoke-External "dotnet tool restore" { dotnet tool restore }
+    Invoke-External "Check Fantomas version" { pwsh -NoProfile -File "$PSScriptRoot/fantomas.ps1" Version }
 
     Write-Section "Restore Packages"
     Invoke-External "dotnet restore" { dotnet restore "src/Grace.slnx" }
