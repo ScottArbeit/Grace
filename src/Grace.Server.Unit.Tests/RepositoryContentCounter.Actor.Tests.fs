@@ -432,6 +432,18 @@ module ActorTestHarness =
             | "GetGrain", [| grainInterface |] -> resolve grainInterface arguments[0]
             | name, _ -> failwith $"Unexpected grain factory call {name}.")
 
+    /// Record a name grain's string key only when the actor actually clears its mapping.
+    let clearingNameGrain<'T> (key: obj) (clearMethod: string) (recordClear: string -> unit) =
+        let nameKey = unbox<string> key
+
+        dispatchProxy<'T> (fun methodInfo _ ->
+            if methodInfo.Name <> clearMethod then
+                failwith $"Unexpected {typeof<'T>.Name} call {methodInfo.Name}."
+
+            recordClear nameKey
+            box Task.CompletedTask)
+        |> box
+
     /// Starts one activation of the real counter grain over a stored document.
     let activateCounter
         (document: StoredGrainDocument<RepositoryContentCounterState>)

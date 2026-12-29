@@ -592,7 +592,6 @@ module BranchReferenceListHandlerChild =
             use activity = new Diagnostics.Activity("branch-reference-list-handler")
             activity.Start() |> ignore
             let correlationId = "branch-reference-list-handler"
-            let checks = ref 0
 
             // #638's visible-Reference filter asks whether the caller has RepositoryAdmin or a Branch-scope role; this
             // caller has neither. References with no inherited visibility stay public and the filter keeps every one.
@@ -605,8 +604,6 @@ module BranchReferenceListHandlerChild =
                     member _.ReadScopeAssignmentsAsync(_, _) = failwith "Unexpected shared assignment read."
 
                     member _.CheckAsync(_, _, _, _) =
-                        Interlocked.Increment(&checks.contents) |> ignore
-
                         match evaluation with
                         | DecidedChecks
                         | EveryReferenceExpires

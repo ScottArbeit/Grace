@@ -278,7 +278,7 @@ module AuthTests =
                 configureServer $"{uri}/configured"
 
                 withEnv Constants.EnvironmentVariables.GraceServerUri (Some $" {uri}/override ") (fun () ->
-                    let file = FileVersion.CreateWithHashes (RelativePath "a.txt") (Sha256Hash "sha") (Blake3Hash "blake") String.Empty false 1L
+                    let file = FileVersion.CreateWithHashes (RelativePath "a.txt") (Sha256Hash "sha") (String.replicate 64 "a") String.Empty false 1L
                     let metadata = GetUploadMetadataForFilesParameters(FileVersions = [| file |])
 
                     send (Grace.SDK.Storage.GetUploadMetadataForFiles metadata)
