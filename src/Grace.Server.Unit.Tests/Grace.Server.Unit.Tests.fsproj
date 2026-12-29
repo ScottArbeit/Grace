@@ -198,4 +198,8 @@
     <PackageReference Update="FSharp.Core" Version="11.0.102" />
   </ItemGroup>
 
+  <!-- Block repository discovery before NUnit loads fixtures. These hosts never install the CLI startup hook. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Grace.Tests.RepositorySearchRoot" Value="none" />
+  </ItemGroup>
 </Project>

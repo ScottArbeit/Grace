@@ -68,17 +68,99 @@ function Get-BuildError([string]$Path) {
     if ($errors.Count -gt 0) { $errors -replace '\p{Cc}+', ' ' -replace '^(.{300}).+$', '$1...' } else { "The build failed without naming an error." }
 }
 
-# Saves the help text of every CLI command, one file for each command.
+# Checks the executable header without starting the candidate host.
+function Test-X64Dotnet([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $image = [Reflection.PortableExecutable.PEReader]::new($stream)
+        try {
+            return !$image.PEHeaders.IsDll -and
+                $image.PEHeaders.CoffHeader.Machine -eq [Reflection.PortableExecutable.Machine]::Amd64
+        } finally { $image.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
+# The build can use native Arm64 dotnet. Help loads Grace.CLI.Tests.dll, whose startup hook requires x64.
+function Get-CliHelpHost {
+    $dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
+    if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::Arm64) {
+        return $dotnet
+    }
+
+    try {
+        if (!(Test-X64Dotnet $dotnet)) {
+            $dotnet = Join-Path (Split-Path $dotnet) 'x64/dotnet.exe'
+            if (!(Test-X64Dotnet $dotnet)) { throw 'The alternate host is not an x64 executable.' }
+        }
+        $framework = Join-Path (Split-Path $dotnet) 'shared/Microsoft.NETCore.App'
+        $runtimes = Get-ChildItem -LiteralPath $framework -Directory | Where-Object { [IO.File]::Exists((Join-Path $_.FullName 'coreclr.dll')) }
+        if (!$runtimes) { throw 'The shared runtime is missing.' }
+    } catch {
+        throw "Cannot collect CLI help without an x64 dotnet host and runtime. $($_.Exception.Message)"
+    }
+    return $dotnet
+}
+
+# Builds the CLI with the same startup hook its tests use. The two revisions must not share binaries or profiles.
 function Save-CliHelp([string]$Directory) {
-    $null = New-Item -ItemType Directory -Force -Path $Directory
-    $cli = (Resolve-Path "src/Grace.CLI/bin/Release/net*/grace.dll").Path
+    if (-not (Test-Path -LiteralPath 'src/Grace.CLI.Tests/UserDirectoryIsolation.fs' -PathType Leaf)) {
+        throw 'This revision lacks the test startup hook required to collect CLI help.'
+    }
+    $bin = "$Directory-bin"
+    $profilePath = [IO.Path]::Combine($comparison, "grace-tests-user-$([guid]::NewGuid().ToString('N'))")
+    $temporary = [IO.Path]::Combine($profilePath, 't')
+    $userDirectory = [IO.Path]::Combine($profilePath, '.grace')
+    foreach ($path in $Directory, $bin, $profilePath) { $null = & $checkDirectory -Path $path -Require New }
+    New-Item -ItemType Directory -Path $bin | Out-Null
+    dotnet build src/Grace.CLI.Tests --configuration Release --output $bin --disable-build-servers | Out-Host
+    if ($LASTEXITCODE) { throw "Could not build the CLI test startup hook (exit $LASTEXITCODE)." }
+    $null = & $checkDirectory -Path $bin -Require Existing
+    $cli = [IO.Path]::Combine($bin, 'grace.dll')
+    $hook = [IO.Path]::Combine($bin, 'Grace.CLI.Tests.dll')
+    if ($hook.Contains([IO.Path]::PathSeparator)) { throw 'The startup hook path contains a path separator.' }
+    $null = & $checkDirectory -Path $profilePath -Require New
+    New-Item -ItemType Directory -Path $profilePath, $userDirectory, $temporary, $Directory | Out-Null
+    # TestUserDirectory.addTo supplies these values to grace.dll only. Changing HOME would invalidate the hook's
+    # original-profile check on Unix. Keep each parallel command's settings on its own ProcessStartInfo.
+    $realProfile = [Environment]::GetFolderPath('UserProfile', 'DoNotVerify')
+    if (-not [IO.Path]::IsPathFullyQualified($realProfile)) { throw 'Cannot identify the original user profile.' }
+    $settings = @{
+        DOTNET_STARTUP_HOOKS = $hook
+        GRACE_CLI_TESTS_REAL_PROFILE = $realProfile
+        GRACE_CLI_TESTS_OWNED_PROFILE = $profilePath
+        GRACE_CLI_TESTS_USER_DIRECTORY = $userDirectory
+        TMP = $temporary
+        TEMP = $temporary
+        TMPDIR = $temporary
+    }
+    $dotnet = Get-CliHelpHost
     $commands = @("")
     while ($commands.Count -gt 0) {
+        foreach ($path in $temporary, $bin, $Directory) { $null = & $checkDirectory -Path $path -Require Existing }
+        foreach ($file in $cli, $hook) {
+            if ([IO.File]::GetAttributes($file) -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint)) {
+                throw "Cannot load the help assembly at $file."
+            }
+        }
         # Each level of commands is read at once, because the CLI takes about half a second to start.
         $commands = @($commands | ForEach-Object -ThrottleLimit 8 -Parallel {
             $command = $_
             $words = @($command.Split(" ", [StringSplitOptions]::RemoveEmptyEntries))
-            $help = @(dotnet $using:cli @words --help 2>&1 | ForEach-Object { "$_".TrimEnd() })
+            $info = [Diagnostics.ProcessStartInfo]::new($using:dotnet)
+            $info.WorkingDirectory = $using:temporary
+            $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+            foreach ($entry in ($using:settings).GetEnumerator()) { $info.Environment[$entry.Key] = $entry.Value }
+            foreach ($arg in @($using:cli) + $words + '--help') { $info.ArgumentList.Add($arg) }
+            $child = [Diagnostics.Process]::Start($info)
+            try {
+                $stderr = $child.StandardError.ReadToEndAsync()
+                $stdout = $child.StandardOutput.ReadToEnd()
+                $child.WaitForExit()
+                if ($child.ExitCode) { throw "Help for '$command' failed with exit code $($child.ExitCode). $($stderr.Result)" }
+                $help = @(($stdout.TrimEnd() -split '\r?\n') | ForEach-Object { $_.TrimEnd() })
+            } finally {
+                $child.Dispose()
+            }
             $name = "grace $command".Trim()
 
             # The help of "grace workitem attachments" wrongly lists the commands of "grace workitem". Asking for one of
@@ -131,10 +213,14 @@ if ($Check -eq "others") {
 
 if ($Check -eq "help") {
     $result = [ordered]@{ commandsWithHelp = 0 }
-    $before = Join-Path ([System.IO.Path]::GetTempPath()) "cli-help-$([guid]::NewGuid().ToString('N'))"
-    $after = "$before-after"
-
     if ($touchesCli) {
+        $checkDirectory = Join-Path $PSScriptRoot 'test-directory.ps1'
+        $id = [guid]::NewGuid().ToString('N')
+        $comparison = [IO.Path]::Combine((& $checkDirectory), "pr-help-$id")
+        $null = & $checkDirectory -Path $comparison -Require New
+        New-Item -ItemType Directory -Path $comparison | Out-Null
+        $before = [IO.Path]::Combine($comparison, "cli-help-$id")
+        $after = "$before-after"
         $baseErrors = @(Get-BuildError "src/Grace.CLI")
         if ($baseErrors.Count -gt 0) { throw "The base branch doesn't build: $($baseErrors[0])" }
         Save-CliHelp $before

@@ -132,28 +132,48 @@ module Branch =
     /// Removes a pending binding when the corresponding Reference change fails or is cancelled.
     let internal removeWatchPublicationSource publication = lock watchSourceSuppressionLock (fun () -> pendingWatchPublications.Remove publication |> ignore)
 
-    /// Consumes one live source binding only while its original connection and branch subscription remain exact.
-    let internal tryTakeWatchPublicationSourceConnectionAt now repositoryId branchId referenceId =
-        lock watchSourceSuppressionLock (fun () ->
-            pruneExpiredWatchPublicationsLocked now
-            let publication = { RepositoryId = repositoryId; BranchId = branchId; ReferenceId = referenceId }
+    /// One event delivery may exclude a publishing Watch. Keep its original binding available if the event must be retried.
+    type internal WatchPublicationAttempt() =
+        let mutable binding: (WatchPublicationKey * PendingWatchPublication) option = None
 
-            match pendingWatchPublications.TryGetValue publication with
-            | true, pending ->
-                pendingWatchPublications.Remove publication |> ignore
+        /// Recheck the original subscription on every attempt without extending the binding's lifetime.
+        member _.SourceConnectionAt now repositoryId branchId referenceId =
+            lock watchSourceSuppressionLock (fun () ->
+                pruneExpiredWatchPublicationsLocked now
+                let publication = { RepositoryId = repositoryId; BranchId = branchId; ReferenceId = referenceId }
 
-                match watchConnectionBySubscription.TryGetValue pending.Subscription, watchSubscriptionByConnection.TryGetValue pending.ConnectionId with
-                | (true, currentConnectionId), (true, currentSubscription) when
-                    String.Equals(currentConnectionId, pending.ConnectionId, StringComparison.Ordinal)
-                    && currentSubscription = pending.Subscription
-                    ->
-                    Some pending.ConnectionId
-                | _ -> None
-            | _ -> None)
+                match pendingWatchPublications.TryGetValue publication with
+                | true, pending ->
+                    match watchConnectionBySubscription.TryGetValue pending.Subscription, watchSubscriptionByConnection.TryGetValue pending.ConnectionId with
+                    | (true, currentConnectionId), (true, currentSubscription) when
+                        String.Equals(currentConnectionId, pending.ConnectionId, StringComparison.Ordinal)
+                        && currentSubscription = pending.Subscription
+                        ->
+                        binding <- Some(publication, pending)
+                        Some pending.ConnectionId
+                    | _ ->
+                        pendingWatchPublications.Remove publication |> ignore
 
-    /// Consumes one live source binding using the current server clock.
-    let internal tryTakeWatchPublicationSourceConnection repositoryId branchId referenceId =
-        tryTakeWatchPublicationSourceConnectionAt DateTimeOffset.UtcNow repositoryId branchId referenceId
+                        None
+                | _ -> None)
+
+        /// An older delivery must leave a replacement binding alone, even if all its fields match.
+        member _.Complete() =
+            match binding with
+            | Some(publication, pending) ->
+                lock watchSourceSuppressionLock (fun () ->
+                    match pendingWatchPublications.TryGetValue publication with
+                    | true, current when obj.ReferenceEquals(current, pending) -> pendingWatchPublications.Remove publication |> ignore
+                    | _ -> ())
+            | None -> ()
+
+        /// Consume the binding only after the broker confirms completion.
+        member this.CompleteAfter (complete: Threading.CancellationToken -> Task) cancellationToken =
+            task {
+                do! complete cancellationToken
+                this.Complete()
+            }
+            :> Task
 
     /// Reads one well-formed Watch process identity from delivery metadata without rejecting the HTTP request.
     let internal tryGetWatchProcessId (context: HttpContext) =

@@ -92,7 +92,8 @@ jobs:
           OTHERS: ${{ needs.start.outputs.others }}
           NuGetPackageSourceCredentials_github: Username=${{ github.actor }};Password=${{ secrets.GITHUB_TOKEN }}
         run: |
-          # The script moves this checkout to other commits, so run a copy of it from outside.
+          # Keep the launcher and its path check together when the checkout changes commits.
+          Copy-Item ./scripts/test-directory.ps1 $env:RUNNER_TEMP
           $script = Copy-Item ./scripts/build-pr-evidence.ps1 $env:RUNNER_TEMP -PassThru
           & $script -Check ${{ matrix.check }} -Base $env:BASE -Head $env:PR_HEAD -OthersJson $env:OTHERS -OutputDirectory (Join-Path $env:RUNNER_TEMP "pr-build")
       - uses: actions/upload-artifact@v7

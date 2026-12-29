@@ -288,9 +288,9 @@ function Invoke-UnitTests([string]$SolutionFilter, [string]$Configuration, [stri
     $PSNativeCommandUseErrorActionPreference = $false
 
     # Run both commands even when the first fails. Preserve the first failure for the caller.
-    dotnet test $project @common --filter "FullyQualifiedName=$parent" -- RunConfiguration.TreatNoTestsAsError=true NUnit.ConsoleOut=2
+    & (Join-Path $PSScriptRoot "dotnet-test.ps1") $project @common --filter "FullyQualifiedName=$parent" "--" RunConfiguration.TreatNoTestsAsError=true NUnit.ConsoleOut=2
     $parentExit = $LASTEXITCODE
-    dotnet test $SolutionFilter @common --filter "FullyQualifiedName!=$parent"
+    & (Join-Path $PSScriptRoot "dotnet-test.ps1") $SolutionFilter @common --filter "FullyQualifiedName!=$parent"
     $remainingExit = $LASTEXITCODE
     Write-Host "Grain parent exit code $parentExit. Remaining unit tests exit code $remainingExit."
     $script:nativeExitCode = if ($parentExit -ne 0) { $parentExit } else { $remainingExit }
@@ -314,10 +314,10 @@ function Invoke-FullSolutionTests([string]$Configuration) {
         Invoke-UnitTests $target $Configuration $hangArguments
         $testExitCode = $script:nativeExitCode
     } else {
-        Write-Host ("Running: dotnet test `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
+        Write-Host ("Running: ./scripts/dotnet-test.ps1 `"{0}`" -c {1} --no-build --no-restore {2}" -f $target, $Configuration, ($hangArguments -join " "))
         # The exit code is read here, never through an exception, whatever the caller's preference.
         $PSNativeCommandUseErrorActionPreference = $false
-        dotnet test $target -c $Configuration --no-build --no-restore @hangArguments
+        & (Join-Path $PSScriptRoot "dotnet-test.ps1") $target -c $Configuration --no-build --no-restore @hangArguments
         $testExitCode = $LASTEXITCODE
     }
     if ($ReportHostedTestNames) {
