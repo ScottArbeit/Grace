@@ -829,7 +829,7 @@ module WatchTests =
         LocalFileVersion.CreateWithHashes
             relativePath
             (Sha256Hash $"sha-{relativePath}")
-            (Blake3Hash $"blake3-{relativePath}")
+            (ContentAddress.computeBlake3Hex (Text.Encoding.UTF8.GetBytes(string relativePath)))
             false
             1L
             (getCurrentInstant ())
@@ -23513,16 +23513,7 @@ module WatchTests =
         let relativePath = RelativePath "target.txt"
         let currentFile = localFileVersion relativePath
 
-        let remoteFileWithSha sha256Hash =
-            LocalFileVersion.CreateWithHashes
-                relativePath
-                sha256Hash
-                (Blake3Hash String.Empty)
-                currentFile.IsBinary
-                currentFile.Size
-                currentFile.CreatedAt
-                currentFile.UploadedToObjectStorage
-                currentFile.LastWriteTimeUtc
+        let remoteFileWithSha sha256Hash = { currentFile with Sha256Hash = sha256Hash; Blake3Hash = String.Empty }
 
         let remoteFile = remoteFileWithSha currentFile.Sha256Hash
         let currentRoot = localDirectoryVersion Constants.RootDirectoryPath (List<DirectoryVersionId>()) (List<LocalFileVersion>([| currentFile |]))

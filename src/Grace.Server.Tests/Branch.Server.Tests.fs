@@ -1239,26 +1239,15 @@ module BranchServerTestHelpers =
             let fileVersion =
                 FileVersion.CreateWithHashes relativePath (sha256Hex contentBytes) (blake3Hex contentBytes) String.Empty false (int64 contentBytes.Length)
 
-            let tempRoot = Path.Combine(Path.GetTempPath(), "grace-annotate-tests", Guid.NewGuid().ToString("N"))
-            let filePath = Path.Combine(tempRoot, relativePath.Replace('/', Path.DirectorySeparatorChar))
+            do! uploadFileToObjectStorageAsync repositoryId contentBytes fileVersion
 
-            Directory.CreateDirectory(Path.GetDirectoryName(filePath))
-            |> ignore
+            let directoryVersion = createRootDirectoryVersion repositoryId fileVersion
 
-            do! File.WriteAllTextAsync(filePath, content)
+            do! saveDirectoryVersionAsync repositoryId directoryVersion
+            do! saveBranchReferenceAsync repositoryId branch directoryVersion
 
-            try
-                do! uploadFileToObjectStorageAsync repositoryId contentBytes fileVersion
-
-                let directoryVersion = createRootDirectoryVersion repositoryId fileVersion
-
-                do! saveDirectoryVersionAsync repositoryId directoryVersion
-                do! saveBranchReferenceAsync repositoryId branch directoryVersion
-
-                let! savedBranch = getBranchAsync repositoryId $"{branch.BranchId}"
-                return savedBranch, fileVersion, savedBranch.LatestSave.ReferenceId
-            finally
-                if Directory.Exists(tempRoot) then Directory.Delete(tempRoot, true)
+            let! savedBranch = getBranchAsync repositoryId $"{branch.BranchId}"
+            return savedBranch, fileVersion, savedBranch.LatestSave.ReferenceId
         }
 
     /// Builds a deterministic dot root with child directory versions for integration setup fixture for the server integration branch assertions.
@@ -5897,7 +5886,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let branchId = repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
-            let fileVersion = FileVersion.CreateWithHashes "annotate/bad-parameters.fs" String.Empty "blake3" String.Empty false 1L
+            let fileVersion = FileVersion.CreateWithHashes "annotate/bad-parameters.fs" String.Empty (String.replicate 64 "a") String.Empty false 1L
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId branch fileVersion
             parameters.MaxReferences <- MaximumMaxReferences + 1
 
@@ -5917,7 +5906,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let branchId = repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
-            let fileVersion = FileVersion.CreateWithHashes "annotate/null-path.fs" String.Empty "blake3" String.Empty false 1L
+            let fileVersion = FileVersion.CreateWithHashes "annotate/null-path.fs" String.Empty (String.replicate 64 "a") String.Empty false 1L
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId branch fileVersion
             parameters.Path <- null
 
@@ -5952,7 +5941,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let branchId = repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
-            let fileVersion = FileVersion.CreateWithHashes "annotate/null-reference-types.fs" String.Empty "blake3" String.Empty false 1L
+            let fileVersion = FileVersion.CreateWithHashes "annotate/null-reference-types.fs" String.Empty (String.replicate 64 "a") String.Empty false 1L
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId branch fileVersion
 
             let json =

@@ -36,10 +36,6 @@ module MemoryCache =
     [<Literal>]
     let branchNamePrefix = "BrN"
 
-    [<Literal>]
-    let correlationIdPrefix = "CoI"
-
-
     /// Normalizes a name for use in a cache or name-actor key. Storage compares these names
     ///   ignoring case (STRINGEQUALS with ignoreCase), and Grace names are ASCII, so every spelling that storage treats as
     ///   the same name gets the same key.
@@ -71,16 +67,6 @@ module MemoryCache =
             use newCacheEntry = this.CreateEntry(key, Value = value, AbsoluteExpiration = DateTimeOffset.UtcNow.Add MemoryCache.DefaultExpirationTime)
             //Utilities.logToConsole $"In CreateWithDefaultExpirationTime: {key}: {value}"
             ()
-
-        /// Create a new entry in MemoryCache to link an ActorId with a CorrelationId.
-        member this.CreateCorrelationIdEntry (identityString: string) (correlationId: CorrelationId) =
-            use newCacheEntry =
-                this.CreateEntry($"{correlationIdPrefix}:{identityString}", Value = correlationId, AbsoluteExpiration = DateTimeOffset.UtcNow.AddSeconds 5)
-
-            ()
-
-        /// Check if we have an entry in MemoryCache for an ActorId, and return the CorrelationId if we have it.
-        member this.GetCorrelationIdEntry(identityString: string) = this.GetFromCache<string> $"{correlationIdPrefix}:{identityString}"
 
         /// Create a new entry in MemoryCache to confirm that an OwnerId exists.
         member this.CreateOwnerIdEntry (ownerId: OwnerId) (value: string) = this.CreateWithDefaultExpirationTime $"{ownerIdPrefix}:{ownerId}" value

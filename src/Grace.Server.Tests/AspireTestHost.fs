@@ -3276,21 +3276,6 @@ module AspireTestHost =
 
         state.App.GetEndpoint(redisResourceName, endpointName)
 
-    /// Returns the latest Grace.Server file-log tail for focused Aspire failure diagnostics.
-    let getGraceServerFileLogAsync (state: TestHostState) =
-        task {
-            let! env = getEnvironmentVariablesAsync state.App graceServerResourceName
-
-            let configuredDirectory =
-                env
-                |> Map.tryFind Constants.EnvironmentVariables.GraceLogDirectory
-
-            return
-                configuredDirectory
-                |> Option.bind FixtureDiagnostics.tryGetLatestLogTail
-                |> Option.defaultValue "No Grace.Server log file captured."
-        }
-
     /// Locate the newest server log without retaining a sorted list of files.
     let tryGetGraceServerLogPathAsync (state: TestHostState) =
         task {
