@@ -34,11 +34,13 @@ module internal StorageAuthorizationResources =
                     | true, branchId when branchId <> Guid.Empty ->
                         let branch _ = Task.FromResult(Resource.Branch(ids.OwnerId, ids.OrganizationId, ids.RepositoryId, branchId))
 
+                        // A missing Branch answers 403, as one the caller can see but can't write to does.
                         let checkBranch =
-                            AuthorizationMiddleware.requiresPermissionOnRecordedScope Operation.BranchWrite branch (fun ctx _ -> branchExists ctx branchId)
+                            AuthorizationMiddleware.requiresPermissionOnRecordedScope Operation.BranchWrite branch EntityVisibility.Visible (fun ctx _ ->
+                                branchExists ctx branchId)
 
                         let verified (ctx: HttpContext) =
-                            ctx.Items[ nameof GraceIds ] <- { ids with BranchId = branchId; BranchIdString = string branchId; HasBranch = true }
+                            ctx.Items[nameof GraceIds] <- { ids with BranchId = branchId; BranchIdString = string branchId; HasBranch = true }
                             next ctx
 
                         return! AuthorizationMiddleware.requiresPermission Operation.RepositoryRead repository (checkBranch (paths verified)) context
@@ -121,8 +123,7 @@ module internal StorageDownloadRequestBinding =
 
     /// Rejects ambiguous getDownloadUri JSON bodies before authorization and handler binding can diverge.
     let private tryValidateGetDownloadUriJsonShape (document: JsonDocument) correlationId =
-        if document.RootElement.ValueKind
-           <> JsonValueKind.Object then
+        if document.RootElement.ValueKind <> JsonValueKind.Object then
             Error(GraceError.Create "Malformed getDownloadUri request body: expected a JSON object." correlationId)
         else
             let seenProperties = Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -157,15 +158,13 @@ module internal StorageDownloadRequestBinding =
             | _ ->
                 context.Request.EnableBuffering()
 
-                context.Request.Body.Seek(0L, SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, SeekOrigin.Begin) |> ignore
 
                 use reader = new StreamReader(context.Request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks = true, bufferSize = 1024, leaveOpen = true)
 
                 let! requestBody = reader.ReadToEndAsync()
 
-                context.Request.Body.Seek(0L, SeekOrigin.Begin)
-                |> ignore
+                context.Request.Body.Seek(0L, SeekOrigin.Begin) |> ignore
 
                 let result =
                     try
@@ -173,16 +172,16 @@ module internal StorageDownloadRequestBinding =
 
                         match tryValidateGetDownloadUriJsonShape document correlationId with
                         | Error error -> Error error
-                        | Ok () ->
+                        | Ok() ->
                             let parameters = JsonSerializer.Deserialize<Storage.GetDownloadUriParameters>(requestBody, getDownloadUriJsonOptions)
 
                             if Object.ReferenceEquals(parameters, null) then
                                 Error(GraceError.Create "Malformed getDownloadUri request body: expected a JSON object." correlationId)
                             else
                                 Ok parameters
-                    with
-                    | :? JsonException as ex -> Error(GraceError.Create $"Malformed getDownloadUri request body: {ex.Message}" correlationId)
+                    with :? JsonException as ex ->
+                        Error(GraceError.Create $"Malformed getDownloadUri request body: {ex.Message}" correlationId)
 
-                context.Items[ getDownloadUriRequestCacheKey ] <- result
+                context.Items[getDownloadUriRequestCacheKey] <- result
                 return result
         }

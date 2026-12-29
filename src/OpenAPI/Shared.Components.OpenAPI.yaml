@@ -124,6 +124,8 @@ components:
     UserId:
       type: string
 
+    # Grace Server replaces OwnerType, SearchVisibility and GraceError with generated schemas (PublishedApi.Server.fs).
+    # They stay here only so the other files can refer to them.
     OwnerType:
       type: string
       enum: [public, private]
@@ -329,6 +331,10 @@ components:
         - CorrelationId
         - Properties
       example:
+        Exception:
+          Message: ''
+          StackTrace: ''
+          InnerException: null
         Error: OwnerId is required.
         EventTime: '2026-06-04T18:15:00Z'
         CorrelationId: cli-20260604T181500Z-0001
@@ -381,6 +387,10 @@ components:
         - CorrelationId
         - Properties
       example:
+        Exception:
+          Message: ''
+          StackTrace: ''
+          InnerException: null
         Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
         EventTime: '2026-06-04T18:15:00Z'
         CorrelationId: cli-20260604T181500Z-0001
