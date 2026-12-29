@@ -720,44 +720,34 @@ type ReminderDeliveryTests() =
                 )
             })
 
-    /// A Reminder for any other actor still goes through the Reminder grain's Remind, and is deleted when it answers Ok.
-    [<Test>]
+    /// The delivery loop logs the returned error. It must identify the stored Reminder and leave it untouched.
+    [<TestCase("unknown/16960000000040008000000000000004"); TestCase("opaque")>]
     [<Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
-    member _.AnotherActorsReminderStillGoesThroughRemind() =
+    member _.Issue1696UnsupportedDelivery(actorId: string) =
+
         inActorContext (fun fixture ->
             task {
-                // Remind answers Ok for an actor name it has no handler for, so no other grain is needed.
-                let! reminderId =
-                    fixture.StoreReminder(
-                        ReminderDto.Create
-                            "unhandled"
-                            "unhandled/8d3c1f4e6a2b4c9d8e7f1a2b3c4d1276"
-                            OwnerId.Empty
-                            OrganizationId.Empty
-                            RepositoryId.Empty
-                            ReminderTypes.Maintenance
-                            (SystemClock.Instance.GetCurrentInstant())
-                            ReminderState.EmptyReminderState
-                            "store"
-                    )
+                let original =
+                    { ReminderDto.Default with
+                        ReminderId = Guid.NewGuid()
+                        ActorId = actorId
+                        ActorName = "UnknownActor"
+                        ReminderTime = Instant.FromUtc(2026, 12, 26, 10, 15)
+                    }
 
+                let! id = fixture.StoreReminder original
                 fixture.ClearCalls()
-                let! result = Grace.Server.ReminderService.deliverDueReminder reminderId "deliver"
 
-                Assert.Multiple(
-                    Action (fun () ->
-                        Assert.That(sprintf "%A" result, Is.EqualTo(sprintf "%A" (Ok(): Result<unit, GraceError>)), "Remind answers Ok")
+                match! Grace.Server.ReminderService.deliverDueReminder id "delivery" with
+                | Ok() -> Assert.Fail "An unsupported ActorName was reported as delivered."
+                | Error error ->
+                    Assert.That(error.Error, Does.Contain original.ActorName)
+                    Assert.That(error.Error, Does.Contain(string id))
 
-                        Assert.That(
-                            fixture.Calls,
-                            Is.EqualTo [| "Reminder.Get"
-                                          "Reminder.Remind"
-                                          "Reminder.Delete" |],
-                            "Read, Remind, then delete"
-                        )
-
-                        Assert.That(fixture.ReminderDocuments[reminderId].Document, Is.EqualTo(None: obj option), "The Reminder is deleted"))
-                )
+                Assert.That(fixture.Calls, Is.EqualTo [| "Reminder.Get"; "Reminder.Remind" |])
+                let document = fixture.Document id
+                Assert.That(document.ClearAttempts, Is.Zero)
+                Assert.That(document.Document, Is.EqualTo(Some(box original)))
             })
 
     /// An operator reschedules the Reminder while the session is still handling its delivery: the reschedule deletes it

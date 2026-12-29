@@ -176,6 +176,33 @@ type ReminderListTests() =
             .ReturnValue
         |> names
 
+    /// Runs a manual Reminder command against the same simulated documents used for delivery.
+    let runCommand (fixture: ReminderDeliveryFixture) handler parameters =
+        task {
+            let mutable written = Unchecked.defaultof<WrittenAnswer>
+            let previous = ApplicationContext.loggerFactory
+            ApplicationContext.loggerFactory <- NullLoggerFactory.Instance
+
+            try
+                do!
+                    ActorTestHarness.withActorContext fixture.Factory (fun () ->
+                        task {
+                            let context = EntityNotFoundAnswers.createContext []
+
+                            context.Items[nameof GraceIds] <-
+                                { GraceIds.Default with OwnerId = ownerId; OrganizationId = organizationId; RepositoryId = repositoryId }
+
+                            context.Request.Body <- new MemoryStream(Encoding.UTF8.GetBytes(serialize parameters))
+                            let! answer = EntityNotFoundAnswers.run handler context
+                            written <- answer
+                        }
+                        :> Task)
+            finally
+                ApplicationContext.loggerFactory <- previous
+
+            return written
+        }
+
     /// Both due filters include a reminder due exactly at the given time and compare by time, not by stored text.
     [<TestCase("", "", "earlier whole tenth half halfAndTick later")>]
     [<TestCase("2026-12-26T10:15:05Z", "", "whole tenth half halfAndTick later")>]
@@ -268,4 +295,56 @@ type ReminderListTests() =
             Assert.That(container.PagesRead, Is.EqualTo(pagesBeforeFailure + 1))
             Assert.That(written.Status, Is.EqualTo 500, written.Body)
             Assert.That(EntityNotFoundAnswers.messageOf written.Body, Does.Contain "made-up failure")
+        }
+
+    /// A storage refusal must reach the administrator and leave the same Reminder listed.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.Issue1696RejectedDelete() =
+        task {
+            let fixture = ReminderDeliveryFixture()
+            let original = { reminder "branchactor/16960000000040008000000000000004" second with ActorName = "BranchActor" }
+            do! ActorTestHarness.withActorContext fixture.Factory (fun () -> fixture.StoreReminder original :> Task)
+            fixture.RejectClears original.ReminderId
+            let! written = runCommand fixture Reminder.Delete (DeleteReminderParameters(ReminderId = string original.ReminderId))
+            let document = fixture.Document original.ReminderId
+            Assert.That(document.RejectedClears, Is.EqualTo 1)
+            let! listed, _ = list 100 "" "" (answerFrom (document.Document |> Option.toList |> List.map unbox<ReminderDto>) 100)
+            Assert.That(returned listed, Is.EqualTo original.ActorId)
+            Assert.That(written.Status, Is.EqualTo 500, written.Body)
+            Assert.That(EntityNotFoundAnswers.messageOf written.Body, Does.Contain "If-Match failed")
+        }
+
+    /// An abbreviated name has no delivery handler. The error must tell the caller which names work.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.Issue1696UnsupportedCreate() =
+        task {
+            let fixture = ReminderDeliveryFixture()
+
+            let parameters =
+                CreateReminderParameters(
+                    ActorName = "Branch",
+                    ActorId = "branchactor/16960000000040008000000000000004",
+                    ReminderType = "PhysicalDeletion",
+                    FireAt = "2026-12-26T10:15:05Z"
+                )
+
+            let! written = runCommand fixture Reminder.Create parameters
+            Assert.That(written.Status, Is.EqualTo 400, written.Body)
+            let message = EntityNotFoundAnswers.messageOf written.Body
+
+            for name in
+                [
+                    "OwnerActor"
+                    "OrganizationActor"
+                    "RepositoryActor"
+                    "BranchActor"
+                    "DirectoryVersionActor"
+                    "ReferenceActor"
+                    "UploadSessionActor"
+                    "ArtifactActor"
+                    "DiffActor"
+                ] do
+                Assert.That(message, Does.Contain name)
+
+            Assert.That(fixture.Calls, Is.Empty)
         }

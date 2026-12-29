@@ -609,6 +609,9 @@ module Reminder =
                                 let reminderTypeOption = discriminatedUnionFromString<ReminderTypes> parameters.ReminderType
 
                                 match reminderTypeOption with
+                                | _ when not (Seq.contains parameters.ActorName Grace.Actors.Reminder.supportedActorNames) ->
+                                    let names = String.concat ", " Grace.Actors.Reminder.supportedActorNames
+                                    return Error $"Unsupported ActorName '{parameters.ActorName}'. Supported names are {names}."
                                 | Some reminderType ->
                                     let reminderDto =
                                         ReminderDto.Create
