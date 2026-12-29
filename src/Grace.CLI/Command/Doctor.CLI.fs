@@ -1448,7 +1448,7 @@ module Doctor =
         let index = GraceIndex()
 
         for directoryVersionDto in directoryVersions do
-            let directoryVersion = directoryVersionDto.DirectoryVersion.ToLocalDirectoryVersion(DateTime.UtcNow)
+            let directoryVersion = Grace.CLI.Services.confirmedLocalDirectoryVersion directoryVersionDto.DirectoryVersion DateTime.UtcNow
 
             index.TryAdd(directoryVersion.DirectoryVersionId, directoryVersion)
             |> ignore
