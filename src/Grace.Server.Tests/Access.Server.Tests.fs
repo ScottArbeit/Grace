@@ -1775,6 +1775,165 @@ type EndpointAuthorizationTests() =
             )
         }
 
+    /// Reading a Repository's details or Branches needs read on it, and changing its name, large file setting or conflict
+    /// resolution policy needs admin (#1925). A refused request changes nothing. A caller who can't see the Repository
+    /// gets the answer a missing one gets.
+    [<Test>]
+    member _.RepositorySettingsAndReadsRequireAGrant() =
+        task {
+            let newRepositoryId = $"{Guid.NewGuid()}"
+
+            /// Sends one request, and returns its status and body.
+            let postAsync (client: HttpClient) (route: string) (parameters: obj) =
+                task {
+                    use! response = client.PostAsync(route, createJsonContent parameters)
+                    let! body = response.Content.ReadAsStringAsync()
+                    return response.StatusCode, body
+                }
+
+            /// Creates a client for a new user who holds only this role on the Repository.
+            let clientWithRoleAsync (role: string) =
+                task {
+                    let user = $"{Guid.NewGuid()}"
+                    use! granted = grantRoleAsync Client "repo" ownerId organizationId newRepositoryId "" user role
+                    Assert.That(granted.StatusCode, Is.EqualTo HttpStatusCode.OK, role)
+                    return createClientWithUserId user
+                }
+
+            let! createdStatus, createdBody =
+                postAsync
+                    Client
+                    "/repository/create"
+                    (Parameters.Repository.CreateRepositoryParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = newRepositoryId,
+                        RepositoryName = $"Repo{Guid.NewGuid():N}"
+                    ))
+
+            Assert.That(createdStatus, Is.EqualTo HttpStatusCode.OK, createdBody)
+
+            use noRole = createClientWithUserId $"{Guid.NewGuid()}"
+            use! reader = clientWithRoleAsync "RepositoryReader"
+            use! contributor = clientWithRoleAsync "RepositoryContributor"
+            use! admin = clientWithRoleAsync "RepositoryAdmin"
+
+            /// Reads the Repository as the test administrator.
+            let repositoryAsync () =
+                task {
+                    let! status, body = postAsync Client "/repository/get" (createRepositoryGetParameters newRepositoryId)
+                    Assert.That(status, Is.EqualTo HttpStatusCode.OK, body)
+                    return (deserialize<GraceReturnValue<Grace.Types.Repository.RepositoryDto>> body).ReturnValue
+                }
+
+            let! original = repositoryAsync ()
+            let newName = $"Renamed{Guid.NewGuid():N}"
+
+            let getBranches = Parameters.Repository.GetBranchesParameters(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = newRepositoryId)
+
+            let! branchesStatus, branchesBody = postAsync Client "/repository/getBranches" getBranches
+            Assert.That(branchesStatus, Is.EqualTo HttpStatusCode.OK, branchesBody)
+
+            let branchIds =
+                (deserialize<GraceReturnValue<Grace.Types.Branch.BranchDto array>> branchesBody).ReturnValue
+                |> Array.map (fun branch -> branch.BranchId)
+
+            Assert.That(branchIds, Is.Not.Empty)
+
+            /// The four routes that read, for one Repository.
+            let readsOf (repositoryId: string) : (string * obj) list =
+                [
+                    "/repository/exists", createRepositoryGetParameters repositoryId
+                    "/repository/isEmpty", createRepositoryGetParameters repositoryId
+                    "/repository/getBranches",
+                    Parameters.Repository.GetBranchesParameters(OwnerId = ownerId, OrganizationId = organizationId, RepositoryId = repositoryId)
+                    "/repository/getBranchesByBranchId",
+                    Parameters.Repository.GetBranchesByBranchIdParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        BranchIds = branchIds
+                    )
+                ]
+
+            /// The three routes that change a setting, for one Repository.
+            let settingsOf (repositoryId: string) : (string * obj) list =
+                [
+                    "/repository/setName",
+                    Parameters.Repository.SetRepositoryNameParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        NewName = newName
+                    )
+                    "/repository/setAllowsLargeFiles",
+                    Parameters.Repository.SetAllowsLargeFilesParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        AllowsLargeFiles = not original.AllowsLargeFiles
+                    )
+                    "/repository/setConflictResolutionPolicy",
+                    Parameters.Repository.SetConflictResolutionPolicyParameters(
+                        OwnerId = ownerId,
+                        OrganizationId = organizationId,
+                        RepositoryId = repositoryId,
+                        ConflictResolutionPolicy = nameof ConflictResolutionPolicy.ConflictsAllowed,
+                        ConfidenceThreshold = 0.25f
+                    )
+                ]
+
+            let reads = readsOf newRepositoryId
+            let settings = settingsOf newRepositoryId
+            let missingRepositoryId = $"{Guid.NewGuid()}"
+
+            for (route, parameters), (_, missingParameters) in List.zip (reads @ settings) (readsOf missingRepositoryId @ settingsOf missingRepositoryId) do
+                let! hiddenStatus, hiddenBody = postAsync noRole route parameters
+                let! missingStatus, missingBody = postAsync noRole route missingParameters
+                Assert.That(hiddenStatus, Is.EqualTo HttpStatusCode.NotFound, $"{route} with no role: {hiddenBody}")
+                Assert.That(missingStatus, Is.EqualTo hiddenStatus, $"{route} for a missing Repository: {missingBody}")
+
+                Assert.That(
+                    (deserialize<GraceError> hiddenBody).Error,
+                    Is.EqualTo((deserialize<GraceError> missingBody).Error),
+                    $"{route}: a hidden and a missing Repository must get the same answer."
+                )
+
+            let refused =
+                [
+                    for request in settings do
+                        "RepositoryReader", reader, request
+                        "RepositoryContributor", contributor, request
+                ]
+
+            for caller, client, (route, parameters) in refused do
+                let! status, body = postAsync client route parameters
+                Assert.That(status, Is.EqualTo HttpStatusCode.Forbidden, $"{route} with {caller}: {body}")
+
+            let! afterRefusals = repositoryAsync ()
+            Assert.That(afterRefusals, Is.EqualTo original, "A refused request changed the Repository.")
+
+            let allowed =
+                [
+                    for request in reads do
+                        "RepositoryReader", reader, request
+                        "RepositoryContributor", contributor, request
+                    for request in settings do
+                        "RepositoryAdmin", admin, request
+                ]
+
+            for caller, client, (route, parameters) in allowed do
+                let! status, body = postAsync client route parameters
+                Assert.That(status, Is.EqualTo HttpStatusCode.OK, $"{route} with {caller}: {body}")
+
+            let! changed = repositoryAsync ()
+
+            Assert.That(
+                (string changed.RepositoryName, changed.AllowsLargeFiles, changed.ConflictResolutionPolicy),
+                Is.EqualTo((newName, not original.AllowsLargeFiles, ConflictResolutionPolicy.ConflictsAllowed 0.25f))
+            )
+        }
+
     /// Verifies the repository endpoints require authorization scenario.
     [<Test>]
     member _.RepositoryEndpointsRequireAuthorization() =
