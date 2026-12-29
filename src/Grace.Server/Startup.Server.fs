@@ -1906,25 +1906,25 @@ module Application =
                                 route "/delete" (composeHandlers requireRepositoryAdmin Repository.Delete)
                                 |> addMetadata typeof<Repository.DeleteRepositoryParameters>
 
-                                route "/exists" Repository.Exists
+                                route "/exists" (composeHandlers requireRepositoryRead Repository.Exists)
                                 |> addMetadata typeof<Repository.RepositoryParameters>
 
                                 route "/get" (composeHandlers requireRepositoryRead Repository.Get)
                                 |> addMetadata typeof<Repository.RepositoryParameters>
 
-                                route "/getBranches" Repository.GetBranches
+                                route "/getBranches" (composeHandlers requireRepositoryRead Repository.GetBranches)
                                 |> addMetadata typeof<Repository.GetBranchesParameters>
 
-                                route "/getBranchesByBranchId" Repository.GetBranchesByBranchId
+                                route "/getBranchesByBranchId" (composeHandlers requireRepositoryRead Repository.GetBranchesByBranchId)
                                 |> addMetadata typeof<Repository.GetBranchesByBranchIdParameters>
 
                                 route "/getReferencesByReferenceId" (composeHandlers requireRepositoryRead Repository.GetReferencesByReferenceId)
                                 |> addMetadata typeof<Repository.GetReferencesByReferenceIdParameters>
 
-                                route "/isEmpty" Repository.IsEmpty
+                                route "/isEmpty" (composeHandlers requireRepositoryRead Repository.IsEmpty)
                                 |> addMetadata typeof<Repository.IsEmptyParameters>
 
-                                route "/setAllowsLargeFiles" Repository.SetAllowsLargeFiles
+                                route "/setAllowsLargeFiles" (composeHandlers requireRepositoryAdmin Repository.SetAllowsLargeFiles)
                                 |> addMetadata typeof<Repository.SetAllowsLargeFilesParameters>
 
                                 route "/setAnonymousAccess" (composeHandlers requireRepositoryAdmin Repository.SetAnonymousAccess)
@@ -1942,7 +1942,7 @@ module Application =
                                 route "/setDefaultServerApiVersion" Repository.SetDefaultServerApiVersion
                                 |> addMetadata typeof<Repository.SetDefaultServerApiVersionParameters>
 
-                                route "/setConflictResolutionPolicy" Repository.SetConflictResolutionPolicy
+                                route "/setConflictResolutionPolicy" (composeHandlers requireRepositoryAdmin Repository.SetConflictResolutionPolicy)
                                 |> addMetadata typeof<Repository.SetConflictResolutionPolicyParameters>
 
                                 route "/setDescription" (composeHandlers requireRepositoryAdmin Repository.SetDescription)
@@ -1951,7 +1951,7 @@ module Application =
                                 route "/setLogicalDeleteDays" (composeHandlers requireRepositoryAdmin Repository.SetLogicalDeleteDays)
                                 |> addMetadata typeof<Repository.SetLogicalDeleteDaysParameters>
 
-                                route "/setName" Repository.SetName
+                                route "/setName" (composeHandlers requireRepositoryAdmin Repository.SetName)
                                 |> addMetadata typeof<Repository.SetRepositoryNameParameters>
 
                                 route "/setRecordSaves" Repository.SetRecordSaves
