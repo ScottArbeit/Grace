@@ -754,14 +754,7 @@ module Application =
                 let ids = Services.getGraceIds context
                 let correlationId = Services.getCorrelationId context
                 let actor = Grace.Actors.Extensions.ActorProxy.Branch.CreateActorProxy branchId ids.RepositoryId correlationId
-                let! branch = actor.Get correlationId
-
-                return
-                    branch.BranchId = branchId
-                    && branch.RepositoryId = ids.RepositoryId
-                    && branch.OwnerId = ids.OwnerId
-                    && branch.OrganizationId = ids.OrganizationId
-                    && branch.DeletedAt.IsNone
+                return! actor.IsLiveInScope ids.OwnerId ids.OrganizationId ids.RepositoryId branchId
             }
 
         /// Handles the Grace Server require path write request.

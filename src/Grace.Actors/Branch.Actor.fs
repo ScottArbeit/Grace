@@ -2359,6 +2359,20 @@ module Branch =
                 }
 
         interface IBranchActor with
+            /// Leave any pending Reference refresh for the next caller that needs it.
+            member this.IsLiveInScope ownerId organizationId repositoryId branchId =
+                // Get throws for an uncreated Branch. Upload authorization distinguishes that failure from a mismatch.
+                if branchDto.BranchId = BranchId.Empty then
+                    invalidOp "The Branch has no recorded identity."
+
+                Task.FromResult(
+                    branchDto.BranchId = branchId
+                    && branchDto.RepositoryId = repositoryId
+                    && branchDto.OwnerId = ownerId
+                    && branchDto.OrganizationId = organizationId
+                    && branchDto.DeletedAt.IsNone
+                )
+
             /// Recheck after the Repository resolves the name a second time.
             member this.IsPublicDefault ownerId organizationId repositoryId name =
                 Task.FromResult(

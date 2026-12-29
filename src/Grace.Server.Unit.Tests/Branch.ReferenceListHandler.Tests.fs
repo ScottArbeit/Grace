@@ -316,6 +316,7 @@ type FixedBranchActor(branchDto: Branch.BranchDto, grainContext: IGrainContext) 
 
     interface IBranchActor with
         member _.Get _ = Task.FromResult branchDto
+        member _.IsLiveInScope _ _ _ _ = notUsed ()
         member _.IsPublicDefault _ _ _ _ = notUsed ()
         member _.Exists _ = notUsed ()
         member _.GetEvents _ = notUsed ()
