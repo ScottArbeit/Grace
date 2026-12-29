@@ -145,6 +145,19 @@ type BranchStorageTests() =
         after.Length = before.Length + 1
         && Array.forall2 (fun old saved -> JsonElement.DeepEquals(old, saved)) before after[.. before.Length - 1]
 
+    let repository = Guid.Parse "33333333-3333-4333-8333-333333333333"
+
+    /// A live Branch needs a nonempty parent. Keep the input independent of the relationship writer.
+    let relationshipDocument (reveal: string) =
+        let creation =
+            created.Replace("\"parentBranchId\":\"00000000-0000-0000-0000-000000000000\"", "\"parentBranchId\":\"66666666-6666-4666-8666-666666666666\"")
+
+        """{"id":"document","GrainType":"Branch","PartitionKey":"33333333-3333-4333-8333-333333333333","PartitionKey2":"Branch","PartitionKey3":"22222222222242228222222222222222","liveParentBranchId":"66666666-6666-4666-8666-666666666666","State":["""
+        + creation
+        + ","
+        + reveal.Replace("05Z", "06.000Z").Replace("\"test\"", "\"reveal\"")
+        + "]}"
+
     /// Use the real Branch serializer and actor. The store and both message senders stay in memory.
     let withSaveHistory settings (run: _ -> _ -> _ -> Task<unit>) =
         let factory = ActorTestHarness.grainFactory (fun _ _ -> failwith "Unexpected grain.")
@@ -924,5 +937,99 @@ type BranchStorageTests() =
                     Assert.That(stored.Writes, Is.Zero)
                     Assert.That(sender.Accepted, Is.Empty)
                 finally
+                    restore ()
+            })
+
+    /// Read a literal v1 history and check the document that the Branch writer would send to Cosmos.
+    [<Test>]
+    member _.RelationshipEnvelopePreservesV1HistoryAndQueryPaths() =
+        let json = relationshipDocument one
+        let before = JsonElement.Parse json
+        let document = System.Text.Json.Nodes.JsonNode.Parse(json).AsObject()
+        let _, events = BranchRelationships.inspect repository branch ("first", document)
+        let history = List<BranchEvent>(events)
+        history.Add { Event = BranchEventType.EnabledSave false; Metadata = (read disabled).Metadata }
+        let grain = GrainId.Create(GrainType.Create "branch", GrainIdKeyExtensions.CreateGuidKey branch)
+        let saved = BranchRelationships.envelope repository grain "document" history
+        let after = JsonElement.Parse(saved.ToJsonString())
+
+        for key in
+            [
+                "id"
+                "GrainType"
+                "PartitionKey"
+                "PartitionKey2"
+                "PartitionKey3"
+                "liveParentBranchId"
+            ] do
+            Assert.That(after.GetProperty(key).GetString(), Is.EqualTo(before.GetProperty(key).GetString()), key)
+
+        let original = before.GetProperty("State").EnumerateArray() |> Seq.toArray
+        let state = after.GetProperty("State").EnumerateArray() |> Seq.toArray
+        Assert.That(preservesHistory original state, Is.True)
+        Assert.That(state[0].GetProperty("Event").GetProperty("created").GetProperty("branchId").GetGuid(), Is.EqualTo branch)
+        Assert.That(state[1].GetProperty("Event").GetProperty("revealed").GetProperty("sourceReferenceId").GetGuid(), Is.EqualTo source)
+        Assert.That(JsonElement.DeepEquals(state[2], JsonElement.Parse disabled), Is.True)
+
+    /// The coordinator must reject unreadable history before it can dispatch a write or fence a prior attempt.
+    [<Test; Category(ActorTestHarness.InProcessGrains); Explicit(ActorTestHarness.InProcessGrainsOnly)>]
+    member _.FutureRevisionStopsCoordinatorBeforeWriteOrPublication() =
+        let mutable dispatches = 0
+
+        let factory =
+            ActorTestHarness.grainFactory (fun _ _ ->
+                dispatches <- dispatches + 1
+                failwith "Unexpected dispatch.")
+
+        ActorTestHarness.withActorContext factory (fun () ->
+            task {
+                let json = relationshipDocument (one.Replace("\"Revision\":1", "\"Revision\":99"))
+                let document = System.Text.Json.Nodes.JsonNode.Parse(json).AsObject()
+                let mutable refusal = None
+                let mutable writes = 0
+
+                /// Count conditional recovery writes separately from Branch dispatches.
+                let fence version =
+                    writes <- writes + 1
+                    Task.FromResult version
+
+                let store =
+                    { new BranchRelationships.IStore with
+                        member _.Read(repo, id) =
+                            try
+                                let row, history = BranchRelationships.inspect repo id ("first", document)
+                                Task.FromResult(row, history, fence)
+                            with :? JsonException as error ->
+                                refusal <- Some error.Message
+                                reraise ()
+
+                        member _.Children(_, _) = Task.FromResult []
+                    }
+
+                let coordinator = BranchRelationships.Coordinator(store)
+                let id = GrainId.Create(GrainType.Create "coordinator", GrainIdKeyExtensions.CreateGuidKey repository)
+                ActorTestHarness.attachGrain coordinator id factory ignore
+                let sender = RecordingServiceBusSender(0)
+                let restore = ServiceBusPublishers.redirect sender
+                let previous = RequestContext.Get(nameof RepositoryId)
+
+                try
+                    RequestContext.Set(nameof RepositoryId, repository)
+
+                    let! result =
+                        (coordinator :> BranchRelationships.ICoordinator)
+                            .Change(branch, BranchCommand.DeleteLogical(false, "cleanup", false, None), EventMetadata.New "delete" "user:test", None)
+
+                    Assert.That(Result.isError result, Is.True)
+                    Assert.That(refusal, Is.EqualTo(Some "Unsupported Branch revision 99."))
+                    Assert.That(dispatches, Is.Zero)
+                    Assert.That(writes, Is.Zero)
+                    Assert.That(sender.Accepted, Is.Empty)
+                finally
+                    if isNull previous then
+                        RequestContext.Remove(nameof RepositoryId) |> ignore
+                    else
+                        RequestContext.Set(nameof RepositoryId, previous)
+
                     restore ()
             })
