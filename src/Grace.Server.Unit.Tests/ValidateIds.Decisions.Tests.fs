@@ -74,11 +74,7 @@ type ValidateIdsDecisionsTests() =
     member _.IgnoredPathMatchingIsCaseInsensitiveAndPrefixAware() =
         let endpoint = endpointWithMetadata [| typeof<BodyWithAllEntityProperties> |]
 
-        for path in
-            [
-                "/HeAlThZ/details"
-                "/NOTIFICATIONS/stream"
-            ] do
+        for path in [ "/HeAlThZ/details"; "/NOTIFICATIONS/stream" ] do
             let result = ValidateIdsDecisions.tryGetBodyType path endpoint
 
             Assert.That(result, Is.EqualTo(None), $"Expected {path} to be ignored.")
@@ -94,10 +90,7 @@ type ValidateIdsDecisionsTests() =
     /// Verifies that endpoint With Non Type Metadata Returns No Body Type.
     [<Test>]
     member _.EndpointWithNonTypeMetadataReturnsNoBodyType() =
-        let endpoint =
-            endpointWithMetadata [| "metadata"
-                                    42
-                                    DateTimeOffset.UnixEpoch |]
+        let endpoint = endpointWithMetadata [| "metadata"; 42; DateTimeOffset.UnixEpoch |]
 
         let result = ValidateIdsDecisions.tryGetBodyType "/owner/create" endpoint
 
@@ -106,9 +99,7 @@ type ValidateIdsDecisionsTests() =
     /// Verifies that endpoint With Body Type Metadata Returns That Type.
     [<Test>]
     member _.EndpointWithBodyTypeMetadataReturnsThatType() =
-        let endpoint =
-            endpointWithMetadata [| "metadata"
-                                    typeof<BodyWithAllEntityProperties> |]
+        let endpoint = endpointWithMetadata [| "metadata"; typeof<BodyWithAllEntityProperties> |]
 
         let result = ValidateIdsDecisions.tryGetBodyType "/owner/create" endpoint
 
@@ -487,14 +478,19 @@ type DeletedRepositoryGateCoverageTests() =
 
     /// POST routes that register no body type, because their body has no RepositoryId property.
     let routesWithoutRepositoryBody =
-        set [ "/admin/manifest-contribution/repair"
-              "/admin/deleteAllFromCosmosDB"
-              "/admin/deleteAllRemindersFromCosmosDB" ]
+        set
+            [
+                "/admin/manifest-contribution/repair"
+                "/admin/deleteAllFromCosmosDB"
+                "/admin/deleteAllRemindersFromCosmosDB"
+            ]
 
     /// Reads each route Startup registers: its method, full path, and the body type named by addMetadata, if any.
-    let startupRoutes () =
+    let parseStartupRoutes source =
         // Keep a route and its path together for both discovery and the metadata lookahead.
-        let startup = Text.RegularExpressions.Regex.Replace(IO.File.ReadAllText startupPath, "\\b(routef?)\\s+(?=\")", "$1 ")
+        let startup = Text.RegularExpressions.Regex.Replace(source, "\\b(routef?)\\s+(?=\")", "$1 ")
+        // Fantomas can put the opening bracket on the next line after the method.
+        let startup = Text.RegularExpressions.Regex.Replace(startup, @"\b(GET|POST|PUT)\s+(?=\[)", "$1 ")
         let lines = startup.Split('\n')
 
         let subRoute = Text.RegularExpressions.Regex("subRoute\\s*(\"(?<path>[^\"]+)\")?\\s*$|subRoute\\s+\"(?<inline>[^\"]+)\"")
@@ -515,11 +511,13 @@ type DeletedRepositoryGateCoverageTests() =
                 elif index + 1 < lines.Length then
                     let next = Text.RegularExpressions.Regex.Match(lines[index + 1], "^\\s*\"(?<path>[^\"]+)\"")
 
-                    if next.Success then prefix <- next.Groups["path"].Value
+                    if next.Success then
+                        prefix <- next.Groups["path"].Value
 
             let methodMatch = methodRegex.Match line
 
-            if methodMatch.Success then method_ <- methodMatch.Groups["method"].Value
+            if methodMatch.Success then
+                method_ <- methodMatch.Groups["method"].Value
 
             let routeMatch = routeRegex.Match line
 
@@ -529,9 +527,7 @@ type DeletedRepositoryGateCoverageTests() =
                 let mutable lookAhead = index
                 let mutable stop = false
 
-                while not stop
-                      && lookAhead < lines.Length
-                      && lookAhead <= index + 3 do
+                while not stop && lookAhead < lines.Length && lookAhead <= index + 3 do
                     let candidate = lines[lookAhead]
 
                     if lookAhead > index && routeRegex.IsMatch candidate then
@@ -549,6 +545,22 @@ type DeletedRepositoryGateCoverageTests() =
 
         List.ofSeq routes
 
+    /// Read the routes from the server source for the coverage checks.
+    let startupRoutes () = IO.File.ReadAllText startupPath |> parseStartupRoutes
+
+    /// Check the same body registrations for Startup and for deliberately incomplete examples.
+    let assertBodyRegistrations (routes: (string * string * string option) list) =
+        let unregistered =
+            routes
+            |> List.filter (fun (method_, path, bodyType) ->
+                (method_ = "POST" || method_ = "PUT")
+                && bodyType.IsNone
+                && not (routesWithoutRepositoryBody.Contains path)
+                && path <> routeThatChecksDeletionAfterPermission)
+            |> List.map (fun (method_, path, _) -> $"{method_} {path}")
+
+        Assert.That(unregistered, Is.Empty, "Register the body type with addMetadata, so the deleted-repository gate can read it.")
+
     /// Finds the one type a Startup `typeof<...>` names, among the assemblies that hold request bodies.
     let resolveBodyType (name: string) =
         let types =
@@ -563,40 +575,50 @@ type DeletedRepositoryGateCoverageTests() =
             |> List.collect (fun assembly ->
                 try
                     assembly.GetTypes() |> List.ofArray
-                with
-                | :? Reflection.ReflectionTypeLoadException as ex ->
-                    ex.Types
-                    |> Array.filter (isNull >> not)
-                    |> List.ofArray)
+                with :? Reflection.ReflectionTypeLoadException as ex ->
+                    ex.Types |> Array.filter (isNull >> not) |> List.ofArray)
 
-        match types
-              |> List.filter (fun candidate ->
-                  let fullName = candidate.FullName.Replace('+', '.')
+        match
+            types
+            |> List.filter (fun candidate ->
+                let fullName = candidate.FullName.Replace('+', '.')
 
-                  fullName = name
-                  || fullName.EndsWith("." + name, StringComparison.Ordinal))
-            with
+                fullName = name || fullName.EndsWith("." + name, StringComparison.Ordinal))
+        with
         | [ bodyType ] -> Ok bodyType
         | [] -> Error $"no type named {name}"
-        | many ->
-            Error
-                $"""{many.Length} types named {name}: {many
-                                                       |> List.map (fun t -> t.FullName)
-                                                       |> String.concat ", "}"""
+        | many -> Error $"""{many.Length} types named {name}: {many |> List.map (fun t -> t.FullName) |> String.concat ", "}"""
 
     /// Every route that takes a body registers its type, so ValidateIds can read it, unless its body names no repository.
     [<Test>]
-    member _.EveryRouteWithABodyRegistersItsBodyType() =
-        let unregistered =
-            startupRoutes ()
-            |> List.filter (fun (method_, path, bodyType) ->
-                (method_ = "POST" || method_ = "PUT")
-                && bodyType.IsNone
-                && not (routesWithoutRepositoryBody.Contains path)
-                && path <> routeThatChecksDeletionAfterPermission)
-            |> List.map (fun (method_, path, _) -> $"{method_} {path}")
+    member _.EveryRouteWithABodyRegistersItsBodyType() = startupRoutes () |> assertBodyRegistrations
 
-        Assert.That(unregistered, Is.Empty, "Register the body type with addMetadata, so the deleted-repository gate can read it.")
+    /// A line break before the list must preserve each method, path and body type.
+    [<Test>]
+    member _.StartupRoutesPreserveMethodsAndBodiesAcrossLineBreaks() =
+        let source =
+            """subRoute "/sample" [
+      GET [ route "/read" read ]
+      POST [ route "/create" create |> addMetadata typeof<CreateBody> ]
+      PUT [ route "/update" update |> addMetadata typeof<UpdateBody> ] ]"""
+
+        let expected =
+            [
+                "GET", "/sample/read", None
+                "POST", "/sample/create", Some "CreateBody"
+                "PUT", "/sample/update", Some "UpdateBody"
+            ]
+
+        Assert.That(parseStartupRoutes source, Is.EqualTo(box expected))
+        Assert.That(parseStartupRoutes (source.Replace(" [ route", "\n          [ route")), Is.EqualTo(box expected))
+
+    /// A split method must not inherit GET and let a missing body registration pass.
+    [<TestCase("POST")>]
+    [<TestCase("PUT")>]
+    member _.SplitMethodStillRequiresBodyMetadata(verb: string) =
+        let source = $"GET [ route \"/read\" read ]\n{verb}\n    [ route \"/write\" write ]"
+        let error = Assert.Throws<AssertionException>(fun () -> parseStartupRoutes source |> assertBodyRegistrations)
+        Assert.That(error.Message, Does.Contain($"{verb} /write"))
 
     /// ValidateIds must not know the body of the route that checks permission first.
     [<Test>]
@@ -629,7 +651,8 @@ type DeletedRepositoryGateCoverageTests() =
                         | Some repositoryId when repositoryId.PropertyType <> typeof<string> ->
                             Some $"{method_} {path}: {bodyType.Name}.RepositoryId isn't a string"
                         | Some _ when
-                            ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Repository path = ValidateIdsDecisions.EntityValidationMode.Create
+                            ValidateIdsDecisions.validationModeForPath ValidateIdsDecisions.EntityKind.Repository path =
+                                ValidateIdsDecisions.EntityValidationMode.Create
                             ->
                             None
                         | Some _ when ValidateIdsDecisions.deletedRepositoryGateApplies path properties -> None
@@ -677,37 +700,21 @@ type DeletedRepositoryGateEndpointTests() =
     /// Routes shaped like Startup's, for the routes whose gate or create decision differs.
     static let routes =
         [
-            subRoute
-                "/owner"
-                [
-                    POST [ route "/create" handler
-                           route "/get" handler ]
-                ]
-            subRoute
-                "/organization"
-                [
-                    POST [ route "/create" handler
-                           route "/get" handler ]
-                ]
-            subRoute
-                "/branch"
-                [
-                    POST [ route "/create" handler
-                           route "/get" handler ]
-                ]
+            subRoute "/owner" [ POST [ route "/create" handler; route "/get" handler ] ]
+            subRoute "/organization" [ POST [ route "/create" handler; route "/get" handler ] ]
+            subRoute "/branch" [ POST [ route "/create" handler; route "/get" handler ] ]
             subRoute
                 "/repository"
                 [
-                    POST [ route "/create" handler
-                           route "/get" handler
-                           route "/undelete" handler
-                           route "/delete" handler ]
+                    POST
+                        [
+                            route "/create" handler
+                            route "/get" handler
+                            route "/undelete" handler
+                            route "/delete" handler
+                        ]
                 ]
-            subRoute
-                "/approval/request"
-                [
-                    POST [ route "/_seedGenerated" handler ]
-                ]
+            subRoute "/approval/request" [ POST [ route "/_seedGenerated" handler ] ]
         ]
 
     /// Runs routing in memory, without a server, and returns the endpoint it selects for the request.
@@ -719,7 +726,7 @@ type DeletedRepositoryGateEndpointTests() =
             app.MapGiraffeEndpoints(routes)
 
             app.Use(
-                Func<HttpContext, RequestDelegate, Task> (fun context _ ->
+                Func<HttpContext, RequestDelegate, Task>(fun context _ ->
                     selected.Value <- context.GetEndpoint()
                     Task.CompletedTask)
             )

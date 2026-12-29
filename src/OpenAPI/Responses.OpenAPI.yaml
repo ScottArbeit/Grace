@@ -16,6 +16,10 @@
             domainValidation:
               summary: Grace domain validation error
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: OwnerId is required.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -33,6 +37,10 @@
             missingDirectoryVersions:
               summary: DirectoryVersions the server does not have
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: DirectoryVersion 'src' references missing child DirectoryVersionIds '7d1c2f4e-3b8a-4c5d-9e6f-0a1b2c3d4e5f'.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -86,6 +94,10 @@
             entityNotFound:
               summary: Missing or hidden organization, repository, or branch
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
                 EventTime: '2026-12-07T18:15:00Z'
                 CorrelationId: cli-20261207T181500Z-0001
@@ -105,6 +117,10 @@
             entityNotFound:
               summary: Missing or hidden organization or repository
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: The organization, repository, or branch in this request doesn't exist, or you don't have access to it.
                 EventTime: '2026-12-07T18:15:00Z'
                 CorrelationId: cli-20261207T181500Z-0001
@@ -155,6 +171,10 @@
             preparedContentExpired:
               summary: The operation's prepared content expired
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: The prepared Library content expired. Prepare it again under a new operation.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001
@@ -170,6 +190,10 @@
             domainException:
               summary: Grace domain exception envelope
               value:
+                Exception:
+                  Message: ''
+                  StackTrace: ''
+                  InnerException: null
                 Error: Object storage provider failed.
                 EventTime: '2026-06-04T18:15:00Z'
                 CorrelationId: cli-20260604T181500Z-0001

@@ -16,73 +16,68 @@ import { mapValues } from '../runtime.js';
 /**
  *
  * @export
- * @interface OwnerParameters
+ * @interface ExceptionObject
  */
-export interface OwnerParameters {
-    /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-     * @type {string}
-     * @memberof OwnerParameters
-     */
-    CorrelationId?: string;
-    /**
-     * The entity on whose behalf the action is being performed.
-     * @type {string}
-     * @memberof OwnerParameters
-     */
-    Principal?: string;
+export interface ExceptionObject {
     /**
      *
      * @type {string}
-     * @memberof OwnerParameters
+     * @memberof ExceptionObject
      */
-    OwnerId?: string;
+    Message: string;
     /**
      *
      * @type {string}
-     * @memberof OwnerParameters
+     * @memberof ExceptionObject
      */
-    OwnerName?: string;
+    StackTrace: string;
+    /**
+     *
+     * @type {ExceptionObject}
+     * @memberof ExceptionObject
+     */
+    InnerException: ExceptionObject | null;
 }
 
 /**
- * Check if a given object implements the OwnerParameters interface.
+ * Check if a given object implements the ExceptionObject interface.
  */
-export function instanceOfOwnerParameters(value: object): value is OwnerParameters {
+export function instanceOfExceptionObject(value: object): value is ExceptionObject {
+    if (!('Message' in value) || value['Message'] === undefined) return false;
+    if (!('StackTrace' in value) || value['StackTrace'] === undefined) return false;
+    if (!('InnerException' in value) || value['InnerException'] === undefined) return false;
     return true;
 }
 
-export function OwnerParametersFromJSON(json: any): OwnerParameters {
-    return OwnerParametersFromJSONTyped(json, false);
+export function ExceptionObjectFromJSON(json: any): ExceptionObject {
+    return ExceptionObjectFromJSONTyped(json, false);
 }
 
-export function OwnerParametersFromJSONTyped(json: any, ignoreDiscriminator: boolean): OwnerParameters {
+export function ExceptionObjectFromJSONTyped(json: any, ignoreDiscriminator: boolean): ExceptionObject {
     if (json == null) {
         return json;
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
-        'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
-        'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
+        'Message': json['Message'],
+        'StackTrace': json['StackTrace'],
+        'InnerException': ExceptionObjectFromJSON(json['InnerException']),
     };
 }
 
-export function OwnerParametersToJSON(json: any): OwnerParameters {
-    return OwnerParametersToJSONTyped(json, false);
+export function ExceptionObjectToJSON(json: any): ExceptionObject {
+    return ExceptionObjectToJSONTyped(json, false);
 }
 
-export function OwnerParametersToJSONTyped(value?: OwnerParameters | null, ignoreDiscriminator: boolean = false): any {
+export function ExceptionObjectToJSONTyped(value?: ExceptionObject | null, ignoreDiscriminator: boolean = false): any {
     if (value == null) {
         return value;
     }
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
-        'OwnerId': value['OwnerId'],
-        'OwnerName': value['OwnerName'],
+        'Message': value['Message'],
+        'StackTrace': value['StackTrace'],
+        'InnerException': ExceptionObjectToJSON(value['InnerException']),
     };
 }
