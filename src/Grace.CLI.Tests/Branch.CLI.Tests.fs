@@ -1746,7 +1746,8 @@ module BranchCommandTests =
                     Assert.That(json.RootElement.GetProperty("Error").GetString(), Is.EqualTo expected)
                     Assert.That(json.RootElement.GetProperty("CorrelationId").GetString(), Is.EqualTo correlationId)
                 else
-                    Assert.That(System.Text.RegularExpressions.Regex.Replace(output, @"\s+", " "), Does.Contain expected)
+                    let plain = System.Text.RegularExpressions.Regex.Replace(output, @"\x1b\[[0-9;]*m", String.Empty)
+                    Assert.That(System.Text.RegularExpressions.Regex.Replace(plain, @"\s+", " "), Does.Contain expected)
 
                 Assert.That(output + stderr.Result, Does.Not.Contain("Stack trace"))))
 
