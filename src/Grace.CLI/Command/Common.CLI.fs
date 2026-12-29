@@ -296,7 +296,14 @@ module Common =
                 Recursive = true
             )
 
-        let output =
+        /// Validate values after the parser assigns them to output. An attached-looking token may be message text.
+        let internal createOutputOption (isCaseInsensitive: bool) =
+            let comparer =
+                if isCaseInsensitive then
+                    StringComparer.OrdinalIgnoreCase
+                else
+                    StringComparer.Ordinal
+
             (new Option<String>(
                 OptionName.Output,
                 [| "-o" |],
@@ -306,7 +313,9 @@ module Common =
                 Recursive = true,
                 DefaultValueFactory = (fun _ -> "Normal")
             ))
-                .AcceptOnlyFromAmong(OutputFormat.Names)
+                .AcceptOnlyFromAmong(comparer, OutputFormat.Names)
+
+        let output = createOutputOption (OperatingSystem.IsWindows())
 
         let schema =
             new Option<bool>(

@@ -864,6 +864,7 @@ module OptionNameCaseTests =
 [<Parallelizable(ParallelScope.All)>]
 module JsonOutputRequestTests =
     open System.CommandLine
+    open System.CommandLine.Parsing
     open Grace.CLI.Text
 
     /// Builds a throwaway command with only an output option and a message option.
@@ -874,6 +875,77 @@ module JsonOutputRequestTests =
         root.Options.Add output
         root.Options.Add message
         root, output
+
+    /// Checks the error decision after in-memory response expansion and dispatches valid input to a fake handler.
+    [<TestCase("Json", true)>]
+    [<TestCase("Normal", false)>]
+    let ``response output reaches the handler and controls parse errors`` (value: string) (expected: bool) =
+        let root = RootCommand()
+        let output = Common.Options.createOutputOption false
+        root.Options.Add output
+        let mutable received = None
+
+        root.SetAction(fun (result: ParseResult) ->
+            received <- Some(result.GetValue(output))
+            17)
+
+        let configuration = ParserConfiguration()
+
+        configuration.ResponseFileTokenReplacer <-
+            TryReplaceToken(fun _ tokens _ ->
+                tokens <- [| "--output"; value |]
+                true)
+
+        let invalid = [| "--bogus"; "@demo" |]
+        let failed = root.Parse(invalid, configuration)
+        Assert.That(failed.Errors.Count, Is.EqualTo(1))
+        Assert.That(failed.GetValue(output), Is.EqualTo(value))
+        Assert.That(GraceCommand.requestsJsonErrors invalid failed, Is.EqualTo(expected))
+
+        let args = [| "@demo" |]
+        let parsed = root.Parse(args, configuration)
+        Assert.That(parsed.Errors, Is.Empty)
+        Assert.That(parsed.Invoke(), Is.EqualTo(17))
+        Assert.That(received, Is.EqualTo(Some value))
+        Assert.That(GraceCommand.requestsJsonErrors args parsed, Is.EqualTo(expected))
+
+    /// Uses the global option's validation policy without invoking any command.
+    [<TestCase("--output:jSoN")>]
+    [<TestCase("-o:jSoN")>]
+    [<TestCase("-ojSoN")>]
+    let ``mixed case Json parses on Windows`` (token: string) =
+        for ignoreCase in [ true; false ] do
+            let root = RootCommand()
+            let output = Common.Options.createOutputOption ignoreCase
+            root.Options.Add output
+            let args = GraceCommand.normalizeOutputArguments [| token |] ignoreCase
+            let parsed = root.Parse(args)
+
+            if ignoreCase then
+                Assert.That(parsed.Errors, Is.Empty)
+                Assert.That(Common.OutputFormat.TryParse(parsed.GetValue(output)), Is.EqualTo(Some Common.OutputFormat.Json))
+                Assert.That(GraceCommand.requestsJsonErrors args parsed, Is.True)
+            else
+                Assert.That(parsed.Errors, Is.Not.Empty)
+
+    /// System.CommandLine can consume an attached-looking token as the value of a preceding message option.
+    [<TestCase("-ojSoN")>]
+    [<TestCase("-OjSoN")>]
+    let ``a split message keeps its case`` (text: string) =
+        let root, _ = syntheticRoot ()
+        let args = GraceCommand.normalizeOutputArguments [| "-m"; text |] true
+        let parsed = root.Parse(args)
+        Assert.That(parsed.Errors, Is.Empty)
+        Assert.That(parsed.GetValue<string>(OptionName.Message), Is.EqualTo(text))
+
+    /// A bundled output option counts only when the parser assigned it to output.
+    [<TestCase("-doJson", true)>]
+    [<TestCase("-m=-doJson", false)>]
+    let ``bundled output differs from message text`` (token: string) (expected: bool) =
+        let root, _ = syntheticRoot ()
+        root.Options.Add(Option<bool>("--include-deleted", [| "-d" |]))
+        let args = [| "--bogus"; token |]
+        Assert.That(GraceCommand.requestsJsonErrors args (root.Parse(args)), Is.EqualTo(expected))
 
     let private jsonForms =
         [
