@@ -337,13 +337,14 @@ module ManifestContributionRepair =
     ///   relationship. Writing it here would stop a Save that has not counted yet from counting, and a count that looks correct
     ///   can hide that. Raising the count here would make the retry count the manifest twice. Removing a stale relationship
     ///   changes neither the count nor the missing relationship, so the repair still does that.
+    /// - A Save retry skips linked children. Leave all missing ParentChild relationships to the retry when any
+    ///   manifest relationship is missing, even if incomplete evidence kept that manifest out of the plan.
     let private splitRefused (report: ManifestContributionDiagnosisReport) (plan: RepairMutation array) =
         let missingRelationshipCounters =
-            plan
-            |> Array.choose (fun mutation ->
-                match mutation.Action.Kind, mutation.Target with
-                | "GetOrAddExactRelationship", RepairMutationTarget.Relationship(ExactRelationship.DirectoryVersionManifest relationship) ->
-                    Some(counterForRelationship relationship)
+            report.MissingRelationships
+            |> Array.choose (fun identity ->
+                match parseRelationshipIdentity identity with
+                | Ok(ExactRelationship.DirectoryVersionManifest relationship) -> Some(counterForRelationship relationship)
                 | _ -> None)
 
         let aboveRelationships = countersAboveRelationships report
@@ -356,6 +357,7 @@ module ManifestContributionRepair =
             | RepairMutationTarget.Relationship(ExactRelationship.DirectoryVersionManifest relationship) ->
                 mutation.Action.Kind = "GetOrAddExactRelationship"
                 || aboveRelationships |> Array.contains (counterForRelationship relationship)
+            | RepairMutationTarget.Relationship(ExactRelationship.ParentChild _) -> missingRelationshipCounters.Length > 0
             | RepairMutationTarget.Relationship _ -> false
 
         let refused, permitted = plan |> Array.partition isRefused
@@ -372,10 +374,13 @@ module ManifestContributionRepair =
                 | RepairMutationTarget.Counter(counter, _) when aboveRelationships |> Array.contains counter -> Some mutation.Action.Identity
                 | _ -> None)
 
-        let leftToSave =
+        let leftToSave, parents =
             refused
             |> Array.filter (fun mutation -> mutation.Action.Kind = "GetOrAddExactRelationship")
-            |> Array.map (fun mutation -> mutation.Action.Identity)
+            |> Array.partition (fun mutation ->
+                match mutation.Target with
+                | RepairMutationTarget.Relationship(ExactRelationship.DirectoryVersionManifest _) -> true
+                | _ -> false)
 
         let sentences =
             [|
@@ -385,9 +390,13 @@ module ManifestContributionRepair =
                     $"Refused to lower the count for {identities}. Grace cannot establish that no Save has counted the manifest and not yet written its relationship, so the repair left each manifest's count and relationships unchanged."
 
                 if leftToSave.Length > 0 then
-                    let identities = String.Join(", ", leftToSave)
+                    let identities = String.Join(", ", leftToSave |> Array.map _.Action.Identity)
 
                     $"Left the missing relationship {identities} and its manifest's count to the Save retry, which counts the manifest before it writes the relationship. Run a fresh diagnosis after the retry."
+
+                if parents.Length > 0 then
+                    let identities = String.Join(", ", parents |> Array.map _.Action.Identity)
+                    $"Left ParentChild relationships missing ({identities}) because a DirectoryVersionManifest relationship is missing. Linking children now could make the Save retry skip their manifests."
             |]
 
         String.Join(" ", sentences)

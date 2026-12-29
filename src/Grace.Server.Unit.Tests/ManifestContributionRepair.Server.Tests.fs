@@ -1234,11 +1234,144 @@ type ManifestContributionRepairServerTests() =
             Assert.That(releases, Has.Count.EqualTo(if saveInProgress then 1 else 0))
         }
 
-    /// Issue #1159: a count the repair refuses to lower holds back every change to that manifest. A missing relationship
-    /// is held too, because writing it would stop a Save that has not counted yet from counting. A missing ParentChild
-    /// relationship in the same diagnosis is still repaired.
+    /// A Save stopped after writing ReferenceRoot. If repair links the child now, normal processing skips its manifest.
+    /// Incomplete workflow evidence omits the manifest action from the plan but leaves the same gap in the traversal.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    member _.RepairLeavesTheChildReachableForSaveRetry(completeEvidence: bool) =
+        task {
+            let reference = referenceDto ReferenceType.Save
+
+            let sources =
+                Map.ofList
+                    [
+                        rootDirectoryVersionId, directoryVersionDto rootDirectoryVersionId [ childDirectoryVersionId ] false
+                        childDirectoryVersionId, directoryVersionDto childDirectoryVersionId [] true
+                        staleDirectoryVersionId, directoryVersionDto staleDirectoryVersionId [] true
+                    ]
+
+            let other = manifestRelationship staleDirectoryVersionId
+            let child = manifestRelationship childDirectoryVersionId
+            let edges = HashSet<ExactRelationship>([ referenceRelationship; other ])
+            let mutable counter = logicalCounter 1L 7L
+            let mutable completed = completeEvidence
+
+            let workflow () =
+                let current = completedWorkflow counter.Revision
+
+                if completed then
+                    current
+                else
+                    { current with LifecycleState = ManifestContributionWorkflowLifecycleState.InProgress; CompletedRanges = Array.empty }
+
+            let deps = diagnosisDependenciesWithWorkflow reference sources edges (fun () -> counter) workflow
+            let selector = DiagnosisSelector.ReferenceId(referenceId, Some repositoryId)
+
+            let add edge _ =
+                Task.FromResult(
+                    if edges.Add edge then
+                        ExactRelationshipWriteOutcome.Changed
+                    else
+                        ExactRelationshipWriteOutcome.AlreadyConverged
+                )
+
+            let missing =
+                {
+                    GetReference = fun _ -> Task.FromResult reference
+                    RepublishReferenceCreated = fun _ -> invalidOp "The Reference root already exists."
+                    GetDirectoryVersion = fun id -> Task.FromResult sources[id]
+                    GetOrAdd = add
+                }
+
+            let repair =
+                {
+                    DiagnoseCurrent = fun _ _ _ -> diagnose deps selector
+                    ApplyAction = fun _ current action ct -> repairMissingRelationshipWith missing current action ct :> Task
+                }
+
+            let! signed = diagnose deps selector
+            Assert.That(signed.MissingRelationships, Does.Contain(relationshipIdentity child))
+            Assert.That(signed.MissingRelationships, Does.Contain(relationshipIdentity parentRelationship))
+
+            let hasChildAction =
+                expectPlan signed
+                |> Array.exists (fun action -> action.Target = RepairMutationTarget.Relationship child)
+
+            Assert.That(hasChildAction, Is.EqualTo completeEvidence)
+            let! repaired = repairWith repair "2026-12-29T00:00:00Z" "corr-retry" CancellationToken.None (readBound 20) signed true
+            let afterRepair = Seq.toArray edges
+
+            // Let the existing workflow finish before delivering the original Reference event again.
+            completed <- true
+
+            let store =
+                { new IExactRelationshipStore with
+                    member _.EnsurePresentAsync(edge, ct) = add edge ct
+                    member _.EnsureAbsentAsync(_, _) = invalidOp "No removal expected."
+                    member _.EnumerateAsync(partition, bound, token, ct) = deps.EnumerateRelationships partition bound token ct
+                    member _.VerifyAsync(edge, ct) = deps.VerifyRelationship edge ct
+                }
+
+            let increment () =
+                counter <- { counter with Count = counter.Count + 1L; Revision = counter.Revision + 1L }
+                Task.CompletedTask
+
+            let accounting: Grace.Server.ManifestContributionAccounting.ManifestContributionAccountingDependencies =
+                {
+                    GetReference = fun _ _ _ -> Task.FromResult reference
+                    GetDirectoryVersion = fun _ id _ -> Task.FromResult sources[id]
+                    AcceptsOutgoingEdges = fun _ _ _ -> Task.FromResult true
+                    ExactRelationships = store
+                    EnsureAutomaticPhysicalDeletionReminder = fun _ _ _ _ -> Task.CompletedTask
+                    EnsureDirectoryVersionManifest =
+                        fun relationship _ _ ct ->
+                            Grace.Server.ManifestContributionAccounting.ensureDirectoryVersionManifestWith
+                                deps.VerifyRelationship
+                                increment
+                                add
+                                (ExactRelationship.DirectoryVersionManifest relationship)
+                                ct
+                            :> Task
+                    ScheduleRootReclaim = fun _ _ _ _ _ _ -> invalidOp "The Reference is retained."
+                }
+
+            let created: ReferenceEvent =
+                {
+                    Event =
+                        ReferenceEventType.Created(
+                            referenceId,
+                            ownerId,
+                            organizationId,
+                            repositoryId,
+                            reference.BranchId,
+                            rootDirectoryVersionId,
+                            reference.Sha256Hash,
+                            reference.Blake3Hash,
+                            ReferenceType.Save,
+                            ReferenceText "retry",
+                            [],
+                            System.Text.Json.Serialization.Skippable.Skip
+                        )
+                    Metadata = EventMetadata.New "corr-retry" "test"
+                }
+
+            for _ in 1..2 do
+                do! Grace.Server.ManifestContributionAccounting.handleReferenceCreatedWith accounting CancellationToken.None created
+                Assert.That(counter.Count, Is.EqualTo 2L)
+                Assert.That(edges, Is.EquivalentTo [ referenceRelationship; other; child; parentRelationship ])
+
+            let! final = diagnose deps selector
+            Assert.That(final.Outcome, Is.EqualTo DiagnosisOutcome.VerifiedComplete)
+            Assert.That(afterRepair, Is.EquivalentTo [ referenceRelationship; other ])
+            Assert.That(repaired.Outcome, Is.EqualTo RepairOutcome.IncompleteRetain)
+            Assert.That(repaired.AppliedActions, Is.Empty)
+            Assert.That(repaired.Message, Does.Contain "ParentChild")
+        }
+
+    /// A high count and a missing manifest relationship independently prevent repair from changing this manifest.
+    /// Linking its parent would also prevent the Save retry from visiting the child.
     [<Test>]
-    member _.RefusedCountHoldsItsManifestAndStillRepairsOtherRelationships() =
+    member _.RefusedCountAndMissingManifestHoldTheParentRelationship() =
         task {
             let root = directoryVersionDto rootDirectoryVersionId [ childDirectoryVersionId ] false
             let child = directoryVersionDto childDirectoryVersionId Array.empty true
@@ -1270,9 +1403,9 @@ type ManifestContributionRepairServerTests() =
             let! repaired = repairWith dependencies "2026-12-25T12:01:00Z" "corr-refused-mixed" CancellationToken.None (readBound 20) signed true
 
             Assert.That(repaired.Outcome, Is.EqualTo RepairOutcome.IncompleteRetain, repaired.Message)
-            Assert.That(repaired.AppliedActions, Has.Length.EqualTo 1)
+            Assert.That(repaired.AppliedActions, Is.Empty)
             Assert.That(repaired.AppliedActions, Is.EqualTo(repaired.ProposedActions :> obj))
-            Assert.That(relationships, Is.EquivalentTo [ parentRelationship ])
+            Assert.That(relationships, Is.Empty)
             Assert.That(repaired.Message, Does.Contain "Refused to lower")
         }
 
