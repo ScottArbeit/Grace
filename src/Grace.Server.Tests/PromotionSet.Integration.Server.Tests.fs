@@ -410,7 +410,7 @@ type PromotionSetRouteIntegrationTests() =
             let! branch, pointer, assignedId, assignedRoot = BranchServerTestHelpers.conflictingPromotionAsync repositoryId Threading.CancellationToken.None
             let branchId = string branch.BranchId
 
-            /// Neither blocking nor refusing an obsolete decision may publish a Promotion.
+            /// The receiving Branch must keep its assigned Promotion until Apply.
             let assertUnchangedAsync () =
                 task {
                     let! receiving = BranchServerTestHelpers.getBranchAsync repositoryId branchId
@@ -470,6 +470,7 @@ type PromotionSetRouteIntegrationTests() =
             Assert.That(resolved.StepsComputationStatus, Is.EqualTo StepsComputationStatus.Computed)
             let step = List.exactlyOne resolved.Steps
             Assert.That(step.StepId, Is.EqualTo current.StepId)
+            do! assertUnchangedAsync ()
 
             // The download route needs a Reference. Apply and verify it publishes the root we inspected.
             do! PromotionBaseHelpers.applyOkAsync repositoryId setId
@@ -480,10 +481,9 @@ type PromotionSetRouteIntegrationTests() =
             Assert.That(terminal.DirectoryId, Is.EqualTo step.AppliedDirectoryVersionId)
             let! root = DirectoryVersionServerTestHelpers.getDirectoryVersionAsync repositoryId terminal.DirectoryId
 
-            let file =
-                root.DirectoryVersion.Files
-                |> Seq.filter (fun f -> string f.RelativePath = "conflict.txt")
-                |> Seq.exactlyOne
+            // The incoming Promotion left receiving.txt unchanged, so it stays absent here.
+            let file = root.DirectoryVersion.Files |> Seq.exactlyOne
+            Assert.That(string file.RelativePath, Is.EqualTo "conflict.txt")
 
             let! actual = PromotionBaseHelpers.downloadFileAsync repositoryId terminal.ReferenceId file
             Assert.That(actual, Is.EqualTo bytes)
