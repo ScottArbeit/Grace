@@ -211,21 +211,14 @@ module Utilities =
         | PlatformID.WinCE -> true
         | _ -> false
 
-    /// Returns the given path, replacing any Windows-style backslash characters (\) with forward-slash characters (/).
+    /// The one-minute interval previously used to cache normalized paths.
     let normalizedTimeSpan = TimeSpan.FromMinutes(1.0)
 
-    /// Converts backslashes to forward slashes, and caches the result for performance.
+    /// Converts backslashes to forward slashes without changing any other part of the path.
     let normalizeFilePath (filePath: string) =
-        let mutable result = String.Empty
-
-        if not <| memoryCache.TryGetValue(filePath, &result) then
-            let normalized = filePath.Replace(@"\", "/")
-
-            memoryCache.Set(filePath, normalized, normalizedTimeSpan) |> ignore
-
-            normalized
-        else
-            result
+        // Preserve the parameter name the cache reported for null paths.
+        ArgumentNullException.ThrowIfNull(filePath, "key")
+        filePath.Replace('\\', '/')
 
     /// Switches "/" to "\" when we're running on Windows.
     let getNativeFilePath (filePath: string) = if runningOnWindows then filePath.Replace("/", @"\") else filePath
@@ -244,31 +237,17 @@ module Utilities =
     let fileStreamOptionsWrite =
         FileStreamOptions(BufferSize = 8 * 1024, Mode = FileMode.Create, Access = FileAccess.Write, Share = FileShare.None, Options = FileOptions.Asynchronous)
 
-    /// Returns the directory of a file, relative to the root of the repository's working directory.
-    let getRelativeDirectory (filePath: string) rootDirectory =
-        let standardizedFilePath = normalizeFilePath filePath
-        let standardizedRootDirectory = normalizeFilePath rootDirectory
-        //logToConsole $"In getRelativeDirectory: standardizedFilePath: {standardizedFilePath}; standardizedRootDirectory: {standardizedRootDirectory}."
-        //let originalFileRelativePath =
-        //    if String.IsNullOrEmpty(standardizedRootDirectory) then standardizedFilePath else Path.GetRelativePath(standardizedRootDirectory, standardizedFilePath)
-        //logToConsole $"originalFileRelativePath: {originalFileRelativePath}."
-        let relativePathParts = standardizedFilePath.Split("/")
-        //logToConsole $"relativePathParts.Length: {relativePathParts.Length}"
-        if relativePathParts.Length = 1 then
+    /// Returns the part of the normalized path before the last slash, or "." if there is no slash.
+    /// The caller supplies a relative path, so the root only needs the original null check.
+    let getRelativeDirectory (filePath: string) (rootDirectory: string) =
+        let normalized = normalizeFilePath filePath
+        ArgumentNullException.ThrowIfNull(rootDirectory, "key")
+        let lastSlash = normalized.LastIndexOf('/')
+
+        if lastSlash < 0 then
             Constants.RootDirectoryPath
         else
-            let sb = stringBuilderPool.Get()
-
-            try
-                let relativeDirectoryPath =
-                    relativePathParts[0..^1]
-                    |> Array.fold (fun (sb: StringBuilder) currentPart -> sb.Append($"{currentPart}/")) sb
-
-                relativeDirectoryPath.Remove(relativeDirectoryPath.Length - 1, 1) |> ignore // Remove trailing slash.
-                //logToConsole $"relativeDirectoryPath.ToString(): {relativeDirectoryPath.ToString()}"
-                (relativeDirectoryPath.ToString())
-            finally
-                stringBuilderPool.Return(sb)
+            normalized.Substring(0, lastSlash)
 
     /// Returns the directory of a file, relative to the root of the repository's working directory.
     let getLocalRelativeDirectory (filePath: string) rootDirectory =
