@@ -83,6 +83,7 @@
     <Compile Include="Policy.Server.Tests.fs" />
     <Compile Include="Queue.Integration.Server.Tests.fs" />
     <Compile Include="PromotionSet.Integration.Server.Tests.fs" />
+    <Compile Include="PromotionSetRestart.Measurement.Tests.fs" />
     <Compile Include="Review.Integration.Server.Tests.fs" />
     <Compile Include="ValidationSet.Integration.Server.Tests.fs" />
     <Compile Include="ValidationResult.Integration.Server.Tests.fs" />

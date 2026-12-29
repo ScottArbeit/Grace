@@ -17,7 +17,7 @@ open System.Text.Json
 open System.Threading.Tasks
 
 /// Groups shared helpers for promotion set integration helpers.
-module private PromotionSetIntegrationHelpers =
+module internal PromotionSetIntegrationHelpers =
     /// Defines scoped behavior for the surrounding tests used by the server integration promotion Set Integration scenario.
     let private scoped<'T when 'T :> PromotionSetParameters> (parameters: 'T) repositoryId promotionSetId : 'T =
         parameters.OwnerId <- ownerId
@@ -243,7 +243,7 @@ module private PromotionSetIntegrationHelpers =
 
 /// Builds run-owned Branches and synthetic content for the PromotionSet input and base tests. Every Branch is new, so
 /// the fixture's shared `main` never changes.
-module private PromotionBaseHelpers =
+module internal PromotionBaseHelpers =
     /// Reads one file's bytes in `referenceId` through `/storage/getDownloadUri`. The fixture stores files gzipped, as the CLI does.
     let downloadFileAsync (repositoryId: string) (referenceId: ReferenceId) (file: FileVersion) =
         task {
@@ -858,6 +858,11 @@ type PromotionSetRouteIntegrationTests() =
     /// Computes three additions in submission order and reads the receiving Branch on either side of one Apply.
     [<Test>]
     member _.ThreeInputApplyPublishesTheComputedTree() =
+        PromotionSetRouteIntegrationTests.ThreeInputs(fun repositoryId _ _ _ computed ->
+            PromotionBaseHelpers.applyOkAsync repositoryId (string computed.PromotionSetId))
+
+    /// Share the input order and complete tree checks with ordinary Apply.
+    static member internal ThreeInputs(apply: string -> string -> Guid -> Guid -> PromotionSetDto -> Task<unit>) =
         task {
             let repositoryId = repositoryIds[0]
             // Give this fixture its own public Branch and content absent from every input base.
@@ -967,7 +972,9 @@ type PromotionSetRouteIntegrationTests() =
             Assert.That(before.LatestPromotion.ReferenceId, Is.EqualTo(initialId))
             Assert.That(before.LatestPromotion.DirectoryId, Is.EqualTo(root.DirectoryVersionId))
             do! checkTree "before" before.LatestPromotion.DirectoryId 1
-            do! PromotionBaseHelpers.applyOkAsync repositoryId setId
+
+            do! apply repositoryId branchId initialId root.DirectoryVersionId computed
+
             let! applied = PromotionSetIntegrationHelpers.getPromotionSetAsync repositoryId setId branchId
             TestContext.Out.WriteLine($"set={setId} status={applied.Status}")
             Assert.That(applied.Status, Is.EqualTo(PromotionSetStatus.Succeeded))

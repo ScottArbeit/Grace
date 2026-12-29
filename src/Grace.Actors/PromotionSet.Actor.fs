@@ -448,6 +448,21 @@ module PromotionSet =
         not (String.IsNullOrEmpty requested)
         && String.Equals(normalizeFilePath requested, normalizeFilePath actual, StringComparison.OrdinalIgnoreCase)
 
+    /// RecomputeStarted also projects to Running. Only an unfinished Apply owns a computed chain to resume.
+    let private unfinishedApply (dto: PromotionSetDto) (events: seq<StoredPromotionSetEvent>) =
+        if
+            dto.Status = PromotionSetStatus.Running
+            && dto.StepsComputationStatus = StepsComputationStatus.Computed
+            && not dto.Steps.IsEmpty
+            && dto.PromotionSetId <> PromotionSetId.Empty
+            && dto.DeletedAt.IsNone
+        then
+            match Seq.tryLast events with
+            | Some { Event = ApplyStarted; Metadata = metadata } -> Some metadata
+            | _ -> Option.None
+        else
+            Option.None
+
     /// Reject stale or duplicate commands before applying any events.
     let internal validateCommandForState
         (existingEvents: seq<StoredPromotionSetEvent>)
@@ -455,7 +470,19 @@ module PromotionSet =
         (promotionSetCommand: PromotionSetCommand)
         (eventMetadata: EventMetadata)
         =
+        let resume =
+            match promotionSetCommand with
+            | PromotionSetCommand.Apply _ -> unfinishedApply currentPromotionSetDto existingEvents
+            | _ -> Option.None
+
         if alreadyApplied currentPromotionSetDto existingEvents promotionSetCommand then
+            Ok promotionSetCommand
+        elif
+            resume
+            |> Option.exists (fun started ->
+                started.CorrelationId = eventMetadata.CorrelationId
+                && started.Principal = eventMetadata.Principal)
+        then
             Ok promotionSetCommand
         elif
             existingEvents
@@ -469,7 +496,7 @@ module PromotionSet =
             | PromotionSetCommand.CreatePromotionSet _ -> Ok promotionSetCommand
             | _ when currentPromotionSetDto.PromotionSetId = PromotionSetId.Empty ->
                 Error(GraceError.Create "PromotionSet does not exist." eventMetadata.CorrelationId)
-            | PromotionSetCommand.Apply _ when currentPromotionSetDto.Status = PromotionSetStatus.Running ->
+            | PromotionSetCommand.Apply _ when currentPromotionSetDto.Status = PromotionSetStatus.Running && resume.IsNone ->
                 Error(GraceError.Create "PromotionSet is already running." eventMetadata.CorrelationId)
             | PromotionSetCommand.RecomputeStepsIfStale _ when
                 currentPromotionSetDto.StepsComputationStatus = StepsComputationStatus.Computing
@@ -717,6 +744,7 @@ module PromotionSet =
         // Never inspect the event list from an interleaved read. It includes the in-flight append.
         let mutable committedTerminal: ReferenceId option = Option.None
         let mutable outcomeUnknown = false
+        let mutable applying = false
         // A timeout can outlive the Branch call while the callback is still awaiting storage.
         let mutable committing = false
         // Admission can interleave. Only the ordinary RunAdmitted turn can consume this request and write events.
@@ -2879,7 +2907,18 @@ module PromotionSet =
                         if preconditionError.IsSome then
                             return Error preconditionError.Value
                         else
-                            match! this.ApplyEvent { Event = PromotionSetEventType.ApplyStarted; Metadata = metadata } with
+                            // An unchanged chain already has its start event. A stale chain was recomputed above
+                            // and needs its own start. Both paths recheck validations and approvals first.
+                            let! start =
+                                task {
+                                    if (unfinishedApply promotionSetDto state.State).IsSome then
+                                        return Ok()
+                                    else
+                                        let! result = this.ApplyEvent { Event = PromotionSetEventType.ApplyStarted; Metadata = metadata }
+                                        return Result.map ignore result
+                                }
+
+                            match start with
                             | Error graceError -> return Error graceError
                             | Ok _ ->
                                 let createdReferences = List<ReferenceDto>()
@@ -3244,16 +3283,28 @@ module PromotionSet =
                         | PromotionSetCommand.ResolveConflicts(stepId, _, resolutions) ->
                             return! this.RecomputeSteps(eventMetadata, Option.Some "Manual conflict resolutions submitted.", Option.Some(stepId, resolutions))
                         | PromotionSetCommand.Apply(approvalPolicies, callerUserId) ->
-                            return! this.ApplyPromotionSet(approvalPolicies, callerUserId, eventMetadata)
+                            applying <- true
+
+                            try
+                                return! this.ApplyPromotionSet(approvalPolicies, callerUserId, eventMetadata)
+                            finally
+                                applying <- false
                         | PromotionSetCommand.DeleteLogical(force, deleteReason) ->
                             return! this.ApplyEvent { Event = PromotionSetEventType.LogicalDeleted(force, deleteReason); Metadata = eventMetadata }
                     }
 
                 task {
-                    this.correlationId <- metadata.CorrelationId
-                    RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
+                    // Never classify a live turn or an unconfirmed append as an interrupted Apply.
+                    // Failed storage writes retire this activation so the next one reloads the outcome.
+                    if outcomeUnknown then
+                        return this.BuildError("The PromotionSet publication outcome is unknown.", metadata.CorrelationId)
+                    elif applying || committing || pendingCommit.IsSome then
+                        return this.BuildError("PromotionSet is already running.", metadata.CorrelationId)
+                    else
+                        this.correlationId <- metadata.CorrelationId
+                        RequestContext.Set(Constants.CurrentCommandProperty, getDiscriminatedUnionCaseName command)
 
-                    match! isValid command metadata with
-                    | Ok validCommand -> return! processCommand validCommand metadata
-                    | Error validationError -> return Error validationError
+                        match! isValid command metadata with
+                        | Ok validCommand -> return! processCommand validCommand metadata
+                        | Error validationError -> return Error validationError
                 }

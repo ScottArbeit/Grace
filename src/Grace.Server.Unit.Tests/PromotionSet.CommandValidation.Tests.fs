@@ -166,6 +166,45 @@ type PromotionSetCommandValidationTests() =
         | Ok _ -> Assert.Fail("Expected apply validation to fail for running PromotionSet.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("PromotionSet is already running."))
 
+    /// Only Apply can reuse the unfinished attempt's correlation. An interrupted computation cannot resume as Apply.
+    [<Test>]
+    member _.ResumeRequiresTheCurrentComputedApply() =
+        let root = Guid.NewGuid()
+
+        let step: PromotionSetStep =
+            {
+                StepId = Guid.NewGuid()
+                Order = 0
+                OriginalPromotion = { BranchId = Guid.NewGuid(); ReferenceId = Guid.NewGuid(); DirectoryVersionId = root }
+                OriginalBasePromotionReferenceId = Guid.NewGuid()
+                OriginalBaseDirectoryVersionId = Guid.NewGuid()
+                ComputedAgainstBaseDirectoryVersionId = Guid.NewGuid()
+                AppliedDirectoryVersionId = root
+                ConflictSummaryArtifactId = Option.None
+                ConflictStatus = StepConflictStatus.NoConflicts
+            }
+
+        let dto = { existingPromotionSet PromotionSetStatus.Running StepsComputationStatus.Computed with Steps = [ step ] }
+
+        let started: PromotionSet.StoredPromotionSetEvent =
+            { Event = ApplyStarted; Metadata = createMetadata "apply"; BlockedDetails = System.Text.Json.Serialization.Skippable.Skip }
+
+        let computing = { started with Event = RecomputeStarted root; Metadata = createMetadata "compute" }
+        let apply = PromotionSetCommand.Apply([], Option.None)
+
+        let check events state command correlation =
+            PromotionSet.validateCommandForState events state command (createMetadata correlation)
+            |> Result.isOk
+
+        Assert.That(check [ computing; started ] dto apply "compute", Is.False)
+        let other = { started with Metadata = { started.Metadata with Principal = "other" } }
+        Assert.That(check [ other ] dto apply "apply", Is.False)
+        Assert.That(check [ started ] dto (PromotionSetCommand.UpdateInputPromotions []) "apply", Is.False)
+        Assert.That(check [ started ] { dto with Steps = [] } apply "fresh", Is.False)
+        Assert.That(check [ started; computing ] { dto with StepsComputationStatus = StepsComputationStatus.Computing } apply "fresh", Is.False)
+        Assert.That(check [ started ] dto apply "apply", Is.True)
+        Assert.That(check [ started ] dto apply "fresh", Is.True)
+
     /// Verifies that recompute Rejected When Steps Already Computing.
     [<Test>]
     member _.RecomputeRejectedWhenStepsAlreadyComputing() =
