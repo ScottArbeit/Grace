@@ -21356,7 +21356,7 @@ module WatchTests =
             appliedReferences.ToArray()
             |> should equal [| referenceA.ReferenceId; referenceB.ReferenceId |])
 
-    /// Verifies that local Watch work arriving after dirty publication blocks change at the final pre-apply inspection.
+    /// Verifies that a late local edit delays the Reference until local work finishes and reports the wait once.
     [<Test; Category("CurrentBranchMaterializationCoordinator"); Category("BranchSwitchSerialization")>]
     let ``current branch materialization coordinator rechecks clean gate after pending publication`` () =
         withTempRepo (fun root ->
@@ -21374,17 +21374,24 @@ module WatchTests =
                     (Blake3Hash "post-pending-root-blake3")
 
             let mutable inspectionCount = 0
+            let mutable localWorkFinished = false
 
             let inspectStatus () =
                 inspectionCount <- inspectionCount + 1
 
-                if inspectionCount < 4 then
+                if inspectionCount < 4 || localWorkFinished then
                     Task.FromResult(watchStatusInspection cleanStatus)
                 else
                     Task.FromResult(watchStatusInspection dirtyStatus)
 
             let requestDegradedResync _ = Assert.Fail("New local work must wait for a safe point rather than request degraded resync.")
-            let applyReference _ _ = Task.FromException<unit>(InvalidOperationException("post-pending local work must not apply"))
+            let appliedReferences = ResizeArray<ReferenceId>()
+
+            /// Records which Reference reached the fake client.
+            let applyReference (payload: CurrentBranchReferenceNotification) _ =
+                appliedReferences.Add(payload.ReferenceId)
+                Task.FromResult(())
+
             let diagnostics = ResizeArray<string>()
 
             /// Processes the same notification and checks that it is still waiting.
@@ -21409,6 +21416,17 @@ module WatchTests =
 
                 processAndExpectWaiting ()
 
+                appliedReferences.Count |> should equal 0
+                localWorkFinished <- true
+
+                let resumed =
+                    (Watch.processCurrentBranchReferenceReplayWithClientsForWatchTests inspectStatus requestDegradedResync applyReference notification).Result
+
+                resumed.Value.Reason
+                |> should equal Watch.CurrentBranchMaterializationCoordinatorOutcomeReason.Applied
+
+                appliedReferences.ToArray() |> should equal [| notification.ReferenceId |]
+
                 diagnostics.ToArray()
                 |> should equal [| "safe local Watch point: local Watch status has dirty or pending work" |]
             finally
@@ -21420,7 +21438,7 @@ module WatchTests =
         let error = InvalidOperationException("synthetic connection error")
 
         Watch.signalRConnectionClosedMessage null
-        |> should contain "Live notifications have stopped"
+        |> should equal "SignalR connection closed. Live notifications have stopped."
 
         Watch.signalRConnectionClosedMessage error |> should contain error.Message
 
