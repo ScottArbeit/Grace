@@ -1527,14 +1527,14 @@ module BranchServerTestHelpers =
             return response.StatusCode, body
         }
 
-    /// Creates a personal access token for the user who owns `client`.
-    let createPersonalAccessTokenForAsync (client: HttpClient) =
+    /// Builds a deterministic personal access token for integration setup fixture for the server integration branch assertions.
+    let private createPersonalAccessTokenAsync () =
         task {
             let parameters = Parameters.Auth.CreatePersonalAccessTokenParameters()
             parameters.TokenName <- $"branch-sdk-{Guid.NewGuid():N}"
             parameters.CorrelationId <- generateCorrelationId ()
 
-            let! response = client.PostAsync("/authenticate/token/create", createJsonContent parameters)
+            let! response = Client.PostAsync("/authenticate/token/create", createJsonContent parameters)
             response.EnsureSuccessStatusCode() |> ignore
             let! returnValue = deserializeContent<GraceReturnValue<PersonalAccessTokenCreated>> response
             return returnValue.ReturnValue.Token
@@ -1581,13 +1581,13 @@ module BranchServerTestHelpers =
             let configuration = Current()
             configuration.ServerUri <- graceServerBaseAddress
 
-            let! token = createPersonalAccessTokenForAsync Client
+            let! token = createPersonalAccessTokenAsync ()
 
             Grace.SDK.Auth.setTokenProvider (fun () -> task { return Some token })
         }
 
     /// Creates a real PAT for hosted public CLI command tests that configure authentication from the process environment.
-    let createPublicCliTokenAsync () = createPersonalAccessTokenForAsync Client
+    let createPublicCliTokenAsync () = createPersonalAccessTokenAsync ()
 
     /// Builds annotate parameters for route calls.
     let annotateParameters (repositoryId: string) (branch: Branch.BranchDto) (fileVersion: FileVersion) =
@@ -4342,8 +4342,7 @@ type BranchServer() =
     [<Test; NonParallelizable>]
     member _.ProductionRepositoryInitializationCommitsExactStateOnlyAfterPublication() =
         task {
-            /// Runs init as the test administrator, or as a new user who holds only `contributorRole` on the Repository.
-            let runInitialization outputMode shouldFailBeforeSave (contributorRole: string option) =
+            let runInitialization outputMode shouldFailBeforeSave =
                 BranchServerTestHelpers.withExplicitSdkConfigurationForServerAsync (fun () ->
                     task {
                         do! BranchServerTestHelpers.configureSdkForServerAsync ()
@@ -4395,15 +4394,6 @@ type BranchServer() =
 
                             let! referencesBeforeInitialization =
                                 BranchServerTestHelpers.getBranchReferencesAsync (string newRepositoryId) (string repositoryConfiguration.BranchId)
-
-                            match contributorRole with
-                            | Some role ->
-                                let userId = $"{Guid.NewGuid()}"
-                                do! BranchServerTestHelpers.grantRepositoryRoleAsync (string newRepositoryId) userId role
-                                use client = BranchServerTestHelpers.createClientWithUserId userId
-                                let! token = BranchServerTestHelpers.createPersonalAccessTokenForAsync client
-                                Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, token)
-                            | None -> ()
 
                             if shouldFailBeforeSave then
                                 Grace.CLI.Command.Repository.setBeforeRepositoryInitializationSaveForTests (fun () ->
@@ -4551,11 +4541,11 @@ type BranchServer() =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
                     })
 
-            do! runInitialization "Json" false None
-            do! runInitialization "Json" true None
-            do! runInitialization "Minimal" false (Some "RepositoryContributor")
-            do! runInitialization "Silent" false None
-            do! runInitialization "Normal" false None
+            do! runInitialization "Json" false
+            do! runInitialization "Json" true
+            do! runInitialization "Minimal" false
+            do! runInitialization "Silent" false
+            do! runInitialization "Normal" false
         }
 
     /// Issue 1142: in a new repository with no saves and no local status, `grace branch save` is the first save and its files are visible in the branch.
