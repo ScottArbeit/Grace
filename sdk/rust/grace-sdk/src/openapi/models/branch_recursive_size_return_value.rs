@@ -21,7 +21,7 @@ pub struct BranchRecursiveSizeReturnValue {
     /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header, which correlates the HTTP request/response exchange.
     #[serde(rename = "CorrelationId")]
     pub correlation_id: String,
-    /// Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes every field of the route's bound parameter type, including fields its request schema does not list, under a \"parameter:<Name>\" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId, OrganizationId, RepositoryId, BranchId, and the request Path as strings.
+    /// Properties of a /branch/getVersion, /branch/listContents, or /branch/getRecursiveSize response. Grace echoes every field of the route's bound parameter type, including fields its request schema does not list, under a \"parameter:<Name>\" key with its JSON value: a string, a boolean such as parameter:IncludeDeleted or parameter:ForceRecompute, or null when the request sent null. It also adds the resolved OwnerId, OrganizationId, RepositoryId, BranchId, and the request Path as strings. When /branch/getVersion finds a version, it adds the selected ReferenceId as a string. When no version matches, it omits ReferenceId.
     #[serde(rename = "Properties")]
     pub properties: std::collections::HashMap<String, models::BranchLookupResponsePropertiesValue>,
 }

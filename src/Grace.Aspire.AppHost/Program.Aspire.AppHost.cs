@@ -47,15 +47,22 @@ public partial class Program
 
     internal sealed record AuthorizationBootstrapSettings(string? Users, string? Groups);
 
-    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs.</summary>
+    /// <summary>Holds local emulator data, logs, and config for DebugLocal and test runs, in the per-user .grace
+    /// directory. Hosted tests replace that directory with a temporary one.</summary>
     internal static string LocalStateRoot =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".grace", "aspire");
+        Path.Combine(Shared::Grace.Shared.Client.UserConfiguration.getUserGraceDirectory(), "aspire");
 
     /// <summary>Holds a folder of disposable state for each test run.</summary>
     internal static string TestRunsRoot => Path.Combine(LocalStateRoot, "test-runs");
 
     /// <summary>Holds one test run's disposable state, such as its Azurite data, apart from every other run's.</summary>
     internal static string GetTestRunStateRoot(string runId) => Path.Combine(TestRunsRoot, runId);
+
+    /// <summary>Returns the host directory mounted as Azurite data for one test run.</summary>
+    internal static string GetTestRunAzuriteDirectory(string runId) => Path.Combine(GetTestRunStateRoot(runId), "azurite");
+
+    /// <summary>Holds the Cosmos emulator certificates under the selected Aspire profile.</summary>
+    internal static string CosmosCertificateDirectory => Path.Combine(LocalStateRoot, "cosmos-cert");
 
     /// <summary>Holds a folder of Grace.Server logs for each test run.</summary>
     internal static string TestRunLogsRoot => Path.Combine(LocalStateRoot, "logs", "test-runs");
@@ -636,8 +643,8 @@ public partial class Program
                         context.EnvironmentVariables[EnvironmentVariables.RedisPort] = endpointUri.Port.ToString();
                     });
                     var azuriteDataPath =
-                        testRunId is null ? Path.Combine(stateRoot, "azurite") : Path.Combine(GetTestRunStateRoot(testRunId), "azurite");
-                    var cosmosCertPath = Path.Combine(stateRoot, "cosmos-cert");
+                        testRunId is null ? Path.Combine(stateRoot, "azurite") : GetTestRunAzuriteDirectory(testRunId);
+                    var cosmosCertPath = CosmosCertificateDirectory;
 
                 Directory.CreateDirectory(azuriteDataPath);
                 Directory.CreateDirectory(cosmosCertPath);

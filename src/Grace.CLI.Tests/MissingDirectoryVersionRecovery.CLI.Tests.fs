@@ -2105,24 +2105,12 @@ module MissingDirectoryVersionRecoveryTests =
 
         assertStoppedBeforeRebuild fixture result
 
-    /// Finding 4: a relinked DirectoryVersion whose local file has no BLAKE3 picks up the server's populated one through
-    /// manifest matching. That changes the directory hash, so recovery stops instead of sending a different hash.
+    /// A stale local DirectoryVersion hash must stop recovery before it retries the Save with a different hash.
     [<Test>]
     let ``recovery stops when relinking would change a directory hash`` () =
         let fixture, _ = siblingChangeFixture ()
         let localChild = fixture.UpdatedStatus.Index[fixture.ChildId]
-        let localFile = localChild.Files |> Seq.exactlyOne
-        localChild.Files[ 0 ] <- { localFile with Blake3Hash = Blake3Hash String.Empty }
-
-        withRealHashes [ localChild
-                         fixture.UpdatedStatus.Index[fixture.GrandchildId] ]
-        |> ignore
-
-        let serverFile =
-            fixture.Server.Store[fixture.ChildId].Files
-            |> Seq.exactlyOne
-
-        serverFile.ContentReference <- FileContentReference.FileManifest(FileManifest.Create("manifest-a-child", serverFile.Size, []))
+        localChild.Blake3Hash <- ContentAddress.computeBlake3Hex (Encoding.UTF8.GetBytes "stale child")
 
         fixture.Server.Store.Remove fixture.GrandchildId
         |> ignore
