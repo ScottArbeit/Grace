@@ -102,7 +102,7 @@ module RebaseTests =
         try
             Console.SetOut writer
             setAnsiConsoleOutput writer
-            let exitCode = GraceCommand.main arguments
+            let exitCode = TestUserDirectory.runMain arguments
             exitCode, writer.ToString()
         finally
             Console.SetOut originalOut
@@ -664,6 +664,8 @@ module RebaseTests =
             config.BranchId <- Guid.NewGuid()
             config.BranchName <- "child"
             config.RepositoryName <- "synthetic"
+            // Capture checks the configured provider before calling the in-memory upload operations.
+            config.ObjectStorageProvider <- ObjectStorageProvider.AzureBlobStorage
             saveConfigFile (Path.Combine(grace, Constants.GraceConfigFileName)) config
             resetConfiguration ()
             let cfg = Current()

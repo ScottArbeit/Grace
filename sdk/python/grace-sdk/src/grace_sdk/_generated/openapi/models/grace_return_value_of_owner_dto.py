@@ -18,22 +18,23 @@ import pprint
 import re  # noqa: F401
 import json
 
+from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
-from typing import Any, ClassVar, Dict, List, Optional
-from uuid import UUID
+from typing import Any, ClassVar, Dict, List
+from grace_sdk._generated.openapi.models.owner_dto import OwnerDto
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
 
-class OwnerParameters(BaseModel):
+class GraceReturnValueOfOwnerDto(BaseModel):
     """
-    OwnerParameters
+    GraceReturnValueOfOwnerDto
     """ # noqa: E501
-    correlation_id: Optional[StrictStr] = Field(default=None, description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.", alias="CorrelationId")
-    principal: Optional[StrictStr] = Field(default=None, description="The entity on whose behalf the action is being performed.", alias="Principal")
-    owner_id: Optional[UUID] = Field(default=None, alias="OwnerId")
-    owner_name: Optional[StrictStr] = Field(default=None, alias="OwnerName")
-    __properties: ClassVar[List[str]] = ["CorrelationId", "Principal", "OwnerId", "OwnerName"]
+    return_value: OwnerDto = Field(alias="ReturnValue")
+    event_time: datetime = Field(alias="EventTime")
+    correlation_id: StrictStr = Field(alias="CorrelationId")
+    properties: Dict[str, Any] = Field(alias="Properties")
+    __properties: ClassVar[List[str]] = ["ReturnValue", "EventTime", "CorrelationId", "Properties"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -53,7 +54,7 @@ class OwnerParameters(BaseModel):
 
     @classmethod
     def from_json(cls, json_str: str) -> Optional[Self]:
-        """Create an instance of OwnerParameters from a JSON string"""
+        """Create an instance of GraceReturnValueOfOwnerDto from a JSON string"""
         return cls.from_dict(json.loads(json_str))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -74,11 +75,14 @@ class OwnerParameters(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # override the default output from pydantic by calling `to_dict()` of return_value
+        if self.return_value:
+            _dict['ReturnValue'] = self.return_value.to_dict()
         return _dict
 
     @classmethod
     def from_dict(cls, obj: Optional[Dict[str, Any]]) -> Optional[Self]:
-        """Create an instance of OwnerParameters from a dict"""
+        """Create an instance of GraceReturnValueOfOwnerDto from a dict"""
         if obj is None:
             return None
 
@@ -86,9 +90,9 @@ class OwnerParameters(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
+            "ReturnValue": OwnerDto.from_dict(obj["ReturnValue"]) if obj.get("ReturnValue") is not None else None,
+            "EventTime": obj.get("EventTime"),
             "CorrelationId": obj.get("CorrelationId"),
-            "Principal": obj.get("Principal"),
-            "OwnerId": obj.get("OwnerId"),
-            "OwnerName": obj.get("OwnerName")
+            "Properties": obj.get("Properties")
         })
         return _obj

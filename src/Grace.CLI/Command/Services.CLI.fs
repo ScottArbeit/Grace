@@ -2031,10 +2031,35 @@ module Services =
                 return! wholeFileDownload parameters fileVersion correlationId
         }
 
-    /// Downloads the files that are missing from the object cache, a limited number at a time and without holding a thread while
-    /// a download waits. After the first failure no more downloads start. The running ones finish before this returns, so nothing
-    /// writes to the object cache afterwards, and the files that did arrive are kept for a retry.
-    let internal downloadFilesFromObjectStorageWithClients
+    /// Check size first. Watch and scanned files need both recorded hashes, which share one read of the cached bytes.
+    let private checkObjectCacheContent requireBothHashes (fileVersion: LocalFileVersion) =
+        task {
+            let cachedFile = FileInfo(fileVersion.FullObjectPath)
+
+            if not cachedFile.Exists || cachedFile.Length <> fileVersion.Size then
+                return false
+            else
+                use stream = cachedFile.Open(fileStreamOptionsRead)
+
+                if requireBothHashes then
+                    let! sha256Hash, blake3Hash = computeHashesForFile stream fileVersion.RelativePath
+
+                    return sha256Hash = fileVersion.Sha256Hash && blake3Hash = fileVersion.Blake3Hash
+                else
+                    let! hash = computeBlake3ForFile stream
+                    return String.Equals(hash, fileVersion.Blake3Hash, StringComparison.OrdinalIgnoreCase)
+        }
+
+    /// A final cache name can still contain bytes left by an interrupted download from an older client.
+    let isFileInObjectCache (fileVersion: LocalFileVersion) = checkObjectCacheContent false fileVersion
+
+    /// Name the configured provider so the caller can diagnose a refused transfer.
+    let internal unsupportedStorageMessage (provider: ObjectStorageProvider) = $"Grace cannot transfer files with object storage provider {provider}."
+
+    /// Check the cache before requiring a provider. Leave a damaged file in place until a completed download replaces it.
+    /// After the first failure no more downloads start. The running ones finish before this returns.
+    let internal downloadFilesFromObjectStorageCore
+        (requireBothHashes: bool)
         (manifestDownload: ManifestDownload.ManifestDownloadRequest -> Task<GraceResult<ManifestDownload.ManifestDownloadResult>>)
         (wholeFileDownload: GetDownloadUriParameters -> FileVersion -> string -> Task<GraceResult<string>>)
         (getDownloadUriParameters: GetDownloadUriParameters)
@@ -2042,57 +2067,71 @@ module Services =
         (correlationId: string)
         =
         task {
-            match Current().ObjectStorageProvider with
-            | ObjectStorageProvider.Unknown -> return Ok()
-            | AzureBlobStorage ->
-                let missingFiles =
-                    files.ToArray()
-                    // A folder replaced by a file with the same name lists that file twice. Two downloads must not save to one path.
-                    |> Array.distinctBy (fun f -> f.LocalFileVersion.FullObjectPath)
-                    |> Array.where (fun f -> not <| File.Exists(f.LocalFileVersion.FullObjectPath))
+            let provider = Current().ObjectStorageProvider
 
-                let errors = ConcurrentQueue<struct (RelativePath * GraceError)>()
+            // A folder replaced by a file with the same name lists that file twice. Only one worker may write to each path.
+            let distinctFiles =
+                files.ToArray()
+                |> Array.distinctBy (fun file -> file.LocalFileVersion.FullObjectPath)
 
-                /// Downloads one file and records its failure, unless another download has already failed.
-                let downloadUnlessFailed (downloadFile: ObjectStorageDownloadFile) =
-                    task {
-                        if errors.IsEmpty then
-                            let relativePath = downloadFile.LocalFileVersion.RelativePath
+            let errors = ConcurrentQueue<struct (RelativePath * GraceError)>()
+            let checkCache = if requireBothHashes then checkObjectCacheContent true else isFileInObjectCache
 
-                            try
-                                match! downloadFileToObjectCache manifestDownload wholeFileDownload getDownloadUriParameters downloadFile correlationId with
-                                | Ok _ -> ()
-                                | Error error -> errors.Enqueue(struct (relativePath, error))
-                            with ex ->
-                                errors.Enqueue(struct (relativePath, GraceError.Create $"{ExceptionResponse.Create ex}" correlationId))
-                    }
+            /// Downloads one file and records its failure, unless another download has already failed.
+            let downloadUnlessFailed (downloadFile: ObjectStorageDownloadFile) =
+                task {
+                    if errors.IsEmpty then
+                        let relativePath = downloadFile.LocalFileVersion.RelativePath
 
-                do!
-                    Parallel.ForEachAsync(
-                        missingFiles,
-                        ParallelOptions(MaxDegreeOfParallelism = MaximumConcurrentDownloads),
-                        fun downloadFile _ -> ValueTask(downloadUnlessFailed downloadFile :> Task)
-                    )
+                        try
+                            // Watch needs both recorded hashes. Check a hit once, and check a replacement only after publication.
+                            let! cached = checkCache downloadFile.LocalFileVersion
 
-                if errors.IsEmpty then
-                    return Ok()
-                else
-                    let sb = stringBuilderPool.Get()
+                            if not cached && errors.IsEmpty then
+                                match provider with
+                                | AzureBlobStorage ->
+                                    match! downloadFileToObjectCache manifestDownload wholeFileDownload getDownloadUriParameters downloadFile correlationId with
+                                    | Ok _ when requireBothHashes ->
+                                        let! valid = checkCache downloadFile.LocalFileVersion
 
-                    try
-                        sb.Append($"Some files could not be downloaded from object storage.{Environment.NewLine}")
+                                        if not valid then
+                                            let error = GraceError.Create $"Object-cache content is missing or corrupt for {relativePath}." correlationId
+                                            errors.Enqueue(struct (relativePath, error))
+                                    | Ok _ -> ()
+                                    | Error error -> errors.Enqueue(struct (relativePath, error))
+                                | _ -> errors.Enqueue(struct (relativePath, GraceError.Create (unsupportedStorageMessage provider) correlationId))
+                        with ex ->
+                            errors.Enqueue(struct (relativePath, GraceError.Create $"{ExceptionResponse.Create ex}" correlationId))
+                }
+
+            do!
+                Parallel.ForEachAsync(
+                    distinctFiles,
+                    ParallelOptions(MaxDegreeOfParallelism = MaximumConcurrentDownloads),
+                    fun downloadFile _ -> ValueTask(downloadUnlessFailed downloadFile :> Task)
+                )
+
+            if errors.IsEmpty then
+                return Ok()
+            else
+                let sb = stringBuilderPool.Get()
+
+                try
+                    sb.Append($"Some files could not be downloaded from object storage.{Environment.NewLine}")
+                    |> ignore
+
+                    for struct (relativePath, error) in errors do
+                        sb.AppendLine($"{relativePath}: {error.Error}{Environment.NewLine}{serialize error.Properties}")
                         |> ignore
 
-                        for struct (relativePath, error) in errors do
-                            sb.AppendLine($"{relativePath}: {error.Error}{Environment.NewLine}{serialize error.Properties}")
-                            |> ignore
-
-                        return Error(sb.ToString())
-                    finally
-                        stringBuilderPool.Return(sb) |> ignore
-            | AWSS3 -> return Ok()
-            | GoogleCloudStorage -> return Ok()
+                    return Error(sb.ToString())
+                finally
+                    stringBuilderPool.Return(sb) |> ignore
         }
+
+    /// Ordinary downloads rely on the client's publication check for newly downloaded bytes.
+    let internal downloadFilesFromObjectStorageWithClients manifestDownload wholeFileDownload parameters files correlationId =
+        downloadFilesFromObjectStorageCore false manifestDownload wholeFileDownload parameters files correlationId
 
     /// Downloads files from object storage that aren't already present in the local object cache.
     let downloadFilesFromObjectStorage (getDownloadUriParameters: GetDownloadUriParameters) (files: IEnumerable<LocalFileVersion>) (correlationId: string) =
@@ -2198,15 +2237,9 @@ module Services =
     /// Uploads whole files to the configured object storage, asking `stillAllowed` before each blob write.
     let private uploadWholeFilesToObjectStorageWhile (stillAllowed: unit -> bool) (parameters: GetUploadMetadataForFilesParameters) =
         match Current().ObjectStorageProvider with
-        | ObjectStorageProvider.Unknown -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
         | AzureBlobStorage ->
             uploadWholeFilesToAzureBlobStorageWithClients stillAllowed Storage.GetUploadMetadataForFiles Storage.SaveFileToObjectStorage parameters
-        | AWSS3 -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
-        | GoogleCloudStorage -> Task.FromResult(Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) parameters.CorrelationId))
-
-    /// Reads upload whole files to object storage data needed by the command workflow without changing remote state.
-    let private uploadWholeFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
-        uploadWholeFilesToObjectStorageWhile (fun () -> true) parameters
+        | provider -> Task.FromResult(Error(GraceError.Create (unsupportedStorageMessage provider) parameters.CorrelationId))
 
     /// Carries the parsed values consumed by the copy storage command handler.
     let private copyStorageParameters (source: GetUploadMetadataForFilesParameters) (fileVersions: FileVersion array) =
@@ -2342,13 +2375,18 @@ module Services =
         (wholeFileUpload: (unit -> bool) -> GetUploadMetadataForFilesParameters -> Task<GraceResult<FileVersion array>>)
         (parameters: GetUploadMetadataForFilesParameters)
         =
-        let manifestClient = guardManifestUploadClient stillAllowed manifestClient
+        let provider = Current().ObjectStorageProvider
 
-        uploadFilesToObjectStorageWithClientsWhile
-            stillAllowed
-            (fun fileVersion -> ManifestUpload.uploadFileWithClient manifestClient (createManifestUploadRequest parameters fileVersion))
-            (wholeFileUpload stillAllowed)
-            parameters
+        if parameters.FileVersions.Length > 0 && provider <> AzureBlobStorage then
+            Task.FromResult(Error(GraceError.Create (unsupportedStorageMessage provider) parameters.CorrelationId))
+        else
+            let manifestClient = guardManifestUploadClient stillAllowed manifestClient
+
+            uploadFilesToObjectStorageWithClientsWhile
+                stillAllowed
+                (fun fileVersion -> ManifestUpload.uploadFileWithClient manifestClient (createManifestUploadRequest parameters fileVersion))
+                (wholeFileUpload stillAllowed)
+                parameters
 
     /// Uploads new or changed files to object storage while `stillAllowed` holds, checking it in the CLI before each
     /// SDK call that uploads a file or writes a blob or manifest step.
@@ -2356,11 +2394,7 @@ module Services =
         uploadFilesToObjectStorageWithStorageClientsWhile stillAllowed ManifestUpload.serverClient uploadWholeFilesToObjectStorageWhile parameters
 
     /// Uploads all new or changed files from a directory to object storage.
-    let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) =
-        uploadFilesToObjectStorageWithClients
-            (fun fileVersion -> ManifestUpload.uploadFile (createManifestUploadRequest parameters fileVersion))
-            uploadWholeFilesToObjectStorage
-            parameters
+    let uploadFilesToObjectStorage (parameters: GetUploadMetadataForFilesParameters) = uploadFilesToObjectStorageWhile (fun () -> true) parameters
 
     /// Reads uploaded file version identity data needed by the command workflow without changing remote state.
     let private uploadedFileVersionIdentity (fileVersion: FileVersion) = (fileVersion.RelativePath, fileVersion.Sha256Hash, fileVersion.Blake3Hash)
@@ -4446,9 +4480,6 @@ module Services =
             return claim.Claimed
         }
 
-    /// Checks if a file already exists in the object cache.
-    let isFileInObjectCache (fileVersion: LocalFileVersion) = task { return File.Exists(fileVersion.FullObjectPath) }
-
     /// Combines fetched and local DirectoryVersions, keeping only those reachable from the selected root.
     let updateGraceStatusWithNewDirectoryVersionsFromServer
         (graceStatus: GraceStatus)
@@ -4676,12 +4707,7 @@ module Services =
                             logToAnsiConsole Colors.Verbose $"Downloaded {fileVersion.FullObjectPath} from the object storage provider."
 
                             ()
-                        | Error error ->
-                            logToAnsiConsole
-                                Colors.Error
-                                $"An error occurred while downloading a file from the object storage provider. CorrelationId: {correlationId}."
-
-                            logToAnsiConsole Colors.Error $"{error}"
+                        | Error error -> invalidOp error
 
                     if existingFileOnDisk.Exists then
                         // Need to compare existing file to new version from the object cache.
@@ -5314,6 +5340,12 @@ module Services =
                     .Select(fun relativePath -> relativePath.Value)
             //logToAnsiConsole Colors.Verbose $"relativePathsOfUpdatedFiles: {serialize relativePathsOfUpdatedFiles}"
 
+            // Save and Diff stage the files before they ask for upload URLs. Refuse before the first cache write.
+            let provider = Current().ObjectStorageProvider
+
+            if provider <> AzureBlobStorage && relativePathsOfUpdatedFiles.Any() then
+                invalidOp (unsupportedStorageMessage provider)
+
             // Create new LocalFileVersion instances for each updated file.
             let increment =
                 match progressTask with
@@ -5348,35 +5380,20 @@ module Services =
             return newFileVersions
         }
 
-    /// Checks that the object cache holds a file with this version's size and hash. A file with the right name can still have the wrong bytes,
-    /// because an older client could be stopped partway through writing it.
-    let private objectCacheHasContent (fileVersion: LocalFileVersion) =
-        task {
-            try
-                let cachedFile = FileInfo(getLocalObjectCachePathForFileVersion fileVersion.ToFileVersion)
-
-                if not cachedFile.Exists || cachedFile.Length <> fileVersion.Size then
-                    return false
-                else
-                    use stream = cachedFile.Open(fileStreamOptionsRead)
-                    let! sha256Hash, blake3Hash = computeHashesForFile stream fileVersion.RelativePath
-
-                    return
-                        Sha256Hash $"{sha256Hash}" = fileVersion.Sha256Hash
-                        && (String.IsNullOrWhiteSpace fileVersion.Blake3Hash
-                            || Blake3Hash $"{blake3Hash}" = fileVersion.Blake3Hash)
-            with
-            // The caller then tries to copy the working file, which reports the path and the reason if this file still can't be opened.
-            | :? IOException
-            | :? UnauthorizedAccessException -> return false
-        }
-
     /// Makes one file's recorded bytes available in the local object cache. Uses the cached file when its content matches.
     /// Otherwise copies the working-tree file in, and only accepts it when its SHA-256 and BLAKE3 hashes match the recorded
     /// file, so the cache never holds other bytes under the recorded name.
     let ensureLocalFileContentInObjectCache (fileVersion: LocalFileVersion) =
         task {
-            let! hasContent = objectCacheHasContent fileVersion
+            let! hasContent =
+                task {
+                    try
+                        return! checkObjectCacheContent true fileVersion
+                    with
+                    // Try the working file if the cached copy can't be read.
+                    | :? IOException
+                    | :? UnauthorizedAccessException -> return false
+                }
 
             if hasContent then
                 return true

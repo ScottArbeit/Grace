@@ -21,18 +21,19 @@ import json
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List
+from grace_sdk._generated.openapi.models.cache_artifact_grant_validation_key import CacheArtifactGrantValidationKey
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
 
-class OwnerCommandReturnValue(BaseModel):
+class GraceReturnValueOfCacheArtifactGrantValidationKey(BaseModel):
     """
-    Grace response envelope returned by owner command endpoints.
+    GraceReturnValueOfCacheArtifactGrantValidationKey
     """ # noqa: E501
-    return_value: StrictStr = Field(alias="ReturnValue")
+    return_value: CacheArtifactGrantValidationKey = Field(alias="ReturnValue")
     event_time: datetime = Field(alias="EventTime")
-    correlation_id: StrictStr = Field(description="Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header, which correlates the HTTP request/response exchange.", alias="CorrelationId")
-    properties: Dict[str, StrictStr] = Field(alias="Properties")
+    correlation_id: StrictStr = Field(alias="CorrelationId")
+    properties: Dict[str, Any] = Field(alias="Properties")
     __properties: ClassVar[List[str]] = ["ReturnValue", "EventTime", "CorrelationId", "Properties"]
 
     model_config = ConfigDict(
@@ -53,7 +54,7 @@ class OwnerCommandReturnValue(BaseModel):
 
     @classmethod
     def from_json(cls, json_str: str) -> Optional[Self]:
-        """Create an instance of OwnerCommandReturnValue from a JSON string"""
+        """Create an instance of GraceReturnValueOfCacheArtifactGrantValidationKey from a JSON string"""
         return cls.from_dict(json.loads(json_str))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -74,11 +75,14 @@ class OwnerCommandReturnValue(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # override the default output from pydantic by calling `to_dict()` of return_value
+        if self.return_value:
+            _dict['ReturnValue'] = self.return_value.to_dict()
         return _dict
 
     @classmethod
     def from_dict(cls, obj: Optional[Dict[str, Any]]) -> Optional[Self]:
-        """Create an instance of OwnerCommandReturnValue from a dict"""
+        """Create an instance of GraceReturnValueOfCacheArtifactGrantValidationKey from a dict"""
         if obj is None:
             return None
 
@@ -86,7 +90,7 @@ class OwnerCommandReturnValue(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
-            "ReturnValue": obj.get("ReturnValue"),
+            "ReturnValue": CacheArtifactGrantValidationKey.from_dict(obj["ReturnValue"]) if obj.get("ReturnValue") is not None else None,
             "EventTime": obj.get("EventTime"),
             "CorrelationId": obj.get("CorrelationId"),
             "Properties": obj.get("Properties")

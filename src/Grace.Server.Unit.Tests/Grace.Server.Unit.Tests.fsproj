@@ -137,6 +137,7 @@
     <Compile Include="DirectoryVersion.Notification.Actor.Tests.fs" />
     <Compile Include="Branch.HiddenCommand.Routes.Tests.fs" />
     <Compile Include="Branch.PromotionMode.Routes.Tests.fs" />
+    <Compile Include="Branch.AnnotateHistory.Tests.fs" />
     <Compile Include="SavePermission.Actor.Tests.fs" />
     <Compile Include="Branch.MarkForRecompute.Silo.Tests.fs" />
     <Compile Include="Branch.Relationship.Silo.Tests.fs" />
@@ -197,4 +198,8 @@
     <PackageReference Update="FSharp.Core" Version="11.0.102" />
   </ItemGroup>
 
+  <!-- Block repository discovery before NUnit loads fixtures. These hosts never install the CLI startup hook. -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Grace.Tests.RepositorySearchRoot" Value="none" />
+  </ItemGroup>
 </Project>

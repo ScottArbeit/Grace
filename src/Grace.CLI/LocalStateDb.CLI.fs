@@ -2998,8 +2998,27 @@ module LocalStateDb =
                     return UnreadableLocalStateDatabase(file.Length, file.LastWriteTimeUtc)
         }
 
+    /// Copies only changed files from the just-written Branch status, retaining cached files for other DirectoryVersions.
+    let private syncSwitchCacheFiles (connection: SqliteConnection) (directoryVersionId: string) =
+        let columns =
+            "directory_version_id, relative_path, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference"
+
+        executeNonQueryWithParams
+            connection
+            $"""
+            DELETE FROM object_cache_directory_files
+            WHERE directory_version_id = $directory_version_id
+              AND relative_path NOT IN (SELECT relative_path FROM status_files WHERE directory_version_id = $directory_version_id);
+
+            INSERT OR REPLACE INTO object_cache_directory_files ({columns})
+            SELECT {columns} FROM status_files WHERE directory_version_id = $directory_version_id
+            EXCEPT
+            SELECT {columns} FROM object_cache_directory_files WHERE directory_version_id = $directory_version_id;
+            """
+            (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
+
     /// Applies object-cache directory metadata through the caller's already-open SQLite transaction.
-    let private upsertObjectCacheRows (connection: SqliteConnection) (directoriesToUpsert: LocalDirectoryVersion array) =
+    let private upsertObjectCacheRows (connection: SqliteConnection) (directoriesToUpsert: LocalDirectoryVersion array) (switchIndex: GraceIndex option) =
         let knownDirectoryIds = HashSet<string>(StringComparer.OrdinalIgnoreCase)
 
         use knownDirectoryIdsCommand = connection.CreateCommand()
@@ -3047,10 +3066,24 @@ module LocalStateDb =
                 "DELETE FROM object_cache_directory_children WHERE parent_directory_version_id = $directory_version_id;"
                 (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
 
-            executeNonQueryWithParams
-                connection
-                "DELETE FROM object_cache_directory_files WHERE directory_version_id = $directory_version_id;"
-                (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
+            // A separate cache copy may have different write times from the verified status.
+            let mutable current = Unchecked.defaultof<LocalDirectoryVersion>
+
+            let filesToInsert =
+                match switchIndex with
+                | Some index when
+                    index.TryGetValue(directory.DirectoryVersionId, &current)
+                    && obj.ReferenceEquals(current, directory)
+                    ->
+                    syncSwitchCacheFiles connection directoryVersionId
+                    Seq.empty
+                | _ ->
+                    executeNonQueryWithParams
+                        connection
+                        "DELETE FROM object_cache_directory_files WHERE directory_version_id = $directory_version_id;"
+                        (fun parameters -> parameters.AddWithValue("$directory_version_id", directoryVersionId) |> ignore)
+
+                    directory.Files :> seq<LocalFileVersion>
 
             directory.Directories
             |> Seq.iteri (fun ordinal childDirectoryVersionId ->
@@ -3071,7 +3104,7 @@ module LocalStateDb =
 
                         parameters.AddWithValue("$ordinal", ordinal) |> ignore))
 
-            directory.Files
+            filesToInsert
             |> Seq.iter (fun file ->
                 executeNonQueryWithParams
                     connection
@@ -3190,6 +3223,47 @@ module LocalStateDb =
             | _ -> invalidArg (nameof completionDetails) "Connect completion details must exactly match its target, initial cursor, and local-root scope."
         | _ -> invalidArg (nameof completionDetails) "Working Directory Update completion details must match the operation caller."
 
+    /// Stages the same rows as a full replacement. The connection stores temporary tables in memory.
+    let private prepareSwitchStatus (connection: SqliteConnection) =
+        executeNonQuery
+            connection
+            """
+            CREATE TEMP TABLE switch_directories AS SELECT * FROM status_directories LIMIT 0;
+            CREATE UNIQUE INDEX switch_directory_path ON switch_directories(relative_path);
+            CREATE TEMP TABLE switch_files AS SELECT * FROM status_files LIMIT 0;
+            CREATE UNIQUE INDEX switch_file_path ON switch_files(relative_path);
+            """
+
+    /// Removes obsolete IDs first so SQLite cascades their files and frees the unique IDs for renamed paths.
+    /// A metadata change on a retained ID must update the row in place. REPLACE would delete its files.
+    let private applySwitchStatus (connection: SqliteConnection) =
+        executeNonQuery
+            connection
+            """
+            DELETE FROM status_directories WHERE NOT EXISTS (
+                SELECT 1 FROM switch_directories AS s
+                WHERE s.relative_path = status_directories.relative_path
+                  AND s.directory_version_id = status_directories.directory_version_id
+            );
+            DELETE FROM status_files WHERE relative_path NOT IN (SELECT relative_path FROM switch_files);
+
+            INSERT INTO status_directories
+            SELECT * FROM (SELECT * FROM switch_directories EXCEPT SELECT * FROM status_directories) WHERE true
+            ON CONFLICT(relative_path) DO UPDATE SET
+                parent_path = excluded.parent_path,
+                sha256_hash = excluded.sha256_hash,
+                blake3_hash = excluded.blake3_hash,
+                size_bytes = excluded.size_bytes,
+                created_at_unix_ticks = excluded.created_at_unix_ticks,
+                last_write_time_utc_ticks = excluded.last_write_time_utc_ticks;
+
+            INSERT OR REPLACE INTO status_files
+            SELECT * FROM switch_files EXCEPT SELECT * FROM status_files;
+
+            DROP TABLE switch_directories;
+            DROP TABLE switch_files;
+            """
+
     /// Coordinates local SQLite state for replace status snapshot, including Grace status, object cache, or watch metadata.
     let private replaceStatusSnapshotWithRevisionCore
         (dbPath: string)
@@ -3269,14 +3343,23 @@ module LocalStateDb =
                                     invalidOp "Local status changed after Grace Doctor captured its repair baseline."
                             | None -> ()
 
-                            executeNonQuery connection "DELETE FROM status_directories;"
-                            executeNonQuery connection "DELETE FROM status_files;"
+                            let directoryTable, fileTable, switchIndex =
+                                match completion with
+                                | Some(_, _, BranchFinalization _)
+                                | Some(_, _, BranchDirectoryVersionFinalization _) ->
+                                    prepareSwitchStatus connection
+                                    "switch_directories", "switch_files", Some graceStatus.Index
+                                | _ ->
+                                    executeNonQuery connection "DELETE FROM status_directories;"
+                                    executeNonQuery connection "DELETE FROM status_files;"
+                                    "status_directories", "status_files", None
+
                             setStatusMeta connection graceStatus
 
                             use directoryCommand = connection.CreateCommand()
 
                             directoryCommand.CommandText <-
-                                "INSERT OR REPLACE INTO status_directories (relative_path, parent_path, directory_version_id, sha256_hash, blake3_hash, size_bytes, created_at_unix_ticks, last_write_time_utc_ticks) VALUES ($relative_path, $parent_path, $directory_version_id, $sha256_hash, $blake3_hash, $size_bytes, $created_at, $last_write);"
+                                $"INSERT OR REPLACE INTO {directoryTable} (relative_path, parent_path, directory_version_id, sha256_hash, blake3_hash, size_bytes, created_at_unix_ticks, last_write_time_utc_ticks) VALUES ($relative_path, $parent_path, $directory_version_id, $sha256_hash, $blake3_hash, $size_bytes, $created_at, $last_write);"
 
                             directoryCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
@@ -3298,7 +3381,7 @@ module LocalStateDb =
                             use fileCommand = connection.CreateCommand()
 
                             fileCommand.CommandText <-
-                                "INSERT OR REPLACE INTO status_files (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference);"
+                                $"INSERT OR REPLACE INTO {fileTable} (relative_path, directory_path, directory_version_id, sha256_hash, blake3_hash, is_binary, size_bytes, created_at_unix_ticks, uploaded_to_object_storage, last_write_time_utc_ticks, saved_content_reference) VALUES ($relative_path, $directory_path, $directory_version_id, $sha256_hash, $blake3_hash, $is_binary, $size_bytes, $created_at, $uploaded, $last_write, $reference);"
 
                             fileCommand.Parameters.Add("$relative_path", SqliteType.Text) |> ignore
 
@@ -3359,7 +3442,10 @@ module LocalStateDb =
                                     fileCommand.Parameters["$last_write"].Value <- file.LastWriteTimeUtc.Ticks
                                     fileCommand.ExecuteNonQuery() |> ignore))
 
-                            upsertObjectCacheRows connection objectCacheDirectories
+                            if switchIndex.IsSome then
+                                applySwitchStatus connection
+
+                            upsertObjectCacheRows connection objectCacheDirectories switchIndex
 
                             match boundary with
                             | Some boundary ->
@@ -4129,7 +4215,7 @@ module LocalStateDb =
                         executeNonQuery connection "BEGIN IMMEDIATE;"
 
                         try
-                            upsertObjectCacheRows connection directoriesToUpsert
+                            upsertObjectCacheRows connection directoriesToUpsert None
                             executeNonQuery connection "COMMIT;"
                         with ex ->
                             rollbackAfterFailure connection
