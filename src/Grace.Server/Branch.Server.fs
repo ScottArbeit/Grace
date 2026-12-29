@@ -2027,15 +2027,26 @@ module Branch =
             return buckets :> IReadOnlyDictionary<ReferenceType, Reference.ReferenceDto>
         }
 
-    /// Applies hidden-as-missing behavior to direct reference lookups after loading the reference's owning branch.
+    /// Applies hidden-as-missing behavior to direct reference lookups after loading the reference's owning branch. The
+    /// route checked BranchRead only on the Branch the request names, so a Reference on another Branch needs it there too.
     let private getObservableReferenceOrDefault (context: HttpContext) (referenceDto: Reference.ReferenceDto) =
         task {
             if referenceDto.ReferenceId = ReferenceId.Empty then
                 return Reference.ReferenceDto.Default
             else
                 let! branchDto = loadReferenceBranch referenceDto (getCorrelationId context)
-                let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
-                return if isObservable then referenceDto else Reference.ReferenceDto.Default
+
+                let! canReadBranch =
+                    if referenceDto.BranchId = (getGraceIds context).BranchId then
+                        Task.FromResult true
+                    else
+                        BranchAudience.hasBranchRead context branchDto
+
+                if not canReadBranch then
+                    return Reference.ReferenceDto.Default
+                else
+                    let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
+                    return if isObservable then referenceDto else Reference.ReferenceDto.Default
         }
 
     /// Checks whether a directory version satisfies the caller's optional SHA-256 and BLAKE3 prefix evidence.
@@ -3752,7 +3763,9 @@ module Branch =
                             (GraceError.CreateWithException ex String.Empty (getCorrelationId context))
             }
 
-    /// Gets details about the parent branch of the provided branch.
+    /// Gets details about the parent branch of the provided branch. The caller needs BranchRead on the parent too. The named
+    /// Branch already gives its parent's BranchId, so a refusal says which permission is missing. It reads the same whether
+    /// the parent is hidden or the grant is missing.
     let GetParentBranch: HttpHandler =
         fun (next: HttpFunc) (context: HttpContext) ->
             task {
@@ -3772,7 +3785,23 @@ module Branch =
                                 let branchActorProxy = Branch.CreateActorProxy graceIds.BranchId graceIds.RepositoryId correlationId
                                 let! parentBranch = branchActorProxy.GetParentBranch correlationId
 
+                                let! canReadParent =
+                                    task {
+                                        match parentBranch with
+                                        | None -> return false
+                                        | Some parentBranchDto ->
+                                            match! BranchAudience.hasBranchRead context parentBranchDto with
+                                            | false -> return false
+                                            | true -> return! BranchAudience.canObserveBranch context parentBranchDto
+                                    }
+
                                 match parentBranch with
+                                | Some _ when not canReadParent ->
+                                    return!
+                                        context
+                                        |> returnResult
+                                            StatusCodes.Status403Forbidden
+                                            (GraceError.Create "You don't have permission to read this Branch's parent Branch." correlationId)
                                 | Some parentBranchDto ->
                                     return!
                                         context
@@ -5144,14 +5173,10 @@ module Branch =
             then
                 let referenceActorProxy = Reference.CreateActorProxy referenceGuid repositoryIdResolved correlationId
                 let! referenceDto = referenceActorProxy.Get correlationId
+                let! referenceDto = getObservableReferenceOrDefault context referenceDto
 
                 if referenceDto.ReferenceId <> ReferenceId.Empty then
-                    let branchActorProxy = Branch.CreateActorProxy referenceDto.BranchId referenceDto.RepositoryId correlationId
-                    let! branchDto = branchActorProxy.Get correlationId
-                    let! isObservable = BranchAudience.canObserveReferenceInBranch context branchDto referenceDto
-
-                    if isObservable then
-                        parameters.BranchId <- $"{referenceDto.BranchId}"
+                    parameters.BranchId <- $"{referenceDto.BranchId}"
         }
 
     /// Implements update parameters for repository id option for the server request pipeline.
