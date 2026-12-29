@@ -118,12 +118,7 @@ module Orleans =
                     task {
                         let! scope = scopes.GetPartitionKey(grainType, grainId)
 
-                        let values =
-                            [|
-                                scope
-                                grainType
-                                grainId.Key.ToString()
-                            |]
+                        let values = [| scope; grainType; grainId.Key.ToString() |]
 
                         return Cosmos.CosmosDocumentKey(ids.GetId(grainType, grainId), values)
                     }
@@ -148,7 +143,7 @@ module Orleans =
                     task {
                         let repository = getRepositoryId ()
                         let id = ids.Id grain
-                        let events = unbox<List<BranchEvent>> (box state.State)
+                        let events = unbox<List<BranchEvent>>(box state.State)
                         let document = envelope repository grain id events
                         let! version = write repository grain id state.ETag document
                         state.ETag <- version
@@ -166,7 +161,7 @@ module Orleans =
                         require (not (String.IsNullOrWhiteSpace state.ETag))
                         let! version = write repository grain id state.ETag (envelope repository grain id null)
                         state.ETag <- version
-                        state.State <- unbox<'T> (box (List<BranchEvent>()))
+                        state.State <- unbox<'T>(box (List<BranchEvent>()))
                         state.RecordExists <- false
                     }
                     :> Task
@@ -182,11 +177,9 @@ module Orleans =
             silo.Services.AddKeyedSingleton<Cosmos.IDocumentIdProvider, GraceDocumentIdProvider>(cosmosStorage)
             |> ignore
 
-            silo.Services.AddSingleton<IDocumentIds, BranchDocumentIds>()
-            |> ignore
+            silo.Services.AddSingleton<IDocumentIds, BranchDocumentIds>() |> ignore
 
-            silo.Services.AddSingleton<IStore, CosmosStore>()
-            |> ignore
+            silo.Services.AddSingleton<IStore, CosmosStore>() |> ignore
 
             Grace.Actors.RetireOnFailedSave.addStorage silo.Services Constants.GraceActorStorage Constants.backoffWithJitter (fun services ->
                 BranchStorage(services.GetRequiredKeyedService<Storage.IGrainStorage> cosmosStorage, services.GetRequiredService<IDocumentIds>()))
@@ -241,8 +234,7 @@ module Orleans =
                     try
                         // Invoke the grain method.
                         do! context.Invoke()
-                    with
-                    | ex ->
+                    with ex ->
                         // Log the exception if it occurs during the grain method invocation.
                         let duration_ms = getDurationRightAligned_ms actorStartTime
 
