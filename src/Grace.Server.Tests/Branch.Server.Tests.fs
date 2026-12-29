@@ -4400,15 +4400,7 @@ type BranchServer() =
                                     invalidOp "forced repository initialization publication failure")
 
                             let initExitCode, initOutput =
-                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout
-                                    [|
-                                        "repository"
-                                        "init"
-                                        "--directory"
-                                        repositoryConfiguration.RootDirectory
-                                        "--output"
-                                        outputMode
-                                    |]
+                                BranchServerTestHelpers.runGraceCommandWithCapturedStdout [| "repository"; "init"; "--output"; outputMode |]
 
                             Grace.CLI.Command.Repository.resetBeforeRepositoryInitializationSaveForTests ()
 
