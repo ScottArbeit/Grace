@@ -50,12 +50,12 @@ module private ReviewIntegrationHelpers =
             use document = JsonDocument.Parse(body)
             let mutable returnValue = Unchecked.defaultof<JsonElement>
 
-            if (document.RootElement.TryGetProperty("ReturnValue", &returnValue)
-                || document.RootElement.TryGetProperty("returnValue", &returnValue))
-               && returnValue.ValueKind = JsonValueKind.Object then
-                return
-                    deserialize<GraceReturnValue<'T>> body
-                    |> fun value -> value.ReturnValue
+            if
+                (document.RootElement.TryGetProperty("ReturnValue", &returnValue)
+                 || document.RootElement.TryGetProperty("returnValue", &returnValue))
+                && returnValue.ValueKind = JsonValueKind.Object
+            then
+                return deserialize<GraceReturnValue<'T>> body |> fun value -> value.ReturnValue
             else
                 return deserialize<'T> body
         }
@@ -97,24 +97,6 @@ module private ReviewIntegrationHelpers =
             return promotionSetId
         }
 
-    /// Seeds policy snapshot for integration test setup.
-    let seedPolicySnapshotAsync repositoryId branchId =
-        task {
-            let policySnapshotId = $"{Guid.NewGuid():N}{Guid.NewGuid():N}"
-            let parameters = Grace.Server.Policy.SeedPolicySnapshotParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryId
-            parameters.TargetBranchId <- branchId
-            parameters.PolicySnapshotId <- policySnapshotId
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = postAsync "/policy/_seedSnapshot" (createJsonContent parameters)
-            let! body = response.Content.ReadAsStringAsync()
-            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
-            return policySnapshotId
-        }
-
     /// Defines checkpoint behavior for the surrounding tests used by the server integration review Integration scenario.
     let checkpointAsync repositoryId promotionSetId reviewedUpToReferenceId policySnapshotId =
         task {
@@ -125,12 +107,7 @@ module private ReviewIntegrationHelpers =
             let! body = response.Content.ReadAsStringAsync()
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body)
 
-            Assert.That(
-                body,
-                Does
-                    .Contain("ReturnValue")
-                    .Or.Contain("returnValue")
-            )
+            Assert.That(body, Does.Contain("ReturnValue").Or.Contain("returnValue"))
 
             return ()
         }
@@ -200,7 +177,7 @@ type ReviewRouteIntegrationTests() =
             let repositoryId = repositoryIds[0]
             let targetBranchId = repositoryDefaultBranchIds[0]
             let! promotionSetId = ReviewIntegrationHelpers.createPromotionSetAsync repositoryId targetBranchId
-            let! policySnapshotId = ReviewIntegrationHelpers.seedPolicySnapshotAsync repositoryId targetBranchId
+            let policySnapshotId = $"{Guid.NewGuid():N}{Guid.NewGuid():N}"
             let reviewedUpToReferenceId = Guid.NewGuid().ToString()
 
             let! identity = ReviewIntegrationHelpers.candidateIdentityAsync repositoryId promotionSetId
@@ -208,10 +185,7 @@ type ReviewRouteIntegrationTests() =
             Assert.That(identity.Identity.PromotionSetId, Is.EqualTo(promotionSetId))
             Assert.That(identity.Identity.IdentityMode, Is.EqualTo(CandidateIdentityModes.DirectPromotionSetProjection))
 
-            let identitySourceSections =
-                identity.SourceStates
-                |> List.map (fun state -> state.Section)
-                |> List.toArray
+            let identitySourceSections = identity.SourceStates |> List.map (fun state -> state.Section) |> List.toArray
 
             Assert.That(identitySourceSections, Does.Contain("identity"))
 
@@ -223,28 +197,9 @@ type ReviewRouteIntegrationTests() =
             Assert.That(snapshot.PromotionSetStatus, Is.EqualTo("Ready"))
             Assert.That(snapshot.StepsComputationStatus, Is.EqualTo("NotComputed"))
 
-            Assert.That(
-                snapshot.RequiredActions,
-                Is.EqualTo(
-                    [
-                        "RetryComputation"
-                        "ConfirmValidationSummary"
-                    ]
-                )
-            )
+            Assert.That(snapshot.RequiredActions, Is.EqualTo([ "RetryComputation"; "ConfirmValidationSummary" ]))
 
-            Assert.That(
-                snapshot.SourceStates
-                |> List.map (fun source -> source.Section),
-                Is.EqualTo(
-                    [
-                        "identity"
-                        "promotionSet"
-                        "queue"
-                        "review"
-                    ]
-                )
-            )
+            Assert.That(snapshot.SourceStates |> List.map (fun source -> source.Section), Is.EqualTo([ "identity"; "promotionSet"; "queue"; "review" ]))
 
             do! ReviewIntegrationHelpers.checkpointAsync repositoryId promotionSetId reviewedUpToReferenceId policySnapshotId
 
@@ -287,11 +242,7 @@ type ReviewRouteIntegrationTests() =
             let! report = ReviewIntegrationHelpers.reviewReportAsync repositoryId promotionSetId
             Assert.That(report.SectionOrder, Is.EqualTo(ReviewModels.ReviewReportSections.Ordered))
 
-            Assert.That(
-                report.Sections
-                |> List.map (fun section -> section.Section),
-                Is.EqualTo(report.SectionOrder)
-            )
+            Assert.That(report.Sections |> List.map (fun section -> section.Section), Is.EqualTo(report.SectionOrder))
 
             let entry key =
                 report.Sections
