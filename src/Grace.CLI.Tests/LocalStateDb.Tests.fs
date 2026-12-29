@@ -880,6 +880,51 @@ module LocalStateDbTests =
                 Assert.That(storedBoundary, Is.EqualTo(Some writerBoundary))
             })
 
+    /// Watch uploads only the changed parent after Doctor reconstructs a tree with an uncached child.
+    [<Test; Category("LocalStateRepairWriterExclusion")>]
+    let ``doctor repair caches an unchanged child for the next Watch parent write`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let now = DateTime.UtcNow
+                let unrelated = createDirectoryVersion configuration (Guid.NewGuid()) "old" "old" [||] [||] 0L now
+                do! LocalStateDb.upsertObjectCache path [ unrelated ]
+                let childId = Guid.NewGuid()
+                let file = createFileVersion "child/a" "sha" false 1L (getCurrentInstant ()) now
+                let child = createDirectoryVersion configuration childId "child" "child" [||] [| file |] 1L now
+                let confirmed = Grace.CLI.Services.confirmedLocalDirectoryVersion child.ToDirectoryVersion now
+                let rootId = Guid.NewGuid()
+                let root = createDirectoryVersion configuration rootId Constants.RootDirectoryPath "root" [| childId |] [||] 1L now
+                let status = { createTestStatus rootId root.Sha256Hash 123L with Index = GraceIndex(); RootDirectoryBlake3Hash = root.Blake3Hash }
+                status.Index[rootId] <- root
+                status.Index[childId] <- confirmed
+
+                let boundary =
+                    { Grace.Types.Reference.ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = rootId
+                        Sha256Hash = root.Sha256Hash
+                        Blake3Hash = root.Blake3Hash
+                        EventCursor = "repaired"
+                    }
+
+                let! baseline = LocalStateDb.captureLocalStateRepairBaseline path
+                let! _ = LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundaryForLocalStateRepair path baseline status boundary CancellationToken.None
+                let edited = createFileVersion "edit" "edit" false 1L (getCurrentInstant ()) now
+                let parent = createDirectoryVersion configuration (Guid.NewGuid()) Constants.RootDirectoryPath "changed" [| childId |] [| edited |] 2L now
+                do! LocalStateDb.upsertObjectCache path [ parent ]
+
+                for id in [ unrelated.DirectoryVersionId; rootId; childId; parent.DirectoryVersionId ] do
+                    let! cached = LocalStateDb.isDirectoryVersionInObjectCache path id
+                    Assert.That(cached, Is.True)
+
+                use connection = openRawConnection path
+                use command = connection.CreateCommand()
+                command.CommandText <- "SELECT saved_content_reference FROM object_cache_directory_files WHERE relative_path = 'child/a';"
+                Assert.That(command.ExecuteScalar(), Is.EqualTo(confirmed.Files[0].SavedContentReference.Value))
+            })
+
     /// A cursor the server now rejects, such as one from the retired Branch-event format, never blocks Doctor repair:
     /// the repair write replaces it with the boundary the server just resolved.
     [<Test; Category("LocalStateRepairWriterExclusion")>]
