@@ -6,6 +6,8 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from grace_sdk._generated.openapi.api_client import ApiClient
 
 ANSWERS = json.loads(
@@ -47,6 +49,14 @@ class GeneratedOwnerCacheDecodeTests(unittest.TestCase):
         source = decode("RedeemDirectoryVersionZipFill", "GraceReturnValueOfDirectoryVersionZipFillSource").return_value
         self.assertEqual(source.source_uri, "https://example.invalid/zip")
         self.assertEqual(source.artifact.blake3_hash, "a" * 64)
+
+        # A field generated without a type would accept a number here.
+        untyped = json.loads(json.dumps(ANSWERS["RedeemDirectoryVersionZipFill"]))
+        untyped["ReturnValue"]["SourceUri"] = 5
+        with self.assertRaises(ValidationError):
+            ApiClient().deserialize(
+                json.dumps(untyped), "GraceReturnValueOfDirectoryVersionZipFillSource", "application/json"
+            )
 
         refused = decode("PrepareDirectoryVersionZipRefused", "PrepareDirectoryVersionZip403Response")
         self.assertEqual((refused.code, refused.detail), ("CachePermitRedemptionFailed", "no"))

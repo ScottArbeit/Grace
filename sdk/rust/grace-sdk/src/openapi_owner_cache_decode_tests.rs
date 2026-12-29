@@ -38,7 +38,7 @@ fn owner_dates_decode_as_null_or_a_time() {
         (deleted.updated_at, deleted.deleted_at),
         (Some(noon), Some(noon))
     );
-    assert_eq!(deleted.delete_reason, "retired");
+    assert_eq!(deleted.delete_reason.as_str(), "retired");
     assert_eq!(
         (deleted.owner_type, deleted.search_visibility),
         (OwnerType::Private, SearchVisibility::NotVisible)
@@ -48,7 +48,9 @@ fn owner_dates_decode_as_null_or_a_time() {
 #[test]
 fn owner_text_and_organization_names_decode() {
     assert_eq!(
-        decode::<GraceReturnValueOfString>("CreateOwner").return_value,
+        decode::<GraceReturnValueOfString>("CreateOwner")
+            .return_value
+            .as_str(),
         "ok"
     );
     assert_eq!(
@@ -82,13 +84,14 @@ fn cache_answers_decode_inside_their_wrapper() {
         ),
         ("g", "p", "b")
     );
-    assert_eq!(prepared.artifact.blake3_hash, "a".repeat(64));
+    assert_eq!(prepared.artifact.blake3_hash.as_str(), "a".repeat(64));
 
     let source =
         decode::<GraceReturnValueOfDirectoryVersionZipFillSource>("RedeemDirectoryVersionZipFill")
             .return_value;
-    assert_eq!(source.source_uri, "https://example.invalid/zip");
-    assert_eq!(source.artifact.blake3_hash, "a".repeat(64));
+    // `as_str` only compares with text when the generated field is a String, so an untyped field doesn't compile.
+    assert_eq!(source.source_uri.as_str(), "https://example.invalid/zip");
+    assert_eq!(source.artifact.blake3_hash.as_str(), "a".repeat(64));
 
     let refused =
         decode::<PrepareDirectoryVersionZip403Response>("PrepareDirectoryVersionZipRefused");
