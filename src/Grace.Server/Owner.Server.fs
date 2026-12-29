@@ -268,7 +268,7 @@ module Owner =
                 let validations (parameters: CreateOwnerParameters) =
                     [|
                         Owner.ownerIdDoesNotExist parameters.OwnerId parameters.CorrelationId OwnerIdAlreadyExists
-                        Owner.ownerNameDoesNotExist parameters.OwnerName parameters.CorrelationId OwnerNameAlreadyExists
+                        Owner.ownerNameDoesNotExist None parameters.OwnerName parameters.CorrelationId OwnerNameAlreadyExists
                     |]
 
                 /// Implements command for the server request pipeline.
@@ -298,11 +298,13 @@ module Owner =
             task {
                 /// Implements validations for the server request pipeline.
                 let validations (parameters: SetOwnerNameParameters) =
+                    let ownerId = (getGraceIds context).OwnerId
+
                     [|
                         String.isNotEmpty parameters.NewName OwnerError.OwnerNameIsRequired
                         String.isValidGraceName parameters.NewName OwnerError.InvalidOwnerName
                         Owner.ownerIsNotDeleted context parameters.CorrelationId OwnerError.OwnerIsDeleted
-                        Owner.ownerNameDoesNotExist parameters.NewName parameters.CorrelationId OwnerError.OwnerNameAlreadyExists
+                        Owner.ownerNameDoesNotExist (Some ownerId) parameters.NewName parameters.CorrelationId OwnerError.OwnerNameAlreadyExists
                     |]
 
                 /// Implements command for the server request pipeline.

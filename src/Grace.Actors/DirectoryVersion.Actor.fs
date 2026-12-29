@@ -591,6 +591,20 @@ module DirectoryVersion =
 
                 fileIndex <- fileIndex + 1
 
+        if error.IsNone then
+            let paths =
+                seq {
+                    for child in childDirectoryVersions do
+                        yield child.RelativePath
+
+                    for file in directoryVersion.Files do
+                        yield file.RelativePath
+                }
+
+            error <-
+                tryFindRepositoryPathCollision paths
+                |> Option.map (directoryVersionHashError correlationId directoryVersion)
+
         match error with
         | Some error -> Error error
         | None ->
@@ -789,9 +803,6 @@ module DirectoryVersion =
         match error with
         | Some graceError -> Error graceError
         | None -> Ok(manifests.Values |> Seq.toList)
-
-    /// Coordinates content block metadata actor key for save boundary logic for the DirectoryVersion actor.
-    let contentBlockMetadataActorKeyForSaveBoundary storagePoolId contentBlockAddress = $"{storagePoolId}|{contentBlockAddress}"
 
     let validateManifestReferencesForSaveBoundaryWithResolver
         (getScopedRangePresence: StoragePoolId

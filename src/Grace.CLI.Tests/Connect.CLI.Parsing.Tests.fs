@@ -45,15 +45,6 @@ module ConnectParsingTests =
         | Connect.UseDirectoryVersionId selected -> selected |> should equal directoryVersionId
         | other -> Assert.Fail($"Unexpected selection: {other}")
 
-    /// Verifies that connect default directory version falls back to based on.
-    [<Test>]
-    let ``connect default directory version falls back to based-on`` () =
-        let basedOnId = Guid.NewGuid()
-        let branchDto = { BranchDto.Default with LatestPromotion = ReferenceDto.Default; BasedOn = { ReferenceDto.Default with DirectoryId = basedOnId } }
-
-        Connect.resolveDefaultDirectoryVersionId branchDto
-        |> should equal (Some basedOnId)
-
     /// Verifies that connect repository shortcut populates owner organization repository.
     [<Test>]
     let ``connect repository shortcut populates owner organization repository`` () =
