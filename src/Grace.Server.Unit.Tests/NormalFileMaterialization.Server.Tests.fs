@@ -232,6 +232,45 @@ type NormalFileMaterializationServerTests() =
         =
         metadata[(manifest.StoragePoolId, manifest.ManifestAddress, block.Address)] <- metadataFor storagePoolId block placement
 
+    /// Give each one-byte block its own recorded placement so tests can control the completion of individual reads.
+    let downloadBlocksWithPlacement place count read write cancellationToken =
+        let payload = Array.init count byte
+        let blocks = payload |> Array.map (fun value -> encodeBlock [| value |])
+        let ranges = blocks |> Array.mapi (fun index block -> block, int64 index, 1L)
+        let manifest = manifestForBlocks (StoragePoolId "ordered-reads") payload ranges
+        let file = fileVersion "/ordered.bin" payload
+        file.ContentReference <- FileContentReference.FileManifest manifest
+        let metadata = Dictionary<StoragePoolId * ManifestAddress * ContentBlockAddress, ContentBlockMetadata>()
+        let positions = Dictionary<ContentBlockAddress, int>()
+
+        for index in 0 .. blocks.Length - 1 do
+            let block = manifest.Blocks[index]
+
+            let placement =
+                placementFor manifest.StoragePoolId block.Address $"stored/{index}"
+                |> place index
+
+            addMetadata metadata manifest manifest.StoragePoolId block placement
+            positions.Add(block.Address, index)
+
+        let readBlock (placement: ContentBlockStoragePlacement) address _ token =
+            let index = positions[address]
+            Assert.That(placement.ObjectKey, Is.EqualTo($"stored/{index}"))
+            read index blocks[index].Payload token
+
+        NormalFileMaterialization.materializeForDownloadWithReaders
+            failingWholeFileReader
+            write
+            (metadataResolverFrom metadata (ResizeArray()))
+            readBlock
+            file
+            "normal/ordered.bin"
+            correlationId
+            cancellationToken
+
+    /// Use one container unless a case needs to exercise a change of storage location.
+    let downloadBlocks count = downloadBlocksWithPlacement (fun _ placement -> placement) count
+
     /// Verifies that whole File Content Materializes Repository Object Including Empty File.
     [<Test>]
     member _.WholeFileContentMaterializesRepositoryObjectIncludingEmptyFile() =
@@ -521,8 +560,8 @@ type NormalFileMaterializationServerTests() =
         Assert.That(metadataRequests, Has.Count.EqualTo(1))
         Assert.That((metadataRequests[0] = [| blocks[0].Address |]), Is.True)
 
-    /// Verifies that manifest Backed Multi Block Download Batches Metadata And Reads Each Distinct Block Once.
-    [<Test>]
+    /// Hold the first read until the second starts. A, B, A must still use one metadata batch and two reads, in order.
+    [<Test; NonParallelizable>]
     member _.ManifestBackedMultiBlockDownloadBatchesMetadataAndReadsEachDistinctBlockOnce() =
         let first = bytes "first block "
         let second = bytes "second block "
@@ -553,14 +592,23 @@ type NormalFileMaterializationServerTests() =
         addMetadata metadata manifest storagePoolId manifest.Blocks[1] secondPlacement
         let metadataRequests = ResizeArray<ContentBlockAddress array>()
         let readPlacements = ResizeArray<ContentBlockAddress * ContentBlockStoragePlacement>()
+        let secondStarted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let read = contentBlockReaderFrom objects readPlacements
+
+        let readOutOfOrder placement address correlation token =
+            let result = read placement address correlation token
+
+            if address = firstBlock.Address then
+                task {
+                    do! secondStarted.Task.WaitAsync(TimeSpan.FromSeconds 10.0)
+                    return! result
+                }
+            else
+                secondStarted.SetResult()
+                result
 
         let result =
-            materializeBytes
-                failingWholeFileReader
-                (metadataResolverFrom metadata metadataRequests)
-                (contentBlockReaderFrom objects readPlacements)
-                target
-                "normal/repeated.bin"
+            materializeBytes failingWholeFileReader (metadataResolverFrom metadata metadataRequests) readOutOfOrder target "normal/repeated.bin"
             |> expectOk
 
         Assert.That((result = payload), Is.True)
@@ -575,6 +623,148 @@ type NormalFileMaterializationServerTests() =
         let expectedReadAddresses = [| firstBlock.Address; secondBlock.Address |]
 
         Assert.That(((readPlacements |> Seq.map fst |> Seq.toArray) = expectedReadAddresses), Is.True)
+
+    /// A later, synchronous failure stops new reads but cannot replace the earlier block's error or exception.
+    [<TestCase(true); TestCase(false); NonParallelizable>]
+    member _.EarlierBlockFailureWinsEvenWhenItFinishesLast(firstThrows: bool) =
+        task {
+            let first = TaskCompletionSource<Result<byte array, GraceError>>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let disconnected = IOException("connection dropped")
+            let failure = GraceError.Create "missing block" correlationId
+            let mutable starts = 0
+
+            let read index _ _ =
+                Interlocked.Increment(&starts) |> ignore
+
+                if index = 0 then first.Task
+                elif firstThrows then Task.FromResult(Error failure)
+                else raise disconnected
+
+            let operation = downloadBlocks 32 read (fun _ _ _ _ -> failwith "Unexpected write") CancellationToken.None
+            let returnedEarly = operation.IsCompleted
+
+            if firstThrows then
+                first.SetException disconnected
+            else
+                first.SetResult(Error failure)
+
+            try
+                let! result = operation.WaitAsync(TimeSpan.FromSeconds 10.0)
+                Assert.That(firstThrows, Is.False)
+                expectErrorContains "missing block" result
+            with :? IOException as ex ->
+                Assert.That(firstThrows, Is.True)
+                Assert.That(ex, Is.SameAs(disconnected))
+
+            Assert.That(returnedEarly, Is.False)
+            Assert.That(starts, Is.EqualTo(2))
+        }
+
+    /// Resolving a cold container can create it. Neither an account nor a container change may run ahead of failure.
+    [<TestCase(true); TestCase(false); NonParallelizable>]
+    member _.FailureDoesNotOpenAnotherStorageLocation(changeAccount: bool) =
+        task {
+            let first = TaskCompletionSource<Result<byte array, GraceError>>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable starts = 0
+
+            let place index (placement: ContentBlockStoragePlacement) =
+                if index = 0 then placement
+                elif changeAccount then { placement with StorageAccountName = "other" }
+                else { placement with StorageContainerName = StorageContainerName "other" }
+
+            let read _ _ _ =
+                Interlocked.Increment(&starts) |> ignore
+                first.Task
+
+            let operation = downloadBlocksWithPlacement place 2 read (fun _ _ _ _ -> failwith "Unexpected write") CancellationToken.None
+            first.SetResult(Error(GraceError.Create "first read failed" correlationId))
+            let! result = operation.WaitAsync(TimeSpan.FromSeconds 10.0)
+            expectErrorContains "first read failed" result
+            Assert.That(starts, Is.EqualTo(1))
+        }
+
+    /// An in-flight provider may return bytes after cancellation. Do not start a third read or publish those bytes.
+    [<Test; NonParallelizable>]
+    member _.CancellationDrainsStartedReadsWithoutPublishing() =
+        task {
+            use cancellation = new CancellationTokenSource()
+            let first = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable starts = 0
+            let mutable writes = 0
+
+            let read index bytes token =
+                task {
+                    Assert.That(token, Is.EqualTo(cancellation.Token))
+                    Interlocked.Increment(&starts) |> ignore
+
+                    if index = 0 then
+                        do! first.Task
+                    elif index = 1 then
+                        cancellation.Cancel()
+
+                    return Ok bytes
+                }
+
+            let write _ _ _ _ =
+                Interlocked.Increment(&writes) |> ignore
+                Task.FromResult(Ok())
+
+            let operation = downloadBlocks 32 read write cancellation.Token
+            let returnedEarly = operation.IsCompleted
+            first.SetResult()
+
+            try
+                let! _ = operation.WaitAsync(TimeSpan.FromSeconds 10.0)
+                Assert.Fail("Expected cancellation.")
+            with :? OperationCanceledException as ex ->
+                Assert.That(ex.CancellationToken, Is.EqualTo(cancellation.Token))
+
+            Assert.That(returnedEarly, Is.False)
+            Assert.That(starts, Is.EqualTo(2))
+            Assert.That(writes, Is.Zero)
+        }
+
+    /// Competing downloads share one limit. A queued request can cancel while all of the storage reads are stalled.
+    [<Test; NonParallelizable>]
+    member _.SimultaneousFilesBoundStorageReadsAndCancelQueuedWork() =
+        task {
+            let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+            let mutable active = 0
+            let mutable peak = 0
+
+            let read _ bytes _ =
+                task {
+                    lock release (fun () ->
+                        active <- active + 1
+                        peak <- max peak active)
+
+                    try
+                        do! release.Task
+                        return Ok bytes
+                    finally
+                        lock release (fun () -> active <- active - 1)
+                }
+
+            let write _ _ _ _ = Task.FromResult(Ok())
+            let downloads = Array.init 20 (fun _ -> downloadBlocks 4 read write CancellationToken.None)
+            use cancellation = new CancellationTokenSource()
+            let queued = downloadBlocks 1 (fun _ _ _ -> failwith "Canceled read started") write cancellation.Token
+            cancellation.Cancel()
+
+            try
+                try
+                    let! _ = queued.WaitAsync(TimeSpan.FromSeconds 10.0)
+                    Assert.Fail("Expected queued request to cancel.")
+                with :? OperationCanceledException as ex ->
+                    Assert.That(ex.CancellationToken, Is.EqualTo(cancellation.Token))
+            finally
+                release.SetResult()
+
+            let! results = Task.WhenAll(downloads).WaitAsync(TimeSpan.FromSeconds 10.0)
+            results |> Array.iter expectUnitOk
+            Assert.That(active, Is.Zero)
+            Assert.That(peak, Is.InRange(2, Constants.ServerStorageParallelOptions.MaxDegreeOfParallelism))
+        }
 
     /// Verifies that manifest Backed Normal Download Rejects Wrong Pool Metadata.
     [<Test>]
