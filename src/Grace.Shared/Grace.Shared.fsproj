@@ -20,6 +20,7 @@
         <Compile Include="Resources\Text\en-US.fs" />
         <Compile Include="Resources\Utilities.Resources.fs" />
         <Compile Include="Utilities.Shared.fs" />
+    <Compile Include="JsonSchemas.Shared.fs" />
         <Compile Include="ContentAddress.Shared.fs" />
         <Compile Include="ArtifactGrant.Shared.fs" />
         <Compile Include="StorageKeys.Shared.fs" />

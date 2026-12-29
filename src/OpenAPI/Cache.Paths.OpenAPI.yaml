@@ -7,7 +7,7 @@
       security: []
       responses:
         '200':
-          $ref: './Cache.Components.OpenAPI.yaml#/CacheArtifactGrantValidationKeyResponse'
+          description: Current Server process public key and fixed Cache grant validation contract.
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '500':
@@ -19,19 +19,23 @@
         - Cache
       summary: Prepare one Server-approved DirectoryVersion ZIP read and fill.
       operationId: PrepareDirectoryVersionZip
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: './Cache.Components.OpenAPI.yaml#/PrepareDirectoryVersionZipParameters'
       responses:
         '200':
-          $ref: './Cache.Components.OpenAPI.yaml#/DirectoryVersionZipPreparationResponse'
+          description: Exact immutable artifact with a five-minute read grant and separate fill permit.
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403':
-          $ref: './Responses.OpenAPI.yaml#/403'
+          description: Forbidden. The caller can't read the repository, or the permit is invalid or no longer applies.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  Code:
+                    type: string
+                  Detail:
+                    type: string
+                required: [Code, Detail]
         '404':
           $ref: './Responses.OpenAPI.yaml#/EntityNotFound'
         '500':
@@ -44,18 +48,22 @@
       summary: Redeem one permit and Cache process signature for a read-only ZIP source.
       operationId: RedeemDirectoryVersionZipFill
       security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: './Cache.Components.OpenAPI.yaml#/RedeemDirectoryVersionZipFillParameters'
       responses:
         '200':
-          $ref: './Cache.Components.OpenAPI.yaml#/DirectoryVersionZipFillSourceResponse'
+          description: Exact artifact and fresh read-only Blob source.
         '400':
           $ref: './Responses.OpenAPI.yaml#/400'
         '403':
-          $ref: './Responses.OpenAPI.yaml#/403'
+          description: Forbidden. The caller can't read the repository, or the permit is invalid or no longer applies.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  Code:
+                    type: string
+                  Detail:
+                    type: string
+                required: [Code, Detail]
         '500':
           $ref: './Responses.OpenAPI.yaml#/500'
