@@ -1023,16 +1023,16 @@ module Services =
     /// Flag to determine if we should do case-insensitive file name processing on the current platform.
     let ignoreCase = runningOnWindows
 
+    /// Checks a file name already extracted from the candidate path.
+    let private fileNameMatchesIgnoreEntry (fileName: string) (graceIgnoreEntry: string) =
+        FileSystemName.MatchesSimpleExpression(graceIgnoreEntry, fileName, ignoreCase)
+
     /// Checks whether a file path matches the parsed `.graceignore` entry.
     let checkIgnoreLineAgainstFile (fileToCheck: FilePath) (graceIgnoreEntry: string) =
-        let fileName = Path.GetFileName(fileToCheck)
+        fileNameMatchesIgnoreEntry (Path.GetFileName(fileToCheck)) graceIgnoreEntry
 
-        let ignoreEntryMatches = FileSystemName.MatchesSimpleExpression(graceIgnoreEntry, fileName, ignoreCase)
-
-        ignoreEntryMatches
-
-    /// Checks whether a directory path matches the parsed `.graceignore` entry.
-    let checkIgnoreLineAgainstDirectory (directoryInfoToCheck: DirectoryInfo) (graceIgnoreEntry: string) =
+    /// Prepares the three forms of a directory path once for all the rules checked against it.
+    let private directoryIgnorePaths (directoryInfoToCheck: DirectoryInfo) =
         let normalizedDirectoryPath =
             if Path.EndsInDirectorySeparator(directoryInfoToCheck.FullName) then
                 normalizeFilePath directoryInfoToCheck.FullName
@@ -1040,20 +1040,17 @@ module Services =
                 normalizeFilePath (directoryInfoToCheck.FullName + "/")
 
         let normalizedDirectoryPathWithoutSeparator = Path.TrimEndingDirectorySeparator(normalizedDirectoryPath)
+        struct (normalizedDirectoryPath, normalizedDirectoryPathWithoutSeparator, directoryInfoToCheck.Name)
 
-        if
-            FileSystemName.MatchesSimpleExpression(graceIgnoreEntry, normalizedDirectoryPath, ignoreCase)
-            || FileSystemName.MatchesSimpleExpression(graceIgnoreEntry, normalizedDirectoryPathWithoutSeparator, ignoreCase)
-            || FileSystemName.MatchesSimpleExpression(graceIgnoreEntry, directoryInfoToCheck.Name, ignoreCase)
-        then
-            //logToAnsiConsole Colors.Changed $"checkIgnoreLineAgainstDirectory: directory '{normalizedDirectoryPath}' matches ignore entry '{graceIgnoreEntry}'."
-            true
-        else
-            //logToAnsiConsole
-            //    Colors.Verbose
-            //    $"checkIgnoreLineAgainstDirectory: directory '{normalizedDirectoryPath}' does not match ignore entry '{graceIgnoreEntry}'."
+    /// Checks the full path with and without the final separator, then the directory name.
+    let private directoryMatchesIgnoreEntry (struct (path: string, withoutSeparator: string, name: string)) (graceIgnoreEntry: string) =
+        FileSystemName.MatchesSimpleExpression(graceIgnoreEntry, path, ignoreCase)
+        || FileSystemName.MatchesSimpleExpression(graceIgnoreEntry, withoutSeparator, ignoreCase)
+        || FileSystemName.MatchesSimpleExpression(graceIgnoreEntry, name, ignoreCase)
 
-            false
+    /// Checks whether a directory path matches the parsed `.graceignore` entry.
+    let checkIgnoreLineAgainstDirectory (directoryInfoToCheck: DirectoryInfo) (graceIgnoreEntry: string) =
+        directoryMatchesIgnoreEntry (directoryIgnorePaths directoryInfoToCheck) graceIgnoreEntry
 
     /// Identifies the filesystem shape available when Grace classifies a repository path.
     type RepositoryPathKind =
@@ -1137,28 +1134,37 @@ module Services =
         fun parentIsEligible pathKind candidatePath ->
             let normalizedCandidate = normalizeRepositoryClassifierPath candidatePath
 
+            /// Reuses one set of paths across all rules for this directory.
+            let matchesDirectoryRules directory =
+                let paths = directoryIgnorePaths directory
+                input.DirectoryIgnoreEntries |> Array.exists (directoryMatchesIgnoreEntry paths)
+
             /// Checks whether configured directory rules match the candidate's parent directory.
             let directoryRulesMatchParent () =
                 not parentIsEligible
+                && not (Array.isEmpty input.DirectoryIgnoreEntries)
                 && (let parent = FileInfo(normalizedCandidate).Directory
 
-                    not (isNull parent)
-                    && input.DirectoryIgnoreEntries
-                       |> Array.exists (checkIgnoreLineAgainstDirectory parent))
+                    not (isNull parent) && matchesDirectoryRules parent)
 
             /// Checks whether configured directory rules match the candidate as a directory.
             let directoryRulesMatchCandidate () =
-                let candidate = DirectoryInfo(normalizedCandidate)
+                not (Array.isEmpty input.DirectoryIgnoreEntries)
+                && matchesDirectoryRules (DirectoryInfo(normalizedCandidate))
 
-                input.DirectoryIgnoreEntries
-                |> Array.exists (checkIgnoreLineAgainstDirectory candidate)
-
-            /// Checks whether any configured rule matches the candidate's file name.
+            /// Extracts the file name only when there are rules, then tries directory rules before file rules.
             let anyRuleMatchesFileName () =
-                input.DirectoryIgnoreEntries
-                |> Array.exists (checkIgnoreLineAgainstFile normalizedCandidate)
-                || input.FileIgnoreEntries
-                   |> Array.exists (checkIgnoreLineAgainstFile normalizedCandidate)
+                if
+                    Array.isEmpty input.DirectoryIgnoreEntries
+                    && Array.isEmpty input.FileIgnoreEntries
+                then
+                    false
+                else
+                    let fileName = Path.GetFileName(normalizedCandidate)
+
+                    input.DirectoryIgnoreEntries
+                    |> Array.exists (fileNameMatchesIgnoreEntry fileName)
+                    || input.FileIgnoreEntries |> Array.exists (fileNameMatchesIgnoreEntry fileName)
 
             /// Checks the candidate against the configured rules that apply to its kind.
             let matchesConfiguredIgnore () =
