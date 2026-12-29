@@ -4,6 +4,7 @@ open Grace.Shared.Parameters.Common
 open Grace.Types.Common
 open System
 open System.Collections.Generic
+open System.ComponentModel.DataAnnotations
 
 /// Contains repository helpers.
 module Repository =
@@ -11,11 +12,20 @@ module Repository =
     /// Parameters for many endpoints in the /repository path.
     type RepositoryParameters() =
         inherit CommonParameters()
+
+        [<DataType("uuid")>]
         member val public OwnerId = String.Empty with get, set
+
         member val public OwnerName = String.Empty with get, set
+
+        [<DataType("uuid")>]
         member val public OrganizationId = String.Empty with get, set
+
         member val public OrganizationName = String.Empty with get, set
+
+        [<DataType("uuid")>]
         member val public RepositoryId = String.Empty with get, set
+
         member val public RepositoryName = String.Empty with get, set
 
     /// Parameters for the /repository/create endpoint.
@@ -69,6 +79,8 @@ module Repository =
     /// Parameters for the /repository/setSaveDays endpoint.
     type SetSaveDaysParameters() =
         inherit RepositoryParameters()
+
+        [<Range(0, 65536, MaximumIsExclusive = true)>]
         member val public SaveDays: single = Single.MinValue with get, set
 
     /// Parameters for the /repository/setCheckpointDays endpoint.

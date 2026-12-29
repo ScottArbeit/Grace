@@ -39,6 +39,7 @@ module SampleValues =
                 typeof<bool>, [ box true; box false ]
                 typeof<int>, [ box 7; box 0 ]
                 typeof<int64>, [ box 7L; box 0L ]
+                typeof<float32>, [ box 0.0f; box 30.5f ]
                 typeof<float>, [ box 1.5 ]
                 typeof<unit>, [ null ]
             ]
@@ -205,7 +206,7 @@ type PublishedApiTests() =
             |> List.choose (fun route -> route.Metadata.GetMetadata<Type>() |> Option.ofObj)
             |> List.distinct
 
-        Assert.That(types.Length, Is.EqualTo 11)
+        Assert.That(types.Length, Is.EqualTo 12)
         let found = mismatches types
         Assert.That(found, Is.Empty, String.Join(Environment.NewLine, found))
 
@@ -268,7 +269,7 @@ type PublishedApiTests() =
 
     /// A person writes the examples, so each one is compared with the schema published beside it.
     [<Test>]
-    member _.OwnerAndCacheExamplesFitTheirSchemas() =
+    member _.GeneratedRouteExamplesFitTheirSchemas() =
         let document = PublishedSchema.load "Grace.OpenAPI.yaml"
 
         /// Lists where the examples of one request or response don't fit its schema.

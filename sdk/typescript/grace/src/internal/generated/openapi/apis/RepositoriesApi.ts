@@ -44,6 +44,11 @@ import {
     GraceErrorToJSON,
 } from '../models/GraceError.js';
 import {
+    type GraceReturnValueOfString,
+    GraceReturnValueOfStringFromJSON,
+    GraceReturnValueOfStringToJSON,
+} from '../models/GraceReturnValueOfString.js';
+import {
     type IsEmptyParameters,
     IsEmptyParametersFromJSON,
     IsEmptyParametersToJSON,
@@ -979,18 +984,18 @@ export class RepositoriesApi extends runtime.BaseAPI {
      * Sets the number of days to keep saves in the repository.
      * Set save retention.
      */
-    async setRepositorySaveDaysRaw(requestParameters: SetRepositorySaveDaysRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<RepositoryCommandReturnValue>> {
+    async setRepositorySaveDaysRaw(requestParameters: SetRepositorySaveDaysRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<runtime.ApiResponse<GraceReturnValueOfString>> {
         const requestOptions = await this.setRepositorySaveDaysRequestOpts(requestParameters);
         const response = await this.request(requestOptions, initOverrides);
 
-        return new runtime.JSONApiResponse(response, (jsonValue) => RepositoryCommandReturnValueFromJSON(jsonValue));
+        return new runtime.JSONApiResponse(response, (jsonValue) => GraceReturnValueOfStringFromJSON(jsonValue));
     }
 
     /**
      * Sets the number of days to keep saves in the repository.
      * Set save retention.
      */
-    async setRepositorySaveDays(requestParameters: SetRepositorySaveDaysRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<RepositoryCommandReturnValue> {
+    async setRepositorySaveDays(requestParameters: SetRepositorySaveDaysRequest, initOverrides?: RequestInit | runtime.InitOverrideFunction): Promise<GraceReturnValueOfString> {
         const response = await this.setRepositorySaveDaysRaw(requestParameters, initOverrides);
         return await response.value();
     }

@@ -14,23 +14,17 @@
 
 import { mapValues } from '../runtime.js';
 /**
- * Parameters for the /repository/setSaveDays endpoint.
+ *
  * @export
  * @interface SetSaveDaysParameters
  */
 export interface SetSaveDaysParameters {
     /**
-     * Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header.
-     * @type {string}
+     *
+     * @type {number}
      * @memberof SetSaveDaysParameters
      */
-    CorrelationId?: string;
-    /**
-     * The entity on whose behalf the action is being performed.
-     * @type {string}
-     * @memberof SetSaveDaysParameters
-     */
-    Principal?: string;
+    SaveDays?: number;
     /**
      *
      * @type {string}
@@ -69,10 +63,16 @@ export interface SetSaveDaysParameters {
     RepositoryName?: string;
     /**
      *
-     * @type {number}
+     * @type {string}
      * @memberof SetSaveDaysParameters
      */
-    SaveDays?: number;
+    CorrelationId?: string;
+    /**
+     *
+     * @type {string}
+     * @memberof SetSaveDaysParameters
+     */
+    Principal?: string;
 }
 
 /**
@@ -92,15 +92,15 @@ export function SetSaveDaysParametersFromJSONTyped(json: any, ignoreDiscriminato
     }
     return {
 
-        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
-        'Principal': json['Principal'] == null ? undefined : json['Principal'],
+        'SaveDays': json['SaveDays'] == null ? undefined : json['SaveDays'],
         'OwnerId': json['OwnerId'] == null ? undefined : json['OwnerId'],
         'OwnerName': json['OwnerName'] == null ? undefined : json['OwnerName'],
         'OrganizationId': json['OrganizationId'] == null ? undefined : json['OrganizationId'],
         'OrganizationName': json['OrganizationName'] == null ? undefined : json['OrganizationName'],
         'RepositoryId': json['RepositoryId'] == null ? undefined : json['RepositoryId'],
         'RepositoryName': json['RepositoryName'] == null ? undefined : json['RepositoryName'],
-        'SaveDays': json['SaveDays'] == null ? undefined : json['SaveDays'],
+        'CorrelationId': json['CorrelationId'] == null ? undefined : json['CorrelationId'],
+        'Principal': json['Principal'] == null ? undefined : json['Principal'],
     };
 }
 
@@ -115,14 +115,14 @@ export function SetSaveDaysParametersToJSONTyped(value?: SetSaveDaysParameters |
 
     return {
 
-        'CorrelationId': value['CorrelationId'],
-        'Principal': value['Principal'],
+        'SaveDays': value['SaveDays'],
         'OwnerId': value['OwnerId'],
         'OwnerName': value['OwnerName'],
         'OrganizationId': value['OrganizationId'],
         'OrganizationName': value['OrganizationName'],
         'RepositoryId': value['RepositoryId'],
         'RepositoryName': value['RepositoryName'],
-        'SaveDays': value['SaveDays'],
+        'CorrelationId': value['CorrelationId'],
+        'Principal': value['Principal'],
     };
 }

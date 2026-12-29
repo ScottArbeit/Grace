@@ -21,6 +21,7 @@ from grace_sdk._generated.openapi.models.delete_repository_parameters import Del
 from grace_sdk._generated.openapi.models.get_branches_by_branch_id_parameters import GetBranchesByBranchIdParameters
 from grace_sdk._generated.openapi.models.get_branches_parameters import GetBranchesParameters
 from grace_sdk._generated.openapi.models.get_references_by_reference_id_parameters import GetReferencesByReferenceIdParameters
+from grace_sdk._generated.openapi.models.grace_return_value_of_string import GraceReturnValueOfString
 from grace_sdk._generated.openapi.models.is_empty_parameters import IsEmptyParameters
 from grace_sdk._generated.openapi.models.record_saves_parameters import RecordSavesParameters
 from grace_sdk._generated.openapi.models.repository_boolean_return_value import RepositoryBooleanReturnValue
@@ -3803,7 +3804,7 @@ class RepositoriesApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> RepositoryCommandReturnValue:
+    ) -> GraceReturnValueOfString:
         """Set save retention.
 
         Sets the number of days to keep saves in the repository.
@@ -3841,7 +3842,7 @@ class RepositoriesApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "RepositoryCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -3874,7 +3875,7 @@ class RepositoriesApi:
         _content_type: Optional[StrictStr] = None,
         _headers: Optional[Dict[StrictStr, Any]] = None,
         _host_index: Annotated[StrictInt, Field(ge=0, le=0)] = 0,
-    ) -> ApiResponse[RepositoryCommandReturnValue]:
+    ) -> ApiResponse[GraceReturnValueOfString]:
         """Set save retention.
 
         Sets the number of days to keep saves in the repository.
@@ -3912,7 +3913,7 @@ class RepositoriesApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "RepositoryCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
@@ -3983,7 +3984,7 @@ class RepositoriesApi:
         )
 
         _response_types_map: Dict[str, Optional[str]] = {
-            '200': "RepositoryCommandReturnValue",
+            '200': "GraceReturnValueOfString",
             '400': "GraceError",
             '403': "str",
             '404': "GraceError",
