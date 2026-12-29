@@ -33,8 +33,7 @@ module internal OwnedTestDirectory =
     let finish (bodyFailure: ExceptionDispatchInfo option) (cleanupProblem: string option) =
         match bodyFailure, cleanupProblem with
         | Some failure, problem ->
-            problem
-            |> Option.iter (fun problem -> TestContext.Error.WriteLine(problem))
+            problem |> Option.iter (fun problem -> TestContext.Error.WriteLine(problem))
 
             failure.Throw()
         | None, Some problem -> Assert.Fail(problem)
@@ -86,22 +85,19 @@ type NameResolutionAspireTests() =
 
             return
                 ({
-                     OwnerId = ownerParameters.OwnerId
-                     OwnerName = ownerParameters.OwnerName
-                     OrganizationId = organizationParameters.OrganizationId
-                     RepositoryId = repositoryParameters.RepositoryId
-                 }: NamedScope)
+                    OwnerId = ownerParameters.OwnerId
+                    OwnerName = ownerParameters.OwnerName
+                    OrganizationId = organizationParameters.OrganizationId
+                    RepositoryId = repositoryParameters.RepositoryId
+                }
+                : NamedScope)
         }
 
     /// Reads a string property of the answer's ReturnValue.
     let returnValueProperty (body: string) (name: string) =
         use document = JsonDocument.Parse body
 
-        document
-            .RootElement
-            .GetProperty("ReturnValue")
-            .GetProperty(name)
-            .GetString()
+        document.RootElement.GetProperty("ReturnValue").GetProperty(name).GetString()
 
     /// Writes one line naming the checks a test passed. The two scope tests call it last, so it is written only
     /// when every assertion before it held; Validate's console otherwise lists only failed and skipped tests. Like
@@ -198,11 +194,6 @@ type NameResolutionAspireTests() =
     [<Test>]
     member _.``grace connect by name connects to the named owner's repository after another owner's names resolved``() =
         task {
-            // Windows resolves the user profile through its known-folder API rather than HOME or USERPROFILE, so the
-            // child CLI's user configuration and history can't be kept inside the test's directory there.
-            if OperatingSystem.IsWindows() then
-                Assert.Ignore("The child CLI's user profile can't be isolated on Windows.")
-
             let! first = createNamedScopeAsync ()
             let! second = createNamedScopeAsync ()
 
@@ -214,19 +205,15 @@ type NameResolutionAspireTests() =
             // can't change this test process's console or configuration. The token reaches only the child's environment.
             let testRoot = Path.Combine(Path.GetTempPath(), $"grace-1176-connect-{Guid.NewGuid():N}")
             let workingCopy = Path.Combine(testRoot, "work")
-            let home = Path.Combine(testRoot, "home")
             let mutable cliProcess: Process = null
             let mutable bodyFailure: ExceptionDispatchInfo option = None
 
             try
-                Directory.CreateDirectory(home) |> ignore
-
                 // Seed the child's configuration in its own working copy, as withExplicitSdkConfigurationForServerAsync
                 // does, so the CLI finds it there instead of searching parent directories for another one.
                 let configurationDirectory = Path.Combine(workingCopy, Constants.GraceConfigDirectory)
 
-                Directory.CreateDirectory(configurationDirectory)
-                |> ignore
+                Directory.CreateDirectory(configurationDirectory) |> ignore
 
                 let configuration = GraceConfiguration()
                 configuration.ServerUri <- graceServerBaseAddress
@@ -241,20 +228,11 @@ type NameResolutionAspireTests() =
                 startInfo.RedirectStandardError <- true
                 startInfo.UseShellExecute <- false
 
-                startInfo.Environment[
-                    Constants.EnvironmentVariables.GraceToken
-                ] <- token
+                startInfo.Environment[Constants.EnvironmentVariables.GraceToken] <- token
 
-                startInfo.Environment[
-                    Constants.EnvironmentVariables.GraceServerUri
-                ] <- graceServerBaseAddress
+                startInfo.Environment[Constants.EnvironmentVariables.GraceServerUri] <- graceServerBaseAddress
 
-                // The CLI keeps its user configuration and command history under the user profile's .grace directory
-                // (UserConfiguration.getUserGraceDirectory). On Linux and macOS, .NET resolves the profile from HOME, so
-                // this gives the child a profile of its own inside the test's directory. USERPROFILE is set too, as in
-                // Doctor.CLI.Tests' withIsolatedHome.
-                startInfo.Environment[ "HOME" ] <- home
-                startInfo.Environment[ "USERPROFILE" ] <- home
+                Grace.CLI.Tests.TestUserDirectory.addTo startInfo
 
                 for argument in
                     [
@@ -290,8 +268,7 @@ type NameResolutionAspireTests() =
                             let! output = standardOutput
                             let! _ = standardError
                             return output
-                        with
-                        | :? OperationCanceledException ->
+                        with :? OperationCanceledException ->
                             Assert.Fail("grace connect did not finish within two minutes.")
                             return String.Empty
                     }
@@ -310,8 +287,8 @@ type NameResolutionAspireTests() =
                     Is.EqualTo(second.RepositoryId).IgnoreCase,
                     "grace connect reported another RepositoryId."
                 )
-            with
-            | ex -> bodyFailure <- Some(ExceptionDispatchInfo.Capture ex)
+            with ex ->
+                bodyFailure <- Some(ExceptionDispatchInfo.Capture ex)
 
             // Stop the child if it's still running, and delete the test's directory only once the child has exited.
             let childExited =
@@ -321,17 +298,18 @@ type NameResolutionAspireTests() =
                     if not cliProcess.HasExited then
                         try
                             cliProcess.Kill(entireProcessTree = true)
-                        with
-                        | :? InvalidOperationException -> () // It exited between the check and the kill.
+                        with :? InvalidOperationException ->
+                            () // It exited between the check and the kill.
 
-                        cliProcess.WaitForExit(TimeSpan.FromSeconds(30.0))
-                        |> ignore
+                        cliProcess.WaitForExit(TimeSpan.FromSeconds(30.0)) |> ignore
 
                     cliProcess.HasExited
 
             let cleanupProblem =
                 if childExited then
-                    if not (isNull cliProcess) then cliProcess.Dispose()
+                    if not (isNull cliProcess) then
+                        cliProcess.Dispose()
+
                     OwnedTestDirectory.tryDelete testRoot
                 else
                     Some "grace connect did not exit after it was stopped, so its temporary directory was left in place."
@@ -496,10 +474,7 @@ type OwnedTestDirectoryTests() =
 
     [<Test>]
     member _.``a directory that can't be deleted is reported by exception type``() =
-        if
-            not (OperatingSystem.IsWindows())
-            && Environment.UserName = "root"
-        then
+        if not (OperatingSystem.IsWindows()) && Environment.UserName = "root" then
             Assert.Ignore("The root user can delete inside a read-only directory.")
 
         let testRoot = Path.Combine(Path.GetTempPath(), $"grace-1176-cleanup-{Guid.NewGuid():N}")
@@ -521,13 +496,7 @@ type OwnedTestDirectoryTests() =
             else
                 held <-
                     { new IDisposable with
-                        member _.Dispose() =
-                            File.SetUnixFileMode(
-                                locked,
-                                UnixFileMode.UserRead
-                                ||| UnixFileMode.UserWrite
-                                ||| UnixFileMode.UserExecute
-                            )
+                        member _.Dispose() = File.SetUnixFileMode(locked, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
                     }
 
                 File.SetUnixFileMode(locked, UnixFileMode.UserRead ||| UnixFileMode.UserExecute)
@@ -552,7 +521,8 @@ type OwnedTestDirectoryTests() =
                     held <- null
                     toRelease.Dispose()
             finally
-                if Directory.Exists(testRoot) then Directory.Delete(testRoot, true)
+                if Directory.Exists(testRoot) then
+                    Directory.Delete(testRoot, true)
 
     [<Test>]
     member _.``a cleanup problem fails a test whose body passed``() =

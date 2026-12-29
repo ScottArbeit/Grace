@@ -3518,6 +3518,308 @@ module LocalStateDbTests =
                 |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Pending)
             })
 
+    /// Builds a complete two-level status from the supplied DirectoryVersions.
+    let private switchStatus configuration hash ticks (children: LocalDirectoryVersion array) =
+        let status, root = completionStatus configuration (Guid.NewGuid()) (String.replicate 64 hash) (String.replicate 64 "b") ticks
+
+        for child in children do
+            root.Directories.Add(child.DirectoryVersionId)
+
+            status.Index.TryAdd(child.DirectoryVersionId, child) |> should equal true
+
+        status
+
+    /// Uses the ordinary status replacement and independent cache writer as the expected result.
+    let private writeFullSnapshot dbPath (status: GraceStatus) =
+        task {
+            do! LocalStateDb.replaceStatusSnapshot dbPath status
+            do! LocalStateDb.upsertObjectCache dbPath status.Index.Values
+        }
+
+    /// Compares every persisted column, including times, file ownership and cache rows retained from older versions.
+    let private assertSwitchSnapshot (dbPath: string) (expectedPath: string) =
+        SqliteConnection.ClearAllPools()
+        use connection = new SqliteConnection($"Data Source={dbPath};Pooling=False")
+        connection.Open()
+        use attach = connection.CreateCommand()
+        attach.CommandText <- "ATTACH DATABASE $expected AS expected;"
+
+        attach.Parameters.AddWithValue("$expected", expectedPath) |> ignore
+
+        attach.ExecuteNonQuery() |> ignore
+
+        for table in
+            [
+                "status_meta"
+                "status_directories"
+                "status_files"
+                "object_cache_directories"
+                "object_cache_directory_children"
+                "object_cache_directory_files"
+            ] do
+            for left, right in [ "main", "expected"; "expected", "main" ] do
+                let extra = executeScalarInt connection $"SELECT COUNT(*) FROM (SELECT * FROM {left}.{table} EXCEPT SELECT * FROM {right}.{table});"
+                Assert.That(extra, Is.Zero, $"{left}.{table} contains rows missing from {right}.{table}")
+
+        executeScalarInt connection "SELECT COUNT(*) FROM pragma_foreign_key_check;"
+        |> should equal 0
+
+    /// A Branch switch must copy or clear a confirmed reference even when the file and its parent keep the same hashes and IDs.
+    [<TestCase(true)>]
+    [<TestCase(false)>]
+    let ``Branch switch matches a full rewrite when only the saved content reference changes`` (saveReference: bool) =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let expectedPath = Path.Combine(root, "full.db")
+                let id = Guid.NewGuid()
+                let sha = String.replicate 64 "a"
+                let blake = String.replicate 64 "b"
+                let status, directory = completionStatus configuration id sha blake 1L
+                let file = createFileVersion "a" "sha" false 1L (getCurrentInstant ()) directory.LastWriteTimeUtc
+                directory.Files.Add(file)
+                let confirmed = Grace.CLI.Services.confirmedLocalDirectoryVersion directory.ToDirectoryVersion directory.LastWriteTimeUtc
+                let reference = confirmed.Files[0].SavedContentReference.Value
+                let saved = { file with SavedContentReference = Some reference }
+                directory.Files[0] <- if saveReference then file else saved
+                do! writeFullSnapshot dbPath status
+                do! writeFullSnapshot expectedPath status
+
+                directory.Files[0] <- if saveReference then saved else file
+                do! writeFullSnapshot expectedPath status
+                let target, operation, details = completionTargetAndOperation configuration id sha blake
+                let! _ = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath status status.Index.Values details target operation
+
+                let! actual = LocalStateDb.readStatusSnapshot dbPath
+
+                actual.Index[id].Files[0].SavedContentReference
+                |> should equal directory.Files[0].SavedContentReference
+
+                assertSwitchSnapshot dbPath expectedPath
+            })
+
+    /// Counts writes for the 99 retained DirectoryVersions and their 9,900 files separately from the changed subtree.
+    [<TestCase(false)>]
+    [<TestCase(true)>]
+    let ``Branch switch with one changed file among 10000 counts writes for retained paths`` (refreshTimes: bool) =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let expectedPath = Path.Combine(root, "full.db")
+                let time = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let created = Instant.FromUnixTimeTicks(123L)
+
+                /// Each DirectoryVersion owns 100 files, so changing its ID affects all 100 foreign keys.
+                let makeChild i changed =
+                    let path = $"group-{i}"
+
+                    let files =
+                        Array.init 100 (fun j ->
+                            let hash = if changed && j = 0 then "edited" else "original"
+                            createFileVersion $"{path}/{j}.txt" hash false 1L created time)
+
+                    createDirectoryVersion configuration (Guid.NewGuid()) path (if changed then "changed" else "old") [||] files 100L time
+
+                // Switch projects the same server versions again. Verification restores file write times only.
+                let sources = Array.init 100 (fun i -> (makeChild i false).ToDirectoryVersion)
+                let verifiedTimes = Dictionary<RelativePath, DateTime>()
+
+                /// Fix both local timestamps so the result is independent of clock resolution.
+                let project timestamp createdAt (source: DirectoryVersion) =
+                    let local = Grace.CLI.Services.confirmedLocalDirectoryVersion source timestamp
+                    local.CreatedAt <- createdAt
+
+                    for file in local.Files do
+                        verifiedTimes[file.RelativePath] <- time
+
+                    local
+
+                let children = sources |> Array.map (project time created)
+                let before = switchStatus configuration "a" 1L children
+                Grace.CLI.Services.recordVerifiedWriteTimes verifiedTimes before
+
+                let nextTime = time.AddSeconds(1.0)
+                let nextCreated = created + Duration.FromSeconds(1L)
+                let edited = (makeChild 0 true).ToDirectoryVersion
+
+                let selected =
+                    sources
+                    |> Array.mapi (fun i source ->
+                        if i = 0 then project nextTime nextCreated edited
+                        elif refreshTimes then project nextTime nextCreated source
+                        else project time created source)
+
+                let after = switchStatus configuration "c" 2L selected
+                verifiedTimes[edited.Files[0].RelativePath] <- nextTime
+                Grace.CLI.Services.recordVerifiedWriteTimes verifiedTimes after
+                do! writeFullSnapshot dbPath before
+                do! writeFullSnapshot expectedPath before
+                do! writeFullSnapshot expectedPath after
+
+                use observer = openRawConnection dbPath
+                executeNonQuery observer "CREATE TABLE retained_writes (source TEXT, action TEXT, path TEXT);"
+
+                for table, filter in
+                    [
+                        "status_directories", "NOT IN ('.', 'group-0')"
+                        "object_cache_directories", "NOT IN ('.', 'group-0')"
+                        "status_files", "NOT GLOB 'group-0/*'"
+                        "object_cache_directory_files", "NOT GLOB 'group-0/*'"
+                    ] do
+                    for action, row in [ "DELETE", "OLD"; "INSERT", "NEW"; "UPDATE", "NEW" ] do
+                        executeNonQuery
+                            observer
+                            $"CREATE TRIGGER count_{table}_{action} AFTER {action} ON {table} WHEN {row}.relative_path {filter} BEGIN INSERT INTO retained_writes VALUES ('{table}', '{action}', {row}.relative_path); END;"
+
+                let target =
+                    WorkingDirectoryUpdate.Target.create
+                        configuration.RepositoryId
+                        configuration.BranchId
+                        after.RootDirectoryId
+                        after.RootDirectorySha256Hash
+                        after.RootDirectoryBlake3Hash
+                    |> requiredWorkingDirectoryUpdate
+
+                let operation =
+                    WorkingDirectoryUpdate.Operation.branchSwitchWithSelection
+                        configuration.BranchId
+                        WorkingDirectoryUpdate.BranchSelection.DirectoryVersion
+                        target
+                    |> requiredWorkingDirectoryUpdate
+
+                let details = LocalStateDb.WorkingDirectoryUpdateCompletionDetails.BranchDirectoryVersionFinalization configuration.BranchId
+                let! revision = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath after after.Index.Values details target operation
+
+                // Status compares all columns. The cache currently upserts every DirectoryVersion unconditionally.
+                let statusUpdates = if refreshTimes then 99 else 0
+
+                for table, expected in [ "status_directories", statusUpdates; "object_cache_directories", 99 ] do
+                    executeScalarInt observer $"SELECT COUNT(DISTINCT path) FROM retained_writes WHERE source = '{table}' AND action = 'UPDATE';"
+                    |> should equal expected
+
+                executeScalarInt observer "SELECT COUNT(*) FROM retained_writes WHERE source IN ('status_files', 'object_cache_directory_files');"
+                |> should equal 0
+
+                executeScalarInt observer "SELECT COUNT(*) FROM retained_writes;"
+                |> should equal (statusUpdates + 99)
+
+                observer.Close()
+                assertSwitchSnapshot dbPath expectedPath
+                revision |> should equal 2L
+                let! completion = LocalStateDb.readWorkingDirectoryUpdateCompletion dbPath target operation
+
+                completion
+                |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Terminal)
+            })
+
+    /// Exercises Reference switch rollback and retry with renamed paths, deleted rows and metadata-only edits.
+    [<Test>]
+    let ``Branch switch preserves the previous snapshot on rollback then commits exactly the full rewrite on retry`` () =
+        withTempDir (fun root configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let expectedPath = Path.Combine(root, "full.db")
+                let time = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let created = Instant.FromUnixTimeTicks(123L)
+
+                /// Each name is relative to its parent so case-only renames exercise SQLite's exact path keys.
+                let child id path names =
+                    let files =
+                        names
+                        |> Array.map (fun name -> createFileVersion $"{path}/{name}" "same" false 1L created time)
+
+                    createDirectoryVersion configuration id path "child" [||] files (int64 files.Length) time
+
+                let retainedId = Guid.NewGuid()
+                // The old snapshot includes a stale file under an ID the switch keeps.
+                let retained = child retainedId "src-old" [| "stamp"; "keep"; "stale" |]
+                let refreshed = child retainedId "src-old" [| "stamp"; "keep" |]
+                refreshed.LastWriteTimeUtc <- time.AddTicks(2L)
+                refreshed.Files[0] <- { refreshed.Files[0] with LastWriteTimeUtc = time.AddTicks(1L); UploadedToObjectStorage = false }
+
+                let before =
+                    switchStatus
+                        configuration
+                        "a"
+                        1L
+                        [|
+                            retained
+                            child (Guid.NewGuid()) "src" [| "remove" |]
+                            child (Guid.NewGuid()) "Old" [| "name" |]
+                            child (Guid.NewGuid()) "edit" [| "old"; "delete"; "change" |]
+                        |]
+
+                let edited = child (Guid.NewGuid()) "edit" [| "new"; "add"; "change" |]
+                edited.Files[2] <- { edited.Files[2] with Blake3Hash = "different"; IsBinary = true }
+
+                let after =
+                    switchStatus
+                        configuration
+                        "d"
+                        2L
+                        [|
+                            refreshed
+                            child (Guid.NewGuid()) "old" [| "name" |]
+                            child (Guid.NewGuid()) "added" [||]
+                            edited
+                        |]
+
+                // The cache can receive a separate copy with a different write time from the verified status.
+                let cacheCopy = child edited.DirectoryVersionId "edit" [||]
+                cacheCopy.Files <- List<LocalFileVersion>(edited.Files)
+                cacheCopy.Files[0] <- { edited.Files[0] with LastWriteTimeUtc = time.AddSeconds(1.0) }
+
+                let metadata =
+                    after.Index.Values
+                    |> Seq.map (fun d -> if d.DirectoryVersionId = edited.DirectoryVersionId then cacheCopy else d)
+
+                do! writeFullSnapshot dbPath before
+                do! writeFullSnapshot expectedPath before
+                use observer = openRawConnection dbPath
+                executeNonQuery observer "CREATE TABLE sibling_writes (action TEXT);"
+
+                for action, row in [ "DELETE", "OLD"; "INSERT", "NEW"; "UPDATE", "NEW" ] do
+                    executeNonQuery
+                        observer
+                        $"CREATE TRIGGER guard_{action} AFTER {action} ON status_files WHEN {row}.relative_path = 'src-old/keep' BEGIN INSERT INTO sibling_writes VALUES ('{action}'); END;"
+
+                observer.Close()
+
+                let target, operation, details =
+                    completionTargetAndOperation configuration after.RootDirectoryId after.RootDirectorySha256Hash after.RootDirectoryBlake3Hash
+
+                let failingCommit =
+                    Func<Task>(fun () ->
+                        LocalStateDb.commitWorkingDirectoryUpdateCompletionWithBeforeCommit dbPath after metadata details target operation (fun () ->
+                            invalidOp "stop before commit")
+                        :> Task)
+
+                let! failure = Assert.ThrowsAsync<InvalidOperationException>(failingCommit)
+
+                failure.Message |> should equal "stop before commit"
+
+                assertSwitchSnapshot dbPath expectedPath
+                let! oldRevision = LocalStateDb.readLocalStatusRevision dbPath
+                oldRevision |> should equal 1L
+                let! absent = LocalStateDb.readWorkingDirectoryUpdateCompletion dbPath target operation
+                absent |> should equal None
+
+                do! LocalStateDb.replaceStatusSnapshot expectedPath after
+                do! LocalStateDb.upsertObjectCache expectedPath metadata
+                let! revision = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath after metadata details target operation
+                assertSwitchSnapshot dbPath expectedPath
+                revision |> should equal 2L
+                let! pending = LocalStateDb.readWorkingDirectoryUpdateCompletion dbPath target operation
+
+                pending
+                |> should equal (Some LocalStateDb.WorkingDirectoryUpdateCompletion.Pending)
+
+                use reopened = openRawConnection dbPath
+
+                executeScalarInt reopened "SELECT COUNT(*) FROM sibling_writes;"
+                |> should equal 0
+            })
+
     /// Verifies restart reconstructs exact Branch and Watch finalizers and rejects altered persisted facts.
     [<Test>]
     let ``working directory update pending finalization reconstructs typed Branch and Watch facts after restart`` () =

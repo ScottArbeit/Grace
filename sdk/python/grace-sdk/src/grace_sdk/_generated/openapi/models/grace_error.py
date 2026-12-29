@@ -21,19 +21,21 @@ import json
 from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from typing import Any, ClassVar, Dict, List
+from grace_sdk._generated.openapi.models.exception_object import ExceptionObject
 from typing import Optional, Set
 from typing_extensions import Self
 from pydantic_core import to_jsonable_python
 
 class GraceError(BaseModel):
     """
-    Grace domain error envelope returned by command handlers. Authentication challenges and framework authorization failures use their HTTP-specific response shapes instead of this domain error envelope.
+    GraceError
     """ # noqa: E501
+    exception: ExceptionObject = Field(alias="Exception")
     error: StrictStr = Field(alias="Error")
     event_time: datetime = Field(alias="EventTime")
     correlation_id: StrictStr = Field(alias="CorrelationId")
-    properties: Dict[str, StrictStr] = Field(alias="Properties")
-    __properties: ClassVar[List[str]] = ["Error", "EventTime", "CorrelationId", "Properties"]
+    properties: Dict[str, Any] = Field(alias="Properties")
+    __properties: ClassVar[List[str]] = ["Exception", "Error", "EventTime", "CorrelationId", "Properties"]
 
     model_config = ConfigDict(
         validate_by_name=True,
@@ -74,6 +76,9 @@ class GraceError(BaseModel):
             exclude=excluded_fields,
             exclude_none=True,
         )
+        # override the default output from pydantic by calling `to_dict()` of exception
+        if self.exception:
+            _dict['Exception'] = self.exception.to_dict()
         return _dict
 
     @classmethod
@@ -86,6 +91,7 @@ class GraceError(BaseModel):
             return cls.model_validate(obj)
 
         _obj = cls.model_validate({
+            "Exception": ExceptionObject.from_dict(obj["Exception"]) if obj.get("Exception") is not None else None,
             "Error": obj.get("Error"),
             "EventTime": obj.get("EventTime"),
             "CorrelationId": obj.get("CorrelationId"),

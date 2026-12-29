@@ -11,28 +11,19 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// OwnerReturnValue : Grace response envelope whose ReturnValue contains an owner DTO.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
-pub struct OwnerReturnValue {
-    #[serde(rename = "ReturnValue")]
-    pub return_value: Box<models::OwnerDto>,
-    #[serde(rename = "EventTime")]
-    pub event_time: chrono::DateTime<chrono::FixedOffset>,
-    /// Body DTO correlation id copied into Grace command/event metadata after request parsing. This field is distinct from the X-Correlation-Id transport header, which correlates the HTTP request/response exchange.
-    #[serde(rename = "CorrelationId")]
-    pub correlation_id: String,
-    #[serde(rename = "Properties")]
-    pub properties: std::collections::HashMap<String, String>,
+pub struct PrepareDirectoryVersionZip403Response {
+    #[serde(rename = "Code")]
+    pub code: String,
+    #[serde(rename = "Detail")]
+    pub detail: String,
 }
 
-impl OwnerReturnValue {
-    /// Grace response envelope whose ReturnValue contains an owner DTO.
-    pub fn new(return_value: models::OwnerDto, event_time: chrono::DateTime<chrono::FixedOffset>, correlation_id: String, properties: std::collections::HashMap<String, String>) -> OwnerReturnValue {
-        OwnerReturnValue {
-            return_value: Box::new(return_value),
-            event_time,
-            correlation_id,
-            properties,
+impl PrepareDirectoryVersionZip403Response {
+    pub fn new(code: String, detail: String) -> PrepareDirectoryVersionZip403Response {
+        PrepareDirectoryVersionZip403Response {
+            code,
+            detail,
         }
     }
 }

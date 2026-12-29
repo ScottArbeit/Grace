@@ -11,9 +11,10 @@
 use crate::openapi::models;
 use serde::{Deserialize, Serialize};
 
-/// GraceError : Grace domain error envelope returned by command handlers. Authentication challenges and framework authorization failures use their HTTP-specific response shapes instead of this domain error envelope.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GraceError {
+    #[serde(rename = "Exception")]
+    pub exception: Box<models::ExceptionObject>,
     #[serde(rename = "Error")]
     pub error: String,
     #[serde(rename = "EventTime")]
@@ -21,13 +22,13 @@ pub struct GraceError {
     #[serde(rename = "CorrelationId")]
     pub correlation_id: String,
     #[serde(rename = "Properties")]
-    pub properties: std::collections::HashMap<String, String>,
+    pub properties: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl GraceError {
-    /// Grace domain error envelope returned by command handlers. Authentication challenges and framework authorization failures use their HTTP-specific response shapes instead of this domain error envelope.
-    pub fn new(error: String, event_time: chrono::DateTime<chrono::FixedOffset>, correlation_id: String, properties: std::collections::HashMap<String, String>) -> GraceError {
+    pub fn new(exception: models::ExceptionObject, error: String, event_time: chrono::DateTime<chrono::FixedOffset>, correlation_id: String, properties: std::collections::HashMap<String, serde_json::Value>) -> GraceError {
         GraceError {
+            exception: Box::new(exception),
             error,
             event_time,
             correlation_id,
