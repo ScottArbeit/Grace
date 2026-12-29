@@ -62,7 +62,7 @@ module PromotionSetCommand =
                 "--branch",
                 [| "-b"; "--target-branch" |],
                 Required = false,
-                Description = "Target branch ID or name.",
+                Description = "Target branch ID or name. [default: current branch]",
                 Arity = ArgumentArity.ExactlyOne
             )
 
@@ -778,16 +778,41 @@ module PromotionSetCommand =
                 return result |> renderOutput parseResult
             }
 
-    /// Resolves target branch id from command options, configuration, or local state.
-    let private resolveTargetBranchId (parseResult: ParseResult) (graceIds: GraceIds) =
+    /// Uses the configured Branch when --branch is omitted. That Branch belongs only to the configured RepositoryId, so any
+    /// other Repository needs --branch. A Repository given only by name also does, because its ID isn't known here.
+    let private getCurrentBranchId (graceIds: GraceIds) =
+        match Client.Configuration.tryCurrent () with
+        | Ok configuration when configuration.BranchId <> BranchId.Empty ->
+            if graceIds.RepositoryId <> RepositoryId.Empty
+               && graceIds.RepositoryId = configuration.RepositoryId then
+                Ok configuration.BranchId
+            else
+                Error(
+                    GraceError.Create
+                        "A Branch is required. Use --branch to provide its ID or name. The current Branch is the default only for the current RepositoryId."
+                        graceIds.CorrelationId
+                )
+        | _ -> Error(GraceError.Create "A Branch is required. Use --branch to provide its ID or name." graceIds.CorrelationId)
+
+    /// Resolves the Branch from the given --branch option, or from the current configuration when that option is omitted.
+    /// Returns BranchId.Empty when the option was given a blank value.
+    let internal resolveTargetBranchId
+        (getBranch: Parameters.Branch.GetBranchParameters -> Task<GraceResult<Grace.Types.Branch.BranchDto>>)
+        (branchOption: Option<string>)
+        (parseResult: ParseResult)
+        (graceIds: GraceIds)
+        =
         task {
             let branchRaw =
-                parseResult.GetValue(Options.branch)
+                parseResult.GetValue(branchOption)
                 |> Option.ofObj
                 |> Option.defaultValue String.Empty
 
-            if String.IsNullOrWhiteSpace branchRaw then
-                return Ok graceIds.BranchId
+            if isNull (parseResult.GetResult(branchOption)) then
+                return getCurrentBranchId graceIds
+            elif String.IsNullOrWhiteSpace branchRaw then
+                // An explicit blank value, such as an empty script variable, is a mistake and must not select a Branch.
+                return Ok BranchId.Empty
             else
                 let mutable parsed = Guid.Empty
 
@@ -809,13 +834,14 @@ module PromotionSetCommand =
                             CorrelationId = graceIds.CorrelationId
                         )
 
-                    match! Grace.SDK.Branch.Get(parameters) with
+                    match! getBranch parameters with
                     | Ok branch -> return Ok branch.ReturnValue.BranchId
                     | Error error -> return Error error
         }
 
-    /// Runs the list promotion sets flow with an injected service function so tests can exercise the command without the real SDK call.
+    /// Runs the list promotion sets flow with injected service functions so tests can exercise the command without the real SDK calls.
     let internal listPromotionSetsWith
+        (getBranch: Parameters.Branch.GetBranchParameters -> Task<GraceResult<Grace.Types.Branch.BranchDto>>)
         (getQueueStatus: Parameters.Queue.QueueStatusParameters -> Task<GraceResult<Grace.Types.Queue.PromotionQueue>>)
         (getPromotionSet: Parameters.PromotionSet.GetPromotionSetParameters -> Task<GraceResult<PromotionSetDto>>)
         (parseResult: ParseResult)
@@ -824,7 +850,7 @@ module PromotionSetCommand =
             try
                 if parseResult |> verbose then printParseResult parseResult
                 let graceIds = parseResult |> getNormalizedIdsAndNames
-                let! targetBranchIdResult = resolveTargetBranchId parseResult graceIds
+                let! targetBranchIdResult = resolveTargetBranchId getBranch Options.branch parseResult graceIds
 
                 match targetBranchIdResult with
                 | Error error -> return Error error
@@ -900,7 +926,7 @@ module PromotionSetCommand =
         }
 
     /// Routes the list promotion sets command from parsed options through validation, the SDK call, and result rendering.
-    let private listPromotionSetsHandler parseResult = listPromotionSetsWith Grace.SDK.Queue.Status Grace.SDK.PromotionSet.Get parseResult
+    let private listPromotionSetsHandler parseResult = listPromotionSetsWith Grace.SDK.Branch.Get Grace.SDK.Queue.Status Grace.SDK.PromotionSet.Get parseResult
 
     /// Executes the list promotion sets command by binding ParseResult values to the SDK request and CLI output contract.
     type ListPromotionSets() =
@@ -1052,7 +1078,10 @@ module PromotionSetCommand =
                             not (parseResult |> json)
                             && not (parseResult |> silent)
                         then
-                            AnsiConsole.MarkupLine($"[green]Requested recompute for promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
+                            if returnValue.ReturnValue = "PromotionSet was already applied." then
+                                AnsiConsole.MarkupLine($"[green]PromotionSet was already applied.[/] {Markup.Escape(promotionSetId.ToString())}")
+                            else
+                                AnsiConsole.MarkupLine($"[green]Requested recompute for promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
 
                         return Ok returnValue
                     | Error error -> return Error error
@@ -1102,7 +1131,14 @@ module PromotionSetCommand =
                             not (parseResult |> json)
                             && not (parseResult |> silent)
                         then
-                            AnsiConsole.MarkupLine($"[green]Requested apply for promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
+                            if returnValue.ReturnValue = "PromotionSet was already applied." then
+                                AnsiConsole.MarkupLine($"[green]PromotionSet was already applied.[/] {Markup.Escape(promotionSetId.ToString())}")
+
+                                match returnValue.Properties.TryGetValue(nameof ReferenceId) with
+                                | true, referenceId -> AnsiConsole.MarkupLine($"ReferenceId: {Markup.Escape(string referenceId)}")
+                                | _ -> ()
+                            else
+                                AnsiConsole.MarkupLine($"[green]Requested apply for promotion set[/] {Markup.Escape(promotionSetId.ToString())}")
 
                         return Ok returnValue
                     | Error error ->

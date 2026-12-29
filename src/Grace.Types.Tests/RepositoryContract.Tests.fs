@@ -32,9 +32,14 @@ type RepositoryContractTests() =
         |> Seq.sort
         |> Seq.toArray
 
+    let relativePath (path: string) =
+        Path
+            .GetRelativePath(repoRoot, path)
+            .Replace('\\', '/')
+
     /// Strips F# comments (`//`, nested `(* ... *)`) and optionally string/char literals while preserving newlines so line
-    /// numbers remain accurate for diagnostics.
-    let stripFSharpTrivia (stripStringLiterals: bool) (source: string) =
+    /// numbers remain accurate for diagnostics. Fails, naming `path`, when a block comment never closes.
+    let stripFSharpTrivia (stripStringLiterals: bool) (path: string) (source: string) =
         let len = source.Length
         let sb = StringBuilder(len)
 
@@ -52,21 +57,6 @@ type RepositoryContractTests() =
                 i + 1
             else
                 skipLineComment (i + 1)
-
-        let rec skipBlockComment depth i =
-            if i >= len || depth = 0 then
-                i
-            elif i + 1 < len
-                 && source[i] = '('
-                 && source[i + 1] = '*' then
-                skipBlockComment (depth + 1) (i + 2)
-            elif i + 1 < len
-                 && source[i] = '*'
-                 && source[i + 1] = ')' then
-                skipBlockComment (depth - 1) (i + 2)
-            else
-                if source[i] = '\n' then sb.Append('\n') |> ignore
-                skipBlockComment depth (i + 1)
 
         let rec skipTripleQuote (emitFn: char -> unit) i =
             if i >= len then
@@ -120,7 +110,8 @@ type RepositoryContractTests() =
                    && source[i + 2] = '\'' then
                     Some(i + 3)
                 elif source[i + 1] = '\\' then
-                    let mutable j = i + 2
+                    // The character after the backslash belongs to the escape, even when it is a quote.
+                    let mutable j = i + 3
 
                     while j < len
                           && j < i + 12
@@ -133,6 +124,42 @@ type RepositoryContractTests() =
                     None
             else
                 None
+
+        /// Reports whether `(*)`, the multiplication operator rather than a comment start, is at `i`.
+        let isMultiplyOperator i = String.CompareOrdinal(source, i, "(*)", 0, 3) = 0
+
+        /// Skips the comment that opens at `start`. F# reads text and character literals inside comments as literals, so
+        /// comment markers inside them do not count.
+        let skipBlockComment start =
+            let emitNewline c = if c = '\n' then sb.Append('\n') |> ignore
+
+            let rec skip depth i =
+                if depth = 0 then
+                    i
+                elif i >= len then
+                    let line = source.Substring(0, start).Split('\n').Length
+
+                    failwith $"{relativePath path}:{line}: the block comment that starts here never closes."
+                elif isMultiplyOperator i then
+                    skip depth (i + 3)
+                elif String.CompareOrdinal(source, i, "(*", 0, 2) = 0 then
+                    skip (depth + 1) (i + 2)
+                elif String.CompareOrdinal(source, i, "*)", 0, 2) = 0 then
+                    skip (depth - 1) (i + 2)
+                elif String.CompareOrdinal(source, i, "\"\"\"", 0, 3) = 0 then
+                    skip depth (skipTripleQuote emitNewline (i + 3))
+                elif String.CompareOrdinal(source, i, "@\"", 0, 2) = 0 then
+                    skip depth (skipVerbatimQuote emitNewline (i + 2))
+                elif source[i] = '"' then
+                    skip depth (skipNormalQuote emitNewline (i + 1))
+                else
+                    match trySkipCharLiteral i with
+                    | Some next -> skip depth next
+                    | None ->
+                        emitNewline source[i]
+                        skip depth (i + 1)
+
+            skip 1 (start + 2)
 
         let rec scanCode stopOnCloseBrace braceDepth i =
             if i >= len then
@@ -153,10 +180,13 @@ type RepositoryContractTests() =
                  && source[i + 1] = '/' then
                 let next = skipLineComment (i + 2)
                 scanCode stopOnCloseBrace braceDepth next
+            elif isMultiplyOperator i then
+                sb.Append("(*)") |> ignore
+                scanCode stopOnCloseBrace braceDepth (i + 3)
             elif i + 1 < len
                  && source[i] = '('
                  && source[i + 1] = '*' then
-                let next = skipBlockComment 1 (i + 2)
+                let next = skipBlockComment i
                 scanCode stopOnCloseBrace braceDepth next
             elif i + 1 < len
                  && source[i] = '$'
@@ -222,10 +252,14 @@ type RepositoryContractTests() =
                 scanCode stopOnCloseBrace braceDepth next
             else
                 match trySkipCharLiteral i with
-                | Some next when stripStringLiterals ->
-                    sb.Append(' ') |> ignore
+                | Some next ->
+                    if stripStringLiterals then
+                        sb.Append(' ') |> ignore
+                    else
+                        sb.Append(source, i, next - i) |> ignore
+
                     scanCode stopOnCloseBrace braceDepth next
-                | _ ->
+                | None ->
                     sb.Append(source[i]) |> ignore
                     scanCode stopOnCloseBrace braceDepth (i + 1)
 
@@ -347,15 +381,10 @@ type RepositoryContractTests() =
         |> Seq.sort
         |> Seq.toArray
 
-    let relativePath (path: string) =
-        Path
-            .GetRelativePath(repoRoot, path)
-            .Replace('\\', '/')
-
-    let findMatches (paths: string seq) (transform: string -> string) (pattern: Regex) =
+    let findMatches (paths: string seq) (transform: string -> string -> string) (pattern: Regex) =
         [
             for path in paths do
-                let text = File.ReadAllText(path) |> transform
+                let text = File.ReadAllText(path) |> transform path
                 let lines = text.Split('\n')
 
                 for index in 0 .. lines.Length - 1 do
@@ -445,6 +474,48 @@ type RepositoryContractTests() =
                             .GetFileName(target)
                             .Equals("AGENTS.md", StringComparison.OrdinalIgnoreCase))))
 
+    /// Checks that valid F# which resembles a comment or string start does not hide the code after it.
+    [<TestCase("let product = List.reduce (*) factors")>]
+    [<TestCase("let quote = '\"'\nlet sql = \"SELECT COUNT(*) FROM Files\"")>]
+    [<TestCase("let quotes = ['\\'';'\"']")>]
+    [<TestCase("(* outer (* inner *) outer *)")>]
+    [<TestCase("(* multiply with (*) here *)")>]
+    [<TestCase("(* '\"' and @\"\\\" and \"\"\" \" (*\"\"\" *)")>]
+    member _.FSharpScannerReadsCodeAfter(precedingCode: string) =
+        for stripStringLiterals in [ false; true ] do
+            let source = $"{precedingCode}\nlet visible = 1 (* hidden *)"
+
+            let lines =
+                (stripFSharpTrivia stripStringLiterals "Sample.fs" source)
+                    .Split('\n')
+
+            Assert.That(lines.Length, Is.EqualTo(source.Split('\n').Length))
+            Assert.That(lines[ lines.Length - 1 ].Trim(), Is.EqualTo "let visible = 1", $"stripStringLiterals = {stripStringLiterals}")
+
+    /// Checks that names inside real comments and text stay out of the scanned code.
+    [<TestCase("(* outer (* hidden *) hidden\n hidden *)")>]
+    [<TestCase("(* \"*)\" hidden *)")>]
+    [<TestCase("// hidden (*")>]
+    [<TestCase("let text = \"hidden (*\"")>]
+    [<TestCase("let text = @\"hidden\\\"")>]
+    [<TestCase("let text = \"\"\"hidden \" (*\"\"\"")>]
+    member _.FSharpScannerIgnoresCommentsAndText(source: string) =
+        let stripped = stripFSharpTrivia true "Sample.fs" $"{source}\nlet visible = 1"
+        Assert.That(stripped, Does.Not.Contain "hidden")
+        Assert.That(stripped, Does.EndWith "\nlet visible = 1")
+
+    /// Checks that a comment left open fails with the file and the line where the comment starts.
+    [<TestCase("let a = 1\n(* open")>]
+    [<TestCase("let a = 1\n(* outer (* inner *)\nlet b = 2")>]
+    member _.FSharpScannerRejectsUnclosedComment(source: string) =
+        for stripStringLiterals in [ false; true ] do
+            let error =
+                Assert.Throws<Exception> (fun () ->
+                    stripFSharpTrivia stripStringLiterals (Path.Combine(srcRoot, "Sample.fs")) source
+                    |> ignore)
+
+            Assert.That(error.Message, Does.Contain "src/Sample.fs:2:")
+
     /// Enforces that Grace.Types stays independent of ASP.NET Core and Giraffe, and prevents new System.Net.Http usage outside grandfathered PromotionSet.Types.fs.
     [<Test>]
     member _.GraceTypesHasNoHttpOrAspNetCoreDependencies() =
@@ -518,7 +589,7 @@ type RepositoryContractTests() =
                     Path.Combine(srcRoot, "Directory.Build.props")
                 |]
 
-        let projectMatches = findMatches projectFiles (fun content -> content.Replace("\r\n", "\n")) (Regex(@"<NoWarn>[^<]*3511"))
+        let projectMatches = findMatches projectFiles (fun _ content -> content.Replace("\r\n", "\n")) (Regex(@"<NoWarn>[^<]*3511"))
 
         let matches = fsMatches @ projectMatches
 
@@ -574,7 +645,8 @@ type RepositoryContractTests() =
                         if path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) then
                             File.ReadAllText(path) |> stripCSharpComments
                         else
-                            File.ReadAllText(path) |> stripFSharpTrivia false
+                            File.ReadAllText(path)
+                            |> stripFSharpTrivia false path
 
                     let lines = text.Split('\n')
 

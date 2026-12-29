@@ -62,8 +62,6 @@ module WebhookCommand =
 
         let url = new Option<string>("--url", Required = true, Description = "The destination URL.", Arity = ArgumentArity.ExactlyOne)
 
-        let urlOptional = new Option<string>("--url", Required = false, Description = "The destination URL.", Arity = ArgumentArity.ExactlyOne)
-
         let allowUnsafeLocal =
             new Option<bool>(
                 "--allow-unsafe-local-development",
@@ -191,9 +189,6 @@ module WebhookCommand =
                 Description = "The repository's name. [default: current repository]",
                 Arity = ArgumentArity.ExactlyOne
             )
-
-    /// Coordinates no value behavior for this CLI command path.
-    let private noValue (value: string) = if String.IsNullOrWhiteSpace value then String.Empty else value
 
     /// Reads target branch data needed by the command workflow without changing remote state.
     let private targetBranch (parseResult: ParseResult) =

@@ -101,21 +101,17 @@ type StoragePoolRoutingServerTests() =
             Assert.That(route.Shard.StorageContainerName, Is.EqualTo(StorageContainerName "cas-recorded"))
             Assert.That(route.Shard.ObjectKeyPrefix, Is.EqualTo("recorded"))
 
-    /// Verifies that upload Session Repository Scoped Dedupe Pool Resolves To Default Shard Without Losing Recorded Pool Id.
+    /// An unconfigured pool must fail even when its name matches the RepositoryId.
     [<Test>]
-    member _.UploadSessionRepositoryScopedDedupePoolResolvesToDefaultShardWithoutLosingRecordedPoolId() =
+    member _.UploadSessionRejectsUnconfiguredPoolMatchingRepositoryId() =
         let repositoryId = Guid.Parse("4b01c5b6-a12e-4f53-b7df-77034fa6c30f")
-        let recordedPoolId = DedupeIndex.storagePoolIdForRepositoryId repositoryId
+        let recordedPoolId = StoragePoolId "4b01c5b6-a12e-4f53-b7df-77034fa6c30f"
 
         match StoragePoolRouting.resolveStoragePoolRouteForStoragePoolId repositoryId recordedPoolId "corr-repository-dedupe-pool" with
-        | Error error -> Assert.Fail($"Expected repository-scoped dedupe pool to resolve to the default shard, got {error.Error}.")
-        | Ok route ->
-            Assert.That(route.RepositoryId, Is.EqualTo(repositoryId))
-            Assert.That(route.StoragePoolId, Is.EqualTo(recordedPoolId))
-            Assert.That(route.StoragePoolId, Is.Not.EqualTo(StoragePoolRouting.defaultStoragePoolId))
-            Assert.That(route.Shard.StorageAccountName, Is.EqualTo(AzureEnvironment.storageEndpoints.AccountName))
-            Assert.That(route.Shard.StorageContainerName, Is.EqualTo(StorageContainerName Constants.DefaultCasStorageContainerName))
-            Assert.That(route.Shard.ObjectKeyPrefix, Is.EqualTo(Constants.DefaultCasStoragePrefix))
+        | Ok route -> Assert.Fail($"Expected the unconfigured pool to be rejected, got {route.StoragePoolId}.")
+        | Error error ->
+            Assert.That(error.Error, Does.Contain($"StoragePoolId '{recordedPoolId}' is not configured."))
+            Assert.That(error.CorrelationId, Is.EqualTo("corr-repository-dedupe-pool"))
 
     /// Verifies that shard Placement Uses Selected Account Container And Prefix.
     [<Test>]
@@ -201,20 +197,6 @@ type StoragePoolRoutingServerTests() =
         let host = Grace.Actors.Services.shardBlobHostForConfiguredHost "cas-shard-standard" "primaryacct.blob.core.windows.net"
 
         Assert.That(host, Is.EqualTo("cas-shard-standard.blob.core.windows.net"))
-
-    /// Verifies that repository Derived Bridge Remains Repository Scoped Until Content Block Placement Uses Storage Pool Shard.
-    [<Test>]
-    member _.RepositoryDerivedBridgeRemainsRepositoryScopedUntilContentBlockPlacementUsesStoragePoolShard() =
-        let firstRepositoryId = Guid.Parse("55555555-5555-5555-5555-555555555555")
-        let secondRepositoryId = Guid.Parse("66666666-6666-6666-6666-666666666666")
-
-        let firstPool = DedupeIndex.storagePoolIdForRepositoryId firstRepositoryId
-        let secondPool = DedupeIndex.storagePoolIdForRepositoryId secondRepositoryId
-
-        Assert.That(firstPool, Is.EqualTo(StoragePoolId $"{firstRepositoryId}"))
-        Assert.That(secondPool, Is.EqualTo(StoragePoolId $"{secondRepositoryId}"))
-        Assert.That(firstPool, Is.Not.EqualTo(secondPool))
-        Assert.That(firstPool, Is.Not.EqualTo(StoragePoolRouting.defaultStoragePoolId))
 
     /// Verifies that repository Creation Keeps Whole File Storage Container Repository Scoped.
     [<Test>]

@@ -326,135 +326,6 @@ module Connect =
                     UseReferenceType referenceType
                 | None -> UseDefault
 
-    /// Tries to map get directory id from branch and returns a GraceError instead of throwing on unsupported input.
-    let internal tryGetDirectoryIdFromBranch (referenceType: ReferenceType) (branchDto: BranchDto) =
-        match referenceType with
-        | ReferenceType.Promotion when
-            branchDto.LatestPromotion.ReferenceId
-            <> ReferenceId.Empty
-            ->
-            Some branchDto.LatestPromotion.DirectoryId
-        | ReferenceType.Commit when
-            branchDto.LatestCommit.ReferenceId
-            <> ReferenceId.Empty
-            ->
-            Some branchDto.LatestCommit.DirectoryId
-        | ReferenceType.Checkpoint when
-            branchDto.LatestCheckpoint.ReferenceId
-            <> ReferenceId.Empty
-            ->
-            Some branchDto.LatestCheckpoint.DirectoryId
-        | ReferenceType.Save when
-            branchDto.LatestSave.ReferenceId
-            <> ReferenceId.Empty
-            ->
-            Some branchDto.LatestSave.DirectoryId
-        | _ -> None
-
-    /// Resolves default directory version id from command options, configuration, or local state.
-    let internal resolveDefaultDirectoryVersionId (branchDto: BranchDto) =
-        if branchDto.LatestPromotion.DirectoryId
-           <> Guid.Empty then
-            Some branchDto.LatestPromotion.DirectoryId
-        elif branchDto.BasedOn.DirectoryId <> Guid.Empty then
-            Some branchDto.BasedOn.DirectoryId
-        else
-            None
-
-    /// Coordinates select latest reference behavior for this CLI command path.
-    let private selectLatestReference (references: ReferenceDto seq) =
-        references
-        |> Seq.sortByDescending (fun reference ->
-            reference.UpdatedAt
-            |> Option.defaultValue reference.CreatedAt)
-        |> Seq.tryHead
-
-    /// Resolves directory version id from reference type from command options, configuration, or local state.
-    let private resolveDirectoryVersionIdFromReferenceType
-        (graceIds: GraceIds)
-        (ownerDto: OwnerDto)
-        (organizationDto: OrganizationDto)
-        (repositoryDto: RepositoryDto)
-        (branchDto: BranchDto)
-        (referenceType: ReferenceType)
-        =
-        task {
-            match tryGetDirectoryIdFromBranch referenceType branchDto with
-            | Some directoryId -> return Ok directoryId
-            | None ->
-                let getReferencesParameters =
-                    Parameters.Branch.GetReferencesParameters(
-                        OwnerId = $"{ownerDto.OwnerId}",
-                        OwnerName = ownerDto.OwnerName,
-                        OrganizationId = $"{organizationDto.OrganizationId}",
-                        OrganizationName = organizationDto.OrganizationName,
-                        RepositoryId = $"{repositoryDto.RepositoryId}",
-                        RepositoryName = repositoryDto.RepositoryName,
-                        BranchId = $"{branchDto.BranchId}",
-                        BranchName = branchDto.BranchName,
-                        MaxCount = 50,
-                        CorrelationId = graceIds.CorrelationId
-                    )
-
-                let referencesTask =
-                    match referenceType with
-                    | ReferenceType.Tag -> Branch.GetTags(getReferencesParameters)
-                    | ReferenceType.External -> Branch.GetExternals(getReferencesParameters)
-                    | ReferenceType.Rebase -> Branch.GetRebases(getReferencesParameters)
-                    | _ -> Task.FromResult(Ok(GraceReturnValue.Create [||] graceIds.CorrelationId))
-
-                let! referencesResult = referencesTask
-
-                match referencesResult with
-                | Ok returnValue ->
-                    match selectLatestReference returnValue.ReturnValue with
-                    | Some reference -> return Ok reference.DirectoryId
-                    | None ->
-                        return Error(GraceError.Create $"No {referenceType} references were found for branch {branchDto.BranchName}." graceIds.CorrelationId)
-                | Error error -> return Error error
-        }
-
-    /// Resolves target directory version id from command options, configuration, or local state.
-    let private resolveTargetDirectoryVersionId
-        (parseResult: ParseResult)
-        (graceIds: GraceIds)
-        (ownerDto: OwnerDto)
-        (organizationDto: OrganizationDto)
-        (repositoryDto: RepositoryDto)
-        (branchDto: BranchDto)
-        =
-        task {
-            match getDirectoryVersionSelection parseResult with
-            | UseDirectoryVersionId directoryVersionId -> return Ok directoryVersionId
-            | UseReferenceId referenceId ->
-                let getReferenceParameters =
-                    Parameters.Branch.GetReferenceParameters(
-                        OwnerId = $"{ownerDto.OwnerId}",
-                        OwnerName = ownerDto.OwnerName,
-                        OrganizationId = $"{organizationDto.OrganizationId}",
-                        OrganizationName = organizationDto.OrganizationName,
-                        RepositoryId = $"{repositoryDto.RepositoryId}",
-                        RepositoryName = repositoryDto.RepositoryName,
-                        BranchId = $"{branchDto.BranchId}",
-                        BranchName = branchDto.BranchName,
-                        ReferenceId = $"{referenceId}",
-                        CorrelationId = graceIds.CorrelationId
-                    )
-
-                let! referenceResult = Branch.GetReference(getReferenceParameters)
-
-                return
-                    match referenceResult with
-                    | Ok returnValue -> Ok returnValue.ReturnValue.DirectoryId
-                    | Error error -> Error error
-            | UseReferenceType referenceType ->
-                return! resolveDirectoryVersionIdFromReferenceType graceIds ownerDto organizationDto repositoryDto branchDto referenceType
-            | UseDefault ->
-                match resolveDefaultDirectoryVersionId branchDto with
-                | Some directoryVersionId -> return Ok directoryVersionId
-                | None -> return Error(GraceError.Create "No downloadable version found for this branch." graceIds.CorrelationId)
-        }
-
     /// Use the Repository's recorded parents. A RepositoryReader need not have either parent role.
     let private connectParameters (parseResult: ParseResult) (graceIds: GraceIds) (repositoryDto: RepositoryDto) =
         let branchId =
@@ -745,7 +616,7 @@ module Connect =
         let mutable duplicateDirectoryId = None
 
         for directoryVersionDto in directoryVersionDtos do
-            let directory = directoryVersionDto.DirectoryVersion.ToLocalDirectoryVersion DateTime.UtcNow
+            let directory = Grace.CLI.Services.confirmedLocalDirectoryVersion directoryVersionDto.DirectoryVersion DateTime.UtcNow
 
             if not (targetIndex.TryAdd(directory.DirectoryVersionId, directory)) then
                 duplicateDirectoryId <- Some directory.DirectoryVersionId
@@ -796,6 +667,17 @@ module Connect =
                     yield WorkingDirectoryUpdateContracts.PreparedManifestEntry.File(file.RelativePath, file.Sha256Hash, file.Blake3Hash)
             })
         |> WorkingDirectoryUpdateContracts.PreparedManifest.create
+
+    /// Reports whether Connect changed Grace Status, or found it already correct, for the selected configuration.
+    /// Then Connect saves the configuration again, so a Watch status written before the change no longer matches.
+    let internal savesConfigurationAfterStatus outcome =
+        match outcome with
+        | WorkingDirectoryUpdateContracts.Outcome.Updated _
+        | WorkingDirectoryUpdateContracts.Outcome.Unchanged _
+        | WorkingDirectoryUpdateContracts.Outcome.FinalizationIncomplete _ -> true
+        // A rejected filtered Connect must not save its configuration, and an incomplete update did not write Grace Status.
+        | WorkingDirectoryUpdateContracts.Outcome.Rejected _
+        | WorkingDirectoryUpdateContracts.Outcome.UpdateIncomplete _ -> false
 
     /// Projects the shared update outcome without mixing it with Connect configuration reporting.
     let private renderWorkingDirectoryOutcome parseResult configuration correlationId outcome =
@@ -1102,6 +984,9 @@ module Connect =
                                                 ct
                                                 WorkingDirectoryUpdate.Connect.none
 
+                                        if savesConfigurationAfterStatus outcome then
+                                            updateConfigurationForCommand (Current())
+
                                         return renderFilteredWorkingDirectoryOutcome parseResult configurationOutput correlationId outcome
                         finally
                             WorkingDirectoryUpdateContracts.PreparedContent.dispose content
@@ -1185,7 +1070,8 @@ module Connect =
                                 OpenDirectZip =
                                     fun sourceUri cancellationToken ->
                                         let blobClient = BlobClient(sourceUri)
-                                        blobClient.OpenReadAsync(bufferSize = 64 * 1024, cancellationToken = cancellationToken)
+                                        // Each buffer costs one round trip and has its own retries. The default buffer is 4 MB.
+                                        blobClient.OpenReadAsync(cancellationToken = cancellationToken)
                                 UseCacheZip = ConnectCache.useVerifiedZip
                                 StageZip = fun zipFile cancellationToken -> ConnectZipStaging.prepare manifest zipFile cancellationToken
                                 ApplyPreparedContent =
@@ -1215,6 +1101,9 @@ module Connect =
                                                         cancellationToken
                                                         WorkingDirectoryUpdate.Connect.none
 
+                                                if savesConfigurationAfterStatus outcome then
+                                                    updateConfigurationForCommand (Current())
+
                                                 return Ok outcome
                                         }
                             }
@@ -1235,16 +1124,6 @@ module Connect =
                         | Ok outcome -> return renderWorkingDirectoryOutcome parseResult configurationOutput graceIds.CorrelationId outcome
             | (Error error, _) -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
             | (_, Error error) -> return renderConfiguredUpdateFailure parseResult configurationOutput "RetrievalFailed" error
-        }
-
-    /// Runs the materialization branch only when Connect explicitly requested retrieval.
-    let internal retrieveWhenRequested shouldRetrieve retrieve =
-        task {
-            if shouldRetrieve then
-                let! exitCode = retrieve ()
-                return Some exitCode
-            else
-                return None
         }
 
     /// Keeps post-configuration retrieval exceptions inside the separated Connect update result.

@@ -79,7 +79,7 @@ type LocalPlannerSdkTests() =
     /// Verifies that eligible binary payload plans deterministic chunks blocks and manifest.
     [<Test>]
     member _.EligibleBinaryPayloadPlansDeterministicChunksBlocksAndManifest() =
-        let payload = LocalPlannerSdkTests.PseudoRandomBytes 220000
+        let payload = LocalPlannerSdkTests.PseudoRandomBytes 1500000
         payload[0] <- 0uy
 
         let options = { LocalPlanner.Options.Default with EligibilityPolicy = LocalPlannerSdkTests.BinaryPolicy 1024L }
@@ -135,37 +135,52 @@ type LocalPlannerSdkTests() =
             Is.True
         )
 
+        // Every chunk belongs to exactly one block, in file order, and each block covers the bytes of its chunks.
         Assert.That(
-            (firstPlan.Blocks
-             |> Array.map (fun block -> block.Offset)) =
-                (expectedChunks
-                 |> Array.map (fun chunk -> chunk.Offset)),
-            Is.True
+            firstPlan.Blocks
+            |> Array.collect (fun block -> block.ChunkIndexes),
+            Is.EqualTo [| 0 .. expectedChunks.Length - 1 |]
         )
 
-        Assert.That(
-            (firstPlan.Blocks
-             |> Array.map (fun block -> block.Size)) =
-                (expectedChunks
-                 |> Array.map (fun chunk -> int64 chunk.Length)),
-            Is.True
-        )
+        for block in firstPlan.Blocks do
+            let blockChunks =
+                block.ChunkIndexes
+                |> Array.map (fun chunkIndex -> expectedChunks[chunkIndex])
+
+            Assert.That(
+                block.ChunkAddresses,
+                Is.EqualTo(
+                    blockChunks
+                    |> Array.map (fun chunk -> chunk.Address)
+                )
+            )
+
+            Assert.That(block.Offset, Is.EqualTo blockChunks[0].Offset)
+
+            Assert.That(
+                block.Size,
+                Is.EqualTo(
+                    blockChunks
+                    |> Array.sumBy (fun chunk -> int64 chunk.Length)
+                )
+            )
 
     /// Verifies that duplicate local chunks produce one upload plan and one key chunk.
     [<Test>]
     member _.DuplicateLocalChunksProduceOneUploadPlanAndOneKeyChunk() =
-        let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 2)
+        let payload = Array.zeroCreate<byte> (RabinChunking.MaximumChunkSize * 24)
         let options = { LocalPlanner.Options.Default with EligibilityPolicy = LocalPlannerSdkTests.BinaryPolicy 1024L }
 
         let plan = LocalPlanner.analyzeBytes options payload
 
         Assert.That(plan.ReferenceType, Is.EqualTo(FileContentReferenceType.FileManifest))
-        Assert.That(plan.Chunks, Has.Length.EqualTo(2))
+        Assert.That(plan.Chunks, Has.Length.EqualTo(24))
         Assert.That(plan.Chunks[0].Address, Is.EqualTo(plan.Chunks[1].Address))
         Assert.That(plan.Chunks[0].IsKeyChunk, Is.True)
         Assert.That(plan.Chunks[1].IsKeyChunk, Is.False)
         Assert.That(plan.KeyChunks, Has.Length.EqualTo(1))
         Assert.That(plan.KeyChunks[0].ChunkIndex, Is.EqualTo(0))
+        Assert.That(plan.Blocks, Has.Length.EqualTo(2))
         Assert.That(plan.ContentBlockUploads, Has.Length.EqualTo(1))
         Assert.That(plan.ContentBlockUploads[0].BlockAddress, Is.EqualTo(plan.Blocks[0].Address))
         Assert.That(plan.Blocks[0].Address, Is.EqualTo(plan.Blocks[1].Address))

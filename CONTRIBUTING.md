@@ -24,8 +24,15 @@ F# is formatted with Fantomas, and `Validate` checks changed F# files in its `li
 `git diff --check`, and OpenAPI/SDK metadata checks). Format the files you touch from `./src`:
 
 ```powershell
-dotnet tool run fantomas <files>
+pwsh -NoProfile -File ../scripts/fantomas.ps1 Version
+pwsh -NoProfile -File ../scripts/fantomas.ps1 Check <files>
+pwsh -NoProfile -File ../scripts/fantomas.ps1 Format <files>
 ```
+
+Install the .NET 10 runtime alongside the repo SDK for Fantomas. After a pin change, run `dotnet tool restore` once
+from the repo root. The script uses the restored local tool and `src/.editorconfig`. Pass individual paths relative
+to `src`. Check exits 99 for formatting differences and 1 for errors. Run `pwsh -NoProfile -File scripts/test-fantomas.ps1`
+from the repo root to test the formatter on a temporary file.
 
 Build in Release before running `--no-build` tests; coding, CLI, server, and project-boundary rules are enforced by the
 executable contract tests in `Grace.Types.Tests`, `Grace.CLI.Tests`, `Grace.Server.Unit.Tests`, and
@@ -38,11 +45,15 @@ access token, along with the commands that set `GRACE_SERVER_URI` and `GRACE_TOK
 locally" section walks through a first repository. `pwsh ./scripts/start-debugazure.ps1` runs against real Azure
 resources instead.
 
-Keep local secrets in .NET user-secrets for `Grace.Server`; keys use `__` for hierarchy:
+Keep local secrets in .NET user-secrets for `Grace.Server`. Keys use `:` for hierarchy, where environment variable names
+use `__`:
 
 ```powershell
-dotnet user-secrets set --project ./src/Grace.Server/Grace.Server.fsproj "grace__azurecosmosdb__connectionstring" "<value>"
+dotnet user-secrets set --project ./src/Grace.Server/Grace.Server.fsproj "grace:operations:sql:connectionstring" "<value>"
 ```
+
+`Grace.Server` reads some settings, including its Azure Storage and Service Bus connection strings, only from environment
+variables. See [User secrets](src/docs/ENVIRONMENT.md#user-secrets) for the list.
 
 Environment variables, run modes, and test toggles are listed in `src/docs/ENVIRONMENT.md`.
 

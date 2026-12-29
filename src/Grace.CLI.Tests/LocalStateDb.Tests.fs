@@ -70,7 +70,6 @@ module LocalStateDbTests =
             let root = Path.Combine(Path.GetTempPath(), $"grace-tests-{Guid.NewGuid()}")
             Directory.CreateDirectory(root) |> ignore
             let previousDirectory = Environment.CurrentDirectory
-            let previousConfiguration = if configurationFileExists () then Some(Current()) else None
 
             try
                 Environment.CurrentDirectory <- root
@@ -81,9 +80,7 @@ module LocalStateDbTests =
             finally
                 Environment.CurrentDirectory <- previousDirectory
 
-                match previousConfiguration with
-                | Some configuration -> updateConfiguration configuration
-                | None -> resetConfiguration ()
+                resetConfiguration ()
 
                 if Directory.Exists(root) then
                     try
@@ -95,7 +92,7 @@ module LocalStateDbTests =
 
     /// Builds a deterministic file version for test scenarios fixture for the CLI local State Db assertions.
     let private createFileVersion relativePath sha256Hash isBinary size createdAt lastWriteTime =
-        LocalFileVersion.CreateWithHashes relativePath sha256Hash (Blake3Hash "fixture-blake3") isBinary size createdAt true lastWriteTime
+        LocalFileVersion.CreateWithHashes relativePath sha256Hash (Blake3Hash(String.replicate 64 "0")) isBinary size createdAt true lastWriteTime
 
     /// Builds a deterministic file version with hashes for test scenarios fixture for the CLI local State Db assertions.
     let private createFileVersionWithHashes relativePath sha256Hash blake3Hash isBinary size createdAt lastWriteTime =
@@ -469,6 +466,42 @@ module LocalStateDbTests =
                 Assert.That(storedStatus.RootDirectoryBlake3Hash, Is.EqualTo(rootBlake3))
             })
 
+    /// Both local snapshots keep the confirmed reference, including after an incremental status write.
+    [<Test>]
+    let ``saved file metadata survives status and object cache writes`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let id = Guid.NewGuid()
+                let file = createFileVersion "a" "sha" false 1L (getCurrentInstant ()) DateTime.UtcNow
+                let root = createDirectoryVersion configuration id Constants.RootDirectoryPath "root" Array.empty [| file |] 1L DateTime.UtcNow
+                let saved = Grace.CLI.Services.confirmedLocalDirectoryVersion root.ToDirectoryVersion DateTime.UtcNow
+                let status = { createTestStatus id root.Sha256Hash 123L with Index = GraceIndex(); RootDirectoryBlake3Hash = root.Blake3Hash }
+                status.Index[ id ] <- saved
+                do! LocalStateDb.replaceStatusSnapshot path status
+                let! first = LocalStateDb.readStatusSnapshot path
+
+                Grace.CLI.Services.trySavedContentReference id first.Index[id].Files[0]
+                |> should equal (Some FileContentReference.WholeFileContent)
+
+                do! LocalStateDb.applyStatusIncremental path status [ saved ] Seq.empty
+                do! LocalStateDb.upsertObjectCache path [ saved ]
+                let! second = LocalStateDb.readStatusSnapshot path
+                use connection = openRawConnection path
+                use command = connection.CreateCommand()
+                command.CommandText <- "SELECT saved_content_reference FROM object_cache_directory_files WHERE relative_path = 'a';"
+
+                Assert.That(
+                    command.ExecuteScalar(),
+                    Is.EqualTo(
+                        second.Index[id].Files[0]
+                            .SavedContentReference
+                            .Value
+                    )
+                )
+            })
+
+
     /// Missing-cursor recovery inserts a boundary only while the complete materialized status root remains current.
     [<Test; Category("CurrentBranchCursorReplay")>]
     let ``missing remote reference boundary is established by exact local root CAS`` () =
@@ -495,7 +528,11 @@ module LocalStateDbTests =
                         EventCursor = "branch-event-v1:4"
                     }
 
-                let! stored = LocalStateDb.establishRemoteReferenceBoundaryIfAbsent configuration.GraceStatusFile status boundary CancellationToken.None
+                // `grace branch create` passes only the root identity, so the saved root row must be checked by the insert.
+                let statusWithoutIndex = { status with Index = GraceIndex() }
+
+                let! stored =
+                    LocalStateDb.establishRemoteReferenceBoundaryIfAbsent configuration.GraceStatusFile statusWithoutIndex boundary CancellationToken.None
 
                 let! durable = LocalStateDb.readRemoteReferenceBoundary configuration.GraceStatusFile configuration.RepositoryId configuration.BranchId
 
@@ -1979,7 +2016,7 @@ module LocalStateDbTests =
                 let srcId = Guid.NewGuid()
 
                 let rootFile = createFileVersion "root.txt" "root-hash" false 12L now lastWrite
-                let srcFile = createFileVersionWithHashes "src/file.txt" "src-hash" "src-blake3" false 34L now lastWrite
+                let srcFile = createFileVersionWithHashes "src/file.txt" "src-hash" (String.replicate 64 "3") false 34L now lastWrite
 
                 let srcDirectory = createDirectoryVersion configuration srcId "src" "src-dir-hash" [||] [| srcFile |] srcFile.Size lastWrite
 
@@ -2035,7 +2072,10 @@ module LocalStateDbTests =
                     |> Seq.find (fun file -> file.RelativePath = "src/file.txt")
 
                 srcRead.Sha256Hash |> should equal "src-hash"
-                srcRead.Blake3Hash |> should equal "src-blake3"
+
+                srcRead.Blake3Hash
+                |> should equal (String.replicate 64 "3")
+
                 srcRead.Size |> should equal 34L
             })
 
@@ -2086,7 +2126,7 @@ module LocalStateDbTests =
 
                 let newRootId = Guid.NewGuid()
                 let newSrcId = Guid.NewGuid()
-                let changedFile = createFileVersionWithHashes "src/file.txt" "src-hash-2" "src-blake3-2" false 25L now lastWrite
+                let changedFile = createFileVersionWithHashes "src/file.txt" "src-hash-2" (String.replicate 64 "4") false 25L now lastWrite
                 let newFile = createFileVersion "src/new.txt" "new-hash" false 5L now lastWrite
 
                 let newSrcDirectory =
@@ -2152,7 +2192,7 @@ module LocalStateDbTests =
                     |> Seq.find (fun file -> file.RelativePath = "src/file.txt")
 
                 changedRead.Blake3Hash
-                |> should equal "src-blake3-2"
+                |> should equal (String.replicate 64 "4")
 
                 readBack.Index.Values
                 |> Seq.collect (fun dv -> dv.Files)
@@ -2168,7 +2208,7 @@ module LocalStateDbTests =
                 let now = getCurrentInstant ()
                 let lastWrite = DateTime.UtcNow
                 let directoryId = Guid.NewGuid()
-                let fileVersion = createFileVersionWithHashes "src/cache.txt" "cache-hash" "cache-blake3" false 12L now lastWrite
+                let fileVersion = createFileVersionWithHashes "src/cache.txt" "cache-hash" (String.replicate 64 "5") false 12L now lastWrite
 
                 let directory = createDirectoryVersion configuration directoryId "src" "cache-dir-hash" [||] [| fileVersion |] fileVersion.Size lastWrite
 
@@ -2178,14 +2218,13 @@ module LocalStateDbTests =
 
                 directoryExists |> should equal true
 
-                let! fileExists = LocalStateDb.isFileVersionInObjectCache configuration.GraceStatusFile fileVersion
-
-                fileExists |> should equal true
-
                 use connection = openRawConnection configuration.GraceStatusFile
 
+                executeScalarString connection "SELECT sha256_hash FROM object_cache_directory_files WHERE relative_path = 'src/cache.txt';"
+                |> should equal "cache-hash"
+
                 executeScalarString connection "SELECT blake3_hash FROM object_cache_directory_files WHERE relative_path = 'src/cache.txt';"
-                |> should equal "cache-blake3"
+                |> should equal (String.replicate 64 "5")
             })
 
     /// Verifies that concurrent writers do not corrupt database.
@@ -3115,6 +3154,56 @@ module LocalStateDbTests =
 
                 backupsAfter |> should equal backupsBefore
             })
+
+    /// Verifies that the Watch journal path filter ignores case beyond A to Z, and that the limit counts only matching rows.
+    /// The database path is explicit, so this test never finds or saves a Grace configuration file.
+    [<TestCase("ÉCOLE", 10, "2,1")>]
+    [<TestCase("ÉCOLE", 1, "2")>]
+    [<TestCase("ÉCOLE.TXT", 1, "1")>]
+    [<TestCase("DOCS\\ÉCOLE.TXT", 1, "1")>]
+    [<TestCase("привет", 1, "3")>]
+    [<TestCase("SRC\\README", 1, "4")>]
+    [<TestCase("ecole", 10, "5")>]
+    [<TestCase("missing", 10, "")>]
+    let ``watch journal path filter ignores non-English case before applying the limit`` (pathFilter: string, limit: int, expectedSequences: string) =
+        task {
+            let root = Path.Combine(Path.GetTempPath(), $"grace-tests-{Guid.NewGuid()}")
+            let dbPath = Path.Combine(root, Constants.GraceLocalStateDbFileName)
+            Directory.CreateDirectory(root) |> ignore
+
+            try
+                do! LocalStateDb.ensureDbInitialized dbPath
+
+                do
+                    use connection = openRawConnection dbPath
+
+                    [|
+                        "docs/école.txt"
+                        "docs/École-notes.txt"
+                        "docs/ПРИВЕТ.txt"
+                        "src/ReadMe.md"
+                        "docs/ecole.md"
+                    |]
+                    |> Array.iteri (fun index relativePath ->
+                        executeNonQuery
+                            connection
+                            $"INSERT INTO watch_journal (sequence, created_at_unix_ticks, difference_type, entry_type, relative_path) VALUES ({index + 1}, {index + 1}, 'Change', 'File', '{relativePath}');")
+
+                SqliteConnection.ClearAllPools()
+                let dbBefore = snapshotFile dbPath
+
+                let! snapshot = LocalStateDb.readWatchJournalSnapshot dbPath "all" (Some pathFilter) limit
+
+                snapshot.Rows
+                |> Array.map (fun row -> string row.Sequence)
+                |> String.concat ","
+                |> should equal expectedSequences
+
+                snapshotFile dbPath |> should equal dbBefore
+            finally
+                SqliteConnection.ClearAllPools()
+                Directory.Delete(root, true)
+        }
 
     /// Verifies that read only inspection reports foreign key inconsistency without repair.
     [<Test>]
@@ -4543,6 +4632,239 @@ module LocalStateDbTests =
                 |> should equal revisionBeforeFailure
             })
 
+    /// Runs a test against a new temporary database without reading or replacing the current Grace configuration.
+    let private withStandaloneDatabase (action: GraceConfiguration -> Task<unit>) =
+        task {
+            let root = Path.Combine(Path.GetTempPath(), $"grace-tests-{Guid.NewGuid()}")
+            let configuration = GraceConfiguration()
+            configuration.OwnerId <- Guid.NewGuid()
+            configuration.OrganizationId <- Guid.NewGuid()
+            configuration.RepositoryId <- Guid.NewGuid()
+            configuration.BranchId <- Guid.NewGuid()
+            configuration.GraceStatusFile <- Path.Combine(root, Constants.GraceLocalStateDbFileName)
+
+            try
+                do! action configuration
+            finally
+                SqliteConnection.ClearAllPools()
+                if Directory.Exists(root) then Directory.Delete(root, true)
+        }
+
+    /// Reads every row of every table, so a comparison detects any change to the stored data.
+    let private readAllRows (dbPath: string) =
+        use connection = openRawConnection dbPath
+
+        let tables =
+            use command = connection.CreateCommand()
+            command.CommandText <- "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name;"
+            use reader = command.ExecuteReader()
+
+            [|
+                while reader.Read() do
+                    reader.GetString(0)
+            |]
+
+        [|
+            for table in tables do
+                use command = connection.CreateCommand()
+                command.CommandText <- $"SELECT * FROM \"{table}\" ORDER BY 1, 2;"
+                use reader = command.ExecuteReader()
+
+                while reader.Read() do
+                    let values = Array.init reader.FieldCount (fun index -> $"{reader.GetValue(index)}")
+                    let row = String.Join("|", values)
+                    $"{table}: {row}"
+        |]
+
+    /// An upgrade keeps both file rows and leaves the representation unknown until Save reads the previous tree.
+    [<Test>]
+    let ``adding saved content references preserves existing status and cache rows and falls back on Save`` () =
+        withTempDir (fun _ configuration ->
+            task {
+                let path = configuration.GraceStatusFile
+                let id = Guid.NewGuid()
+
+                let file =
+                    createFileVersionWithHashes
+                        "kept.bin"
+                        (String.replicate 64 "a")
+                        (String.replicate 64 "b")
+                        true
+                        37L
+                        (Instant.FromUnixTimeTicks(123L))
+                        DateTime.UtcNow
+
+                let entries =
+                    [|
+                        Grace.Shared.Services.DirectoryVersionPreimageEntry.File file.RelativePath file.Size file.Blake3Hash file.Sha256Hash
+                    |]
+
+                let sha = Grace.Shared.Services.computeSha256ForDirectoryEntries Constants.RootDirectoryPath entries
+                let blake = Grace.Shared.Services.computeBlake3ForDirectory Constants.RootDirectoryPath entries
+                let status, root = completionStatus configuration id sha blake 123L
+                root.Files.Add file
+                root.Size <- file.Size
+                do! LocalStateDb.replaceStatusSnapshot path status
+                do! LocalStateDb.upsertObjectCache path [ root ]
+
+                /// Compare every stored field in the two populated tables before and after the upgrade.
+                let fileRows db =
+                    readAllRows db
+                    |> Array.filter (fun row ->
+                        row.StartsWith("status_files: ")
+                        || row.StartsWith("object_cache_directory_files: "))
+
+                let original = fileRows path
+                original.Length |> should equal 2
+
+                // A fresh path makes the first read run initialization against the previous schema.
+                let legacy = Path.ChangeExtension(path, "legacy.db")
+
+                do
+                    use source = openRawConnection path
+                    use destination = openRawConnection legacy
+                    source.BackupDatabase(destination)
+                    executeNonQuery destination "ALTER TABLE status_files DROP COLUMN saved_content_reference;"
+                    executeNonQuery destination "ALTER TABLE object_cache_directory_files DROP COLUMN saved_content_reference;"
+
+                let! previous = LocalStateDb.readStatusSnapshot legacy
+                fileRows legacy |> should equal original
+
+                LocalStateDb.validateCompleteStatusTree previous
+                |> Result.isOk
+                |> should equal true
+
+                previous.Index[id].Files[0].SavedContentReference
+                |> Option.isNone
+                |> should equal true
+
+                use connection = openRawConnection legacy
+
+                for table in
+                    [
+                        "status_files"
+                        "object_cache_directory_files"
+                    ] do
+                    executeScalarInt connection $"SELECT COUNT(*) FROM {table} WHERE saved_content_reference IS NULL;"
+                    |> should equal 1
+
+                let operations: Grace.CLI.Services.MissingDirectoryVersionRecoveryOperations =
+                    {
+                        SaveDirectoryVersions = fun _ -> failwith "Unexpected Save during lookup"
+                        EnsureLocalFileContent = fun _ -> failwith "Unexpected local file read"
+                        UploadFileVersions = fun _ -> failwith "Unexpected upload"
+                        NewDirectoryVersionId = fun () -> failwith "Unexpected rebuild"
+                        GetDirectoryVersion = fun _ -> failwith "Unexpected recovery read"
+                    }
+
+                let reads = List<DirectoryVersionId>()
+
+                /// Supply the complete previous tree to the production Save resolver.
+                let readTree rootId =
+                    reads.Add rootId
+                    Task.FromResult(Ok [| root.ToDirectoryVersion |])
+
+                let changed = previous.Index[ id ].CopyForUpdate()
+                changed.DirectoryVersionId <- Guid.NewGuid()
+                let! result = Grace.CLI.Services.resolveSaveInputs operations previous readTree [ changed ] Array.empty
+                reads |> Seq.toList |> should equal [ id ]
+                result |> Result.isOk |> should equal true
+            })
+
+    /// Verifies that a write reports SQLite's own error, and changes nothing, when SQLite has already cancelled the transaction.
+    [<TestCase("replace status", "AFTER INSERT ON meta WHEN NEW.key = 'LocalStatusRevision'")>]
+    [<TestCase("update status", "AFTER INSERT ON meta WHEN NEW.key = 'LocalStatusRevision'")>]
+    [<TestCase("update object cache", "AFTER INSERT ON object_cache_directory_files")>]
+    [<TestCase("remove from object cache", "AFTER DELETE ON object_cache_directories")>]
+    [<TestCase("establish remote Reference boundary", "AFTER INSERT ON remote_reference_boundaries")>]
+    [<TestCase("advance remote Reference boundary", "AFTER UPDATE ON remote_reference_boundaries")>]
+    [<TestCase("finish working directory update", "AFTER UPDATE ON working_directory_update_completions")>]
+    let ``a write reports the original error when SQLite cancels the transaction`` (write: string) (triggerEvent: string) =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let dbPath = configuration.GraceStatusFile
+                let rootId = Guid.NewGuid()
+                let sha256Hash = Sha256Hash(String.replicate 64 "a")
+                let blake3Hash = Blake3Hash(String.replicate 64 "b")
+                let status, rootDirectory = completionStatus configuration rootId sha256Hash blake3Hash 123L
+                let target, operation, completionDetails = completionTargetAndOperation configuration rootId sha256Hash blake3Hash
+
+                let boundary =
+                    { Grace.Types.Reference.ReferenceMaterializationBoundaryDto.Default with
+                        RepositoryId = configuration.RepositoryId
+                        BranchId = configuration.BranchId
+                        DirectoryId = rootId
+                        Sha256Hash = sha256Hash
+                        Blake3Hash = blake3Hash
+                        EventCursor = "cursor-before"
+                    }
+
+                let! _ = LocalStateDb.replaceStatusSnapshotWithRemoteReferenceBoundary dbPath status boundary CancellationToken.None
+                let! _ = LocalStateDb.commitWorkingDirectoryUpdateCompletion dbPath status [ rootDirectory ] completionDetails target operation
+
+                let changedStatus = { status with LastSuccessfulFileUpload = Instant.FromUnixTimeTicks(999L) }
+                let lastWrite = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
+                let file = createFileVersion "src/file.txt" "file-hash" false 1L (Instant.FromUnixTimeTicks(999L)) lastWrite
+                let sourceDirectory = createDirectoryVersion configuration (Guid.NewGuid()) "src" "src-hash" [||] [| file |] file.Size lastWrite
+
+                let runWrite () : Task =
+                    match write with
+                    | "replace status" -> LocalStateDb.replaceStatusSnapshot dbPath changedStatus
+                    | "update status" -> LocalStateDb.applyStatusIncremental dbPath changedStatus Seq.empty Seq.empty
+                    | "update object cache" -> LocalStateDb.upsertObjectCache dbPath [ sourceDirectory ]
+                    | "remove from object cache" -> LocalStateDb.removeObjectCacheDirectory dbPath rootId
+                    | "establish remote Reference boundary" ->
+                        LocalStateDb.establishRemoteReferenceBoundaryIfAbsent dbPath status { boundary with BranchId = Guid.NewGuid() } CancellationToken.None
+                    | "advance remote Reference boundary" ->
+                        LocalStateDb.advanceRemoteReferenceBoundaryCursor dbPath boundary { boundary with EventCursor = "cursor-after" } CancellationToken.None
+                    | "finish working directory update" -> LocalStateDb.finalizeWorkingDirectoryUpdateCompletion dbPath target operation
+                    | unknown -> invalidArg (nameof write) $"Unknown write '{unknown}'."
+
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection $"CREATE TRIGGER cancel_transaction {triggerEvent} BEGIN SELECT RAISE(ROLLBACK, 'original failure'); END;"
+
+                let rowsBefore = readAllRows dbPath
+                let! failure = Assert.ThrowsAsync<SqliteException>(Func<Task>(runWrite))
+
+                Assert.That(failure.Message, Does.Contain("original failure"))
+                Assert.That(readAllRows dbPath, Is.EqualTo<string array>(rowsBefore))
+
+                // The same write must succeed once the cause is gone, which also shows the trigger caused the failure.
+                do
+                    use connection = openRawConnection dbPath
+                    executeNonQuery connection "DROP TRIGGER cancel_transaction;"
+
+                do! runWrite ()
+                Assert.That(readAllRows dbPath, Is.Not.EqualTo<string array>(rowsBefore))
+            })
+
+    /// Verifies that each verbose local database log line closes the parenthesis around its time and level.
+    [<Test>]
+    let ``verbose log lines put the time and level in matching parentheses`` () =
+        withStandaloneDatabase (fun configuration ->
+            task {
+                let originalOut = Console.Out
+                use output = new StringWriter()
+
+                try
+                    Console.SetOut(output)
+                    LocalStateDb.setVerbose true
+                    do! LocalStateDb.ensureDbInitialized configuration.GraceStatusFile
+                finally
+                    LocalStateDb.setVerbose false
+                    configureVerboseLogging ()
+                    Console.SetOut(originalOut)
+
+                let lines =
+                    output
+                        .ToString()
+                        .Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+
+                Assert.That(lines, Is.Not.Empty)
+                Assert.That(lines, Has.All.Matches(@"^\([^()]+ LogLevel\.Verbose\) \S"))
+            })
+
     /// Verifies that concurrent ensure db initialized calls do not deadlock or corrupt.
     [<Test>]
     let ``concurrent ensureDbInitialized calls do not deadlock or corrupt`` () =
@@ -4994,7 +5316,7 @@ module LocalStateDbTests =
                 let now = Instant.FromUnixTimeTicks(1001L)
                 let lastWrite = DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc)
                 let rootId = Guid.NewGuid()
-                let file = createFileVersionWithHashes "root.txt" "sha256-hash" "file-blake3" false 10L now lastWrite
+                let file = createFileVersionWithHashes "root.txt" "sha256-hash" (String.replicate 64 "6") false 10L now lastWrite
                 let rootDir = createDirectoryVersion configuration rootId Constants.RootDirectoryPath "root-hash" [||] [| file |] file.Size lastWrite
 
                 let index = GraceIndex()
@@ -5044,7 +5366,7 @@ module LocalStateDbTests =
                 let lastWrite = DateTime(2025, 2, 3, 4, 5, 6, DateTimeKind.Utc)
                 let rootId = Guid.NewGuid()
                 let childId = Guid.NewGuid()
-                let file = createFileVersionWithHashes "src/nested.txt" "file-sha" "file-blake3" false 12L now lastWrite
+                let file = createFileVersionWithHashes "src/nested.txt" "file-sha" (String.replicate 64 "6") false 12L now lastWrite
 
                 let childEntries =
                     [|
@@ -5212,7 +5534,7 @@ module LocalStateDbTests =
 
                 let rootDir = createDirectoryVersion configuration rootId Constants.RootDirectoryPath "root-hash" [| srcId |] [||] 0L lastWrite1
 
-                let file1 = LocalFileVersion.CreateWithHashes "src/file.txt" "hash-1" "blake3-1" true 10L now false lastWrite1
+                let file1 = LocalFileVersion.CreateWithHashes "src/file.txt" "hash-1" (String.replicate 64 "1") true 10L now false lastWrite1
 
                 let srcDir1 = createDirectoryVersion configuration srcId "src" "src-hash" [||] [| file1 |] file1.Size lastWrite1
 
@@ -5254,7 +5576,7 @@ module LocalStateDbTests =
                 fileRead1.LastWriteTimeUtc.Ticks
                 |> should equal lastWrite1.Ticks
 
-                let file2 = LocalFileVersion.CreateWithHashes "src/file.txt" "hash-2" "blake3-2" false 25L now true lastWrite2
+                let file2 = LocalFileVersion.CreateWithHashes "src/file.txt" "hash-2" (String.replicate 64 "2") false 25L now true lastWrite2
 
                 let srcDir2 = createDirectoryVersion configuration srcId "src" "src-hash-2" [||] [| file2 |] file2.Size lastWrite2
 

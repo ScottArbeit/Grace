@@ -40,14 +40,6 @@
       ]
     },
     {
-      "classification": "incompleteUnimplementedSurface",
-      "reason": "The route is wired but Review.Deepen currently returns a not-implemented response, so it must not be promoted into the public OpenAPI contract yet.",
-      "traceIds": [ "B-056", "drift-005", "split-005", "surf-review-queue-promotion" ],
-      "routes": [
-        { "method": "POST", "path": "/review/deepen" }
-      ]
-    },
-    {
       "classification": "internalOnlyContract",
       "reason": "Access-control administration and permission-inspection routes are internal authorization operations, not public OpenAPI expansion targets for this slice.",
       "traceIds": [ "B-020", "B-024", "B-041", "surf-startup-admin" ],
@@ -145,6 +137,7 @@
         { "method": "POST", "path": "/validation-set/create" },
         { "method": "POST", "path": "/validation-set/delete" },
         { "method": "POST", "path": "/validation-set/get" },
+        { "method": "POST", "path": "/validation-set/list" },
         { "method": "POST", "path": "/validation-set/update" }
       ]
     },

@@ -7,7 +7,6 @@ open Asp.Versioning.ApiExplorer
 open Azure.Core
 open Azure.Identity
 open Azure.Monitor.OpenTelemetry.Exporter
-open Azure.Storage.Blobs.Models
 open Giraffe
 open Giraffe.EndpointRouting
 open Grace.Actors
@@ -19,7 +18,6 @@ open Grace.Server.Middleware
 open Grace.Server.ReminderService
 open Grace.Server.Security
 open Grace.Server.Security.TestAuth
-open Grace.Shared.Converters
 open Grace.Shared.Parameters
 open Grace.Shared.Parameters.Library
 open Grace.Types.Automation
@@ -88,6 +86,54 @@ module Application =
             |})
         |> System.Text.Json.JsonSerializer.Serialize
 
+    /// Refuses local-only mode on a deployed server, which must keep storage history, and beside a connection string,
+    /// where one of the two settings must be a mistake. DebugAzure is Development too, but only local runs set GRACE_TESTING.
+    let internal validateOperationsSqlLocalOnly (isDevelopment: bool) (isTesting: bool) (connectionString: string) =
+        let localOnly = Constants.EnvironmentVariables.OperationsSqlLocalOnly
+
+        if not (isDevelopment && isTesting) then
+            invalidOp $"{localOnly} works only on a local development server. Every other server requires Operations SQL."
+
+        if not (String.IsNullOrWhiteSpace connectionString) then
+            invalidOp $"Set {localOnly} or {Constants.EnvironmentVariables.OperationsSqlConnectionString}, not both."
+
+    /// Stands in for the Operations SQL writer in local-only mode. The meter still applies each change to its current total
+    /// and its counters release it, but no history is kept, so storage history is Unknown and never zero. Logs once.
+    let internal skipStorageHistory (log: ILogger) : RepositoryStorageMeter.RecordChanges =
+        let logged = ref 0
+
+        fun _ _ _ ->
+            if Interlocked.Exchange(logged, 1) = 0 then
+                log.LogWarning(
+                    "{CurrentInstant}: Node: {HostName}; Local-only mode is on, so this server keeps no storage history. Storage history is Unknown, not zero.",
+                    getCurrentInstantExtended (),
+                    getMachineName
+                )
+
+            Task.CompletedTask
+
+    /// Selects how the storage meter records changes. Only the explicit local-only setting skips Operations SQL, and it is
+    /// checked here, before the server starts. A missing connection string never turns it on. Recording a change then fails
+    /// and is retried.
+    let internal selectRecordChanges
+        (configuration: IConfiguration)
+        (isDevelopment: bool)
+        (isTesting: bool)
+        : ILoggerFactory -> RepositoryStorageMeter.RecordChanges
+        =
+        let connectionString = configuration[getConfigKey Constants.EnvironmentVariables.OperationsSqlConnectionString]
+
+        if configuration.GetValue<bool>(getConfigKey Constants.EnvironmentVariables.OperationsSqlLocalOnly) then
+            validateOperationsSqlLocalOnly isDevelopment isTesting connectionString
+            fun loggerFactory -> skipStorageHistory (loggerFactory.CreateLogger("RepositoryStorageMeter.Server"))
+        else
+            let storageChanges = Grace.Operations.Data.OperationsStorageChanges(connectionString)
+
+            let recordChanges: RepositoryStorageMeter.RecordChanges =
+                fun ct repositoryId batch -> storageChanges.RecordAsync(repositoryId, storageChangeJson batch, ct) :> Task
+
+            fun _ -> recordChanges
+
     /// Waits until a local Cosmos sentinel write and its cleanup have both completed successfully.
     let internal waitForLocalCosmosWriteReadiness
         maxAttempts
@@ -145,6 +191,14 @@ module Application =
                 configuration["Grace:ApplicationInsightsConnectionString"]
             else
                 connectionString
+
+    /// Describes Grace Server in every trace and metric it exports. The service name is the same as Grace Server's
+    /// resource name in the Aspire AppHost.
+    let describeTelemetryResource (attributes: IEnumerable<KeyValuePair<string, obj>>) (resourceBuilder: ResourceBuilder) =
+        resourceBuilder
+            .AddService("grace-server")
+            .AddTelemetrySdk()
+            .AddAttributes(attributes)
 
     /// Represents cosmos warmup used by Grace Server APIs and background services.
     type CosmosWarmup(cosmosClient: CosmosClient, configuration: IConfiguration, log: ILogger<CosmosWarmup>) =
@@ -247,10 +301,6 @@ module Application =
 
             ApplicationContext.loadPubSubSettings ()
             |> ApplicationContext.setPubSubSettings
-
-        let notLoggedIn = RequestErrors.UNAUTHORIZED "Basic" "Some Realm" "You must be logged in."
-
-        let mustBeLoggedIn = requiresAuthentication notLoggedIn
 
         let graceServerVersion =
             BuildInfo
@@ -1735,10 +1785,7 @@ module Application =
                                |> addMetadata typeof<Review.ReviewCheckpointParameters>
 
                                route "/resolve" Review.ResolveFinding
-                               |> addMetadata typeof<Review.ResolveFindingParameters>
-
-                               route "/deepen" Review.Deepen
-                               |> addMetadata typeof<Review.DeepenReviewParameters> ]
+                               |> addMetadata typeof<Review.ResolveFindingParameters> ]
                     ]
                 subRoute
                     "/queue"
@@ -1793,6 +1840,9 @@ module Application =
 
                                route "/get" ValidationSet.Get
                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.GetValidationSetParameters>
+
+                               route "/list" (composeHandlers requireRepositoryRead ValidationSet.List)
+                               |> addMetadata typeof<Grace.Shared.Parameters.Validation.ListValidationSetsParameters>
 
                                route "/update" ValidationSet.Update
                                |> addMetadata typeof<Grace.Shared.Parameters.Validation.UpdateValidationSetParameters>
@@ -2153,17 +2203,13 @@ module Application =
             openApiInfo.Contact.Url <- Uri("https://gracevcs.com")
 
             // Telemetry configuration
-            let graceServerAppId = "grace-server-integration-test"
-
             let tracingOtlpEndpoint = Environment.GetEnvironmentVariable("OTLP_ENDPOINT_URL")
             let otel = services.AddOpenTelemetry()
 
             otel
                 .ConfigureResource(fun resourceBuilder ->
                     resourceBuilder
-                        .AddService(graceServerAppId)
-                        .AddTelemetrySdk()
-                        .AddAttributes(globalOpenTelemetryAttributes)
+                    |> describeTelemetryResource globalOpenTelemetryAttributes
                     |> ignore)
 
                 .WithMetrics(fun metricsBuilder ->
@@ -2187,7 +2233,6 @@ module Application =
                     traceBuilder
                         .AddAspNetCoreInstrumentation()
                         .AddHttpClientInstrumentation()
-                        .AddSource(graceServerAppId)
                         .AddSource(ManifestContributionTelemetry.InstrumentationName)
                     |> ignore
 
@@ -2199,8 +2244,6 @@ module Application =
 
                         traceBuilder.AddOtlpExporter(fun options -> options.Endpoint <- Uri(tracingOtlpEndpoint))
                         |> ignore
-                    else
-                        traceBuilder.AddConsoleExporter() |> ignore
 
                     if
                         not
@@ -2371,7 +2414,7 @@ module Application =
                 let options = CosmosClientOptions()
                 options.ApplicationName <- "Grace.Server"
                 options.LimitToEndpoint <- false
-                options.UseSystemTextJsonSerializerWithOptions <- Constants.JsonSerializerOptions
+                options.UseSystemTextJsonSerializerWithOptions <- Grace.Actors.BranchStorage.options
 
                 if isLocal
                    && not
@@ -2417,13 +2460,14 @@ module Application =
             services.AddSingleton<byte array>(libraryTokenKey)
             |> ignore
 
-            let storageChanges =
-                Grace.Operations.Data.OperationsStorageChanges(configuration[getConfigKey Constants.EnvironmentVariables.OperationsSqlConnectionString])
+            let isDevelopment = String.Equals(Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"), "Development", StringComparison.OrdinalIgnoreCase)
 
-            let recordChanges: RepositoryStorageMeter.RecordChanges =
-                fun ct repositoryId batch -> storageChanges.RecordAsync(repositoryId, storageChangeJson batch, ct) :> Task
+            let recordChanges = selectRecordChanges configuration isDevelopment isTesting
 
-            services.AddSingleton<RepositoryStorageMeter.RecordChanges>(recordChanges)
+            services.AddSingleton<RepositoryStorageMeter.RecordChanges>(
+                Func<IServiceProvider, RepositoryStorageMeter.RecordChanges> (fun serviceProvider ->
+                    recordChanges (serviceProvider.GetRequiredService<ILoggerFactory>()))
+            )
             |> ignore
 
             services.AddSingleton<IRepositoryCounterRecentResult> (fun serviceProvider ->
@@ -2538,12 +2582,6 @@ module Application =
 
         /// Builds the ASP.NET Core middleware and endpoint pipeline for Grace Server.
         member _.Configure(app: IApplicationBuilder, env: IWebHostEnvironment) =
-            let diffContainerName = Environment.GetEnvironmentVariable Constants.EnvironmentVariables.DiffContainerName
-            let container = Context.blobServiceClient.GetBlobContainerClient(diffContainerName)
-
-            if not (isNull (container.CreateIfNotExists(PublicAccessType.None))) then
-                logToConsole $"Created blob container: {diffContainerName}."
-
             if env.IsDevelopment() then app.UseDeveloperExceptionPage() |> ignore
 
             app

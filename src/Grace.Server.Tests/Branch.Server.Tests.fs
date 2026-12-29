@@ -586,7 +586,7 @@ module BranchServerTestHelpers =
             Constants.InitialDirectorySize
 
     /// Defines gzip bytes behavior for the surrounding tests used by the server integration branch scenario.
-    let private gzipBytes (bytes: byte array) =
+    let gzipBytes (bytes: byte array) =
         use compressed = new MemoryStream()
         use gzipStream = new GZipStream(compressed, CompressionLevel.SmallestSize, leaveOpen = true)
         gzipStream.Write(bytes, 0, bytes.Length)
@@ -1239,26 +1239,15 @@ module BranchServerTestHelpers =
             let fileVersion =
                 FileVersion.CreateWithHashes relativePath (sha256Hex contentBytes) (blake3Hex contentBytes) String.Empty false (int64 contentBytes.Length)
 
-            let tempRoot = Path.Combine(Path.GetTempPath(), "grace-annotate-tests", Guid.NewGuid().ToString("N"))
-            let filePath = Path.Combine(tempRoot, relativePath.Replace('/', Path.DirectorySeparatorChar))
+            do! uploadFileToObjectStorageAsync repositoryId contentBytes fileVersion
 
-            Directory.CreateDirectory(Path.GetDirectoryName(filePath))
-            |> ignore
+            let directoryVersion = createRootDirectoryVersion repositoryId fileVersion
 
-            do! File.WriteAllTextAsync(filePath, content)
+            do! saveDirectoryVersionAsync repositoryId directoryVersion
+            do! saveBranchReferenceAsync repositoryId branch directoryVersion
 
-            try
-                do! uploadFileToObjectStorageAsync repositoryId contentBytes fileVersion
-
-                let directoryVersion = createRootDirectoryVersion repositoryId fileVersion
-
-                do! saveDirectoryVersionAsync repositoryId directoryVersion
-                do! saveBranchReferenceAsync repositoryId branch directoryVersion
-
-                let! savedBranch = getBranchAsync repositoryId $"{branch.BranchId}"
-                return savedBranch, fileVersion, savedBranch.LatestSave.ReferenceId
-            finally
-                if Directory.Exists(tempRoot) then Directory.Delete(tempRoot, true)
+            let! savedBranch = getBranchAsync repositoryId $"{branch.BranchId}"
+            return savedBranch, fileVersion, savedBranch.LatestSave.ReferenceId
         }
 
     /// Builds a deterministic dot root with child directory versions for integration setup fixture for the server integration branch assertions.
@@ -1600,35 +1589,6 @@ module BranchServerTestHelpers =
 
     /// Creates a real PAT for hosted public CLI command tests that configure authentication from the process environment.
     let createPublicCliTokenAsync () = createPersonalAccessTokenAsync ()
-
-    /// Gets first annotatable file from the running test server.
-    let getFirstAnnotatableFileAsync (repositoryId: string) (branch: Branch.BranchDto) =
-        task {
-            let parameters = Parameters.Branch.ListContentsParameters()
-            parameters.OwnerId <- ownerId
-            parameters.OrganizationId <- organizationId
-            parameters.RepositoryId <- repositoryId
-            parameters.BranchId <- $"{branch.BranchId}"
-            parameters.ReferenceId <- $"{branch.BasedOn.ReferenceId}"
-            parameters.CorrelationId <- generateCorrelationId ()
-
-            let! response = Client.PostAsync("/branch/listContents", createJsonContent parameters)
-            do! assertOk response
-            let! returnValue = deserializeContent<GraceReturnValue<DirectoryVersion.DirectoryVersionDto array>> response
-
-            let fileVersion =
-                returnValue.ReturnValue
-                |> Array.collect (fun directoryVersionDto ->
-                    directoryVersionDto.DirectoryVersion.Files
-                    |> Seq.toArray)
-                |> Array.tryFind (fun fileVersion -> not fileVersion.IsBinary && fileVersion.Size > 0L)
-
-            match fileVersion with
-            | Some fileVersion -> return fileVersion
-            | None ->
-                Assert.Fail($"Repository {repositoryId} branch {branch.BranchId} did not expose a non-empty text file for annotate tests.")
-                return Unchecked.defaultof<FileVersion>
-        }
 
     /// Builds annotate parameters for route calls.
     let annotateParameters (repositoryId: string) (branch: Branch.BranchDto) (fileVersion: FileVersion) =
@@ -2406,9 +2366,9 @@ type BranchServer() =
                     ()
 
             // Each of them also gets past the visibility check on every other command route and gets that route's own answer to
-            // a body that names only the Branch; Delete is left for last. A settings command succeeds and stores one event
-            // (SetPromotionMode reads an empty mode as IndividualOnly). Any other command fails its first input validation and
-            // stores nothing.
+            // a body that names only the Branch; Delete is left for last. A settings command succeeds and stores one event,
+            // and any other command, SetPromotionMode without a mode included, fails its first input validation and stores
+            // nothing.
             let commandSucceeded = Some "Branch command succeeded."
 
             let expectedAnswers =
@@ -2428,7 +2388,7 @@ type BranchServer() =
                              "/branch/rebase", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/revealReference", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/save", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
-                             "/branch/setPromotionMode", Ok commandSucceeded
+                             "/branch/setPromotionMode", Error(BranchError.getErrorMessage BranchError.InvalidPromotionMode)
                              "/branch/tag", Error(BranchError.getErrorMessage BranchError.InvalidReferenceId)
                              "/branch/updateParentBranch", Error(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired) ]
 
@@ -4216,19 +4176,18 @@ type BranchServer() =
                         match! Grace.SDK.Branch.GetVersion rejectedParameters with
                         | Ok _ -> Assert.Fail("GetVersion without BranchId or BranchName must be rejected.")
                         | Error error ->
-                            // A ValidateIds 400 carries the server's GraceError as the response body; the SDK records the
-                            // status and wraps that body, so compare the deserialized inner error.
+                            // A ValidateIds 400 carries the server's GraceError as the response body. The SDK returns that error
+                            // and records the status.
                             let statusCode =
                                 match error.Properties.TryGetValue "StatusCode" with
                                 | true, value -> $"{value}"
                                 | _ -> String.Empty
 
                             Assert.That(statusCode, Is.EqualTo($"{HttpStatusCode.BadRequest}"), error.Error)
-                            let serverError = deserialize<GraceError> error.Error
-                            Assert.That(serverError.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
+                            Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.EitherBranchIdOrBranchNameRequired))
 
                             writeReceipt
-                                $"GetVersion branch-required rejection passed: SDK Error with recorded status {statusCode}; inner server error equals EitherBranchIdOrBranchNameRequired."
+                                $"GetVersion branch-required rejection passed: SDK Error with recorded status {statusCode}; its message equals EitherBranchIdOrBranchNameRequired."
 
                         writeReceipt
                             "fixture matrix completed: GetVersion, ListContents, and GetRecursiveSize passed for sha256, blake3, and paired, and the branch-required rejection passed."
@@ -4928,8 +4887,7 @@ type BranchServer() =
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
                     })
 
-            // Normal output is the issue's reproduction. Quiet output (Json, Minimal, Silent) takes a separate save path that
-            // never copies new files into the local object cache or records local status, a defect apart from #1142.
+            // Normal output is the issue's reproduction.
             do! runFirstSave "Normal"
         }
 
@@ -5372,6 +5330,11 @@ type BranchServer() =
                             Grace.CLI.Command.Watch.setGraceStatusForWatchTests statusAfterLocalSave
                             Grace.CLI.Command.Watch.updateGraceStatusDirectoryIds statusAfterLocalSave
 
+                            // This test acts as Watch from here. Watch applies a remote Reference only while it holds the lock for its
+                            // working directory, which is this test's own temporary directory.
+                            let! watchClaim = Grace.CLI.Services.claimGraceWatchInterprocessFile ()
+                            Assert.That(watchClaim.Claimed, Is.True)
+
                             do!
                                 Grace.CLI.Services.updateGraceWatchInterprocessFile
                                     statusAfterLocalSave
@@ -5434,6 +5397,9 @@ type BranchServer() =
 
                             if File.Exists(ipcFilePath) then File.Delete(ipcFilePath)
 
+                            // Watch stops here. It deletes its status before it releases the lock.
+                            Grace.CLI.Services.releaseGraceWatchLock ()
+
                             Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools()
 
                             [|
@@ -5487,6 +5453,7 @@ type BranchServer() =
                             let! referencesAfterCorruptRepair = BranchServerTestHelpers.getBranchReferencesAsync repositoryId $"{branch.BranchId}"
                             Assert.That(referenceIds referencesAfterCorruptRepair, Is.EqualTo(referenceIds referencesBeforeCorruptRepair))
                         finally
+                            Grace.CLI.Services.releaseGraceWatchLock ()
                             Grace.CLI.Command.Watch.clearPendingWatchWorkForTests ()
                             Grace.CLI.Command.Watch.resetWatchIgnoreSnapshotForWatchTests ()
                             Environment.SetEnvironmentVariable(Constants.EnvironmentVariables.GraceToken, previousGraceToken)
@@ -5805,12 +5772,7 @@ type BranchServer() =
                         match malformedResult with
                         | Ok _ -> Assert.Fail("Expected malformed replay cursor rejection through the SDK.")
                         | Error error ->
-                            let projectedError = deserialize<GraceError> error.Error
-
-                            Assert.That(
-                                projectedError.Error,
-                                Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch.")
-                            )
+                            Assert.That(error.Error, Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch."))
 
                         replayParameters.EventCursor <- baseline.ScannedThroughCursor
                         replayParameters.CursorRepositoryId <- $"{Guid.NewGuid()}"
@@ -5820,12 +5782,7 @@ type BranchServer() =
                         match crossScopeResult with
                         | Ok _ -> Assert.Fail("Expected cross-repository replay cursor rejection through the SDK.")
                         | Error error ->
-                            let projectedError = deserialize<GraceError> error.Error
-
-                            Assert.That(
-                                projectedError.Error,
-                                Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch.")
-                            )
+                            Assert.That(error.Error, Is.EqualTo("The supplied Watch replay cursor does not identify a valid interval for this branch."))
                     })
         }
 
@@ -5929,7 +5886,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let branchId = repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
-            let fileVersion = FileVersion.CreateWithHashes "annotate/bad-parameters.fs" String.Empty "blake3" String.Empty false 1L
+            let fileVersion = FileVersion.CreateWithHashes "annotate/bad-parameters.fs" String.Empty (String.replicate 64 "a") String.Empty false 1L
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId branch fileVersion
             parameters.MaxReferences <- MaximumMaxReferences + 1
 
@@ -5949,7 +5906,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let branchId = repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
-            let fileVersion = FileVersion.CreateWithHashes "annotate/null-path.fs" String.Empty "blake3" String.Empty false 1L
+            let fileVersion = FileVersion.CreateWithHashes "annotate/null-path.fs" String.Empty (String.replicate 64 "a") String.Empty false 1L
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId branch fileVersion
             parameters.Path <- null
 
@@ -5984,7 +5941,7 @@ type BranchServer() =
             let repositoryId = repositoryIds[0]
             let branchId = repositoryDefaultBranchIds[0]
             let! branch = BranchServerTestHelpers.getBranchAsync repositoryId branchId
-            let fileVersion = FileVersion.CreateWithHashes "annotate/null-reference-types.fs" String.Empty "blake3" String.Empty false 1L
+            let fileVersion = FileVersion.CreateWithHashes "annotate/null-reference-types.fs" String.Empty (String.replicate 64 "a") String.Empty false 1L
             let parameters = BranchServerTestHelpers.annotateParameters repositoryId branch fileVersion
 
             let json =
@@ -6374,7 +6331,9 @@ type BranchServer() =
                 BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent $"{newParent.BranchId}" String.Empty reusedCorrelationId
 
             Assert.That(status, Is.Not.EqualTo(HttpStatusCode.OK), body)
-            Assert.That(body, Does.Contain($"{child.BranchId}"), "The failure names the child that did not move.")
+            let error = deserialize<GraceError> body
+            Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.DuplicateCorrelationId))
+            Assert.That(body, Does.Not.Contain($"{child.BranchId}"), "The failure must not disclose the child that did not move.")
 
             let! parentAfterFailure = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId
             Assert.That(parentAfterFailure.DeletedAt, Is.EqualTo(None), "The Branch stays live.")
@@ -6465,7 +6424,9 @@ type BranchServer() =
                 BranchServerTestHelpers.deleteReassigningChildrenAsync repositoryId parent $"{newParent.BranchId}" String.Empty reusedCorrelationId
 
             Assert.That(status, Is.Not.EqualTo(HttpStatusCode.OK), body)
-            Assert.That(body, Does.Contain($"{stuckChild.BranchId}"), "The failure names the child that did not move.")
+            let error = deserialize<GraceError> body
+            Assert.That(error.Error, Is.EqualTo(BranchError.getErrorMessage BranchError.DuplicateCorrelationId))
+            Assert.That(body, Does.Not.Contain($"{stuckChild.BranchId}"), "The failure must not disclose the child that did not move.")
             Assert.That(body, Does.Not.Contain($"{movedChild.BranchId}"), "The failure does not name the child that moved.")
 
             let! parentAfterFailure = BranchServerTestHelpers.getBranchIncludingDeletedAsync repositoryId parent.BranchId

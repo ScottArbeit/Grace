@@ -90,9 +90,10 @@ function Start-AppHostProcess {
             Write-Status "Restarting DebugAzure with the authenticated user as the one-time bootstrap candidate."
         }
 
+        # Start-Process joins its arguments with spaces and adds no quotes, so quote the path, which can contain a space.
         return Start-Process `
             -FilePath "dotnet" `
-            -ArgumentList @("run", "--project", $appHostProject, "--launch-profile", "DebugAzure") `
+            -ArgumentList @("run", "--project", "`"$appHostProject`"", "--launch-profile", "DebugAzure") `
             -WorkingDirectory $repoRoot `
             -WindowStyle Hidden `
             -RedirectStandardOutput $stdoutPath `

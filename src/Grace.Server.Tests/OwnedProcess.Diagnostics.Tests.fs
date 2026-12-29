@@ -21,14 +21,13 @@ module internal OwnedProcess =
 
             try
                 do! finished.WaitAsync(limit)
-            with
-            | :? TimeoutException ->
+            with :? TimeoutException ->
                 ownedProcess.Kill(entireProcessTree = true)
 
                 try
                     do! finished.WaitAsync(TimeSpan.FromSeconds(30.0))
-                with
-                | :? TimeoutException -> invalidOp $"{description} did not finish within {limit}, and did not exit after it was stopped."
+                with :? TimeoutException ->
+                    invalidOp $"{description} did not finish within {limit}, and did not exit after it was stopped."
 
                 invalidOp $"{description} did not finish within {limit}, so it was stopped."
 
@@ -46,8 +45,7 @@ type OwnedProcessTests() =
             let workingDirectory = Path.Combine(Path.GetTempPath(), $"grace-1783-{Guid.NewGuid():N}")
             let childIdPath = Path.Combine(workingDirectory, "child-id")
 
-            Directory.CreateDirectory(workingDirectory)
-            |> ignore
+            Directory.CreateDirectory(workingDirectory) |> ignore
 
             let startInfo = ProcessStartInfo("pwsh")
             startInfo.WorkingDirectory <- workingDirectory
@@ -74,7 +72,7 @@ type OwnedProcessTests() =
                 use child = Process.GetProcessById(int (File.ReadAllText childIdPath))
 
                 let! error =
-                    Assert.ThrowsAsync<InvalidOperationException> (fun () ->
+                    Assert.ThrowsAsync<InvalidOperationException>(fun () ->
                         parent
                         |> OwnedProcess.readOutputToExitAsync (TimeSpan.FromSeconds(1.0)) "The synthetic process"
                         :> Task)

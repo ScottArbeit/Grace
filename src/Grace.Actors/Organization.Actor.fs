@@ -17,15 +17,12 @@ open Grace.Types.Organization
 open Grace.Types.Common
 open Grace.Shared.Validation.Errors
 open Microsoft.Extensions.Logging
-open NodaTime
 open Orleans
 open Orleans.Runtime
 open System
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Linq
-open System.Runtime.Serialization
-open System.Text.Json
 open System.Threading.Tasks
 
 /// Groups Orleans actor helpers for organization keys, proxies, state, or workflow transitions.
@@ -83,18 +80,35 @@ module Organization =
             Task.CompletedTask
 
         /// Applies one persisted Organization event to this activation's in-memory state.
-        member private this.ApplyEvent organizationEvent =
+        member private this.ApplyEvent(organizationEvent: OrganizationEvent) =
             task {
                 try
-                    state.State.Add(organizationEvent)
+                    /// Leave the event list untouched until both name caches have been cleared.
+                    let write () =
+                        state.State.Add(organizationEvent)
+                        state.WriteStateAsync()
 
-                    do! writeStateOrRetireActivation state (fun () -> this.DeactivateActorOnIdle())
+                    match organizationEvent.Event with
+                    | OrganizationEventType.Created _
+                    | OrganizationEventType.NameSet _ ->
+                        let entries = staleOrganizationNameEntries organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
+                        let correlationId = organizationEvent.Metadata.CorrelationId
+
+                        do!
+                            clearNamesThenWrite
+                                nameLookupGate
+                                entries
+                                (fun (owner, name) -> organizationNameKey owner name)
+                                (fun (owner, name) ->
+                                    memoryCache.RemoveOrganizationNameEntry owner name
+                                    let actor = OrganizationName.CreateActorProxy owner name correlationId
+                                    actor.ClearOrganizationId correlationId)
+                                write
+                    | _ -> do! write ()
 
                     if Option.isSome (PhysicalDeletionGuard.organizationDeletionEvent organizationEvent) then
                         this.ForgetCachedDeletedState()
-
-                    // Drop this process's cached name entries the event makes stale, while the Dto still holds the current name.
-                    forgetStaleOrganizationNames memoryCache organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
+                        forgetStaleOrganizationNames memoryCache organizationDto.OwnerId organizationDto.OrganizationName organizationEvent.Event
 
                     // Update the Dto based on the current event.
                     organizationDto <-
@@ -268,17 +282,6 @@ module Organization =
             member this.Get correlationId =
                 this.correlationId <- correlationId
                 Task.FromResult(organizationDto)
-
-            /// Coordinates repository exists logic for the Organization actor.
-            member this.RepositoryExists repositoryName correlationId =
-                task {
-                    this.correlationId <- correlationId
-                    let actorProxy = RepositoryName.CreateActorProxy organizationDto.OwnerId organizationDto.OrganizationId repositoryName correlationId
-
-                    match! actorProxy.GetRepositoryId(correlationId) with
-                    | Some repositoryId -> return true
-                    | None -> return false
-                }
 
             /// Returns list repositories data from the Organization actor state or related storage.
             member this.ListRepositories correlationId =

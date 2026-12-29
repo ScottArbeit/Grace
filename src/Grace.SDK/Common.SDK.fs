@@ -12,7 +12,6 @@ open NodaTime
 open Polly
 open System
 open System.Diagnostics
-open System.IO
 open System.Net
 open System.Net.Http
 open System.Net.Http.Json
@@ -29,13 +28,7 @@ open Microsoft.Extensions.Caching.Memory
 module Common =
 
     /// Resolves Grace Server from the process environment before falling back to repository configuration.
-    let internal resolveGraceServerUri () =
-        let environmentUri = Environment.GetEnvironmentVariable(Constants.EnvironmentVariables.GraceServerUri)
-
-        if String.IsNullOrWhiteSpace(environmentUri) then
-            string (Current().ServerUri)
-        else
-            environmentUri.Trim()
+    let internal resolveGraceServerUri () = ServerAddress.resolveGraceServerUri ()
 
     /// <summary>
     /// Sends GET commands to Grace Server.
@@ -79,6 +72,64 @@ module Common =
                 return Error(GraceError.Create (serialize exceptionResponse) parameters.CorrelationId)
         }
 
+    /// Turns Grace Server's answer to a POST into a GraceResult, keeping the server's own message for a refused command.
+    let internal readPostResponse<'U> (correlationId: string) (route: string) (elapsed: Duration) (response: HttpResponseMessage) : Task<GraceResult<'U>> =
+        task {
+            if response.IsSuccessStatusCode then
+                let! graceReturnValue = response.Content.ReadFromJsonAsync<GraceReturnValue<'U>>(Constants.JsonSerializerOptions)
+                //let! blah = response.Content.ReadAsStringAsync()
+                //logToConsole $"blah: {blah}"
+                //let graceReturnValue = JsonSerializer.Deserialize<GraceReturnValue<'U>>(blah, Constants.JsonSerializerOptions)
+
+                return
+                    Ok graceReturnValue
+                    |> enhance "ServerResponseTime" $"{elapsed.TotalMilliseconds:F3} ms"
+                    |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+            else if response.StatusCode = HttpStatusCode.NotFound then
+                let! responseBody = response.Content.ReadAsStringAsync()
+
+                return
+                    Error(ResponseErrors.fromNotFoundBody correlationId route responseBody)
+                    |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+            else
+                let! graceError = ResponseErrors.fromResponse correlationId route response
+
+                return
+                    Error graceError
+                    |> enhance "ServerResponseTime" $"{elapsed.TotalMilliseconds:F3} ms"
+                    |> enhance "StatusCode" $"{response.StatusCode}"
+                    |> ClientIdentity.enhanceWithLifecycleDiagnostics response
+        }
+
+    /// <summary>
+    /// Sends POST commands to Grace Server, waiting longer than usual for the response.
+    /// </summary>
+    /// <param name="extraTime">Time to wait beyond the client's normal timeout, for a command whose work grows with its input.</param>
+    /// <param name="parameters">Values to use when sending the POST command.</param>
+    /// <param name="route">The route to use when sending the POST command.</param>
+    /// <returns>A Task containing the result of the POST command.</returns>
+    /// <typeparam name="'T">The type of the parameters to use when sending the POST command.</typeparam>
+    /// <typeparam name="'U">The type of the result of the command.</typeparam>
+    let internal postServerWithExtraTime<'T, 'U when 'T :> CommonParameters> (extraTime: TimeSpan) (parameters: 'T, route: string) : (Task<GraceResult<'U>>) =
+        task {
+            try
+                //checkMemoryCache ()
+                use httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
+                httpClient.Timeout <- httpClient.Timeout + extraTime
+                do! Auth.addAuthorizationHeader httpClient
+                let serverUriWithRoute = Uri($"{resolveGraceServerUri ()}/{route}")
+                let startTime = getCurrentInstant ()
+                let! response = httpClient.PostAsync(serverUriWithRoute, createJsonContent parameters)
+
+                let endTime = getCurrentInstant ()
+
+                return! readPostResponse<'U> parameters.CorrelationId route (endTime - startTime) response
+            with
+            | ex ->
+                let exceptionResponse = Utilities.ExceptionResponse.Create ex
+                return Error(GraceError.Create ($"{exceptionResponse}") parameters.CorrelationId)
+        }
+
     /// <summary>
     /// Sends POST commands to Grace Server.
     /// </summary>
@@ -88,67 +139,12 @@ module Common =
     /// <typeparam name="'T">The type of the parameters to use when sending the POST command.</typeparam>
     /// <typeparam name="'U">The type of the result of the command.</typeparam>
     let postServer<'T, 'U when 'T :> CommonParameters> (parameters: 'T, route: string) : (Task<GraceResult<'U>>) =
-        task {
-            try
-                //checkMemoryCache ()
-                use httpClient = ClientIdentity.getHttpClient parameters.CorrelationId
-                do! Auth.addAuthorizationHeader httpClient
-                let serverUriWithRoute = Uri($"{resolveGraceServerUri ()}/{route}")
-                let startTime = getCurrentInstant ()
-                let! response = httpClient.PostAsync(serverUriWithRoute, createJsonContent parameters)
-
-                let endTime = getCurrentInstant ()
-
-                if response.IsSuccessStatusCode then
-                    let! graceReturnValue = response.Content.ReadFromJsonAsync<GraceReturnValue<'U>>(Constants.JsonSerializerOptions)
-                    //let! blah = response.Content.ReadAsStringAsync()
-                    //logToConsole $"blah: {blah}"
-                    //let graceReturnValue = JsonSerializer.Deserialize<GraceReturnValue<'U>>(blah, Constants.JsonSerializerOptions)
-
-                    return
-                        Ok graceReturnValue
-                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                else if response.StatusCode = HttpStatusCode.NotFound then
-                    let! responseBody = response.Content.ReadAsStringAsync()
-
-                    return
-                        Error(ResponseErrors.fromNotFoundBody parameters.CorrelationId route responseBody)
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                elif response.StatusCode = HttpStatusCode.BadRequest then
-                    let! errorMessage = response.Content.ReadAsStringAsync()
-
-                    return
-                        Error(GraceError.Create $"{errorMessage}" parameters.CorrelationId)
-                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                        |> enhance "StatusCode" $"{response.StatusCode}"
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-                else
-                    let! graceError = ResponseErrors.fromResponse parameters.CorrelationId route response
-
-                    return
-                        Error graceError
-                        |> enhance "ServerResponseTime" $"{(endTime - startTime).TotalMilliseconds:F3} ms"
-                        |> enhance "StatusCode" $"{response.StatusCode}"
-                        |> ClientIdentity.enhanceWithLifecycleDiagnostics response
-            with
-            | ex ->
-                let exceptionResponse = Utilities.ExceptionResponse.Create ex
-                return Error(GraceError.Create ($"{exceptionResponse}") parameters.CorrelationId)
-        }
+        postServerWithExtraTime<'T, 'U> TimeSpan.Zero (parameters, route)
 
     /// Ensures that the CorrelationId is set in the parameters for calling Grace Server. If it hasn't already been set, one will be created.
     let ensureCorrelationIdIsSet<'T when 'T :> CommonParameters> (parameters: 'T) =
         parameters.CorrelationId <- (Utilities.ensureNonEmptyCorrelationId parameters.CorrelationId)
         parameters
-
-    /// Returns the object file name for a given file version, including the SHA-256 hash.
-    ///
-    /// Example: foo.txt with a SHA-256 hash of "8e798...980c" -> "foo_8e798...980c.txt".
-    let getObjectFileName (fileVersion: FileVersion) =
-        let file = FileInfo(Path.Combine(Current().RootDirectory, $"{fileVersion.RelativePath}"))
-
-        $"{file.Name.Replace(file.Extension, String.Empty)}_{fileVersion.Sha256Hash}{file.Extension}"
 
 /// Agent session lifecycle API methods.
 type AgentSession() =

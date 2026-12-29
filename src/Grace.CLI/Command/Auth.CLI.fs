@@ -298,10 +298,10 @@ module Auth =
         | Some authority, Some audience, Some clientId -> Some(buildOidcCliConfig authority audience clientId)
         | _ -> None
 
-    /// Tries to map get oidc cli config from server and returns a GraceError instead of throwing on unsupported input.
-    let private tryGetOidcCliConfigFromServer (correlationId: string) =
+    /// Requests OIDC settings when the environment or Repository provides a Grace Server.
+    let internal tryGetOidcCliConfigFromServer (correlationId: string) =
         task {
-            match tryGetEnv Constants.EnvironmentVariables.GraceServerUri with
+            match ServerAddress.tryResolveGraceServerUri () with
             | None -> return Ok None
             | Some _ ->
                 let parameters = CommonParameters(CorrelationId = correlationId)
@@ -360,10 +360,10 @@ module Auth =
                 | None ->
                     Error $"GRACE_TOKEN accepts Grace PATs only (prefix {Grace.Types.PersonalAccessToken.TokenPrefix}). Auth0 access tokens are not valid here."
 
-    /// Reads token store namespace from ParseResult, local configuration, or Grace ids.
-    let private getTokenStoreNamespace (config: OidcCliConfig) =
+    /// Keeps cached credentials separate for each effective Grace Server.
+    let internal getTokenStoreNamespace (config: OidcCliConfig) =
         let serverUri =
-            tryGetEnv Constants.EnvironmentVariables.GraceServerUri
+            ServerAddress.tryResolveGraceServerUri ()
             |> Option.defaultValue String.Empty
 
         $"{config.Authority}|{config.Audience}|{config.ClientId}|{serverUri}"
