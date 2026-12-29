@@ -11,6 +11,8 @@ open System.IO
 open System.IO.Compression
 open System.Net
 open System.Net.Sockets
+open System.Net.Http
+open System.Threading.Tasks
 open System.Security.Cryptography
 open System.Text
 open System.Threading
@@ -380,4 +382,83 @@ type WholeFileUploadSdkTests() =
 
             Assert.That(upload.ContentEncoding, Is.Null)
             Assert.That(upload.Body, Is.EqualTo(content))
+        }
+
+/// Exercises the Blob pipeline without opening a network connection.
+type BlobTransferTimeoutTests() =
+
+    /// A slow request should outlive the Release Grace timeout and still honor caller cancellation.
+    [<Test>]
+    member _.SlowTransferCanBeCancelledAfterFifteenSeconds() =
+        task {
+            use ordinary = getHttpClient "ordinary"
+#if !DEBUG
+            Assert.That(ordinary.Timeout, Is.EqualTo(TimeSpan.FromSeconds 15.0))
+#endif
+            let entered = TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(_, token) =
+                        entered.SetResult token
+
+                        task {
+                            do! Task.Delay(Timeout.Infinite, token)
+                            return new HttpResponseMessage()
+                        }
+                }
+
+            use client = new HttpClient(handler, Timeout = ordinary.Timeout)
+            use transport = Storage.createBlobTransferTransport client
+            use caller = new CancellationTokenSource()
+            let options = Azure.Storage.Blobs.BlobClientOptions(Transport = transport)
+            options.Retry.MaxRetries <- 0
+            let blob = Azure.Storage.Blobs.BlobClient(Uri "https://example.invalid/container/blob", options)
+            let pending = blob.ExistsAsync(caller.Token)
+            let! token = entered.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+            do! Task.Delay(TimeSpan.FromSeconds 16.0)
+            Assert.That(token.IsCancellationRequested, Is.False)
+            caller.Cancel()
+            Assert.That(token.IsCancellationRequested, Is.True)
+
+            try
+                let! _ = pending.WaitAsync(TimeSpan.FromSeconds 5.0)
+                Assert.Fail("The cancelled transfer completed.")
+            with :? OperationCanceledException ->
+                ()
+        }
+
+
+    /// Azure should retry a stalled request and report failure when the retry budget runs out.
+    [<Test>]
+    member _.NetworkTimeoutEndsStalledTransfers() =
+        task {
+            let mutable attempts = 0
+
+            use handler =
+                { new HttpMessageHandler() with
+                    override _.SendAsync(_, token) =
+                        Interlocked.Increment(&attempts) |> ignore
+
+                        task {
+                            do! Task.Delay(Timeout.Infinite, token)
+                            return new HttpResponseMessage()
+                        }
+                }
+
+            use client = new HttpClient(handler)
+            use transport = Storage.createBlobTransferTransport client
+            let options = Azure.Storage.Blobs.BlobClientOptions(Transport = transport)
+            options.Retry.NetworkTimeout <- TimeSpan.FromMilliseconds 200.0
+            options.Retry.Delay <- TimeSpan.Zero
+            options.Retry.MaxRetries <- 1
+            let blob = Azure.Storage.Blobs.BlobClient(Uri "https://example.invalid/container/blob", options)
+
+            try
+                let! _ = blob.ExistsAsync().WaitAsync(TimeSpan.FromSeconds 5.0)
+                Assert.Fail("The stalled request succeeded.")
+            with :? AggregateException as error ->
+                Assert.That(error.InnerExceptions.Count, Is.EqualTo 2)
+
+            Assert.That(attempts, Is.EqualTo 2)
         }

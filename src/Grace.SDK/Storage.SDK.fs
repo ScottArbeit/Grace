@@ -353,6 +353,11 @@ module Storage =
 
     let storageTransferOptions = StorageTransferOptions(MaximumConcurrency = Constants.ParallelOptions.MaxDegreeOfParallelism)
 
+    /// Let Azure enforce its network timeout and cancellation across slow whole-file uploads and ContentBlock downloads.
+    let internal createBlobTransferTransport (client: HttpClient) =
+        client.Timeout <- Timeout.InfiniteTimeSpan
+        new HttpClientTransport(client)
+
     /// Saves a file to object storage with the specified metadata.
     let SaveFileToObjectStorageWithMetadata
         (repositoryId: RepositoryId)
@@ -379,7 +384,7 @@ module Storage =
                 | ObjectStorageProvider.AzureBlobStorage ->
                     try
                         // This client talks directly to Azure Blob Storage, not the Grace API, so it intentionally omits Grace client identity headers.
-                        use transport = new HttpClientTransport(getHttpClient correlationId)
+                        use transport = createBlobTransferTransport (getHttpClient correlationId)
 
                         let blobClientOptions = BlobClientOptions(Transport = transport)
                         // I might regret this setting. Time will tell.
@@ -578,7 +583,7 @@ module Storage =
                 | ObjectStorageProvider.Unknown -> return Error(GraceError.Create (getErrorMessage StorageError.NotImplemented) correlationId)
                 | ObjectStorageProvider.AzureBlobStorage ->
                     // This client talks directly to Azure Blob Storage, not the Grace API, so it intentionally omits Grace client identity headers.
-                    use transport = new HttpClientTransport(getHttpClient correlationId)
+                    use transport = createBlobTransferTransport (getHttpClient correlationId)
 
                     let blobClientOptions = BlobClientOptions(Transport = transport)
                     blobClientOptions.Retry.NetworkTimeout <- TimeSpan.FromMinutes(60.0)
