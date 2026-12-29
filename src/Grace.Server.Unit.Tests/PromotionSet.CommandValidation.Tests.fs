@@ -10,6 +10,7 @@ open Grace.Types.Common
 open Grace.Types.Visibility
 open Grace.Types.Webhooks
 open Microsoft.AspNetCore.Http
+open Microsoft.Extensions.DependencyInjection
 open NodaTime
 open NUnit.Framework
 open System
@@ -209,6 +210,47 @@ type PromotionSetCommandValidationTests() =
         match PromotionSet.validateCommandForState existingEvents dto (PromotionSetCommand.Apply([], Option.None)) (createMetadata duplicateCorrelationId) with
         | Ok _ -> Assert.Fail("Expected duplicate correlation ID validation to fail.")
         | Error graceError -> Assert.That(graceError.Error, Is.EqualTo("Duplicate correlation ID for PromotionSet command."))
+
+    /// Evaluate should return the same promotion policy for either spelling and exclude unrelated subjects.
+    [<TestCase("promotion")>]
+    [<TestCase("Promotion")>]
+    member _.EvaluateMatchesPromotionSubject(subject: string) =
+        task {
+            let dto = existingPromotionSet PromotionSetStatus.Ready StepsComputationStatus.Computed
+            let policy = approvalPolicyFor dto (Guid.NewGuid()) 1
+            let other = { approvalPolicyFor dto (Guid.NewGuid()) 1 with Subject = "release" }
+
+            for snapshot in [ policy; other ] do
+                ApprovalStore.upsertPolicy (storedApprovalPolicyFor dto snapshot) |> ignore
+
+            let request =
+                Grace.Shared.Parameters.Approval.EvaluateApprovalPolicyParameters(
+                    OwnerId = string dto.OwnerId,
+                    OrganizationId = string dto.OrganizationId,
+                    RepositoryId = string dto.RepositoryId,
+                    TargetBranchId = string dto.TargetBranchId,
+                    Subject = subject
+                )
+
+            use activity = new Diagnostics.Activity("evaluate-policy")
+            activity.Start() |> ignore
+
+            use services =
+                ServiceCollection().AddSingleton<Giraffe.Json.ISerializer>(Giraffe.Json.Serializer(Constants.JsonSerializerOptions)).BuildServiceProvider()
+
+            use body = new IO.MemoryStream(Text.Json.JsonSerializer.SerializeToUtf8Bytes(request, Constants.JsonSerializerOptions))
+            use response = new IO.MemoryStream()
+            let context = DefaultHttpContext(RequestServices = services)
+            context.Items[Constants.CorrelationId] <- "evaluate-policy"
+            context.Request.Body <- body
+            context.Response.Body <- response
+
+            let! _ = Grace.Server.ApprovalPolicy.Evaluate (fun ctx -> Task.FromResult(Some ctx)) context
+            Assert.That(context.Response.StatusCode, Is.EqualTo(StatusCodes.Status200OK))
+            response.Position <- 0L
+            let result = Text.Json.JsonSerializer.Deserialize<GraceReturnValue<ApprovalPolicy array>>(response, Constants.JsonSerializerOptions)
+            Assert.That(result.ReturnValue |> Array.map (fun p -> p.ApprovalPolicyId), Is.EqualTo([| policy.ApprovalPolicyId |]))
+        }
 
     /// Verifies that approval Policy Selection Uses Deterministic Matching Order.
     [<Test>]

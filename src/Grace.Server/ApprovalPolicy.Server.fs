@@ -648,7 +648,7 @@ module ApprovalPolicy =
                     |> Seq.filter (fun policy ->
                         policy.Status = ApprovalPolicyStatus.Enabled
                         && (String.IsNullOrWhiteSpace parameters.Subject
-                            || policy.Subject = parameters.Subject))
+                            || String.Equals(policy.Subject, parameters.Subject, StringComparison.OrdinalIgnoreCase)))
                     |> Seq.toArray
                     :> IReadOnlyList<Grace.Types.Webhooks.ApprovalPolicy>
 
